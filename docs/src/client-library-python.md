@@ -155,10 +155,35 @@ describe the committed acceptance policy captured with that view. `domain` is `N
 
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `None` when the outcome has no node inspection. The report outlives the outcome
-and gives the ordered `names` and full `json` projection of membership and committed records.
+and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node
+and committed records.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
+```
+
+### Read Drop And Stop Reports
+
+`outcome.drop_report` holds a `DropReport` after a `DROP`, or the `COMMIT` of a transaction, that
+dropped entities that run on nodes, and is `None` otherwise. Each `DroppedEntity` has its kind as
+Plexus names it, its name and a `discarded` dictionary from `DiscardedWorkKind` to the count the
+nodes discarded, which is empty when nothing was. `unreported` names the nodes whose discards are not
+known. The report outlives the outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:drop_report}}
+```
+
+`outcome.stop_report` holds a `StopReport` after a `STOP` whose stop ended, and is `None` otherwise.
+`ending` is a `StopEnding`, and `enforcing_request` is the execution reference of the operator's
+request that enforced the stop. Each `StopNode` has its `cuts`, or `None` when the node did not
+report; each `StopCut` names the entity, a `StopCutKind`, a `StopCutReason` and a count. A node has at
+most one cut of an entity for each kind, and the counts of the kinds that name a state of motion
+overlap, so they do not add up to a number of records ([Drop And Stop
+Reports](client-session-protocol.md#drop-and-stop-reports)).
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:stop_report}}
 ```
 
 ### Inspect Materialized State
@@ -171,7 +196,9 @@ page fields. A refusal has no counts or units; a successful empty page has zero 
 `DESCRIBE LICENSE;` uses this envelope for cluster scope: `entity_kind` is `"LICENSE"`, while
 `domain` and `entity_name` are `None`. Its unit's `summary`, `capabilities` and `transitions`
 sections describe the answering node's committed policy: one summary row, one row per catalog
-capability, and one row per condition under a committed licensing transition. The command also works without selecting a domain.
+capability, and one row per condition under a committed licensing transition. Each fact is a typed
+column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
+lists. The command also works without selecting a domain.
 
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
 identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
@@ -223,9 +250,9 @@ and the branch key's fields.
 `Session.next_event` waits for the next event of any subscription the session holds. A `ROWS` event
 reads each column as Python values: an `int`, `float`, `bool`, `str` or `bytes`, the nanoseconds
 since the Unix epoch for a `DATETIME`, the signed nanoseconds of a `DURATION` as an `int`, a `list`
-for a list, `None` for a null, and `REDACTED` for a
-value the server withheld because its field is sensitive. `states` tells the three apart, and the
-branch key is read from its own `Part`.
+for a list, `None` for a null, and `REDACTED` for a value the server withheld because its field is
+sensitive. `states` tells the three apart, and the branch key is read from its own `Part`. Keep a
+duration as its `int`: a `datetime.timedelta` holds whole microseconds and would lose the rest.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_subscriptions.py:read_rows}}
@@ -370,15 +397,16 @@ attention: `INFO`, `WARNING` or `ERROR`. Its `message` is text for display. Rout
 ```
 
 A `RUNTIME` notice that reports an error of a graph node carries that error as typed fields:
-`error_class` is the lower-case name of its class, one of the ten [error
+`error_class` is the lower-case name of its class, one of the eleven [error
 classes](errors-and-diagnostics.md#the-message-error-record) such as `evaluation`, `limit` or
 `refused`; `error_node_kind` is the snake_case kind of the node that produced it, such as
 `junction` or `emitter`; and `error_node` is that node's name. They are the values an error route
 reads as `error.class`, `error.node_kind` and `error.node`. The server publishes such a notice when
-a route's `ON MESSAGE ERROR LOG`, a node's `ON GENERAL ERROR LOG` or a WASM processor's
-`ON GLOBAL ERROR LOG` logs a failure, on whichever node it happened. The three fields are all set
-on such a notice and all `None` on every other notice, a runtime notice about a connector failure
-the node recovered from included. Select errors by these fields, never by parsing the text.
+a `LOG` of a route's error arms or a row none of them handled, a node's `ON GENERAL ERROR LOG` or a
+WASM processor's `ON GLOBAL ERROR LOG` logs a failure, on whichever node it happened. The three
+fields are all set on such a notice and all `None` on every other notice, a runtime notice about a
+connector failure the node recovered from included. Select errors by these fields, never by parsing
+the text.
 
 `Session.next_notice` blocks until the next notice arrives and takes a `cancel` token, so bound
 it with a deadline or trigger the token from another thread; see
@@ -427,9 +455,10 @@ An open the cluster cannot serve raises `RejectedError`, and its `open_refusal` 
 ```
 
 Build a batch with a `BatchBuilder` for the producer's `schema`, one level of a column at a time:
-`states` for a nullable column, `offsets` for each list level, and `fixed` or `varlen` for the values.
-Every call copies what it is given. `Producer.submit` waits for credit and returns the submission's
-id, and `pending` lists what the producer holds.
+`states` for a nullable column, `offsets` for each list level, and `fixed` or `varlen` for the
+values. A `DURATION` field is `FieldType.DURATION`, and `fixed` takes its signed nanoseconds as
+64-bit integers in native byte order. Every call copies what it is given. `Producer.submit` waits
+for credit and returns the submission's id, and `pending` lists what the producer holds.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:submit_built}}
@@ -501,7 +530,7 @@ A batch reads a column as Python values with `column`, or one level of its type 
 ```
 
 Settle every delivery: `ack` confirms it, `retry` asks for it again after the emitter's backoff, and
-`reject` hands it to the emitter's message error policy. Each returns the server's `Settlement`. A
+`reject` offers it to the emitter's error arms. Each returns the server's `Settlement`. A
 retried output comes back with its identity and a new reference, so make your effect idempotent by
 identity. A delivery you never settle is delivered again once the emitter's ACK timeout passes.
 
@@ -581,7 +610,9 @@ never calls Python from a thread of its own; its session runs on two threads of 
 
 A `Cancel` token bounds the calls it is passed to. Trigger it from any thread to end every call
 waiting on it with `CancelledError`, or create it with a `deadline` in seconds, after which it ends
-them with `DeadlineError`. Cancelling a wait never rolls back admitted work.
+them with `DeadlineError`. A deadline is at least one millisecond and at most one day, the
+deadlines the Rust client accepts; any other raises `InvalidArgumentError`. Cancelling a wait never
+rolls back admitted work.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/boundary/test_cancellation.py:cancel_from_another_thread}}
@@ -640,8 +671,8 @@ a copy.
 `Producer.submit` also takes Arrow data that exports itself through the interface, such as a pyarrow
 record batch or table, and `Batch.from_arrow` imports it for a schema. Arrow data must
 have the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-`DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or a list element; anything else raises
-`InvalidArgumentError` before a batch is sent (N-5).
+`DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or a list element;
+anything else raises `InvalidArgumentError` before a batch is sent (N-5).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_arrow.py:from_arrow}}

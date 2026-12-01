@@ -3,14 +3,13 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nonzero_ext::nonzero;
 
 use crate::{
-    AckMode, BranchKeyFingerprint, BranchSelection, ClusterNodeName, ClusterSchedule,
-    CommandExecutionReference, CreateIngestor, CreateJunction, CreateRelay, CreateSchema,
-    DomainName, DomainSchedule, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy,
-    HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model,
-    OwnershipStateComponent, ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-    RelayBranching, ResolvedBranching, ScheduledNode, SchemaField, SchemaFingerprint,
-    SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor, Unit, WasmStateResetReason,
-    WasmStateResetScope,
+    AckMode, BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
+    CreateIngestor, CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule,
+    EndpointIngestMode, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
+    IngestQuiesceMode, IngestorEntity, Model, NodeParametrization, OwnershipStateComponent,
+    ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization,
+    ResolvedParametrization, ScheduledNode, SchemaField, SchemaFingerprint, SyslogIngestMode,
+    SyslogIngestor, SyslogListenerIngestor, Unit, WasmStateResetReason, WasmStateResetScope,
 };
 
 #[test]
@@ -185,7 +184,7 @@ fn scheduled_node_assignment_checks_exact_node_id() {
         }),
         SchemaFingerprint::from_digest([1; 32]),
     )
-    .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
     .placed_on(
         Some(named::<ClusterNodeName>("node-a")),
         vec![named::<ClusterNodeName>("node-a")],
@@ -291,7 +290,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
                     max_batch_size: "1MiB".to_string(),
                 },
             )]),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -472,7 +471,7 @@ fn a_relay_scheduled_as_partitions_takes_no_guest_state_lifetime_or_reset() {
             name: named("tenant_events"),
             schema: named("event"),
             buffer: nonzero!(1usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         }),
         SchemaFingerprint::from_digest([1; 32]),
@@ -494,7 +493,7 @@ fn a_relay_scheduled_as_partitions_takes_no_guest_state_lifetime_or_reset() {
         .expect("the reset reference must be valid");
     let published = relay.begin_wasm_state_reset(
         request.clone(),
-        WasmStateResetScope::Unbranched,
+        WasmStateResetScope::Unparametrized,
         WasmStateResetReason::Operator,
     );
     let completed = relay.complete_wasm_state_reset(&request);

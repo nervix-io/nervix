@@ -853,11 +853,11 @@ fn runtime_state_text(state: &DescribedRuntimeState) -> String {
     }
 }
 
-/// A branch fingerprint as hexadecimal, or `unbranched`.
+/// A branch fingerprint as hexadecimal, or `unparametrized`.
 fn branch_text(branch: Option<&nervix_models::BranchKeyFingerprint>) -> String {
     match branch {
         Some(fingerprint) => digest_hex(fingerprint.fingerprint()),
-        None => "unbranched".to_string(),
+        None => "unparametrized".to_string(),
     }
 }
 

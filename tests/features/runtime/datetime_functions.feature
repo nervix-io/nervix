@@ -46,8 +46,8 @@ Feature: Datetime functions
         TO SCHEMA reading
         ENCODE occurred_at AS RFC3339,
                origin AS RFC3339;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY reading_times SCHEMA reading_time UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY reading_times SCHEMA reading_time UNPARAMETRIZED;
       CREATE VHOST edge datetime-functions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -56,13 +56,12 @@ Feature: Datetime functions
         TIMESTAMP NOW
         TO readings
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION derive_reading_times
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO reading_times
           SET id = input.id,
               hour_of_day = date_part('hour', input.occurred_at),
@@ -81,8 +80,7 @@ Feature: Datetime functions
               from_epoch = from_unix('millisecond', input.epoch_ms),
               execution_day = date_trunc('day', now()),
               execution_day_of_year = date_part('day_of_year', now())
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION reading_times_subscription TO reading_times;
       START AT '2000-02-29T12:00:00Z' TIME RATE <time_rate>;
       """
@@ -152,9 +150,9 @@ Feature: Datetime functions
       CREATE JAQ JSON CODEC boundary_event_batch_codec
         TO SCHEMA boundary_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY boundary_events SCHEMA boundary_event UNBRANCHED;
-      CREATE RELAY boundary_results SCHEMA boundary_result UNBRANCHED;
-      CREATE RELAY datetime_errors SCHEMA datetime_error UNBRANCHED;
+      CREATE RELAY boundary_events SCHEMA boundary_event UNPARAMETRIZED;
+      CREATE RELAY boundary_results SCHEMA boundary_result UNPARAMETRIZED;
+      CREATE RELAY datetime_errors SCHEMA datetime_error UNPARAMETRIZED;
       CREATE VHOST edge datetime-boundaries-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT boundary_ingress ON edge PATH '/boundaries';
       CREATE HTTP ENDPOINT INGESTOR boundary_ingestor
@@ -162,13 +160,12 @@ Feature: Datetime functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING boundary_event_batch_codec
         TO boundary_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION derive_boundaries
         FROM boundary_events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO boundary_results
           SET id = input.id,
               minute_start = date_trunc('minute', input.occurred_at),
@@ -178,7 +175,7 @@ Feature: Datetime functions
               elapsed_nanoseconds = date_diff('nanosecond', input.origin, input.occurred_at),
               elapsed_seconds = date_diff('second', input.origin, input.occurred_at, 'America/New_York')
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO datetime_errors
+          ON ANY ERROR SEND TO datetime_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION boundary_results_subscription TO boundary_results;
@@ -220,68 +217,62 @@ Feature: Datetime functions
       CREATE SCHEMA summary (
         value DATETIME
       );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY summaries SCHEMA summary UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY summaries SCHEMA summary UNPARAMETRIZED;
       """
     When these Plexus commands fail with "function 'date_trunc' does not accept time unit 'fortnight'"
       """
       CREATE JUNCTION truncate_to_fortnight
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_trunc('fortnight', input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_part' does not accept date part 'weekday'"
       """
       CREATE JUNCTION extract_weekday
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_part('weekday', input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_bin' requires its time unit to be a STRING literal"
       """
       CREATE JUNCTION bin_by_unit_field
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_bin(input.unit, 15, input.occurred_at, input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_bin' requires a positive width, found 0"
       """
       CREATE JUNCTION bin_without_width
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_bin('minute', 0, input.occurred_at, input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'from_unix' expects 2 arguments, found 1"
       """
       CREATE JUNCTION convert_without_unit
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = from_unix(input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_add' requires integer input, found Float64"
       """
       CREATE JUNCTION add_fractional_seconds
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_add('second', input.amount, input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

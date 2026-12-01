@@ -13,6 +13,14 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        executor,
+        reason = "the NATS stream emitter runs its client's credential work on its node's bounded \
+                  executor"
+    )
+)]
 
 use std::{error::Error as _, future::Future, pin::Pin};
 
@@ -37,7 +45,7 @@ use nervix_connector::{
     EmitterRecordId, EmitterStartResult, EmitterWriteError, ParsedRetryPolicy, PerRecordOutcome,
     RecordEmitter, RejectedEmitterMember,
 };
-use nervix_models::{ClientConfigEntry, NatsPublishSubjectName, NatsStreamName};
+use nervix_models::{ClientConfigEntry, ExternalErrorCode, NatsPublishSubjectName, NatsStreamName};
 use nervix_primitives::time::Instant;
 
 use crate::subject::NatsSubjectEmitter;
@@ -106,14 +114,16 @@ impl NatsStreamEmitter {
     fn broker_answer(acknowledgement: Result<PublishAck, JetStreamPublishError>) -> BrokerAnswer {
         match acknowledgement {
             Ok(_ack) => Ok(BrokerVerdict::Confirmed),
-            Err(error) if Self::is_record_rejection(&error) => Ok(BrokerVerdict::Rejected {
-                message: format!("nats JetStream rejected record: {error}"),
-            }),
+            Err(error) if Self::is_record_rejection(&error) => Ok(Self::rejection_verdict(&error)),
             Err(error) => {
                 let description = format!("nats JetStream publish failed: {error}");
-                Err(Report::new(error)
-                    .change_context(EmitterWriteError::Publish { connector: NATS })
-                    .attach_printable(description))
+                let code = Self::jetstream_code(&error);
+                let mut failure = Report::new(error)
+                    .change_context(EmitterWriteError::Publish { connector: NATS });
+                if let Some(code) = code {
+                    failure = failure.attach(code);
+                }
+                Err(failure.attach_printable(description))
             }
         }
     }
@@ -123,6 +133,41 @@ impl NatsStreamEmitter {
         Report::new(error)
             .change_context(EmitterWriteError::Publish { connector: NATS })
             .attach_printable(description)
+    }
+
+    /// The JetStream error code the server answered `error` with, as `error.external_code` holds
+    /// it, such as `10060`, where the server's answer carried one. A publish no stream answered,
+    /// or one the client refused itself, has none.
+    fn jetstream_code(error: &JetStreamPublishError) -> Option<ExternalErrorCode> {
+        let source = error.source()?;
+        let cause = source.downcast_ref::<NatsJetStreamError>()?;
+        let ErrorCode(code) = cause.error_code();
+        ExternalErrorCode::new(code.to_string())
+    }
+
+    /// The verdict on a record the server or the client refused for good with `error`: a payload
+    /// above the server's `max_payload` is over the destination's limit, and every other refusal
+    /// is refused.
+    fn rejection_verdict(error: &JetStreamPublishError) -> BrokerVerdict {
+        let message = format!("{error:#}");
+        let external_code = Self::jetstream_code(error);
+        if Self::is_size_rejection(error) {
+            BrokerVerdict::OverDestinationLimit {
+                message,
+                external_code,
+            }
+        } else {
+            BrokerVerdict::Rejected {
+                message,
+                external_code,
+            }
+        }
+    }
+
+    /// Whether `error` refuses a payload above the largest one the server takes, which the client
+    /// checks against the `max_payload` the server announced before it writes the message.
+    fn is_size_rejection(error: &JetStreamPublishError) -> bool {
+        matches!(error.kind(), PublishErrorKind::MaxPayloadExceeded)
     }
 
     fn is_record_rejection(error: &JetStreamPublishError) -> bool {
@@ -182,11 +227,11 @@ impl EmitterLifecycle for NatsStreamEmitter {
                     let missing = matches!(error.kind(), GetStreamErrorKind::JetStream(ref cause)
                     if cause.error_code() == ErrorCode::STREAM_NOT_FOUND);
                     let report = if missing {
-                        let missing = EmitterOpenError::MissingExternalEntity {
-                            connector: NATS,
-                            kind: "NATS stream",
-                            name: self.stream.as_str().to_owned(),
-                        };
+                        let missing = EmitterOpenError::missing_external_entity(
+                            NATS,
+                            "NATS stream",
+                            self.stream.as_str().to_owned(),
+                        );
                         let description = missing.to_string();
                         Report::new(error)
                             .change_context(missing)
@@ -236,11 +281,18 @@ impl RecordEmitter for NatsStreamEmitter {
             let pending = match handed_over {
                 Ok(pending) => pending,
                 Err(error) if Self::is_record_rejection(&error) => {
-                    window.reject(RejectedEmitterMember::external(
-                        record_id,
-                        occurred_at,
-                        format!("nats JetStream rejected record: {error}"),
-                    ));
+                    let message = format!("{error:#}");
+                    let code = Self::jetstream_code(&error);
+                    window.reject(if Self::is_size_rejection(&error) {
+                        RejectedEmitterMember::over_destination_limit(
+                            record_id,
+                            occurred_at,
+                            message,
+                            code,
+                        )
+                    } else {
+                        RejectedEmitterMember::external(record_id, occurred_at, message, code)
+                    });
                     continue;
                 }
                 Err(error) => return window.fail(Self::refused_hand_over(error)),
@@ -466,11 +518,18 @@ mod tests {
     fn a_stream_without_a_responder_is_a_definitive_record_rejection() {
         let error = JetStreamPublishError::new(PublishErrorKind::StreamNotFound);
         assert!(NatsStreamEmitter::is_record_rejection(&error));
-        let Ok(BrokerVerdict::Rejected { message }) = NatsStreamEmitter::broker_answer(Err(error))
+        let Ok(BrokerVerdict::Rejected {
+            message,
+            external_code,
+        }) = NatsStreamEmitter::broker_answer(Err(error))
         else {
             panic!("the named stream did not capture this subject");
         };
         assert!(message.contains("no stream found for given subject"));
+        assert_eq!(
+            external_code, None,
+            "no stream answered the publish, so no JetStream error code names its refusal"
+        );
     }
 
     #[test]
@@ -481,7 +540,35 @@ mod tests {
         .expect("the server's typed mismatch error");
         let error = JetStreamPublishError::with_source(PublishErrorKind::Other, cause);
         assert!(NatsStreamEmitter::is_record_rejection(&error));
+        let Ok(BrokerVerdict::Rejected { external_code, .. }) =
+            NatsStreamEmitter::broker_answer(Err(error))
+        else {
+            panic!("the server refused the record for the stream it named");
+        };
+        assert_eq!(
+            external_code,
+            ExternalErrorCode::new("10060"),
+            "the refused record carries the JetStream error code the server answered"
+        );
         let other = JetStreamPublishError::new(PublishErrorKind::TimedOut);
         assert!(!NatsStreamEmitter::is_record_rejection(&other));
+    }
+
+    #[test]
+    fn a_payload_above_max_payload_is_over_the_destination_limit() {
+        let error = JetStreamPublishError::new(PublishErrorKind::MaxPayloadExceeded);
+        assert!(NatsStreamEmitter::is_record_rejection(&error));
+        let Ok(BrokerVerdict::OverDestinationLimit {
+            message,
+            external_code,
+        }) = NatsStreamEmitter::broker_answer(Err(error))
+        else {
+            panic!("a payload above max_payload is over the destination's limit");
+        };
+        assert!(!message.contains("rejected record"), "{message}");
+        assert_eq!(
+            external_code, None,
+            "the client refused the payload before any server answered it"
+        );
     }
 }

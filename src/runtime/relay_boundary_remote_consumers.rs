@@ -16,8 +16,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "relay membership and channel installation establish retained concrete branch \
-                  and delivery handles"
+        reason = "relay membership and channel installation establish retained branch and \
+                  delivery handles"
     )
 )]
 
@@ -198,7 +198,6 @@ impl RelayBoundaryServices {
                     &remote_batch.batch,
                     RelayDeliveryChannel::new(&outbound_slot, None),
                     deadline,
-                    GrantCapacityRefusals::Hold,
                     registration_owner.as_mut(),
                 )
                 .await;

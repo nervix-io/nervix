@@ -124,7 +124,7 @@ async fn drain_reports_when_its_captured_eligibility_has_no_replacement() {
 
     for command in [
         "CREATE SCHEMA event ( id I64 );",
-        "CREATE RELAY events SCHEMA event UNBRANCHED;",
+        "CREATE RELAY events SCHEMA event UNPARAMETRIZED;",
     ] {
         let result = service
             .test_command(

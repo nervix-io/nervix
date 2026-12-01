@@ -109,7 +109,7 @@ JSON escaping around each complete member message; its header carries the first 
 timestamp. See [batch containers](schemas-and-codecs.md#batch-containers) for the shared batching
 contract.
 
-Record-specific encoding failures follow the emitter's `ON MESSAGE ERROR` policy. These include:
+Record-specific encoding failures follow the emitter's error arms. These include:
 
 - a facility above 23 or severity above 7
 - `hostname`, `app_name`, `proc_id`, or `msg_id` containing characters outside printable US-ASCII
@@ -230,8 +230,8 @@ Every live Nervix node runs the listener on the client's configured `addr`. The 
 leader-owned and has no placement owner: leadership changes do not move or restart it. A restarted
 node starts its listener again after restoring the active graph, and a node joining the cluster
 starts one after receiving that graph. In Kubernetes, a Service can therefore target the syslog
-port on every Nervix pod. Routes, branch construction, flush policy, and error policy follow the
-normal ingestor contract.
+port on every Nervix pod. Routes, branch construction, flush policy, error arms, and general error
+policy follow the normal ingestor contract.
 
 Every received frame exposes this transport metadata:
 
@@ -253,9 +253,8 @@ TO received_syslog
   SET peer_addr = metadata.peer_addr,
       transport = metadata.transport,
       tls_peer = metadata.tls_peer
-  UNBRANCHED
+  UNPARAMETRIZED
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
 ```
 
 ### UDP
@@ -391,7 +390,6 @@ CREATE SYSLOG COLLECTOR EMITTER syslog_forward
   ENCODE USING syslog_codec
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -400,8 +398,8 @@ Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYS
 wire format; the transport does not require the predefined `SYSLOG` wire schema. The statement
 that binds the client refuses listener-only keys, as [Client](#client) describes.
 
-Header invocations are not supported. Every emitter still requires its normal flush policy,
-message error policy, and general error policy. Branch identity collapses only after successful
+Header invocations are not supported. Every emitter still requires its normal flush policy and
+general error policy, and may write error arms. Branch identity collapses only after successful
 external emission.
 
 ### UDP

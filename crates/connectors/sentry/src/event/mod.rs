@@ -3,10 +3,10 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The Sentry DSN and envelope endpoint, envelope encoding with its event defaults,
-//!   one event identity per prepared payload, per-record response classification, and the retry
-//!   delay a rate-limited project asks for.
-//! - **Depends on.** The connector contract, vocabulary values, `error-stack`, Tokio, `reqwest`
-//!   and `sentry-types`.
+//!   one event identity per prepared payload, per-record response classification, and the wait a
+//!   rate-limited project's `X-Sentry-Rate-Limits` asks for.
+//! - **Depends on.** The connector contract, its back-off hint and one reading of `Retry-After`
+//!   included, vocabulary values, `error-stack`, Tokio, `reqwest` and `sentry-types`.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 
@@ -21,26 +21,34 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        dns,
+        tls_policy,
+        reason = "the Sentry event emitter dials through its node's resolver under the node's \
+                  outward TLS policy"
+    )
+)]
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
-    EmitterRecord, EmitterRecordId, EmitterRetryDelay, EmitterStartResult, EmitterWriteError,
-    HttpClientConfig, OfflineClientConfigError, PerRecordOutcome, RecordEmitter,
+    BackoffHint, BackoffHintSource, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, HttpClientConfig, OfflineClientConfigError, PerRecordOutcome, RecordEmitter,
     client_config_value, physical_time::actual_utc_now,
 };
-use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, MessageErrorOperation, RaisedMessageError,
+    ClientConfigEntry, ConnectorKind, ExternalErrorCode, MessageErrorOperation, RaisedMessageError,
     RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use reqwest::{
     Client as HttpClient, StatusCode,
-    header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER},
+    header::{CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use sentry_types::{Dsn, protocol::v7::Event};
 use thiserror::Error;
@@ -52,10 +60,11 @@ const SENTRY_CLIENT_AGENT: &str = concat!("nervix/", env!("CARGO_PKG_VERSION"));
 const SENTRY_RATE_LIMITS_HEADER: &str = "x-sentry-rate-limits";
 
 /// What one Sentry emitter sends with: the entries naming its project DSN and HTTP client settings.
+///
+/// The node resolver its client dials through and the outward TLS policy its handshakes take
+/// reach the emitter through its host handle.
 pub struct SentryEventEmitterConfig {
-    pub tls_policy: nervix_connector::OutwardTlsPolicy,
     pub config: Vec<ClientConfigEntry>,
-    pub dns: DnsResolver,
     /// The plan's resolved platform, used only when the encoded event omits its own.
     pub platform: String,
 }
@@ -107,17 +116,35 @@ enum SentryEventError {
     },
 }
 
+impl SentryEventError {
+    /// The class of the rejection of an event this refuses before it is sent: an event over
+    /// Sentry's size limit is over the destination's limit, an event Sentry cannot read is a value
+    /// it cannot hold, and an envelope that cannot be written is a row that could not be encoded.
+    fn class(&self) -> RejectedErrorClass {
+        match self {
+            Self::OversizedEvent { .. } => RejectedErrorClass::DestinationLimit,
+            Self::EventJson { .. } | Self::Event { .. } => RejectedErrorClass::Validation,
+            Self::SerializeEvent { .. }
+            | Self::SerializeEnvelopeHeader { .. }
+            | Self::SerializeItemHeader { .. } => RejectedErrorClass::Codec,
+        }
+    }
+}
+
 impl SentryEventEmitter {
-    fn prepare(config: SentryEventEmitterConfig, _host: EmitterHost) -> EmitterStartResult<Self> {
-        let config_policy = config.tls_policy;
-        let dns = config.dns;
+    fn prepare(config: SentryEventEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
+        // A node without its resolver cannot open the emitter at all, so that is reported before
+        // anything its configuration says.
+        let dns = host
+            .dns()
+            .change_context(EmitterOpenError::Initialize { connector: SENTRY })?;
+        let tls_policy = host.tls_policy();
         let platform = config.platform;
         let config = config.config.as_slice();
         let dsn = Self::dsn(config)
             .change_context(EmitterOpenError::InvalidConfiguration { connector: SENTRY })?;
         let client = {
-            let mapping_input =
-                HttpClientConfig::new(config, "Sentry", &dns, &config_policy).build();
+            let mapping_input = HttpClientConfig::new(config, "Sentry", &dns, &tls_policy).build();
             match mapping_input {
                 Ok(mapped_value) => Ok(mapped_value),
                 Err(error) => Err({
@@ -165,6 +192,12 @@ impl SentryEventEmitter {
             .attach_printable(error.to_string())
     }
 
+    /// The status Sentry answered an envelope with, as `error.external_code` holds it: its three
+    /// decimal digits, such as `400`.
+    fn status_code(status: StatusCode) -> Option<ExternalErrorCode> {
+        ExternalErrorCode::new(status.as_str())
+    }
+
     fn is_record_status(status: StatusCode) -> bool {
         matches!(
             status,
@@ -174,56 +207,51 @@ impl SentryEventEmitter {
         )
     }
 
-    fn server_retry_delay(
-        retry_after: Option<&str>,
-        sentry_rate_limits: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Option<Duration> {
-        let retry_after = if let Some(value) = retry_after {
-            let value = value.trim();
-            if let Ok(seconds) = value.parse::<f64>()
-                && seconds.is_finite()
-                && seconds >= 0.0
-                && let Ok(delay) = Duration::try_from_secs_f64(seconds)
-            {
-                Some(delay)
-            } else if let Ok(deadline) = chrono::DateTime::parse_from_rfc2822(value) {
-                deadline
-                    .with_timezone(&chrono::Utc)
-                    .signed_duration_since(now)
-                    .to_std()
-                    .ok()
-            } else {
-                None
-            }
-        } else {
-            None
+    /// The back-off hint a failing answer states: the one valid `Retry-After` it carries, measured
+    /// from its arrival at `received_at`, or the longest wait its `X-Sentry-Rate-Limits` quotas
+    /// name, whichever asks for longer.
+    fn backoff_hint(headers: &HeaderMap, received_at: Timestamp) -> Option<BackoffHint> {
+        let retry_after = BackoffHint::retry_after(headers, received_at);
+        let rate_limits = match Self::rate_limits_delay(
+            headers
+                .get(SENTRY_RATE_LIMITS_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        ) {
+            Some(delay) => BackoffHint::new(delay, BackoffHintSource::SentryRateLimits),
+            None => None,
         };
-        let sentry_rate_limits = if let Some(value) = sentry_rate_limits {
-            let mut longest: Option<Duration> = None;
-            for quota in value.split(',') {
-                let Some(seconds) = quota.trim().split(':').next() else {
-                    continue;
-                };
-                let Ok(seconds) = seconds.trim().parse::<f64>() else {
-                    continue;
-                };
-                if !seconds.is_finite() || seconds < 0.0 {
-                    continue;
-                }
-                let Ok(delay) = Duration::try_from_secs_f64(seconds) else {
-                    continue;
-                };
-                longest = Some(match longest {
-                    Some(current) => current.max(delay),
-                    None => delay,
-                });
+        match (retry_after, rate_limits) {
+            (Some(retry_after), Some(rate_limits)) if rate_limits.delay() > retry_after.delay() => {
+                Some(rate_limits)
             }
-            longest
-        } else {
-            None
-        };
-        retry_after.into_iter().chain(sentry_rate_limits).max()
+            (Some(retry_after), _) => Some(retry_after),
+            (None, rate_limits) => rate_limits,
+        }
+    }
+
+    /// The longest wait the quotas of an `X-Sentry-Rate-Limits` value name.
+    fn rate_limits_delay(sentry_rate_limits: Option<&str>) -> Option<Duration> {
+        let value = sentry_rate_limits?;
+        let mut longest: Option<Duration> = None;
+        for quota in value.split(',') {
+            let Some(seconds) = quota.trim().split(':').next() else {
+                continue;
+            };
+            let Ok(seconds) = seconds.trim().parse::<f64>() else {
+                continue;
+            };
+            if !seconds.is_finite() || seconds < 0.0 {
+                continue;
+            }
+            let Ok(delay) = Duration::try_from_secs_f64(seconds) else {
+                continue;
+            };
+            longest = Some(match longest {
+                Some(current) => current.max(delay),
+                None => delay,
+            });
+        }
+        longest
     }
 
     fn encode_envelope(
@@ -322,7 +350,7 @@ impl RecordEmitter for SentryEventEmitter {
         Self::encode_envelope(&payload, occurred_at, &self.platform).map_err(|error| {
             RaisedMessageError {
                 reference: uuid::Uuid::now_v7(),
-                class: RejectedErrorClass::Refused,
+                class: error.current_context().class(),
                 message: format!("{error:#}"),
                 operation: MessageErrorOperation::Publish,
                 operation_index: None,
@@ -355,27 +383,26 @@ impl RecordEmitter for SentryEventEmitter {
                 continue;
             }
             if Self::is_record_status(status) {
-                outcome.reject(record.rejected(format!(
-                    "Sentry rejected the event with HTTP status {status}"
-                )));
+                let message = format!("Sentry rejected the event with HTTP status {status}");
+                let code = Self::status_code(status);
+                outcome.reject(if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    record.over_destination_limit(message, code)
+                } else {
+                    record.rejected(message, code)
+                });
                 continue;
             }
-            let retry_delay = Self::server_retry_delay(
-                response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok()),
-                response
-                    .headers()
-                    .get(SENTRY_RATE_LIMITS_HEADER)
-                    .and_then(|value| value.to_str().ok()),
-                actual_utc_now().into_datetime(),
-            );
-            let error = Self::publish_error(format!(
+            let backoff_hint = Self::backoff_hint(response.headers(), actual_utc_now());
+            // The status stays with the failure, so an event the emitter gives up on names it as
+            // `error.external_code`.
+            let mut error = Self::publish_error(format!(
                 "Sentry envelope request returned HTTP status {status}"
             ));
-            outcome.fail(match retry_delay {
-                Some(delay) => error.attach(EmitterRetryDelay(delay)),
+            if let Some(code) = Self::status_code(status) {
+                error = error.attach(code);
+            }
+            outcome.fail(match backoff_hint {
+                Some(hint) => error.attach(hint),
                 None => error,
             });
             return outcome;
@@ -534,9 +561,56 @@ mod tests {
             Timestamp::from_unix_nanos(946_684_800_000_000_000),
             PLATFORM,
         );
-        assert!(
-            result.is_err(),
-            "an oversized event must be rejected locally"
+        let Err(refusal) = result else {
+            panic!("an oversized event must be rejected locally");
+        };
+        assert!(matches!(
+            refusal.current_context(),
+            SentryEventError::OversizedEvent { maximum, .. }
+                if *maximum == nervix_models::SENTRY_MAX_EVENT_BYTES
+        ));
+        assert_eq!(
+            refusal.current_context().class(),
+            RejectedErrorClass::DestinationLimit,
+            "an event above Sentry's limit is over the destination's limit"
+        );
+    }
+
+    /// An event Sentry cannot read is a value it cannot hold, an envelope that cannot be written
+    /// is a row that could not be encoded, and an event over Sentry's limit is over the
+    /// destination's limit.
+    #[test]
+    fn each_preparation_refusal_names_the_class_of_its_rejection() {
+        let Err(json) = serde_json::from_slice::<serde_json::Value>(b"not json") else {
+            panic!("the fixture is not JSON");
+        };
+        let Err(event) =
+            serde_json::from_value::<Event<'static>>(serde_json::json!({ "level": 7 }))
+        else {
+            panic!("a numeric level is not a Sentry event level");
+        };
+        let Err(serialize) = serde_json::from_slice::<serde_json::Value>(b"{") else {
+            panic!("the fixture is not complete JSON");
+        };
+        assert_eq!(
+            SentryEventError::EventJson { source: json }.class(),
+            RejectedErrorClass::Validation
+        );
+        assert_eq!(
+            SentryEventError::Event { source: event }.class(),
+            RejectedErrorClass::Validation
+        );
+        assert_eq!(
+            SentryEventError::SerializeEvent { source: serialize }.class(),
+            RejectedErrorClass::Codec
+        );
+        assert_eq!(
+            SentryEventError::OversizedEvent {
+                size: 2,
+                maximum: 1,
+            }
+            .class(),
+            RejectedErrorClass::DestinationLimit
         );
     }
 
@@ -548,6 +622,18 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY,
         ] {
             assert!(SentryEventEmitter::is_record_status(status));
+        }
+        for (status, code) in [
+            (StatusCode::BAD_REQUEST, "400"),
+            (StatusCode::PAYLOAD_TOO_LARGE, "413"),
+            (StatusCode::UNPROCESSABLE_ENTITY, "422"),
+            (StatusCode::TOO_MANY_REQUESTS, "429"),
+        ] {
+            assert_eq!(
+                SentryEventEmitter::status_code(status),
+                ExternalErrorCode::new(code),
+                "a status is its bare three digits, without its reason phrase"
+            );
         }
         for status in [
             StatusCode::UNAUTHORIZED,
@@ -562,30 +648,108 @@ mod tests {
     }
 
     #[test]
-    fn server_retry_headers_extend_to_the_longest_requested_delay() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-08-05T12:00:00Z")
-            .expect("fixed timestamp should parse")
-            .with_timezone(&chrono::Utc);
-        let delay = SentryEventEmitter::server_retry_delay(
-            Some("15"),
-            Some("60:error;transaction:organization:quota, 30::project"),
-            now,
+    fn a_failing_answer_states_the_longer_of_its_retry_after_and_its_rate_limits() {
+        let received_at = Timestamp::from_unix_nanos(1_785_931_200_000_000_000);
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("15"));
+        headers.insert(
+            SENTRY_RATE_LIMITS_HEADER,
+            HeaderValue::from_static("60:error;transaction:organization:quota, 30::project"),
         );
+        let hint = SentryEventEmitter::backoff_hint(&headers, received_at)
+            .expect("the answer states two waits");
+        assert_eq!(hint.delay(), Duration::from_secs(60));
+        assert_eq!(hint.source(), BackoffHintSource::SentryRateLimits);
 
-        assert_eq!(delay, Some(Duration::from_secs(60)));
+        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("90"));
+        let hint = SentryEventEmitter::backoff_hint(&headers, received_at)
+            .expect("the answer states two waits");
+        assert_eq!(hint.delay(), Duration::from_secs(90));
+        assert_eq!(hint.source(), BackoffHintSource::RetryAfter);
     }
 
     #[test]
-    fn retry_after_http_dates_are_supported() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-08-05T12:00:00Z")
-            .expect("fixed timestamp should parse")
-            .with_timezone(&chrono::Utc);
-        let delay = SentryEventEmitter::server_retry_delay(
-            Some("Wed, 05 Aug 2026 12:00:20 +0000"),
-            None,
-            now,
-        );
+    fn a_retry_after_is_read_as_rfc_9110_states_it() {
+        // 2026-08-05T12:00:00Z.
+        let received_at = Timestamp::from_unix_nanos(1_785_931_200_000_000_000);
+        let hint_of = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                reqwest::header::RETRY_AFTER,
+                HeaderValue::from_static(value),
+            );
+            SentryEventEmitter::backoff_hint(&headers, received_at)
+        };
+        let dated = hint_of("Wed, 05 Aug 2026 12:00:20 GMT").expect("an HTTP-date states a wait");
+        assert_eq!(dated.delay(), Duration::from_secs(20));
+        assert_eq!(dated.source(), BackoffHintSource::RetryAfter);
+        for neither_form in ["1.5", "Wed, 05 Aug 2026 12:00:20 +0000"] {
+            assert_eq!(
+                hint_of(neither_form),
+                None,
+                "{neither_form} is no Retry-After value"
+            );
+        }
+    }
 
-        assert_eq!(delay, Some(Duration::from_secs(20)));
+    /// What an emitter of the fixture project opens with. Opening connects nowhere, so the project
+    /// its DSN names does not have to exist.
+    fn event_config() -> SentryEventEmitterConfig {
+        SentryEventEmitterConfig {
+            config: vec![ClientConfigEntry {
+                key: "dsn".to_owned(),
+                value: "https://key@sentry.invalid/42".to_owned(),
+            }],
+            platform: PLATFORM.to_owned(),
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
+        let opened = <SentryEventEmitter as nervix_connector::EmitterConnector>::open(
+            event_config(),
+            nervix_connector_fake::FakeEmitterHost::default().host(),
+        )
+        .await;
+        let error = match opened {
+            Ok(_) => panic!("an emitter that dials by name needs its node's resolver"),
+            Err(error) => error,
+        };
+
+        // The failure is the node's, not the configuration's, so the host opens the emitter again.
+        assert_eq!(
+            *error.current_context(),
+            EmitterOpenError::Initialize { connector: SENTRY }
+        );
+        assert_eq!(
+            error
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
+            Some(&nervix_connector::HostServiceError::DnsNotInstalled)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_takes_its_resolver_and_tls_policy_from_the_handle_it_is_opened_with() {
+        let dns = nervix_dns::DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .expect("the host's resolver configuration loads");
+        let opened = <SentryEventEmitter as nervix_connector::EmitterConnector>::open(
+            event_config(),
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(dns)
+                .host(),
+        )
+        .await
+        .expect("the node provides the resolver the client dials through");
+
+        assert_eq!(
+            opened.envelope_url.as_str(),
+            "https://sentry.invalid/api/42/envelope/"
+        );
+        assert_eq!(opened.platform, PLATFORM);
     }
 }

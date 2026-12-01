@@ -1,11 +1,12 @@
-//! Kafka ingestor runtime composition and domain-offset bridge.
+//! Kafka topic ingestor composition from its typed start plan, and its domain-offset bridge.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the Kafka connector plan with host-owned intake, replicated domain
-//!   offsets and the committed external partition assignment.
-//! - **Depends on.** The connector ingestor contract, typed Kafka plans, and pre-resolved runtime
-//!   handles.
+//! - **Owns.** Converting the decided Kafka topic plan to its connector's plan, with the committed
+//!   external partition assignment, and handing its connector the replicated domain offsets an
+//!   ingestor that keeps its positions in its domain reads and commits.
+//! - **Depends on.** The composition path, the Kafka connector, the decided start plan, and
+//!   pre-resolved runtime handles.
 //! - **Must not know.** The Kafka driver, Plexus parsing, registry validation, or placement
 //!   computation.
 
@@ -16,18 +17,24 @@
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
-use nervix_connector::{IngestorConnector, IngestorPlan};
-use nervix_connector_kafka::{
-    KafkaDomainOffsetError, KafkaDomainOffsetHost, KafkaDomainOffsetInitialization,
-    KafkaDomainOffsetResult, KafkaDomainOffsetServices, KafkaDomainOffsetStart, KafkaGroupCommit,
-    KafkaOffsetPosition, KafkaTopicIngestor, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
+use nervix_connector::{
+    DomainOffsetError, DomainOffsetInitialization, DomainOffsetPosition, DomainOffsetResult,
+    DomainOffsetServices, DomainOffsetStart, DomainOffsets, IngestorConnector as _, IngestorHost,
+    ResolvedClientConfig,
 };
+use nervix_connector_kafka::{
+    KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
+};
+use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
     IngestorConnectorStartError, IngestorStartError,
-    connector::{BrokerIngestorInstance, BrokerIngestorPolicy, IngestorStart},
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition, UnitServices},
 };
+
+/// The transport whose offsets this node keeps for a domain, as its offset failures name it.
+const KAFKA: &str = "Kafka";
 
 struct RuntimeKafkaDomainOffsets {
     runtime: Runtime,
@@ -49,7 +56,7 @@ const _: () = assert!(matches!(
 ));
 
 #[async_trait]
-impl KafkaDomainOffsetServices for RuntimeKafkaDomainOffsets {
+impl DomainOffsetServices for RuntimeKafkaDomainOffsets {
     fn generation(&self) -> Option<u64> {
         self.lifecycle.generation()
     }
@@ -57,14 +64,13 @@ impl KafkaDomainOffsetServices for RuntimeKafkaDomainOffsets {
     async fn initialization(
         &self,
         partitions: &[i32],
-    ) -> KafkaDomainOffsetResult<KafkaDomainOffsetInitialization> {
+    ) -> DomainOffsetResult<DomainOffsetInitialization> {
         let Some(domain_state) = self.lifecycle.task_state() else {
-            return Err(
-                Report::new(KafkaDomainOffsetError::Read).attach_printable(format!(
+            return Err(Report::new(DomainOffsetError::Read { transport: KAFKA })
+                .attach_printable(format!(
                     "domain '{}' is not installed",
                     self.domain.as_str()
-                )),
-            );
+                )));
         };
         let generation = domain_state.generation;
         let last_start = domain_state.last_start.clone();
@@ -93,47 +99,47 @@ impl KafkaDomainOffsetServices for RuntimeKafkaDomainOffsets {
             self.runtime
                 .synchronize_kafka_start(&state, generation)
                 .await
-                .change_context(KafkaDomainOffsetError::Read)?;
+                .change_context(DomainOffsetError::Read { transport: KAFKA })?;
         }
         let missing_partition_timestamp = match last_start {
             nervix_models::DomainStartPoint::Resume => self
                 .runtime
                 .current_paced_domain_time(&self.domain)
                 .map_err(|error| {
-                    Report::new(KafkaDomainOffsetError::Read).attach_printable(error.to_string())
+                    Report::new(DomainOffsetError::Read { transport: KAFKA })
+                        .attach_printable(error.to_string())
                 })?,
             nervix_models::DomainStartPoint::At { timestamp, .. } => {
                 if state.read().applied_start_generation() != Some(generation) {
-                    return Ok(KafkaDomainOffsetInitialization {
+                    return Ok(DomainOffsetInitialization {
                         generation,
-                        start: KafkaDomainOffsetStart::At(timestamp),
+                        start: DomainOffsetStart::At(timestamp),
                         assignment,
                     });
                 }
                 Some(timestamp)
             }
             nervix_models::DomainStartPoint::Now { .. } => {
-                return Err(
-                    Report::new(KafkaDomainOffsetError::Read).attach_printable(format!(
+                return Err(Report::new(DomainOffsetError::Read { transport: KAFKA })
+                    .attach_printable(format!(
                         "domain '{}' has an unresolved START AT NOW",
                         self.domain.as_str(),
-                    )),
-                );
+                    )));
             }
         };
         let mut positions = Vec::new();
         for partition in partitions {
             if let Some(offset) = state.read().next_offset(&self.topic, *partition) {
-                positions.push(KafkaOffsetPosition {
+                positions.push(DomainOffsetPosition {
                     topic: self.topic.clone(),
                     partition: *partition,
                     offset,
                 });
             }
         }
-        Ok(KafkaDomainOffsetInitialization {
+        Ok(DomainOffsetInitialization {
             generation,
-            start: KafkaDomainOffsetStart::Resume {
+            start: DomainOffsetStart::Resume {
                 positions,
                 missing_partition_timestamp,
             },
@@ -144,12 +150,13 @@ impl KafkaDomainOffsetServices for RuntimeKafkaDomainOffsets {
     async fn reset(
         &self,
         generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
-    ) -> KafkaDomainOffsetResult<()> {
+        positions: Vec<DomainOffsetPosition>,
+    ) -> DomainOffsetResult<()> {
         if self.lifecycle.generation() != Some(generation) {
-            return Err(Report::new(KafkaDomainOffsetError::Reset).attach_printable(
-                "the domain start generation changed before Kafka initialization",
-            ));
+            return Err(Report::new(DomainOffsetError::Reset { transport: KAFKA })
+                .attach_printable(
+                    "the domain start generation changed before Kafka initialization",
+                ));
         }
         let state = self.state.current();
         if self.instances.get() == 1 {
@@ -157,20 +164,20 @@ impl KafkaDomainOffsetServices for RuntimeKafkaDomainOffsets {
                 .runtime
                 .start_single_kafka_unit(&state, generation, positions)
                 .await
-                .change_context(KafkaDomainOffsetError::Reset);
+                .change_context(DomainOffsetError::Reset { transport: KAFKA });
         }
         self.runtime
             .propose_kafka_start(&state, generation, positions)
             .await
-            .change_context(KafkaDomainOffsetError::Reset)
+            .change_context(DomainOffsetError::Reset { transport: KAFKA })
     }
 
-    async fn commit(&self, position: KafkaOffsetPosition) -> KafkaDomainOffsetResult<()> {
+    async fn commit(&self, position: DomainOffsetPosition) -> DomainOffsetResult<()> {
         let state = self.state.current();
         self.runtime
             .commit_domain_kafka_offset(&state, position)
             .await
-            .change_context(KafkaDomainOffsetError::Commit)
+            .change_context(DomainOffsetError::Commit { transport: KAFKA })
     }
 }
 
@@ -235,103 +242,85 @@ impl IngestorSpec {
     }
 }
 
-impl KafkaTopicIngestorStartPlan {
-    /// Composes each scheduled Kafka instance with its committed partition and offset owners.
-    pub(super) async fn compose(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let KafkaTopicIngestorStartPlan {
-            committed_partitions,
-            client,
-            topic,
-            offsets,
-            instances,
-            mode,
-        } = self;
-        let domain = &ingestor.domain;
-        let acknowledgement =
-            Runtime::parse_ingest_acknowledgement(domain, &ingestor.name, mode.acknowledgement())?;
-        let resolved_client = runtime
-            .resolve_client_config(domain, client.mount.as_ref(), &client.config)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
+impl IngestorComposition for KafkaTopicIngestorStartPlan {
+    type Connector = KafkaTopicIngestor;
+    type Loop = BrokerLoop;
+    type Client = ResolvedClientConfig;
 
-        let mut domain_offsets = None;
-        let connector_offset_mode = match offsets {
+    fn instances(&self) -> NonZeroU64 {
+        self.instances
+    }
+
+    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+        self.mode.acknowledgement()
+    }
+
+    /// The offsets a domain-offset ingestor reads and commits reach its connector through its host
+    /// handle, never in its plan, and only on the node that originates them.
+    async fn services(
+        &self,
+        unit: &ComposedUnit<'_>,
+    ) -> error_stack::Result<UnitServices, IngestorStartError> {
+        let mut services = UnitServices::default();
+        let KafkaOffsetPlan::Domain(placement) = &self.offsets else {
+            return Ok(services);
+        };
+        let ComposedUnit {
+            runtime, ingestor, ..
+        } = *unit;
+        let Some(originator) = runtime.kafka_offset_originator(ingestor, placement) else {
+            return Err(ingestor.connector_start_failure(
+                IngestorConnectorStartError::KafkaDomainOffsetsNotAuthoritative,
+            ));
+        };
+        let state = StdArc::new(KafkaOffsetOriginatorSlot::new(originator));
+        services.domain_offsets = Some(state.clone());
+        services.entity.domain_offsets = Some(DomainOffsets::new(RuntimeKafkaDomainOffsets {
+            lifecycle: runtime
+                .domain_clock_lifecycle(&ingestor.domain)
+                .change_context_lazy(|| ingestor.initialize_failure())?,
+            runtime: runtime.clone(),
+            domain: ingestor.domain.clone(),
+            ingestor: ingestor.name.clone(),
+            topic: self.topic.as_str().to_string(),
+            instances: self.instances,
+            state,
+        }));
+        Ok(services)
+    }
+
+    async fn connector_plan(
+        self,
+        unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<KafkaTopicIngestorPlan, IngestorStartError> {
+        let offset_mode = match self.offsets {
             KafkaOffsetPlan::ConsumerGroup { group, start_at } => {
                 KafkaTopicIngestorOffsetMode::ConsumerGroup {
                     group_id: group.as_str().to_string(),
-                    commit: KafkaGroupCommit::for_acknowledgement(acknowledgement),
+                    commit: KafkaGroupCommit::for_acknowledgement(unit.acknowledgement),
                     start_at,
-                    committed_partitions: committed_partitions.map(|partitions| {
+                    committed_partitions: self.committed_partitions.map(|partitions| {
                         Box::new(nervix_connector_kafka::KafkaGroupPartitionRead::new(
                             partitions,
                         ))
                     }),
                 }
             }
-            KafkaOffsetPlan::Domain(placement) => {
-                let Some(originator) = runtime.kafka_offset_originator(ingestor, &placement) else {
-                    return Err(ingestor.connector_start_failure(
-                        IngestorConnectorStartError::KafkaDomainOffsetsNotAuthoritative,
-                    ));
-                };
-                let state = StdArc::new(KafkaOffsetOriginatorSlot::new(originator));
-                domain_offsets = Some(state.clone());
-                let offsets = KafkaDomainOffsetHost::new(RuntimeKafkaDomainOffsets {
-                    lifecycle: runtime
-                        .domain_clock_lifecycle(domain)
-                        .change_context_lazy(|| ingestor.initialize_failure())?,
-                    runtime: runtime.clone(),
-                    domain: domain.clone(),
-                    ingestor: ingestor.name.clone(),
-                    topic: topic.as_str().to_string(),
-                    instances,
-                    state,
-                });
-                KafkaTopicIngestorOffsetMode::Domain {
-                    group_id: format!(
-                        "nervix_domain_{}_{}",
-                        domain.as_str(),
-                        ingestor.name.as_str(),
-                    ),
-                    offsets,
-                }
-            }
-        };
-        let connector_plan = IngestorPlan {
-            connector: KafkaTopicIngestorPlan {
-                settings: runtime.inner.connector_host.kafka,
-                executor: runtime.executor().clone(),
-                config: resolved_client.entries,
-                topic,
-                offset_mode: connector_offset_mode,
+            KafkaOffsetPlan::Domain(_) => KafkaTopicIngestorOffsetMode::Domain {
+                group_id: format!(
+                    "nervix_domain_{}_{}",
+                    unit.ingestor.domain.as_str(),
+                    unit.ingestor.name.as_str(),
+                ),
             },
-            capabilities: ingestor.ingestor_capabilities(instances, acknowledgement.support()),
-            acknowledgement,
         };
-
-        let policy = BrokerIngestorPolicy::new(
-            acknowledgement,
-            connector_plan.capabilities.position_class(),
-            runtime.inner.data_plane,
-        );
-        let connector =
-            KafkaTopicIngestor::open(&connector_plan.connector, ingestor.instance_index())
-                .await
-                .change_context_lazy(|| ingestor.initialize_failure())?;
-        let instance = Box::new(BrokerIngestorInstance { connector, policy });
-        Ok(IngestorStart {
-            instance,
-            buffered_intake: false,
-            flush_each_intake: false,
-            client_mounts: resolved_client.mounts.into_iter().collect(),
-            connector_label: KafkaTopicIngestor::KIND
-                .connector()
-                .keyword()
-                .to_ascii_lowercase(),
-            domain_offsets,
+        Ok(KafkaTopicIngestorPlan {
+            settings: unit.runtime.inner.connector_host.kafka,
+            config: client.entries,
+            topic: self.topic,
+            offset_mode,
         })
     }
 }

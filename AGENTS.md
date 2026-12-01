@@ -184,12 +184,15 @@ violates instead of softening the contract to match today's imports.
   replication mechanisms.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.
-- Entity labels are bounded control-plane metadata owned and committed with their domain Model.
-  Metadata-only edits preserve execution and state identities, tasks, allowances, resource
-  bindings, connections, buffers and acknowledgement outcomes, with no pause, flush, rebuild or
-  relocation. Stored schedules and captured archives retain the complete metadata; execution
-  plans and recurring record paths consume none of it. [Entity Labels](docs/src/entity-labels.md)
-  owns validation, transactions, inspection and durability.
+- A change that passed validation commits, and nothing after the commit fails it on a node:
+  everything after the commit is scheduling and connector behavior. Whatever is structurally wrong
+  is found before the commit, a WASM module and every plan and program included. An external
+  system that does not answer never fails a committed change; it is the entity's transient error,
+  which the entity retries. Placement after the commit belongs to the scheduler, which starts the
+  new instance and then removes the old one. A check that can run before the commit moves there,
+  and a check that runs after it and can fail the change is removed, never added. An existing one
+  is debt recorded on ClickUp, never extended or copied, and a test never injects a failure into a
+  step that cannot fail after the commit.
 - Gossip carries only membership-scoped state: identities and endpoints, prerequisites, admission
   verdicts, cluster parameters, termination and subscription interest. Application progress stays
   in one incarnation-bound local record and travels by typed interconnect reports and queries;
@@ -201,6 +204,9 @@ violates instead of softening the contract to match today's imports.
   key-version change still refreshes interests, prerequisites and routes without offering a
   membership event. Every server notice carries its semantic kind, and clients and bindings route
   notices by that kind; notice text is display-only.
+- A typed command outcome travels as tables of the session protocol, never as JSON or another
+  document inside a string field or a string cell. The command's text and JSON messages are
+  projections of that one value, and clients and bindings read the typed value, never its rendering.
 - Branch runtime ownership and its relation to scheduling are defined in
   [A branch owns its runtime](#a-branch-owns-its-runtime).
 - Server endpoint definitions and bound intakes form one immutable host-and-path publication. A
@@ -220,10 +226,11 @@ violates instead of softening the contract to match today's imports.
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
   admission, so the caller's retry and cancellation gates also govern immediate failures. Leading
   empty probes use management capacity, where an unconfirmed first-data prefix is checked before
-  data admission under the setup deadline of its ordered append stream; a rejected or incomplete
-  prefix ends that input with its exact result. Admitted requests are submitted intact exactly once
-  on their owning path, later empty commit updates share the data stream, and ended input opens no
-  transport.
+  data admission within its ordered append stream's own idle bound, `raft-append-idle-bound`, a
+  Raft protocol timer that also bounds the open stream's progress and never a transport deadline;
+  a rejected or incomplete prefix ends that input with its exact result. Admitted requests are
+  submitted intact exactly once on their owning path, later empty commit updates share the data
+  stream, and ended input opens no transport.
 - Connectors adapt external systems at explicit data-plane boundaries and never weaken internal
   schema, branch, error or sensitivity rules.
 
@@ -265,6 +272,20 @@ checklists.
   per-record outcomes and decides nothing about the graph. It reads no Model, only the typed plan
   the decision layer converts once, and only the server, the composition root, names every
   connector.
+- Every connector component reaches its node only through its host handle: an ingestor or emitter
+  through `IngestorHost` or `EmitterHost`, which the host hands to `open` and to every ingestor
+  `resume` and read, a pooled client through `PooledClientHost` and a partition inspector through
+  `PartitionInspectorHost`. The resolver, the bounded executor, the outward TLS policy, the
+  pooled client, status, readiness, recorders, the end of the instance and an entity's own
+  services (domain offsets, a compiled signaling protocol) are typed services of the handle. A
+  plan or connector configuration carries configuration only, never a service, and no connector
+  crate defines an interface for the host to implement: a pooled client implements the contract's
+  `PooledClient`, the host opens and leases it, and its emitter takes the lease through
+  `EmitterHost::pool`. A connector declares the services its code reaches in a
+  `nervix::host_services` source contract, and a refused service is a typed `HostServiceError`
+  beneath the step that needed it. [Host handles and declared
+  services](docs/src/connector-contract.md#host-handles-and-declared-services) owns the services
+  and the pooled-client service.
 - Models, plans and runtime composition nest connector, then entity. Every entity, a second one
   included, has its own plan variant and concrete connector type; no mode flag or shared private
   mechanism replaces an entity boundary. The type declares its vocabulary kind
@@ -380,8 +401,10 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   whatever feeds it while it waits, lets its own limit end the wait (a statement's deadline, a
   request's lifetime, shutdown, a new quiesce) and keeps or re-decides the work. Admission fails
   only for an operation larger than its whole class, which no wait could hold, and once the executor
-  admits no more work, which its owner treats as its own stop; `try_reserve` serves only an optional
-  extra, such as a cache, that proceeds without its charge. Nothing waits for room while it holds
+  admits no more work, which its owner treats as its own stop; `try_reserve` and
+  `Reservation::try_grow_to` serve only an optional extra, such as a cache or a row after an
+  inspection page's first, that proceeds without its charge, and within an allowance their miss is
+  never a shortfall that runs the operation again. Nothing waits for room while it holds
   part of the same class, since a queued charge takes every byte its class frees: an operation takes
   its whole working set while it holds nothing, as one charge or as an allowance
   (`Executor::within_allowance`) it draws every charge of that class from without waiting, and a
@@ -393,6 +416,19 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   executor's worker pools, `spawn_blocking` to its storage workers, and `block_in_place` to no file
   by default. An embedded engine's own parallelism (ONNX Runtime's threads, WASM parallel
   compilation) is pinned or disabled where the executor already owns that admission.
+- **Memory admission.** Work takes the memory it needs one step ahead of spending it, at an
+  admission that holds nothing and waits for room until its owner's own limit ends the wait (the
+  caller's deadline); only a size the class could never hold is refused, at once
+  (`AdmissionError::ExceedsBudget`), rather than waited for. Every later step draws on what was
+  admitted and never fails for memory. Work that already holds memory never waits for more: what it
+  strictly needs it admitted ahead, anything beyond that is optional, taken at once or gone without
+  (a page ends early, with its continuation), and work that outgrows what it admitted, or learns
+  its size only from what it receives, such as a descriptor naming its bodies, gives back what it
+  holds before it admits the rest. Sizes come from what the work actually carries, such as a length
+  received before its bytes, and from the charge rule of the owner that spends them, never from a
+  guessed factor or cap; a derived size keeps its invariant executable, as related constants do
+  ([Panics and recovery](#panics-and-recovery)), and work without an exact size proceeds in bounded
+  units under backpressure.
 - **Exact permissions.** Any other file naming `spawn_blocking` or `block_in_place`, or creating a
   thread through `thread::{spawn, Builder, scope, spawn_detached}` or `unmodeled::thread::Builder`,
   lists exactly those items in `crates/primitives/blocking-permissions.toml` with its owner, why it
@@ -479,7 +515,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   and the scope of measured tuning evidence. The connector contract retains the general host and
   engine boundary; the Emitters and Schemas And Codecs manuals own public clauses and containers.
 - [Cluster Interconnect](docs/src/interconnect.md): interconnect code and every node-to-node
-  operation, including application progress reports, queries and completion-participant views.
+  operation, including application progress reports, queries and completion-participant views, and
+  how peer liveness and the deadlines of node-to-node exchanges are decided.
 - [Name Resolution](docs/src/name-resolution.md): `nervix-dns`; how a node or a native client loads
   its resolver; a path that resolves a host name, or the hook, budget or dialling policy it uses; a
   dependency feature that selects a resolver; the DNS checks and fixtures.
@@ -502,6 +539,14 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - [Transaction Quiescence And Impact Inspection](docs/src/transaction-quiescence.md): transaction
   operation or step impact, affected topology, preview identity or freshness, actual engagement,
   report persistence, inspection presentation.
+- [State Inspection](docs/src/state-inspection.md): the `SHOW ... STATE` family and every other read
+  of runtime state through the `StateInspection` envelope, `DESCRIBE LICENSE` included: what each
+  kind reads and from which source, owner routing and read origins, counts, sections and metadata
+  sections, continuations and their fences, the typed refusals, the inspection bounds and their
+  memory admission, sensitivity and withheld guest state, the guest's description of its state, and
+  adding a readable state, section, count or bound. [Client Session
+  Protocol](docs/src/client-session-protocol.md#state-inspection-envelope) keeps the envelope's wire
+  form and [Cluster Interconnect](docs/src/interconnect.md) the page operations.
 - [Domain Clock](docs/src/domain-clock.md): the domain-clock architecture, domain architecture that
   changes how time is established, propagated or consumed, and how a client session attaches to and
   follows a domain clock, including a receiver node's attachment to its clock authority.
@@ -522,7 +567,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   programs and their prepared artifacts, the runtime bridge and execution context, scalar operands,
   selected-row execution of conditional arms, row and batch errors, kernel selection and SIMD use,
   function-family implementations, list conversions and kernels, injected functions, window
-  aggregation and sketches, and retained sequence representation, bounds and recovery.
+  aggregation and sketches, retained sequence representation, bounds and recovery, and adding an
+  internal type or a function.
   [Expression Functions](docs/src/filter-map-functions.md) owns every public function contract.
 - [SIMD Kernels](docs/src/simd-kernels.md): kernel ownership, dispatch or build targets, arithmetic
   or bitmap contracts, byte scanning, typed run execution, scalar/level qualification, SIMD
@@ -530,8 +576,8 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - [Wire Schema Binding](docs/src/wire-schema-binding.md): a wire format's vocabulary and its Models,
   how a wire type binds internal types, codec `ENCODE` rules, a schemaful codec's decoder, encoder
   or the value model it decodes through, value fidelity, and the stored shapes and canonical text a
-  wire type reaches. [Schemas And Codecs](docs/src/schemas-and-codecs.md) owns the statements and
-  the public binding table.
+  wire type reaches. [Schemas And Codecs](docs/src/schemas-and-codecs.md) owns the statements, the
+  internal types and the public binding table.
 - [Resource Versions And Bindings](docs/src/resource-versions.md): the resource catalog, upload
   installation or replication, version resolution, how a binding is validated, classified, pinned or
   loaded, `REBIND RESOURCE`, the HTTPS listener's certificate installation.
@@ -557,8 +603,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   drain and force flush, terminal teardown, startup recovery.
 - [Typed States And Validation Boundaries](docs/src/typed-states.md): how a missing value, state
   variant, required identity, conversion failure or boundary representation is modeled or validated.
-- [Entity Labels](docs/src/entity-labels.md): domain Model metadata, bounded key/value sets,
-  label statements and inspection, transaction effects, execution identity and archive fidelity.
+- [Entity Label Architecture](docs/src/entity-labels-architecture.md): the label vocabulary and
+  its owners, the captured limit policy and every place it is checked, each owner's commit path,
+  inspection and its revisions, what a label-only change leaves alone, labels in stored state and
+  archives, and adding a labelled entity. [Entity Labels](docs/src/entity-labels.md) owns the
+  statements, the limits and the guarantees an operator relies on.
 - [Node Settings](docs/src/node-settings.md): setting declarations, defaults, derivations,
   fixed-value contracts, validation, carriers, change procedures, capability sizing, settings
   enforcement. [Sizing A Node](docs/src/sizing.md) owns what an operator sizes a node and a
@@ -615,18 +664,62 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 ### Graphs without loops
 
 - A domain's graph has no loops: data never comes back to a relay it already passed, whether it
-  travels along a route, an `ON MESSAGE ERROR SEND TO` route or an `ON CORRELATION TIMEOUT SEND
+  travels along a route, the `SEND TO` of an error arm or an `ON CORRELATION TIMEOUT SEND
   TO` action, or reaches a node as a relay's materialized state. The registry refuses a change that
   would close one before any of it applies, and names the loop.
 - Every order that follows the data may rely on it, such as the order in which a change stops the
   parts it replaces. No placement, scheduling, runtime or rendering path keeps a case for a loop in
   one domain graph; a view that overlays a graph before and after a change still meets cycles.
 
+### Entity labels
+
+- A label set is one `EntityLabels` map of exact keys to exact UTF-8 values. It is a field of the
+  record that describes its entity: every domain Model payload, the domain record, the logical
+  resource's catalog entry and the user record. It is committed and removed with that record. No
+  second copy, side map keyed by entity, managed label definition or inherited set exists, no
+  value is trimmed or normalized, and no key carries meaning: labels grant, select and place
+  nothing.
+- Every entity an operator creates by name and Nervix persists carries labels: each domain Model
+  kind, a domain, a logical resource and a cluster user. A resource version, a runtime branch, a
+  partition, a session and a cluster node carry none. A change that adds a Model kind, a connector
+  or entity variant, or another named owner delivers in the same change its trailing `LABELS`
+  creation clause through the shared grammar, `SET LABELS` and `SHOW LABELS` on its established
+  reference, its canonical text, the labels in every `DESCRIBE` it has, its archive records and
+  its console form.
+- The four `ENTITY_LABELS_MAX_*` cluster parameters bound a set. The complete resulting set is
+  validated against one captured committed policy before any effect, and again at every boundary
+  that decodes a stored or transmitted set. Nothing truncates or repairs a set, and a limit
+  reduction that a committed set exceeds is refused.
+- A change that edits only labels is control-plane metadata. It changes no execution or state
+  identity, plan, task, allowance, resource binding, connection, buffer or acknowledgement
+  outcome, needs no pause, flush, rebuild or relocation, and commits while a unit's owner is
+  unavailable. Whatever decides how an entity runs, such as a fingerprint, a change
+  classification, a plan or an endpoint contract, reads the Model's execution configuration,
+  which holds no labels. No data-plane path, metric label or automatic log field reads a label.
+- Inspection is one typed result: the typed owner, the complete map, a committed revision or an
+  explicit staged transaction view, and the captured policy. Text and JSON are projections of it.
+  Every client and host binding exposes the typed result, and none parses display text.
+- Stored schedules, snapshots and archives keep every included entity's labels exactly, under
+  their existing scope rules.
+- Label evidence runs through production owners and generated coverage. An interleaving of
+  commit, inspection, drop or recreation is a Shuttle check over the replicated state's label
+  owner, and a representation that carries labels has its registered Bolero property. Coverage of
+  entity kinds comes from the exhaustive Model generator, the vocabulary declarations and the
+  grammar, never from a list of kinds a test keeps by hand: the description scenario of
+  `tests/features/runtime/entity_labels.feature` is held to every Model kind the grammar can
+  describe.
+
 ### Types and sensitivity
 
 - All schemaful operations are exact-type operations. Implicit casts, parsing, stringification,
-  numeric widening or narrowing, datetime/string interchange and wire/internal coercions are
-  forbidden.
+  numeric widening or narrowing, datetime/string and duration/number interchange and wire/internal
+  coercions are forbidden.
+- Every boundary an internal type reaches (a codec, a function family, a client binding, a guest or
+  UDF signature, a connector's mapped value, a stored or peer shape) either carries it in a
+  representation the boundary declares or refuses it when the statement is created, with a typed
+  error naming the field. A statement that creation accepted never fails at run time because a path
+  forgot the type. A change that adds such a boundary, or a type, follows [Adding An Internal
+  Type](docs/src/vm-functions.md#adding-an-internal-type).
 - Scalar operators and scalar functions use their declared scalar operands. Computation on
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
@@ -639,29 +732,34 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
   written headers.
-- Multiple ordinary inputs to one processor reference the same declared schema Model, and they share
-  the exact parametrizer or are all unbranched. Correlators apply the same rule independently to the
-  left and right sides.
+- Multiple ordinary inputs to one processor reference the same declared schema Model, and they
+  share the exact parametrizer or are all unparametrized. Correlators apply the same rule
+  independently to the left and right sides.
 
 ### Wire schemas
 
 - A wire type names a representation its format actually has, never a Nervix type, and a format
   declares no wire type that no internal type can bind.
-- A wire type binds exactly the internal types whose every value its representation carries and
-  returns unchanged. The exact-type rule above admits no other binding: AVRO `int` binds only `I32`
-  and `long` only `I64`.
-- A text interchange of a non-text internal type, a `DATETIME` as RFC 3339 text or `BYTES` as
-  base64 text, is an explicit `ENCODE` rule on the codec. The rule declares the representation its
-  pair of wire type and internal type already fixes and selects no alternative; a value the format
-  carries natively takes no rule.
+- A wire type binds an internal type only through a representation that returns every value it
+  carries unchanged. The exact-type rule above admits no widening or narrowing binding: of the
+  integer types, AVRO `int` binds only `I32` and `long` only `I64`.
+- An interchange of a non-text internal type, as text or as a number of a unit, is an explicit
+  `ENCODE` rule on the codec, and a value the format carries natively takes no rule. A rule may
+  select among the representations its internal type declares: `DATETIME` and `BYTES` keep their
+  single rules, RFC 3339 text and base64 text, while a `DURATION` travels as ISO 8601 text under
+  `ISO8601` or as a number of a unit under `NANOS`, `MICROS`, `MILLIS` or `SECONDS`. A
+  representation that cannot carry every value refuses the values it cannot carry, or rounds them
+  only under a rounding word the rule writes, `ROUND`, `CEIL` or `FLOOR`; nothing is changed
+  silently.
 - An AVRO array declares its item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY` and `VEC` levels, while JSON and CBOR arrays stay bare. Every element binds by the scalar
   rule of its innermost type, under the list field's `ENCODE` rule.
-- A format's decoder and encoder work from the validated pair of wire type and internal type, and
-  never read or write a Nervix type name in a payload.
-- A change to a wire type enum or to the encoding rules changes the registry's Model archive header
-  and the consensus keyspace namespace in the same change. A new wire type or rule lands with its
-  binding-matrix entry, a public scenario and its generator, as the checklist in [Wire Schema
+- A format's decoder and encoder work from the validated pair of wire type and internal type, with
+  the rule where the pair leaves a choice, and never read or write a Nervix type name in a payload.
+- A change to a wire type enum or to the encoding rules changes the registry's Model archive header,
+  the consensus keyspace namespace and the interconnect's wire contract in the same change. A new
+  wire type or rule lands with its binding-matrix entry, a public scenario and its generator, as the
+  checklist in [Wire Schema
   Binding](docs/src/wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out.
 
 ### Construction
@@ -684,11 +782,11 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
 
 ### Branches
 
-- Unbranched execution is an absent branch key; a concrete branch key is non-empty and typed. Never
-  encode unbranched execution with an empty string, empty map, zero-field schema, synthetic root
-  branch or reserved user identifier.
+- Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
+  unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
+  or reserved user identifier.
 - Ingestors construct outgoing branches route by route.
-- Reingestors are branch-boundary nodes. Each route becomes unbranched or constructs a key for a
+- Reingestors are branch-boundary nodes. Each route becomes unparametrized or constructs a key for a
   named parametrization distinct from every input relay's. Equal key schemas or values still
   require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
@@ -698,10 +796,10 @@ keeps the chapter current in the same change. Where areas meet, each chapter kee
   ordering-group expressions may read each source branch's typed fields before that boundary;
   every input retains its own branch schema and partition count through evaluation and publication.
 - Normal processors never subscribe to a mixed logical relay, combine branch keys, share mutable
-  processing state across branches, or publish through a fallback that bypasses concrete branch
+  processing state across branches, or publish through a fallback that bypasses branch
   routing.
 - Error routes preserve the branch in which the failed operation executed, and their target relay
-  has the same exact parametrizer; ingestor errors are unbranched.
+  has the same exact parametrizer; ingestor errors are unparametrized.
 
 ### A branch owns its runtime
 
@@ -744,7 +842,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 
 ### Flush and route errors
 
-- `FLUSH` and `ON MESSAGE ERROR` are route-local contracts; a general or global error policy is
+- `FLUSH` and error arms are route-local contracts; a general or global error policy is
   node-wide.
 - Every flush-based route requires either `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`; hidden defaults and optional fallback cadences are forbidden. Emitters always
@@ -758,10 +856,18 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   anywhere in the domain, an entity gate, a drain, a stop or a backup. On an overloaded machine it
   may leave slightly after the bound. Early delivery is perfectly fine and correct behavior, never
   a defect to repair or report, and sending early or late never by itself loses or repeats a row.
-- Message errors are structured and carry a stable reference, code, operation, affected fields,
-  timestamp and non-sensitive message. Error handlers may inspect the original eligible input, the
-  exact captured materialized-state snapshot and an all-optional `partial_output` view.
-- Error handling never recursively invokes the same policy when constructing the error record fails.
+- Message errors are structured and carry a stable reference, class, operation, affected fields,
+  timestamp and non-sensitive message. Error arms may inspect the original eligible input, the exact
+  captured materialized-state snapshot and an all-optional `partial_output` view.
+- A route, or an emitter, which has none, handles the errors of its rows with the ordered `ON
+  <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the first arm whose class
+  covers the error and whose condition holds runs, an arm no error can reach is refused before the
+  commit, and a row no arm handles is reported and not acknowledged. `LOG`, an unhandled error and a
+  failed arm report; `RETHROW` writes no event and no warning, since rethrowing can be the ordinary
+  way to handle data on the hot path. [Message errors](docs/src/processors.md#message-errors) owns
+  the outcomes.
+- Error handling never recurses: an arm that fails is reported, its row is not acknowledged, and no
+  arm is offered that failure.
 
 ### Connector envelopes and subscriptions
 
@@ -829,7 +935,7 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 - In async code, a loop whose body performs async work calls
   `nervix_primitives::task::consume_budget().await` once per iteration, near the top of the body.
 - State that changes for every record, row, batch, remote frame or acknowledgement has exactly one
-  mutable owner: a task, a concrete branch, a delivery channel or an ingestor attempt. The owner keeps
+  mutable owner: a task, a branch, a delivery channel or an ingestor attempt. The owner keeps
   it in ordinary collections and uses their `entry` API freely; exclusive ownership does not pin the
   task to an operating-system thread. Other tasks observe it only through an immutable value the
   owner publishes when it changes, never through the owner's collection.
@@ -858,6 +964,21 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
   Recovery](docs/src/wasm-state.md) owns.
 
+### State inspection
+
+- A relay's materialized rows and the state each stateful processor keeps for its branches are
+  readable through the one typed `StateInspection` envelope by the entity's
+  `SHOW <kind> <name> [MATERIALIZED] STATE` statement. Each unit's owner answers from its published
+  generation or a copy its branch task makes between two batches, selects and bounds the page
+  before it crosses the interconnect, redacts it exactly as a subscription would, never carries a
+  guest-state value, and fences its continuation to the cut it read. A read never changes the state
+  it reads, refreshes an expiry, emits, or holds up the work that changes the state.
+- A new kind of runtime state, and a new section, count or bound of an inspected kind, joins the
+  envelope, its entity's `DESCRIBE` counts and every client in the change that adds it, by
+  [Adding A Readable State](docs/src/state-inspection.md#adding-a-readable-state). [State
+  Inspection](docs/src/state-inspection.md#guarantees-and-limits) names the state no statement reads
+  yet and the state that stays outside inspection by decision.
+
 ### Inference
 
 - Every inferencer runs through one implementation: the model runs once for each admitted batch,
@@ -868,6 +989,15 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 - An inferencer form the grammar accepts is honoured by the runtime in the same change; no accepted
   clause, declaration or mode is stored and ignored. [Inferencer State And
   Recovery](docs/src/inferencer-state.md) owns the carried state's contract.
+
+### WASM guest ABI
+
+- Every export the host resolves on a guest is required, and a module without one fails
+  instantiation rather than falling back to a host default. A change that adds an export adds in the same change
+  its default in the Rust SDK's `Processor` trait and export macro, the export in the [Go
+  sketch](docs/src/wasm-processor-guests.md#go-sketch) and the Rust and Go example guests, and the
+  WAT fixtures that instantiate a guest. [WASM Processor Guests](docs/src/wasm-processor-guests.md)
+  owns the ABI.
 
 ### Domains and external systems
 
@@ -882,8 +1012,9 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
 ### Planned operations cost backpressure, never data
 
 - Only a cluster disruption may lose, refuse or repeat a record: a node crash, a network partition,
-  a failover or forced recovery of a node that stopped answering, or a deadline the operator set
-  expiring. Even then the loss is the narrowest the disruption forces, and it is reported.
+  a failover or forced recovery of a node that stopped answering, or the ceiling the operator set
+  for a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)). Even then the
+  loss is the narrowest the disruption forces, and it is reported.
 - Everything else keeps every record it was given. That covers every planned or routine operation
   (an alteration, a move, a drain, a rebalance, a handoff, a pause or quiesce, a repartition, a
   reconciliation retry, a restart in order) and every temporary condition of a healthy cluster (a
@@ -902,6 +1033,63 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   a comment, chapter, test or Shuttle check says about its intent. No change adds one, and none
   widens or relies on one; an existing one is recorded on ClickUp against its repair task and is
   never cited as precedent. A test asserts that the work is kept, never that it is refused.
+
+### Liveness and deadlines
+
+[Cluster Interconnect](docs/src/interconnect.md#liveness-and-deadlines) owns the contract these
+rules state.
+
+- Whether a peer or its connection is gone is decided once, beneath every exchange: by the
+  interconnect connection's HTTP/2 pings and application-health probes, and by membership
+  (`TargetLeft`, failover and the route changes it installs). Nothing above them decides it again.
+  An exchange with another node (a request, a stream, a relay delivery, an acknowledgement, a
+  handoff, gate or drain step) ends unanswered only when that liveness ends the peer or its
+  connection, when its operation's ceiling passes, when the caller waiting for it reaches its own
+  deadline, or when its owner shuts down or cancels it.
+- No timer on a single exchange, stream, request, delivery, task or step declares a live
+  counterpart dead. On a live connection, a counterpart that is slow, busy or applying
+  backpressure (a closed flow-control window, a full queue, a wait for memory or for a worker)
+  costs latency, never failure. One that never answers is a defect to surface, never a timeout to
+  turn into a failure and a retry. The transport has no per-stream progress timeout and no
+  per-request deadline class.
+- An absolute deadline is exactly one of three things, and its owner says which: the ceiling the
+  operator set for a whole operation (a named cluster parameter, node setting or Plexus clause
+  documented as that operation's budget, such as `REMOTE_RELAY_TOTAL_TIMEOUT`,
+  `ENTITY_GATE_DEADLINE`, `DOMAIN_DRAIN_TIMEOUT`, the shutdown timeout or a `STOP` or backup
+  `TIMEOUT` clause); the deadline of a caller that still holds its input and waits for the answer,
+  which it receives as a typed retryable refusal; or a timer a protocol itself defines (Raft
+  elections and heartbeats, leases, the liveness pings and probes above). A fixed constant, or a
+  fraction or multiple of another setting, never bounds a wait for a live counterpart, and a
+  setting described as an inactivity bound restarts on every successful part of the work.
+- An outcome another node needs (an admission, a terminal acknowledgement, a cancellation or status
+  answer) is sent again until it is delivered, until liveness ends its peer, or until its
+  operation's ceiling passes; it is never sent once and dropped.
+- When a deadline expires, the loss is the narrowest it forces: the operation it bounds fails and
+  the work it held is kept, handed back or carried, never negatively acknowledged, aborted in
+  flight or reset while a live owner or replica still holds it.
+- External systems keep the connector contract's operator-declared deadlines, which
+  `ConfiguredDeadline` reads ([Bounds and
+  deadlines](docs/src/connector-contract.md#bounds-and-deadlines)); these rules govern exchanges
+  between Nervix nodes and between a node's own tasks.
+
+### Time limits belong to whole operations
+
+- A time limit bounds a whole operation, never a unit of work inside it, and how the operation
+  started decides it. An operation an operator requested waits until it completes or is cancelled,
+  or until a limit the operator wrote. A node's termination follows its termination timeout. A
+  change Nervix starts itself follows the declared setting that bounds such changes. A wait on the
+  outside world or on a peer ends at that system's declared deadline, or when failure detection
+  judges the peer gone.
+- A unit of work, such as a task, a branch, a route or the handover of a unit, has no limit of its
+  own. Told to stop, it finishes the work in its hands and then ends; an enforced operation or a
+  failure ends it at once, with no grace either. No stop aborts a unit because a grace of its own
+  ran out.
+- A stop that would wait for something only its own operation releases, such as the operation's own
+  hold, is repaired by the order of the operation, never by a timer.
+- Every limit is a setting of the operation that owns it, a fixed contract or a derivation its
+  contract fixes ([Node Settings](#node-settings)). An existing grace of a unit of work, or a limit
+  derived as a ratio of another setting, is a defect recorded on ClickUp against its repair task,
+  never extended, copied or cited as precedent.
 
 ### Observability
 
@@ -947,13 +1135,16 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   a session limit at session open, a heartbeat at link open), and the peer uses the announced value,
   never its own default or an assumption that nodes agree.
 - A value computed from other settings or the machine is a named derivation on its owner, never a
-  flag of its own. Whatever mirrors a setting (the charge for a buffer it sizes, a chunk, a
-  deadline, a restated default or bound) takes it from the resolved setting or its definition, and a
-  charge covers what is allocated at every valid value. Defaults and bounds are written once, in the
-  owning definition, and dependent defaults stay `Option` at the edge until resolved against typed
-  context. An explicit value is kept exactly and refused when it does not fit, never rounded,
-  clamped or reduced. Operator-supplied relationships are validated before I/O, and transitions at
-  commit.
+  flag of its own. A derivation states a relationship its owner's contract fixes, such as a failure
+  detector's timeout following its heartbeat. A fraction, multiple or offset of another setting
+  picked to reproduce a convenient default is a hidden tunable however it is named; the
+  `nervix::hidden_tunable` diagnostic does not see arithmetic on a setting, so review owns this.
+  Whatever mirrors a setting (the charge for a buffer it sizes, a chunk, a deadline, a restated
+  default or bound) takes it from the resolved setting or its definition, and a charge covers what
+  is allocated at every valid value. Defaults and bounds are written once, in the owning definition,
+  and dependent defaults stay `Option` at the edge until resolved against typed context. An explicit
+  value is kept exactly and refused when it does not fit, never rounded, clamped or reduced.
+  Operator-supplied relationships are validated before I/O, and transitions at commit.
 - Before any listener binds or store opens, the
   [startup preflight](docs/src/node-settings.md#the-startup-preflight) checks what the node needs
   from its environment, such as memory against its budgets, its directories and its resolver, and a
@@ -1142,7 +1333,7 @@ at `tests/`, depends on `httparse`.
   the exact error type or return contract, naming the actual behavior and never inherited from an
   enclosing callable, module or package; no numeric allowance replaces it ([Errors And
   Diagnostics](docs/src/errors-and-diagnostics.md)).
-- Text naming a concrete branch uses the runtime's `BranchScope`, the key's fingerprint, never its
+- Text naming a branch uses the runtime's `BranchScope`, the key's fingerprint, never its
   field values. Parse errors report precise expected and found tokens with renderable source spans,
   and messages prefer semantic labels to generic ones.
 
@@ -1243,9 +1434,12 @@ at `tests/`, depends on `httparse`.
   declared inside the function when their use stays there and at module level otherwise; a type
   alias for a tuple is not a name for its elements.
 - Internal runtime, application, persistence and domain-clock time uses semantic datetime or
-  timestamp types, never raw Unix integers. Nanosecond Unix integers are boundary representations
-  for serialization, public or cross-node protocols and Arrow timestamp arrays, converted to typed
-  timestamps immediately after decoding and back only at the boundary.
+  timestamp types, never raw Unix integers. A length of time in a Model, a plan or a public value is
+  a `DURATION` or a typed duration, never a bare integer with an unwritten unit; a clause's fixed
+  duration may stay the text its statement wrote, read only by the vocabulary's one duration parser.
+  Nanosecond integers, since the Unix epoch or of elapsed time, are boundary representations for
+  serialization, public or cross-node protocols and Arrow timestamp and duration arrays, converted
+  to the typed value immediately after decoding and back only at the boundary.
 
 ### Collections, conversions and sharing
 
@@ -1286,7 +1480,7 @@ at `tests/`, depends on `httparse`.
 ## Architecture Rules and the Debt Ratchet
 
 [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) owns the complete
-contract matrix, the nine source-contract annotations, source and compiler scope,
+contract matrix, the eleven source-contract annotations, source and compiler scope,
 report identity and reuse, the analysis toolchain and its upgrade, qualification and its CI
 selection, what each form of evidence establishes, and the workaround audit and its review limits.
 
@@ -1296,8 +1490,9 @@ Real Nervix compiler diagnostics, across the complete declared configuration mat
 consumption, language dependencies, recurring cluster awaits, node identities, installation state,
 synchronization, failure signatures, discarded outcomes, canonical panic APIs, report-bearing
 tracing fields, integer and `Duration` clamped arithmetic, `Option` and `Result` adapter control
-flow, [numeric policy outside declared settings](#node-settings) and [branch collection
-ownership](#a-branch-owns-its-runtime). Finite API recognition is Rust
+flow, [numeric policy outside declared settings](#node-settings), [branch collection
+ownership](#a-branch-owns-its-runtime) and the [host services a connector
+declares](#connector-crates). Finite API recognition is Rust
 code in the rules, and no policy is inferred from filenames,
 sharing traits or method names. Contracts and reviewed exceptions live beside their source owners
 under `cfg_attr(nervix_lint, ...)`, move with their module, and state the actual recurring,
@@ -1312,6 +1507,14 @@ catalog, count allowance or filename exception substitutes for one.
   normalized interface and body types enforce the Model and language boundaries, recurring
   data-plane call edges diagnose awaited cluster access, and language dependency and inactive import
   provenance stay a separate source and manifest check.
+- `nervix::value(host_handle, ...)` marks a handle a host gives the connector it drives, and each
+  public method of one names the service it hands over with `nervix::host_service(<service>, ...)`.
+  `nervix::host_services(<service>, ..., reason = "...")` on a crate, module, type, trait,
+  implementation or function lists the services its code reaches; the narrowest such contract
+  replaces a wider one, and `nervix::undeclared_host_service` refuses a call, qualified call or
+  function reference that reaches a service it does not list, or that no contract covers. Harness
+  code, outside the product layer order, declares none. The finite list of services is Rust code
+  in the rules.
 - `nervix::identity(node, ...)` marks the shared vocabulary identity types and every field,
   parameter, alias or return interface whose value is a node identity; a mixed aggregate is not one
   because one member is typed.

@@ -7,7 +7,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       CREATE UNPACED DOMAIN {{domain}}_other;
       """
     When the web console is opened on the leader node
@@ -43,7 +43,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Given backup archive downloads on every node pause before the archive streams
     When the web console is opened on the leader node
@@ -75,7 +75,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Given backup archive downloads on every node pause before the archive streams
     When the web console is opened on the leader node
@@ -106,7 +106,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Given backup archive downloads on every node pause before the archive streams
     When the web console is opened on the leader node
@@ -129,7 +129,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "source.nvxb" reporting JSON
@@ -241,7 +241,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "source.nvxb" reporting JSON
@@ -282,7 +282,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "source.nvxb" reporting JSON
@@ -330,23 +330,22 @@ Feature: Web console backup and restore
       CREATE SCHEMA metric_summary ( tenant STRING, samples I64, latency_p0 F64 OPTIONAL );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-      CREATE RELAY metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_tenant;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge console-restore-warnings-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT metric_ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
-        TO metrics INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR latency_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO metric_summaries
           SET tenant = FIRST(input.tenant), samples = COUNT(input.latency),
-              latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '10m')
-          ON MESSAGE ERROR LOG;
+              latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, 100, '10m');
       START;
       CREATE SUBSCRIPTION source_summaries TO metric_summaries;
       """
@@ -395,7 +394,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     And a node other than placeholder "leader" is saved as placeholder "follower"
@@ -438,7 +437,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     And a node other than placeholder "leader" is saved as placeholder "follower"
@@ -483,7 +482,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     And a node other than placeholder "leader" is saved as placeholder "follower"
@@ -531,7 +530,7 @@ Feature: Web console backup and restore
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNBRANCHED;
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     And a node other than placeholder "leader" is saved as placeholder "follower"

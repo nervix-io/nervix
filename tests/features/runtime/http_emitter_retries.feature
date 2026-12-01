@@ -1,10 +1,10 @@
 Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
   A request whose outcome is unresolved stays with the emitter host, which resends exactly that
-  prepared request on the declared physical backoff, or later when a retryable response names a
-  valid Retry-After delay. Delivered and definitively rejected requests leave every retry, later
-  work waits behind the unresolved request, and attached upstream acknowledgements stay open until
-  the request resolves. A definitive rejection routes its record's message error and later records
-  continue.
+  prepared request on the declared physical backoff, or later, up to the declared MAX, when a
+  retryable response names a valid Retry-After delay. Delivered and definitively rejected requests
+  leave every retry, later work waits behind the unresolved request, and attached upstream
+  acknowledgements stay open until the request resolves. A definitive rejection routes its record's
+  message error and later records continue.
 
   @http_emitter_retries
   Scenario Outline: A retry resends only the unresolved requests of a flush, ahead of later work
@@ -28,21 +28,19 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
       CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA outbound_event;
-      CREATE RELAY first_events SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY later_events SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY first_events SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY later_events SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT first_ingress ON edge PATH '/first';
       CREATE HTTP ENDPOINT later_ingress ON edge PATH '/later';
       CREATE HTTP ENDPOINT INGESTOR first_ingestor
         FROM first_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO first_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO first_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR later_ingestor
         FROM later_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO later_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO later_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -50,12 +48,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         TO api
           METHOD 'POST'
           PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 200ms
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
           ENCODE USING event_body_codec
         INHERIT ALL
         INVOKE write_header('X-Attempt-Key', uuid_v4())
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -65,7 +62,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
     Then HTTP receiver "api" eventually receives at least 2 requests
     # Record 4 arrives on another source relay while record 2's request waits out the three
-    # seconds its 503 asked for, which is longer than the declared backoff maximum.
+    # seconds its 503 asked for, which the declared MAX allows and the 100 ms backoff would not.
     When http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/later"
       """
       [{"event_id":"4","payload":"four"}]
@@ -105,7 +102,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       | 3            |
 
   @http_emitter_retries
-  Scenario Outline: A retryable response's Retry-After <case> extends the wait beyond the declared backoff
+  Scenario Outline: A retryable response's Retry-After <case> extends the wait beyond the declared backoff up to its MAX
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers with
       """
@@ -123,21 +120,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -186,21 +182,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -232,6 +227,74 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       | 3            | beyond every representable delay | respond 503; header Retry-After: 99999999999999999999999        |
 
   @http_emitter_retries
+  Scenario Outline: A Retry-After longer than the retry policy's MAX is waited for only until MAX, and DESCRIBE EMITTER shows it
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 503; header Retry-After: 3600
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA outbound_event (event_id STRING);
+      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
+        FROM outgoing_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"},{"event_id":"2"}]
+      """
+    Then HTTP receiver "api" eventually receives at least 1 request
+    # The 503 asks for an hour. The retry waits the declared MAX of 15 seconds instead, the
+    # backoff the emitter reports, and the hour it was asked for shows as the server's back-off.
+    And within "10s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      reconnect backoff: 15s
+      """
+    And within "10s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      server back-off: Retry-After 1h
+      """
+    And HTTP receiver "api" eventually receives at least 3 requests
+    And HTTP receiver "api" request 2 repeats request 1
+    And HTTP receiver "api" request 2 arrived at least "15s" after request 1
+    And HTTP receiver "api" request 3 is
+      """
+      POST /events/2
+      """
+    And within "10s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      server back-off: -
+      """
+    And HTTP receiver "api" has captured exactly 3 requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @http_emitter_retries
   Scenario Outline: Retries double the declared backoff and continue until the request resolves
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers with
@@ -254,21 +317,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
           MODE ACK RETRY POLICY BACKOFF 300ms MAX 600ms WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -313,7 +375,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -324,9 +386,8 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE SUSPEND DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
@@ -334,10 +395,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         <attachment>
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s WITHOUT BODY
         INVOKE write_header('X-Attempt-Key', uuid_v4())
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -411,22 +471,20 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         state_prefix STRING,
         attempted_payload STRING OPTIONAL
       );
-      CREATE RELAY routes SCHEMA route UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNBRANCHED;
+      CREATE RELAY routes SCHEMA route UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT routes_ingress ON edge PATH '/routes';
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR routes_ingestor
         FROM routes_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routes_codec
-        TO routes INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO routes INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -441,7 +499,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         SET payload = upper(input.payload)
         INVOKE write_header('X-Tenant', input.tenant)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               tenant = input.tenant,
               error_code = error.class,
@@ -466,7 +524,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "event_id":"2" | "tenant":"south" | "error_code":"refused" | "error_message":"HTTP endpoint answered with status <status>" | "operation":"publish" | "state_prefix":"/tenants/north" | "attempted_payload":"SECOND"
+      "event_id":"2" | "tenant":"south" | "error_code":"<class>" | "error_message":"HTTP endpoint answered with status <status>" | "operation":"publish" | "state_prefix":"/tenants/north" | "attempted_payload":"SECOND"
       """
     And HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 2 is
@@ -487,15 +545,17 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     And HTTP receiver "elsewhere" has captured exactly 0 requests
 
     Examples:
-      | cluster_size | status |
-      | 1            | 404    |
-      | 3            | 404    |
-      | 1            | 409    |
-      | 3            | 409    |
-      | 1            | 413    |
-      | 3            | 413    |
-      | 1            | 308    |
-      | 3            | 308    |
+      | cluster_size | status | class             |
+      | 1            | 404    | refused           |
+      | 3            | 404    | refused           |
+      | 1            | 409    | refused           |
+      | 3            | 409    | refused           |
+      | 1            | 413    | destination_limit |
+      | 3            | 413    | destination_limit |
+      | 1            | 308    | refused           |
+      | 3            | 308    | refused           |
+      | 1            | 422    | refused           |
+      | 3            | 422    | refused           |
 
   @http_emitter_retries
   Scenario Outline: Terminal responses in interleaved branches route each error in its own branch while the other records are delivered
@@ -517,8 +577,8 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE SCHEMA rejected_request (event_id STRING, error_message STRING);
-      CREATE RELAY outgoing SCHEMA outbound_event BRANCHED BY by_tenant;
-      CREATE RELAY rejected_requests SCHEMA rejected_request BRANCHED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA outbound_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected_requests SCHEMA rejected_request PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -526,10 +586,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -541,7 +600,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_requests
+        ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               error_message = error.message
         ON GENERAL ERROR LOG;
@@ -605,24 +664,22 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TIMESTAMP NOW
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = <timeout_ms>
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF <backoff> MAX <backoff> WITHOUT BODY
+          MODE ACK RETRY POLICY BACKOFF <backoff> MAX <max> WITHOUT BODY
         INVOKE write_header('X-Domain-Year', format_datetime('%Y', now()))
-        FLUSH EACH 300s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 300s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -642,13 +699,13 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     And HTTP receiver "api" has captured exactly 2 requests
 
     Examples:
-      | cluster_size | case              | response                           | timeout_ms | backoff |
-      | 1            | retry backoff     | respond 503                        | 5000       | 2s      |
-      | 3            | retry backoff     | respond 503                        | 5000       | 2s      |
-      | 1            | Retry-After delay | respond 503; header Retry-After: 2 | 5000       | 100ms   |
-      | 3            | Retry-After delay | respond 503; header Retry-After: 2 | 5000       | 100ms   |
-      | 1            | request timeout   | hold response                      | 2000       | 100ms   |
-      | 3            | request timeout   | hold response                      | 2000       | 100ms   |
+      | cluster_size | case              | response                           | timeout_ms | backoff | max   |
+      | 1            | retry backoff     | respond 503                        | 5000       | 2s      | 2s    |
+      | 3            | retry backoff     | respond 503                        | 5000       | 2s      | 2s    |
+      | 1            | Retry-After delay | respond 503; header Retry-After: 2 | 5000       | 100ms   | 2s    |
+      | 3            | Retry-After delay | respond 503; header Retry-After: 2 | 5000       | 100ms   | 2s    |
+      | 1            | request timeout   | hold response                      | 2000       | 100ms   | 100ms |
+      | 3            | request timeout   | hold response                      | 2000       | 100ms   | 100ms |
 
   @http_emitter_retries
   Scenario Outline: An endpoint that applied a request whose response was lost receives the same request again
@@ -671,14 +728,13 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
       CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA outbound_event;
-      CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -691,7 +747,6 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         INHERIT ALL
         INVOKE write_header('Idempotency-Key', input.event_id)
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """

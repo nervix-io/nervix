@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use error_stack::Report;
 use nervix_models::{
     CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName,
-    CodecProtobufConfig, CodecWireFormat, CreateCodec, FieldName, ModelKind, NodeRef,
-    RequestedResourceVersion, SchemaName, WireSchemaName,
+    CodecProtobufConfig, CodecWireFormat, CreateCodec, DurationRounding, FieldName, ModelKind,
+    NodeRef, RequestedResourceVersion, SchemaName, WireSchemaName,
 };
 use thiserror::Error;
 
@@ -261,6 +261,24 @@ impl Default for EncodingRuleDraft {
     }
 }
 
+impl EncodingRuleDraft {
+    /// Selects the rule of `encoding`'s kind, keeping the rounding word already chosen when that
+    /// rule takes one too, as a switch from `SECONDS ROUND` to `MILLIS` keeps `ROUND`.
+    pub(super) fn select_encoding(&mut self, encoding: CodecEncoding) {
+        self.encoding = match encoding.with_rounding(self.encoding.rounding()) {
+            Some(rounded) => rounded,
+            None => encoding,
+        };
+    }
+
+    /// Sets the rounding word of a rule that takes one; a rule that takes none is left as it is.
+    pub(super) fn select_rounding(&mut self, rounding: Option<DurationRounding>) {
+        if let Some(rounded) = self.encoding.with_rounding(rounding) {
+            self.encoding = rounded;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct CodecDraft {
     pub(super) name: String,
@@ -459,10 +477,11 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_models::{
-        CodecEncoding, CodecName, CreateStatement, Model, ModelKind, ModelName, NodeRef,
-        RequestedResourceVersion, ResourceName, SchemaName, Statement, WireSchemaName,
+        CodecEncoding, CodecName, CreateStatement, DurationRounding, Model, ModelKind, ModelName,
+        NodeRef, RequestedResourceVersion, ResourceName, SchemaName, Statement, WireSchemaName,
     };
     use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
+    use strum::IntoEnumIterator as _;
 
     use super::{
         CodecDraft, CodecDraftError, CodecFormatDraft, CodecFormatKind, EncodingRuleDraft,
@@ -547,15 +566,24 @@ mod tests {
                     }
                     if kind != CodecFormatKind::Syslog {
                         for index in 0..arbitrary.entropy().count(3) {
-                            let encoding = if arbitrary.entropy().flag() {
-                                CodecEncoding::Rfc3339
-                            } else {
-                                CodecEncoding::Base64
-                            };
-                            draft.encoding_rules.push(EncodingRuleDraft {
+                            let mut rule = EncodingRuleDraft {
                                 field: format!("field_{index}"),
-                                encoding,
-                            });
+                                ..EncodingRuleDraft::default()
+                            };
+                            let encodings = CodecEncoding::iter().collect::<Vec<_>>();
+                            let last = encodings
+                                .len()
+                                .checked_sub(1)
+                                .assured("codecs have encoding rules");
+                            rule.select_encoding(encodings[arbitrary.entropy().count(last)]);
+                            let rounding = arbitrary.entropy().pick([
+                                None,
+                                Some(DurationRounding::Round),
+                                Some(DurationRounding::Ceil),
+                                Some(DurationRounding::Floor),
+                            ]);
+                            rule.select_rounding(rounding);
+                            draft.encoding_rules.push(rule);
                         }
                         if arbitrary.entropy().flag() {
                             draft.encoding_rules.reverse();
@@ -673,6 +701,41 @@ mod tests {
         let numbered = round_trip(&draft);
         assert!(numbered.contains("USING RESOURCE proto_bundle VERSION 7"));
         assert!(numbered.contains("created_at AS RFC3339"));
+    }
+
+    #[test]
+    fn a_duration_rule_keeps_its_rounding_word_across_coarse_units() {
+        let kind = CodecFormatKind::WireJson;
+        let mut draft = draft(kind);
+        let wire = kind
+            .wire_schema_kind()
+            .assured("a schemaful format names a wire schema");
+        draft.select_wire_schema(&node(wire, "timed_wire"));
+        let mut rule = EncodingRuleDraft {
+            field: "wait".to_string(),
+            ..EncodingRuleDraft::default()
+        };
+        rule.select_encoding(CodecEncoding::Seconds { rounding: None });
+        rule.select_rounding(Some(DurationRounding::Round));
+        draft.encoding_rules.push(rule.clone());
+        assert!(round_trip(&draft).contains("ENCODE wait AS SECONDS ROUND"));
+
+        rule.select_encoding(CodecEncoding::Millis { rounding: None });
+        assert_eq!(
+            rule.encoding,
+            CodecEncoding::Millis {
+                rounding: Some(DurationRounding::Round)
+            }
+        );
+        // A rule without a rounding word drops it, and a later coarse unit starts without one.
+        rule.select_encoding(CodecEncoding::Nanos);
+        rule.select_rounding(Some(DurationRounding::Floor));
+        assert_eq!(rule.encoding, CodecEncoding::Nanos);
+        rule.select_encoding(CodecEncoding::Micros { rounding: None });
+        assert_eq!(rule.encoding, CodecEncoding::Micros { rounding: None });
+        rule.select_rounding(Some(DurationRounding::Ceil));
+        draft.encoding_rules = vec![rule];
+        assert!(round_trip(&draft).contains("ENCODE wait AS MICROS CEIL"));
     }
 
     #[test]

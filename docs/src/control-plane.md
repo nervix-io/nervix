@@ -22,11 +22,15 @@ and reads its committed declaration without leader or persistent-command admissi
 
 Execution graph configuration is part of this control-plane state. Plexus models, domain schedules, and lifecycle transitions are persisted with strong consistency guarantees before runtime nodes execute them. The committed schedule becomes an in-memory typed execution revision at the application boundary; [Execution Plans](./execution-plans.md) describes its installation and recovery.
 
-Schedule planning captures live voter incarnations separately from destination candidates, which
-exclude both terminating incarnations and the captured consensus cordons. Revalidation uses the
-same composed candidate set. A cordoned former owner beginning to terminate leaves that set
-unchanged, while its loss or replacement incarnation still invalidates the plan. The consensus
-publication fence independently checks the captured membership and cordons.
+Schedule planning counts on the members whose recorded run is not lost, and captures the voters among
+them, each under its current run, separately from destination candidates. A run's loss is the
+committed verdict [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes; gossip
+liveness is no input. A node's current run is the one its committed record names, or a later one
+that answered this node's probe. Candidates exclude lost, silent and terminating runs and the
+captured consensus cordons. Revalidation uses the same composed candidate set. A cordoned former
+owner beginning to terminate leaves that set unchanged, while its loss or replacement incarnation
+still invalidates the plan. The consensus publication fence independently checks the captured
+membership, cordons, node records and loss verdicts.
 
 In practice, the control plane covers:
 
@@ -57,9 +61,10 @@ declarations, defaults and inspection of these capabilities.
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
 reconciliation polling, entity-gate polling, domain-drain polling and readiness propagation.
 An operation captures its applicable values at admission. A polling tick never restarts or
-extends the operation's deadline. RPC attempts remain bounded by their remaining operation
-budget and the deadline derived from the transport request timeout. Startup reconciliation waits
-derive from the gossip round and remain cancellable during shutdown.
+extends the operation's deadline. An RPC an operation sends waits for its peer for as long as the
+peer lives, bounded only by the operation's remaining budget, as
+[Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup reconciliation
+waits derive from the gossip round and remain cancellable during shutdown.
 
 A control-plane mutation returns its semantic result only after Raft has committed it and the
 leader has durably applied it. The applied write stores the changed semantic records together with
@@ -214,7 +219,7 @@ relations that can carry records or state effects, while the reported topology a
 configuration dependencies needed to explain those nodes. Parallel relations between the same two
 nodes remain separate, and every node and edge retains all operations that contributed to it.
 
-An entity pause names its concrete branch coverage and the admission relays from the current
+An entity pause names its branch coverage and the admission relays from the current
 schedule. Shared relay gates and every member of an affected hard placement group are included in
 that scope. Schedule entity swaps raise the effective scope to an entity pause, while a schedule
 rebuild raises it to a domain pause before activation begins. A domain pause covers every execution
@@ -279,8 +284,9 @@ graph; an encoding or transport failure yields no successful partial inspection.
 
 Actual quiescence is an ordered engagement history, distinct from the frozen plan. Each attempt
 records its request and then whether engagement was confirmed, definitively failed, or remained
-uncertain; a confirmed cleanup records release. A request timeout is uncertain when the remote node
-may already have engaged its gate, so it contributes its possible scope to the executed aggregate.
+uncertain; a confirmed cleanup records release. A request that ends unanswered, at the gate's own
+deadline or with its connection, is uncertain when the remote node may already have engaged its
+gate, so it contributes its possible scope to the executed aggregate.
 A definitive failure before any engagement leaves the actual level `DYNAMIC`. If runtime activation
 cannot perform the planned entity swap on a node, that node puts back what the swap had replaced and
 the report keeps the entity attempt with the activation's failure; nothing widens into a rebuild.
@@ -351,7 +357,9 @@ is acquired. A confirmed recovery replans the command; an unconfirmed one keeps 
 lease available for retry. This leaves ordinary transaction cleanup and backup cuts unchanged.
 
 Finished transactions remain as small tombstones containing the outcome, step progress, errors,
-and executed quiesce levels. A tombstone also keeps the request identity, position, source digest
+and executed quiesce levels. Each completed drop step keeps the runtime revision it published and
+its effective drop targets so a successor can collect the report for the original change. A
+tombstone also keeps the request identity, position, source digest
 and admitted result of every statement the transaction accepted, without the statement itself. An
 exact repetition of an accepted append, including a command execution that resumes it after the
 transaction finished, is answered with that admitted result; an append the transaction never
@@ -405,11 +413,11 @@ unavailable.
 Automatic scheduling runs independently of the health-probe sweep, resource downloads, and Raft
 learner catch-up. It does not wait for any of them to finish. Slow health responses, learner
 admission, and bulk progress can therefore overlap scheduling and unrelated administrative work.
-Scheduling checks the live and placement-eligible voter incarnations again after preparing a
-candidate. It also checks the peer-health generation, which catches a peer briefly changing
-availability during preparation. Retiring an already unavailable peer's probe target updates the
-health diagnostics. When gossip also has the peer absent and the other targets are unchanged, that
-retirement leaves the scheduling generation unchanged and the first preparation can be published.
+Scheduling checks the member runs it counts on again after preparing a candidate: which members keep
+their work, the current run of each, and which may take new work. A lost run that answers the
+leader again during preparation, a node whose later run answers, and a candidate that begins to
+terminate each discard the prepared schedule before its publication. What gossip lists, and the
+health targets it establishes or retires, are no input, so neither changing discards one.
 
 The leader's effective availability view also defines the required process incarnations for
 authoritative visibility, runtime preparation and readiness, and HTTPS listener installation.
@@ -441,7 +449,7 @@ rule claims and domain-wide coverage, applies rank resolution, rejects equal-ran
 conflicts, and validates the winning policy against each hop's unit correspondence. Identity and
 fiber hops admit colocation; single-to-many hops also admit separation; data-dependent hops admit
 only neutral policy. Exact unit bonds form the effective `REQUIRE COLOCATION` groups before the
-schedule is published. Instancing, branching, partition-count and route mutations all pass through
+schedule is published. Instancing, parametrization, partition-count and route mutations all pass through
 this same candidate-graph check. A rejected candidate writes nothing
 and leaves the prior models and schedule active.
 
@@ -510,7 +518,7 @@ an entity or domain pause is active. Memory-pressure shedding consults the same 
 operator `PAUSE` or `RESUME` statement.
 
 - `DYNAMIC` changes do not pause ingestion. Relay capacity; processor filters, source predicates,
-  collection, route construction, route flush, and same-target message-error policies;
+  collection, route construction, route flush, and error arms that keep the same error relays;
   deduplicator/reorderer `MAX TIME`; emitter flush policy; placement definitions; and a VHOST
   moving to another version of the TLS resource it already binds are hot-applied while retaining
   buffered and branch-local state when ownership stays fixed. A placement definition is a dynamic
@@ -529,15 +537,15 @@ operator `PAUSE` or `RESUME` statement.
   old ordering buffers before swapping. Relay materialized-state changes update membership in
   place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
   timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
-  attachment and general error policy changes drain and replace only the affected emitter task,
-  whether `SET TO` restates the destination or an operation changes one part of it in place. Every ingestor alteration quiesces and drains
-  only the affected ingestor instances under their declared ingestor mode, then starts their desired
-  ingestor configuration from the published schedule. A `SET QUIESCE` operation still uses this
-  level; the mode active when the hold began governs that hold. A client ingestor suspends
-  admission for the hold, and its producers stay attached across the swap unless the alteration
-  changed their endpoint contract; see [Client Ingestors](./ingestors.md#client-ingestors).
-  Reingestor alterations replace their relay consumers and
-  branch-entrypoint wiring; generator alterations quiesce and replace their timed task after
+  attachment, error arm and general error policy changes drain and replace only the affected emitter
+  task, whether `SET TO` restates the destination or an operation changes one part of it in place.
+  Every ingestor alteration quiesces and drains only the affected ingestor instances under their
+  declared ingestor mode, then starts their desired ingestor configuration from the published
+  schedule. A `SET QUIESCE` operation still uses this level; the mode active when the hold began
+  governs that hold. A client ingestor suspends admission for the hold, and its producers stay
+  attached across the swap unless the alteration changed their endpoint contract; see [Client
+  Ingestors](./ingestors.md#client-ingestors). Reingestor alterations replace their relay consumers
+  and branch-entrypoint wiring; generator alterations quiesce and replace their timed task after
   flushing pending route output.
   Correlator, window-processor, inferencer, and WASM-processor structural changes use this level
   as well. A WASM processor participates like every other stateful node: the host gates its input
@@ -551,13 +559,13 @@ operator `PAUSE` or `RESUME` statement.
   moves nothing or the domain is stopped. Both reach every live node as narrow activations:
   a runtime node whose primary owner and replica set stay fixed does not stop, restart, restore a
   snapshot, or reopen an external session. Its in-flight batches, retained `REQUIRED WAIT` work,
-  branch instances, branch-local state, and ingestor session continue. Producers and materialized
+  branches, branch-local state, and ingestor session continue. Producers and materialized
   state readers rebind to a moved node at the published revision. A cluster node that gains or
   loses only a replica role starts or stops replication without restarting the primary. A hard
   colocation group moves in one narrow activation, and a model batch applies its model and schedule
   changes together.
 - `DOMAIN_PAUSE` changes stop ingestion and generators across the domain and fully drain attached
-  work before commit. Relay schema or branching changes and schema or wire-schema definition
+  work before commit. Relay schema or parametrization changes and schema or wire-schema definition
   changes use this level. Changing the membership of an emitter's `FROM` relay list also uses this
   level because it changes graph topology. Configuration entities use this level too: codec,
   client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames, adding or
@@ -579,15 +587,15 @@ dependent node cannot observe a half-applied change through its input relay.
 ## Coordinated WASM Guest-State Reset
 
 The control plane owns one reset operation for a WASM processor. Its target is always one of three
-typed scopes: the explicit unbranched instance, one concrete branch, or every concrete branch. A
-request for an unbranched instance is rejected for a branched processor, and a concrete or
-all-branches request is rejected for an unbranched processor. The operation takes the domain's
+typed scopes: the explicit unparametrized instance, one branch, or every branch. A
+request for an unparametrized instance is rejected for a parametrized processor, and a concrete or
+all-branches request is rejected for an unparametrized processor. The operation takes the domain's
 exclusive alteration lock, so reset, lifecycle, model, placement, ownership-handoff, and resource
 rebinding decisions cannot publish competing schedules.
 
 The coordinator engages a branch-selective gate on every live node for each input relay of the
 processor. A one-branch gate waits for dispatches already admitted to that branch and leaves sibling
-branches open; the unbranched and all-branches forms select their complete declared scope. The owner
+branches open; the unparametrized and all-branches forms select their complete declared scope. The owner
 then drains accepted input and stops each selected branch task at its serialized callback boundary.
 Completed callbacks and their buffered output are finalized once through the ordinary output,
 checkpoint, and acknowledgement paths. Work still suspended on a materialized dependency is
@@ -815,9 +823,9 @@ local affected work with the intake and boundary gates already closed. Routes an
 therefore finish the obligations that make their state ready to capture. A held handoff denotes
 that completed drain and the installed freeze; frozen owners retain their state until capture and
 activation finish. Preparation retains its original deadline, distinct from the gate lease that
-protects activation. Repeated engagement requests use the same coordination identity and scope;
-a bounded reply timeout does not create another flush, and an engagement that carries a later
-deadline renews the lease to it.
+protects activation. An engagement request waits for its participant's answer until the gate's own
+deadline, and a repeated one uses the same coordination identity and scope, creates no other
+flush, and renews the lease to a later deadline it carries.
 
 The coordinator prepares the moves of one handoff at the same time, not one after another. It
 captures each moved unit's state and prepares it on its destination and replicas. A reader whose
@@ -997,24 +1005,31 @@ Duplicates](inferencer-state.md#replay-skips-and-duplicates).
 A survivor can also accept a batch before its own installation of the failover revision reaches the
 new route, and forward it to the lost owner. Such a batch never reached the lost owner, so it is
 neither refused nor redelivered: once the survivor has installed the route, the batch goes to the
-unit's new owner exactly once, without a negative acknowledgement. A batch the lost owner may have
+unit's new owner exactly once, without a negative acknowledgement. This holds as well when the
+survivor learns from membership that the lost owner left before it installs the route: the batch
+waits for that route, holding back nothing the installation needs. A lost owner that returns before
+its work moved keeps it and receives the batch itself. A batch the lost owner may have
 received before it stopped is still failed for redelivery; see
 [Cancellation And Branch Changes](./interconnect.md#cancellation-and-branch-changes).
 
-Failover acts on a voter that gossip no longer reports live. A leader whose reconciliation has just
-started, as the first node to lead after a whole cluster restarts does, can reach a quorum before
-gossip has observed the other voters live. Each process's reconciliation task retains its live
-observations, including those made while following. For its first ten seconds, it makes no automatic
-scheduling decision while any current voter has never been observed live by that task. Chitchat can
-classify a voter's first relayed heartbeat as dead because it has too few heartbeat intervals to
-estimate liveness; that initial verdict does not satisfy the live-observation requirement.
+Failover acts on a voter whose run is recorded lost, and on nothing else: the leader records that
+verdict through Raft once its own health probes of the run have failed for the whole
+node-unavailability timeout, as [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes.
+A voter that answers the leader's probes keeps its work whatever gossip says of it. The leader also
+requires its own latest probe of the run to have failed. A new leader therefore moves nothing on a
+verdict it finds until its own probes bear that verdict out, and withdraws one they refute.
 
-A voter that returns within the grace keeps its work and the state that node holds. A voter already
-observed live can undergo ordinary failover if it subsequently becomes unavailable once every
-current voter has been observed. The grace expires after ten seconds even if a voter never returns,
-so genuine owner loss still makes progress. Leadership changes retain the process's observations
-and its original deadline. A process restart starts a fresh observation history; after the grace the
-task discards that history.
+A run recorded lost takes no new work from that moment, and its work moves to nodes that may take it.
+A run that answers again before its work moved keeps that work: the leader withdraws the verdict, and
+a schedule it was preparing meanwhile is discarded before publication, or refused by the publication
+fence, which compares the verdicts the schedule was planned under. A newer run of the node ends the
+verdict when it commits its record, and its work is the node's as the committed schedule assigns it.
+
+A leader that has just started, as the first node to lead after a whole cluster restarts has, has
+probed nobody yet. No voter is lost until that leader's own probes of it have failed for the whole
+timeout, so a voter that returns within it keeps its work and the state that node holds, and there is
+no other grace. A voter that never returns is recorded lost when the timeout ends, so genuine owner
+loss still makes progress.
 
 Forced recovery stages the destination's checkpoint inventory under the destination process
 incarnation and the complete target-schedule fingerprint. Applying staged checkpoints accepts only
@@ -1140,12 +1155,32 @@ while it holds it, so its backoff still spaces every later retry. An operator's 
 hurries the attempt it makes. A notification hurries a refresh retry the same way but never makes
 a release give its turn away, and a queued attempt consumes the notification that preceded its
 turn. Failed refreshes retain their pending work and respect retry timing.
+Every operation decides from a basis: the tenure its node leads, and the committed licensing state
+read after that node [caught up](consensus-storage-and-replication.md#a-leaders-catch-up) with
+everything its predecessors committed. The operation asks the service under that tenure and ends
+with it, and the cluster's refusal of one of its writes decides it only while the node still leads
+that tenure. An operator's statement, its preparation before admission, a resumed command, the
+coordinator's own attempts and the stream's connections take their basis the same way, so none
+repeats or contradicts what a predecessor already stored. A durable command's record is read after
+the wait too, when the command is admitted, resumed and decided, so one a predecessor already
+admitted is completed from its record, and one it ended is answered from the record and changes
+nothing. The wait for a basis also ends with the node's stop.
+
+An operator's release commits without the turn, so it never waits behind a request in flight. The
+commits that end or depend on the activation (the release, the start of a key rotation and a
+refreshed decision) take one commit order instead, held only around their consensus writes and the
+reads that decide them, and never while a request waits for the service. A release that finds a key
+rotation pending takes the turn and finishes the rotation first. A refresh ends once the cluster no
+longer holds the activation it was for, and its decision applies only while the cluster still holds
+that activation, so a release that committed first is never reported as a refused decision.
 The coalesced hint retains its activation and the revisions reported by a sync. After acquiring
 the request turn, an automatic refresh compares that requirement with the fresh committed
 observation. A foreground response that already covers those decision, conditions and trust
 revisions satisfies the sync without another service request. A refused response commits nothing
 and covers nothing, so a sync that reports the decision the service issued for it still
-refreshes. An explicit refresh still runs.
+refreshes. Neither does a response the leader could not write because it lost its leadership or
+could not confirm its lease: an automatic refresh keeps its pending work and asks again. An explicit
+refresh still runs.
 A notification-revision gap, decision or trust event remains an invalidation, including a change
 that arrived after an in-flight response was issued; a due deadline or revoked signing key also
 continues to require refresh.

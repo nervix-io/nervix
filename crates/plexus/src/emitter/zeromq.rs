@@ -61,7 +61,7 @@ mod tests {
             let text = format!(
                 "CREATE ZEROMQ PUSH EMITTER events FROM input TO socket MODE NO ACK RETRY POLICY \
                  BACKOFF 1s MAX 30s ENCODE USING codec INHERIT ALL {batch} FLUSH IMMEDIATE ON \
-                 MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+                 GENERAL ERROR LOG;"
             );
             let parsed = parse_create_emitter(&text).assured("optional ZeroMQ batching parses");
             let canonical = parsed
@@ -86,7 +86,7 @@ mod tests {
     fn zeromq_push_refuses_acknowledged_publishing() {
         let text = "CREATE ZEROMQ PUSH EMITTER events FROM input TO socket MODE ACK SEQUENTIAL \
                     ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING codec INHERIT ALL \
-                    FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                    FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
         assert!(parse_create_emitter(text).is_err());
     }
 }

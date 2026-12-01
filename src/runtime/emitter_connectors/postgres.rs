@@ -1,8 +1,9 @@
-//! Postgres emitter composition from its typed start plan.
+//! Postgres table emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the Postgres connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided Postgres table plan to its connector's plan, which writes
+//!   through the pool its client shares.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,50 +11,43 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use nervix_connector::EmitterHost;
+use nervix_connector_postgres::{PostgresPool, PostgresTableEmitter, PostgresTableEmitterConfig};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, MappedEmitter, MappedRows},
+};
 
 const _: () = assert!(matches!(
     PostgresTableEmitter::KIND,
     nervix_models::EmitterEntityKind::Postgres(nervix_models::PostgresEmitterEntity::Table)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn postgres(
-        connector: &PostgresTableEmitterPlan,
-        context: &EmitterConnectorContext,
-        input_schema: &CompiledSchema,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = {
-            let projection = Self::projection(MappedValuesProjectionInit {
-                vm_settings: context.runtime.inner.vm_settings,
-                label: "Postgres",
-                namespace: "postgres",
-                emitter: &context.emitter,
-                mapping: &connector.mapping,
-                input_schema: input_schema.arrow_schema(),
-                udfs: context.udfs.as_ref(),
-            })?;
-            let connections =
-                PooledEmitterClient::lease(context, &connector.client, connector.pooled_client())
-                    .await
-                    .change_context(EmitterRuntimeError::InitializeConnector)?;
-            Self::row(
-                projection,
-                PostgresTableEmitter::open(
-                    PostgresTableEmitterConfig {
-                        table: connector.table.clone(),
-                        conflict_action: connector.conflict_action.clone(),
-                        batch: connector.batch,
+impl MappedEmitter for PostgresTableEmitterPlan {
+    fn mapping(&self) -> &MappedValuesPlan {
+        &self.mapping
+    }
+}
 
-                        connections: Box::new(connections),
-                    },
-                    context.emitter_host(),
-                )
-                .await,
-            )?
-        };
-        Ok(opened)
+impl EmitterComposition for PostgresTableEmitterPlan {
+    type Connector = PostgresTableEmitter;
+    type Input = MappedRows;
+
+    async fn host(&self, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<EmitterHost> {
+        unit.host_leasing::<PostgresPool>(&self.client, self.pool)
+            .await
+    }
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        _input: &MappedRows,
+    ) -> PostgresTableEmitterConfig {
+        PostgresTableEmitterConfig {
+            table: self.table.clone(),
+            conflict_action: self.conflict_action.clone(),
+            batch: self.batch,
+        }
     }
 }

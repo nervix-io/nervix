@@ -9,15 +9,15 @@ Feature: Logical ingestion time and admission
       CREATE SCHEMA admission_error ( sequence I64, error_code STRING );
       CREATE JAQ JSON CODEC event_batch_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY admission_errors SCHEMA admission_error UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY admission_errors SCHEMA admission_error UNPARAMETRIZED;
       CREATE VHOST edge batch-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_batch_codec
         TIMESTAMP AT occurred_at
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO admission_errors
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+          ON ANY ERROR SEND TO admission_errors
             SET sequence = input.sequence, error_code = error.class
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
@@ -71,13 +71,13 @@ Feature: Logical ingestion time and admission
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( sequence integer, occurred_at string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE occurred_at AS RFC3339;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge ingestion-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP AT occurred_at
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
@@ -135,20 +135,19 @@ Feature: Logical ingestion time and admission
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h;
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event BRANCHED BY tenants;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY tenants;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY tenants;
       CREATE VHOST edge ingestion-window-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP <timestamp_source>
-        TO events INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR totals FROM events WIDTH <width> DURATION STEP <width> DURATION
-        BRANCHED BY tenants
+        PARAMETRIZED BY tenants
         TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.value),
-          samples = COUNT(input.value), source_at = FIRST(input.occurred_at)
-        ON MESSAGE ERROR LOG;
+          samples = COUNT(input.value), source_at = FIRST(input.occurred_at);
       CREATE SUBSCRIPTION observations TO summaries;
       START AT '2000-01-01T00:00:00Z' TIME RATE <rate>;
       """
@@ -198,14 +197,14 @@ Feature: Logical ingestion time and admission
       CREATE WIRE JSON SCHEMA request_wire MODE STRICT ( sequence integer, occurred_at string );
       CREATE WIRE JSON CODEC request_codec FROM WIRE SCHEMA request_wire TO SCHEMA request
         ENCODE occurred_at AS RFC3339;
-      CREATE RELAY observations SCHEMA request UNBRANCHED;
+      CREATE RELAY observations SCHEMA request UNPARAMETRIZED;
       CREATE VHOST edge retained-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
         TIMESTAMP AT occurred_at
         TO observations INHERIT ALL
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION clock_observations TO observations;
       """
     And domain clock for domain "{{domain}}" starts with its complete retained admission history for period "1h"
@@ -239,8 +238,8 @@ Feature: Logical ingestion time and admission
         ENCODE occurred_at AS RFC3339;
       CREATE WIRE JSON CODEC delivery_codec FROM WIRE SCHEMA request_wire TO SCHEMA request
         ENCODE occurred_at AS RFC3339;
-      CREATE RELAY buffered_events SCHEMA request UNBRANCHED;
-      CREATE RELAY observations SCHEMA observation UNBRANCHED;
+      CREATE RELAY buffered_events SCHEMA request UNPARAMETRIZED;
+      CREATE RELAY observations SCHEMA observation UNPARAMETRIZED;
       CREATE VHOST edge quiesced-clock-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT clock_ingress ON edge PATH '/clock';
@@ -248,18 +247,17 @@ Feature: Logical ingestion time and admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
         TIMESTAMP NOW
         TO buffered_events INHERIT ALL
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR clock_ingestor FROM clock_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
         TIMESTAMP NOW
         TO observations INHERIT ALL SET observed_at = now(), samples = 1
-        UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR delivered FROM buffered_events
-        WIDTH 2 MESSAGES STEP 2 MESSAGES UNBRANCHED
+        WIDTH 2 MESSAGES STEP 2 MESSAGES UNPARAMETRIZED
         TO observations SET sequence = FIRST(input.sequence),
           occurred_at = FIRST(input.occurred_at),
-          observed_at = FIRST(input.occurred_at), samples = COUNT(input.sequence)
-        ON MESSAGE ERROR LOG;
+          observed_at = FIRST(input.occurred_at), samples = COUNT(input.sequence);
       CREATE SUBSCRIPTION clock_observations TO observations;
       START AT '2000-01-01T00:00:00Z' TIME RATE 4.0;
       """

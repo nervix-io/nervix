@@ -176,13 +176,16 @@ fn relay_interaction_benches(criterion: &mut Criterion) {
     for rows in DELIVERY_OBSERVATION_ROWS {
         let benchmark = DeliveryObservationBenchmark::new(rows, Duration::from_millis(1));
         delivery.throughput(Throughput::Elements(rows.arch_into()));
-        delivery.bench_function(format!("branched_input_{rows}_rows_1ms_apart"), |bencher| {
-            bencher.iter(|| benchmark.observe());
-        });
+        delivery.bench_function(
+            format!("parametrized_input_{rows}_rows_1ms_apart"),
+            |bencher| {
+                bencher.iter(|| benchmark.observe());
+            },
+        );
     }
     let shared = DeliveryObservationBenchmark::new(1_024, Duration::ZERO);
     delivery.throughput(Throughput::Elements(1_024));
-    delivery.bench_function("branched_input_1024_rows_one_watermark", |bencher| {
+    delivery.bench_function("parametrized_input_1024_rows_one_watermark", |bencher| {
         bencher.iter(|| shared.observe());
     });
     delivery.finish();

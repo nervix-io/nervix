@@ -1,4 +1,4 @@
-//! The one native ONNX session of a concrete branch's inferencer, and the model run every
+//! The one native ONNX session of a branch's inferencer, and the model run every
 //! inferencer makes for each admitted batch.
 //!
 //! Layer: data plane.
@@ -48,14 +48,14 @@ use ort::{
 };
 
 use super::{
-    InferencerError, OnnxSessionOptions, RuntimeTensorSchema, SESSION_LOAD_RESERVATION_BYTES,
+    InferencerError, OnnxSessionOptions, RuntimeTensorSchema,
     columns::{MessageTensor, TensorColumn},
     onnx_environment,
     stateful::{CarriedState, NativeGeneration},
 };
 use crate::{registry::InferencerStatePlan, runtime_schema::RuntimeRecordBatch};
 
-/// The definition every concrete branch of one inferencer shares: its tensor ports, its execution
+/// The definition every branch of one inferencer shares: its tensor ports, its execution
 /// mode, the working memory its sessions keep, the Arrow schema of its public outputs, and the
 /// initial generation of its `STATE`.
 #[derive(Clone)]
@@ -208,7 +208,7 @@ struct BoundSession {
     state_outputs: Vec<usize>,
 }
 
-/// One concrete branch's model: its native session, loaded on the first admitted batch, and the
+/// One branch's model: its native session, loaded on the first admitted batch, and the
 /// tensors it carries when the inferencer declares `STATE`.
 ///
 /// The branch task owns both. A run moves the session into its admitted job and the job hands it
@@ -234,9 +234,9 @@ impl std::fmt::Debug for InferenceSession {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "a message the model run refuses alone is a row outcome its routes' \
-                  message-error policies receive; the refusal is a fixed value-free projection, \
-                  because native diagnostics and the failures beneath them can carry tensor values"
+        reason = "a message the model run refuses alone is a row outcome its routes' error arms \
+                  receive; the refusal is a fixed value-free projection, because native \
+                  diagnostics and the failures beneath them can carry tensor values"
     )
 )]
 pub(in crate::runtime) enum MessageRefusal {
@@ -333,8 +333,11 @@ impl InferenceSession {
     ) -> error_stack::Result<(), InferencerError> {
         let path = path.to_path_buf();
         let definition = prepared.clone();
+        // ONNX Runtime allocates a session's memory itself and keeps it for as long as the
+        // inferencer holds the session, which no transient budget can stand for, so the load takes
+        // only the admission token onto the bulk workers.
         let reservation = executor
-            .reserve(MemoryClass::Bulk, SESSION_LOAD_RESERVATION_BYTES)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(InferencerError::LoadExecution)?;
         let bound = executor

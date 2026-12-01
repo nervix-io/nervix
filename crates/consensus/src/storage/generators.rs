@@ -40,17 +40,17 @@ use crate::{
     CommandExecutionTransactionOperation, CommandExecutionTransactionRequest,
     CommandExecutionTransactionStatus, CommandExecutionTransactionTarget, DiagnosticSpan,
     DomainMutationOwner, DomainPlanningInputs, DomainResourcePlanningInputs, FinishedTransaction,
-    LeaderTenure, RecordedBackupArchive, ReplicatedTransaction, RestoreExecution,
-    RestoreStepEffect, RestoredResource, ScheduleTopologyInputs, TransactionActivity,
-    TransactionApplicationOutcome, TransactionApplyingStep, TransactionCommandResult,
-    TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan, TransactionCommitPlanHeader,
-    TransactionCommitProgress, TransactionDiagnostic, TransactionOutcome, TransactionQueueLimits,
-    TransactionReportArchive, TransactionScheduleEligibility, TransactionState,
-    TransactionStatement, TransactionStatementRequest, TransactionStepEffect,
-    TransactionStepResult, UserRecord, command_execution::CommandExecutionRecords,
-    domain_mutation::DomainMutationLease, restore::DomainRestoreInstallation,
-    transaction::AcceptedTransactionStatement, transaction_plan::TransactionCommitPlanRecords,
-    transaction_report::TransactionReportRecords,
+    LeaderTenure, PublishedTransactionDrop, RecordedBackupArchive, ReplicatedTransaction,
+    RestoreExecution, RestoreStepEffect, RestoredResource, ScheduleTopologyInputs,
+    TransactionActivity, TransactionApplicationOutcome, TransactionApplyingStep,
+    TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan,
+    TransactionCommitPlanHeader, TransactionCommitProgress, TransactionDiagnostic,
+    TransactionOutcome, TransactionQueueLimits, TransactionReportArchive,
+    TransactionScheduleEligibility, TransactionState, TransactionStatement,
+    TransactionStatementRequest, TransactionStepEffect, TransactionStepResult, UserRecord,
+    command_execution::CommandExecutionRecords, domain_mutation::DomainMutationLease,
+    restore::DomainRestoreInstallation, transaction::AcceptedTransactionStatement,
+    transaction_plan::TransactionCommitPlanRecords, transaction_report::TransactionReportRecords,
 };
 
 /// The most records of one family a generated revision holds, and the most items of one list a
@@ -293,6 +293,20 @@ fn schedule_topology_inputs(arbitrary: &mut Arbitrary<'_>) -> ScheduleTopologyIn
                 }
             })
             .collect(),
+        lost_runs: members
+            .iter()
+            .filter_map(|node| {
+                if arbitrary.entropy().flag() {
+                    let incarnation = arbitrary.incarnation();
+                    Some(nervix_models::ClusterNodeIdentity::new(
+                        node.clone(),
+                        incarnation,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect(),
         members: members.into_iter().collect(),
         voters: voters.into_iter().collect(),
         cordoned: cordoned.into_iter().collect(),
@@ -512,7 +526,7 @@ fn transaction_step_result(
 ) -> TransactionStepResult {
     let impact = arbitrary.execution_step_impact_report(domain, operations);
     let result = transaction_command_result(arbitrary, success, None);
-    TransactionStepResult { impact, result }
+    TransactionStepResult::new(impact, result)
 }
 
 /// The results of `steps` of a transaction of `domain`, every one of which applied successfully.
@@ -523,7 +537,22 @@ fn applied_results(
 ) -> Vec<TransactionStepResult> {
     let mut results = Vec::with_capacity(steps.len());
     for step in steps {
-        results.push(transaction_step_result(arbitrary, domain, *step, true));
+        let mut result = transaction_step_result(arbitrary, domain, *step, true);
+        let mut entities = Vec::new();
+        for config in &result.impact.planned().effects.changed_configuration {
+            if let nervix_models::ConfigurationTransition::Dropped { node } = &config.transition
+                && node.kind.is_schedulable()
+            {
+                entities.push(node.clone());
+            }
+        }
+        if !entities.is_empty() {
+            result.published_drop = Some(Box::new(PublishedTransactionDrop {
+                revision: arbitrary.entropy().any_u64(),
+                entities,
+            }));
+        }
+        results.push(result);
     }
     results
 }
@@ -1206,6 +1235,10 @@ fn command_execution_effect(
         8 => CommandExecutionEffect::ActivateLicense {
             binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            outcome: arbitrary
+                .entropy()
+                .flag()
+                .then_some(crate::LicensingCommandOutcome::Applied),
         },
         _ => CommandExecutionEffect::Restore(Box::new(restore_execution(arbitrary))),
     }
@@ -1344,8 +1377,9 @@ fn command_execution_disposition(
 
 /// The result a command whose effect was `effect` finished with: a disposition its kind reports,
 /// any message and diagnostics, and the parts only its kind reports: the statement results,
-/// transaction status and admission of a transaction, the archive summary of a backup, and the
-/// report of a restore, each absent when the command ended before producing it.
+/// transaction status, admission and drop report of a transaction, the archive summary of a
+/// backup, the report of a restore, and the report of a stop, each absent when the command ended
+/// before producing it.
 fn command_execution_result(
     arbitrary: &mut Arbitrary<'_>,
     effect: &CommandExecutionEffect,
@@ -1362,6 +1396,8 @@ fn command_execution_result(
         transaction_admission: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     };
     match effect {
         CommandExecutionEffect::Transaction { .. }
@@ -1370,6 +1406,10 @@ fn command_execution_result(
             result.transaction = optional(arbitrary, transaction_status);
             result.transaction_admission =
                 optional(arbitrary, Arbitrary::transaction_operation_admission);
+            result.drop_report = optional(arbitrary, Arbitrary::drop_report);
+        }
+        CommandExecutionEffect::StopDomain { .. } => {
+            result.stop_report = optional(arbitrary, Arbitrary::stop_report);
         }
         CommandExecutionEffect::Statement { statement, .. } => {
             if let Statement::Backup(_) = statement.as_ref() {
@@ -1384,7 +1424,6 @@ fn command_execution_result(
         CommandExecutionEffect::CreateDomain { .. }
         | CommandExecutionEffect::AlterCluster { .. }
         | CommandExecutionEffect::EditAdministrativeLabels { .. }
-        | CommandExecutionEffect::StopDomain { .. }
         | CommandExecutionEffect::StartDomain { .. }
         | CommandExecutionEffect::CreateUser { .. }
         | CommandExecutionEffect::RotateLicenseClusterKey { .. }
@@ -1509,9 +1548,14 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     state.resources = resource_records(arbitrary, &limits);
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let committed = committed_node_record(arbitrary);
-        state
-            .node_records
-            .insert(committed.record.identity().node_id().clone(), committed);
+        let run = committed.record.identity().clone();
+        state.node_records.insert(run.node_id().clone(), committed);
+        // A verdict is only ever about the run its node's record names.
+        if arbitrary.entropy().flag() {
+            let mut loss = arbitrary.node_loss();
+            loss.incarnation = run.incarnation();
+            state.node_losses.insert(run.node_id().clone(), loss);
+        }
     }
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let node = arbitrary.rule_name::<ClusterNodeName>();
@@ -1927,6 +1971,8 @@ enum CommandVariant {
     ImportResourceVersion,
     SetNodeCordoned,
     FenceNodeAdmission,
+    RecordNodeLoss,
+    WithdrawNodeLoss,
     OpenTransaction,
     QueueTransactionStatement,
     TouchTransaction,
@@ -2008,6 +2054,8 @@ impl CommandVariant {
             ConsensusCommand::ImportResourceVersion { .. } => Self::ImportResourceVersion,
             ConsensusCommand::SetNodeCordoned { .. } => Self::SetNodeCordoned,
             ConsensusCommand::FenceNodeAdmission { .. } => Self::FenceNodeAdmission,
+            ConsensusCommand::RecordNodeLoss { .. } => Self::RecordNodeLoss,
+            ConsensusCommand::WithdrawNodeLoss { .. } => Self::WithdrawNodeLoss,
             ConsensusCommand::OpenTransaction { .. } => Self::OpenTransaction,
             ConsensusCommand::QueueTransactionStatement { .. } => Self::QueueTransactionStatement,
             ConsensusCommand::TouchTransaction { .. } => Self::TouchTransaction,
@@ -2096,8 +2144,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             decision: optional(arbitrary, crate::licensing::tests::received_decision).map(Box::new),
         },
         CommandVariant::ActivateLicense => ConsensusCommand::ActivateLicense {
-            binding: Box::new(crate::licensing::tests::activation_binding(arbitrary)),
-            decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
+            reference: arbitrary.retry_reference(),
         },
         CommandVariant::ApplyLicenseDecision => ConsensusCommand::ApplyLicenseDecision {
             decision: Box::new(crate::licensing::tests::received_decision(arbitrary)),
@@ -2321,6 +2368,15 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         CommandVariant::FenceNodeAdmission => ConsensusCommand::FenceNodeAdmission {
             identity: arbitrary.node_identity(),
         },
+        CommandVariant::RecordNodeLoss => ConsensusCommand::RecordNodeLoss {
+            run: arbitrary.node_identity(),
+            since: arbitrary.timestamp(),
+            tenure: leader_tenure(arbitrary),
+        },
+        CommandVariant::WithdrawNodeLoss => ConsensusCommand::WithdrawNodeLoss {
+            run: arbitrary.node_identity(),
+            tenure: leader_tenure(arbitrary),
+        },
         CommandVariant::OpenTransaction => open_transaction_command(arbitrary),
         CommandVariant::QueueTransactionStatement => queue_statement_command(arbitrary),
         CommandVariant::TouchTransaction => ConsensusCommand::TouchTransaction {
@@ -2398,7 +2454,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 54] = [
+const EXPECTED_RECORDS: [&str; 56] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -2453,6 +2509,8 @@ const EXPECTED_RECORDS: [&str; 54] = [
     "CommandExecutionResult::transaction_admission",
     "CommandExecutionResult::backup",
     "CommandExecutionResult::restore",
+    "CommandExecutionResult::drop_report",
+    "CommandExecutionResult::stop_report",
 ];
 
 /// Walks generated revisions, asserting the rules the generators promise and recording every
@@ -2690,6 +2748,12 @@ impl RecordWalk {
         }
         if result.restore.is_some() {
             self.see("CommandExecutionResult::restore");
+        }
+        if result.drop_report.is_some() {
+            self.see("CommandExecutionResult::drop_report");
+        }
+        if result.stop_report.is_some() {
+            self.see("CommandExecutionResult::stop_report");
         }
     }
 }

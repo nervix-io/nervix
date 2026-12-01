@@ -13,18 +13,18 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE PARAMETRIZER visual_generator_tenant SCHEMA visual_generator_key TTL 5m;
       CREATE JAQ JSON CODEC visual_generator_codec TO SCHEMA visual_generator_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY visual_generator_state SCHEMA visual_generator_event BRANCHED BY visual_generator_tenant
+      CREATE RELAY visual_generator_state SCHEMA visual_generator_event PARAMETRIZED BY visual_generator_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY visual_generator_plain SCHEMA visual_generator_event BRANCHED BY visual_generator_tenant;
-      CREATE RELAY visual_generator_flat_state SCHEMA visual_generator_event UNBRANCHED
+      CREATE RELAY visual_generator_plain SCHEMA visual_generator_event PARAMETRIZED BY visual_generator_tenant;
+      CREATE RELAY visual_generator_flat_state SCHEMA visual_generator_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY visual_generator_output SCHEMA visual_generator_total BRANCHED BY visual_generator_tenant;
+      CREATE RELAY visual_generator_output SCHEMA visual_generator_total PARAMETRIZED BY visual_generator_tenant;
       CREATE VHOST visual_generator_host generator-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_generator_endpoint ON visual_generator_host PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR visual_generator_ingestor FROM visual_generator_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_generator_codec TIMESTAMP NOW
-        TO visual_generator_state INHERIT ALL BRANCHED BY visual_generator_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_generator_state INHERIT ALL PARAMETRIZED BY visual_generator_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -36,7 +36,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-processor-input" does not exist
     And selector ".create-processor-mode" does not exist
     And selector ".create-processor-filter" does not exist
-    When selector ".create-processor-branching [data-branch='named']" is clicked
+    When selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_generator_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_generator_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_generator_tenant']" is clicked
@@ -65,9 +65,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-generator-state-fields [data-value='amount']" exists
     When selector ".create-generator-state-fields [data-value='amount']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
-    Then selector ".create-preview" contains "CREATE GENERATOR visual_generator_stage USING MATERIALIZED STATE visual_generator_state EACH 100ms BRANCHED BY visual_generator_tenant"
-    And selector ".create-preview" contains "SET tenant = branch.tenant, total = relay_state.visual_generator_state.amount FLUSH IMMEDIATE ON MESSAGE ERROR LOG"
+    Then selector ".create-preview" contains "CREATE GENERATOR visual_generator_stage USING MATERIALIZED STATE visual_generator_state EACH 100ms PARAMETRIZED BY visual_generator_tenant"
+    And selector ".create-preview" contains "SET tenant = branch.tenant, total = relay_state.visual_generator_state.amount FLUSH IMMEDIATE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -85,7 +84,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
     And the last command output contains
       """
-      BRANCHED BY visual_generator_tenant
+      PARAMETRIZED BY visual_generator_tenant
       """
     When these Plexus commands are executed on the leader node
       """
@@ -127,14 +126,14 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE PARAMETRIZER visual_infer_tenant SCHEMA visual_infer_key TTL 5m;
       CREATE WIRE JSON SCHEMA visual_infer_wire MODE STRICT (tenant string, vector array);
       CREATE WIRE JSON CODEC visual_infer_codec FROM WIRE SCHEMA visual_infer_wire TO SCHEMA visual_infer_feature;
-      CREATE RELAY visual_infer_features SCHEMA visual_infer_feature BRANCHED BY visual_infer_tenant;
-      CREATE RELAY visual_infer_scores SCHEMA visual_infer_score BRANCHED BY visual_infer_tenant;
+      CREATE RELAY visual_infer_features SCHEMA visual_infer_feature PARAMETRIZED BY visual_infer_tenant;
+      CREATE RELAY visual_infer_scores SCHEMA visual_infer_score PARAMETRIZED BY visual_infer_tenant;
       CREATE VHOST visual_infer_host infer-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_infer_endpoint ON visual_infer_host PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR visual_infer_ingestor FROM visual_infer_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_infer_codec
-        TO visual_infer_features INHERIT ALL BRANCHED BY visual_infer_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_infer_features INHERIT ALL PARAMETRIZED BY visual_infer_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -142,7 +141,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='inferencer']" is clicked
     And selector ".create-name" is filled with "visual_infer_stage"
-    And selector ".create-processor-branching [data-branch='named']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_infer_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_infer_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_infer_tenant']" is clicked
@@ -186,9 +185,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-processor-output-fields [data-value='score']" is clicked
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
-    Then selector ".create-preview" contains "CREATE INFERENCER visual_infer_stage FROM visual_infer_features ATTACHED USING RESOURCE visual_infer_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RETAINED INPUTS { 'features' <tensor_type>[2] = input.vector } OUTPUT SCHEMA { 'score' <tensor_type>[1] } BRANCHED BY visual_infer_tenant"
-    And selector ".create-preview" contains "SET tenant = branch.tenant, score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG"
+    Then selector ".create-preview" contains "CREATE INFERENCER visual_infer_stage FROM visual_infer_features ATTACHED USING RESOURCE visual_infer_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RETAINED INPUTS { 'features' <tensor_type>[2] = input.vector } OUTPUT SCHEMA { 'score' <tensor_type>[1] } PARAMETRIZED BY visual_infer_tenant"
+    And selector ".create-preview" contains "SET tenant = branch.tenant, score = score FLUSH IMMEDIATE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -258,14 +256,14 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE PARAMETRIZER visual_wasm_tenant SCHEMA visual_wasm_key TTL 5m;
       CREATE WIRE JSON SCHEMA visual_wasm_wire MODE STRICT (value integer, tenant string);
       CREATE WIRE JSON CODEC visual_wasm_codec FROM WIRE SCHEMA visual_wasm_wire TO SCHEMA visual_wasm_event;
-      CREATE RELAY visual_wasm_events SCHEMA visual_wasm_event BRANCHED BY visual_wasm_tenant;
-      CREATE RELAY visual_wasm_tagged_events SCHEMA visual_wasm_tagged BRANCHED BY visual_wasm_tenant;
+      CREATE RELAY visual_wasm_events SCHEMA visual_wasm_event PARAMETRIZED BY visual_wasm_tenant;
+      CREATE RELAY visual_wasm_tagged_events SCHEMA visual_wasm_tagged PARAMETRIZED BY visual_wasm_tenant;
       CREATE VHOST visual_wasm_host wasm-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT visual_wasm_endpoint ON visual_wasm_host PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR visual_wasm_ingestor FROM visual_wasm_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_wasm_codec
-        TO visual_wasm_events INHERIT ALL BRANCHED BY visual_wasm_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO visual_wasm_events INHERIT ALL PARAMETRIZED BY visual_wasm_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     And the web console is opened on the leader node
@@ -273,7 +271,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='wasm-processor']" is clicked
     And selector ".create-name" is filled with "visual_wasm_stage"
-    And selector ".create-processor-branching [data-branch='named']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='parametrized']" is clicked
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_wasm_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_wasm_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_wasm_tenant']" is clicked
@@ -320,9 +318,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-wasm-guest-fields .create-choice-search" is filled with "bucket"
     Then selector ".create-wasm-guest-fields [data-value='bucket']" exists
     When selector ".create-wasm-guest-fields [data-value='bucket']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
-    Then selector ".create-preview" contains "USING RESOURCE visual_wasm_bundle VERSION LATEST FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 BRANCHED BY visual_wasm_tenant"
-    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON MESSAGE ERROR LOG ON REJECTED STATE RESET ON GLOBAL ERROR LOG"
+    Then selector ".create-preview" contains "USING RESOURCE visual_wasm_bundle VERSION LATEST FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY visual_wasm_tenant"
+    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON REJECTED STATE RESET ON GLOBAL ERROR LOG"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -380,9 +377,9 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_check_event (amount I64);
       CREATE SCHEMA visual_check_total (total I64);
-      CREATE RELAY visual_check_state SCHEMA visual_check_event UNBRANCHED
+      CREATE RELAY visual_check_state SCHEMA visual_check_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY visual_check_totals SCHEMA visual_check_total UNBRANCHED;
+      CREATE RELAY visual_check_totals SCHEMA visual_check_total UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -390,8 +387,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-menu [data-create-kind='generator']" is clicked
     And selector ".create-name" is filled with "visual_check_generator"
     And selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "UNBRANCHED or a parametrizer"
-    When selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    Then selector ".create-validation" contains "UNPARAMETRIZED or a parametrizer"
+    When selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "materialized relay"
     When selector ".create-generator-relay .create-choice-search" is filled with "visual_check_state"
@@ -407,7 +404,6 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-processor-route-relay [data-value='visual_check_totals']" exists
     When selector ".create-processor-route-relay [data-value='visual_check_totals']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "SET assignment"
     # A generator has no live input scope; validation refuses it and the draft survives the refusal.
@@ -424,7 +420,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-generator-state-fields [data-value='amount']" exists
     When selector ".create-generator-state-fields [data-value='amount']" is clicked
     Then selector ".create-processor-assignment-expression" has value "relay_state.visual_check_state.amount"
-    And selector ".create-preview" contains "USING MATERIALIZED STATE visual_check_state EACH 250ms UNBRANCHED"
+    And selector ".create-preview" contains "USING MATERIALIZED STATE visual_check_state EACH 250ms UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -452,17 +448,17 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE SCHEMA visual_tx_total (total I64);
       CREATE SCHEMA visual_tx_key (tenant STRING);
       CREATE PARAMETRIZER visual_tx_tenant SCHEMA visual_tx_key TTL 5m;
-      CREATE RELAY visual_tx_plain SCHEMA visual_tx_event UNBRANCHED;
-      CREATE RELAY visual_tx_branched_state SCHEMA visual_tx_event BRANCHED BY visual_tx_tenant
+      CREATE RELAY visual_tx_plain SCHEMA visual_tx_event UNPARAMETRIZED;
+      CREATE RELAY visual_tx_parametrized_state SCHEMA visual_tx_event PARAMETRIZED BY visual_tx_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY visual_tx_totals SCHEMA visual_tx_total UNBRANCHED;
+      CREATE RELAY visual_tx_totals SCHEMA visual_tx_total UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".prompt-row input" is filled with "BEGIN;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".prompt-row" contains "{{domain}} tx"
-    When selector ".prompt-row input" is filled with "CREATE RELAY visual_tx_staged_state SCHEMA visual_tx_event UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;"
+    When selector ".prompt-row input" is filled with "CREATE RELAY visual_tx_staged_state SCHEMA visual_tx_event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;"
     And selector ".prompt-row input" is pressed with "Enter"
     And selector ".transaction-indicator" is clicked
     Then selector ".transaction-inspector .inspector-summary" contains "1 accepted"
@@ -470,12 +466,12 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='generator']" is clicked
     And selector ".create-name" is filled with "visual_tx_generator"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     # Only relays with materialized state on exactly the generator's branch are offered, the staged one included.
     And selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_plain"
     Then selector ".create-generator-relay [data-value='visual_tx_plain']" does not exist
-    When selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_branched_state"
-    Then selector ".create-generator-relay [data-value='visual_tx_branched_state']" does not exist
+    When selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_parametrized_state"
+    Then selector ".create-generator-relay [data-value='visual_tx_parametrized_state']" does not exist
     When selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_staged_state"
     Then selector ".create-generator-relay [data-value='visual_tx_staged_state']" exists
     When selector ".create-generator-relay [data-value='visual_tx_staged_state']" is clicked
@@ -490,8 +486,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-generator-state-fields [data-value='amount']" exists
     When selector ".create-generator-state-fields [data-value='amount']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
-    Then selector ".create-preview" contains "CREATE GENERATOR visual_tx_generator USING MATERIALIZED STATE visual_tx_staged_state EACH 250ms UNBRANCHED"
+    Then selector ".create-preview" contains "CREATE GENERATOR visual_tx_generator USING MATERIALIZED STATE visual_tx_staged_state EACH 250ms UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     When selector ".create-close" is clicked
@@ -526,15 +521,15 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       UPLOAD RESOURCE visual_state_model VERSION '{{visual_onnx_state}}';
       CREATE SCHEMA visual_state_feature (vector ARRAY<F32, 2>);
       CREATE SCHEMA visual_state_score (score ARRAY<F32, 1>);
-      CREATE RELAY visual_state_features SCHEMA visual_state_feature UNBRANCHED;
-      CREATE RELAY visual_state_scores SCHEMA visual_state_score UNBRANCHED;
+      CREATE RELAY visual_state_features SCHEMA visual_state_feature UNPARAMETRIZED;
+      CREATE RELAY visual_state_scores SCHEMA visual_state_score UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='inferencer']" is clicked
     And selector ".create-name" is filled with "visual_running_total"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_state_features"
     Then selector ".create-processor-input [data-value='visual_state_features']" exists
     When selector ".create-processor-input [data-value='visual_state_features']" is clicked
@@ -582,7 +577,6 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-processor-output-fields [data-value='score']" is clicked
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     And selector ".create-submit" is clicked
     # The model file is read when the inferencer is created; the refusal keeps the draft.
     Then selector ".create-status" contains "Failed"
@@ -598,7 +592,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-processor-file" has value "models/running_sum.onnx"
     When selector ".create-processor-assignment-expression" is filled with ""
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
-    Then selector ".create-preview" contains "INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector } STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } UNBRANCHED"
+    Then selector ".create-preview" contains "INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector } STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -626,15 +620,15 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE RESOURCE visual_check_bundle;
       UPLOAD RESOURCE visual_check_bundle VERSION '{{visual_wasm_check}}';
       CREATE SCHEMA visual_check_metric (value I32);
-      CREATE RELAY visual_check_metrics SCHEMA visual_check_metric UNBRANCHED;
-      CREATE RELAY visual_check_filtered SCHEMA visual_check_metric UNBRANCHED;
+      CREATE RELAY visual_check_metrics SCHEMA visual_check_metric UNPARAMETRIZED;
+      CREATE RELAY visual_check_filtered SCHEMA visual_check_metric UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='wasm-processor']" is clicked
     And selector ".create-name" is filled with "visual_check_wasm"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_check_metrics"
     Then selector ".create-processor-input [data-value='visual_check_metrics']" exists
     When selector ".create-processor-input [data-value='visual_check_metrics']" is clicked
@@ -667,8 +661,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-wasm-guest-fields [data-value='value']" exists
     When selector ".create-wasm-guest-fields [data-value='value']" is clicked
     Then selector ".create-processor-assignment-expression" has value "value"
-    When selector ".create-processor-message-error [data-error='log']" is clicked
-    And selector ".create-submit" is clicked
+    When selector ".create-submit" is clicked
     Then selector ".create-validation" contains "ON GLOBAL ERROR"
     When selector ".create-wasm-global-error [data-error='ignore']" is clicked
     And selector ".create-submit" is clicked
@@ -685,7 +678,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-error" contains "visual_check_wasm"
     And selector ".create-processor-file" has value "processors/filter_even.wasm"
     When selector ".create-processor-assignment-expression" is filled with "value"
-    Then selector ".create-preview" contains "MAX FUEL 500000000 MAX MEMORY 32MiB MAX TABLE ELEMENTS 4096 UNBRANCHED"
+    Then selector ".create-preview" contains "MAX FUEL 500000000 MAX MEMORY 32MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED"
     And selector ".create-preview" contains "ON REJECTED STATE PRESERVE ON GLOBAL ERROR IGNORE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -721,8 +714,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       UPLOAD RESOURCE visual_stale_model VERSION '{{visual_onnx_stale}}';
       CREATE SCHEMA visual_stale_feature (vector ARRAY<F32, 2>);
       CREATE SCHEMA visual_stale_score (score ARRAY<F32, 1>);
-      CREATE RELAY visual_stale_features SCHEMA visual_stale_feature UNBRANCHED;
-      CREATE RELAY visual_stale_scores SCHEMA visual_stale_score UNBRANCHED;
+      CREATE RELAY visual_stale_features SCHEMA visual_stale_feature UNPARAMETRIZED;
+      CREATE RELAY visual_stale_scores SCHEMA visual_stale_score UNPARAMETRIZED;
       """
     Given the active domain is "{{home}}_other"
     When these Plexus commands are executed through the client on the leader node
@@ -731,8 +724,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       UPLOAD RESOURCE visual_stale_model VERSION '{{visual_onnx_stale}}';
       CREATE SCHEMA visual_stale_feature (vector ARRAY<F32, 2>);
       CREATE SCHEMA visual_stale_score (score ARRAY<F32, 1>);
-      CREATE RELAY visual_stale_features SCHEMA visual_stale_feature UNBRANCHED;
-      CREATE RELAY visual_stale_scores SCHEMA visual_stale_score UNBRANCHED;
+      CREATE RELAY visual_stale_features SCHEMA visual_stale_feature UNPARAMETRIZED;
+      CREATE RELAY visual_stale_scores SCHEMA visual_stale_score UNPARAMETRIZED;
       """
     Given the active domain is "{{home}}"
     When the web console is opened on the leader node
@@ -740,7 +733,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-menu-button" is clicked
     And selector ".create-menu [data-create-kind='inferencer']" is clicked
     And selector ".create-name" is filled with "visual_stale_inferencer"
-    And selector ".create-processor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-processor-input .create-choice-search" is filled with "visual_stale_features"
     Then selector ".create-processor-input [data-value='visual_stale_features']" exists
     When selector ".create-processor-input [data-value='visual_stale_features']" is clicked
@@ -764,7 +757,6 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     When selector ".create-processor-output-fields [data-value='score']" is clicked
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    And selector ".create-processor-message-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE INFERENCER visual_stale_inferencer"
     When selector ".create-close" is clicked
     And selector ".domain-select" is clicked

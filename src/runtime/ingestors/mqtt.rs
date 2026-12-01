@@ -1,16 +1,15 @@
-//! MQTT ingestor runtime composition.
+//! MQTT topic ingestor composition from its typed start plan, and the retirement of its input.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the MQTT connector plan, with one rendered client configuration per
-//!   instance, the node resolver its connections resolve the broker through, the declared
-//!   acknowledgement policy, and host-owned intake whose quiesce either disconnects the session or
-//!   buffers and drops what stays subscribed, retiring inputs through their connector plans, in a
-//!   swap only once it can no longer be undone, and the retirement each instance of a replacement
-//!   owes a broker session its preceding input left with another subscription: kept on the node
-//!   beyond any one domain execution, and settled there before the instance runs elsewhere.
-//! - **Depends on.** The connector ingestor contract, the MQTT connector, and pre-resolved runtime
-//!   execution handles.
+//! - **Owns.** Converting the decided MQTT topic plan to its connector's plan, with one rendered
+//!   client configuration per instance that this node's units of the ingestor share, retiring
+//!   inputs through their connector plans, in a swap only once it can no longer be undone and in a
+//!   rebuild best-effort, and the retirement each instance of a replacement owes a broker session
+//!   its preceding input left with another subscription: kept on the node beyond any one domain
+//!   execution, and settled there before the instance runs elsewhere.
+//! - **Depends on.** The composition path, the MQTT connector, the decided start plan, and
+//!   pre-resolved runtime execution handles.
 //! - **Must not know.** The MQTT driver, session protocol, Plexus parsing, registry validation, or
 //!   placement computation.
 
@@ -20,26 +19,32 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{ClientResourceMounts, IngestorConnector as _};
+use nervix_connector::{ClientResourceMounts, IngestorConnector as _, IngestorHost};
 use nervix_connector_mqtt::{
     MqttSessionRetirement, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorPlan,
     MqttTopicIngestorSessions, MqttTopicIngestorSettings,
 };
+use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
-    IngestorConnectorStartError, IngestorStartError,
-    connector::{BrokerIngestorStart, IngestorStart},
+    IngestorConnectorStartError, IngestorStartError, RetiringIngestorInput,
+    composition::{BrokerLoop, ComposedUnit, IngestorClient, IngestorComposition},
+    connector_host::{IngestorConnectorHost, IngestorEntityServices},
 };
 
-/// The resolved connector plan and the resource mounts kept alive while it is used.
+/// The resolved connector plan of an input this node retires, the resource mounts kept alive while
+/// it is used, and the handle through which its connector reaches this node.
 struct ResolvedMqttIngestor {
     connector: MqttTopicIngestorPlan,
-    client_mounts: Arc<[Option<Arc<ClientResourceMounts>>]>,
+    /// Keeps the files the connector's configuration names readable.
+    _client_mounts: Arc<[Option<Arc<ClientResourceMounts>>]>,
+    /// The handle a retirement dials its cleanup connections through.
+    host: IngestorConnectorHost,
 }
 
 /// Immutable per-instance client material rendered once for a logical ingestor on this node.
-struct RenderedMqttClient {
+pub(super) struct RenderedMqttClient {
     connector: MqttTopicIngestorPlan,
     mounts: Arc<[Option<Arc<ClientResourceMounts>>]>,
 }
@@ -82,6 +87,33 @@ const _: () = assert!(matches!(
     nervix_models::IngestorEntityKind::Mqtt(nervix_models::MqttIngestorEntity::Topic)
 ));
 
+/// One MQTT topic ingestor that a domain rebuild replaces on this node.
+struct RebuiltMqttIngestor {
+    /// The input the rebuild replaces.
+    preceding: MqttTopicIngestorStartPlan,
+    /// A plan of the ingestor through which this node resolves its inputs.
+    ingestor: IngestorSpec,
+    /// The instances of the preceding input whose units end on this node.
+    ending: BTreeSet<u64>,
+    /// What this node runs of the replacement, absent when the rebuild removes the ingestor.
+    replacement: Option<RebuiltMqttReplacement>,
+}
+
+/// The replacement a rebuild gives an MQTT topic ingestor, as this node runs it.
+struct RebuiltMqttReplacement {
+    declaration: MqttTopicIngestorStartPlan,
+    /// The instances this node runs whose broker session the preceding input may have left with
+    /// another subscription, with the plan of a unit this node runs, absent when it runs none.
+    owing: Option<OwingInstances>,
+}
+
+/// The instances of a replacement that may owe their broker sessions a retirement here.
+struct OwingInstances {
+    /// The plan of a unit this node runs, through which it resolves the input.
+    ingestor: IngestorSpec,
+    instances: BTreeSet<u64>,
+}
+
 /// What retiring some of an input's instances achieved.
 struct InstanceRetirements {
     /// The instances whose broker session is gone.
@@ -100,7 +132,12 @@ impl ResolvedMqttIngestor {
     ) -> InstanceRetirements {
         let mut cleanups = FuturesUnordered::new();
         for instance in instances {
-            cleanups.push(async move { (instance, self.connector.retire(instance).await) });
+            cleanups.push(async move {
+                (
+                    instance,
+                    self.connector.retire(self.host.handle(), instance).await,
+                )
+            });
         }
         let mut retirements = InstanceRetirements {
             retired: BTreeSet::new(),
@@ -119,61 +156,71 @@ impl ResolvedMqttIngestor {
     }
 }
 
-impl MqttTopicIngestorStartPlan {
-    pub(super) async fn compose(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let ResolvedMqttIngestor {
-            connector,
-            client_mounts,
-        } = self
-            .resolve(runtime, ingestor)
-            .await
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let retirement = runtime.outstanding_mqtt_session_retirement(
-            &ingestor.domain,
-            &ingestor.name,
-            ingestor.instance_index(),
-        );
-        let connector = match retirement {
-            Some(retirement) => connector.with_first_connection_retirement(retirement),
-            None => connector,
-        };
-        BrokerIngestorStart {
-            connector,
-            instances: self.instances,
-            acknowledgement: self.mode.acknowledgement(),
-            buffered_intake: true,
-            flush_each_intake: self.mode.is_ack(),
-            client_mounts: client_mounts
-                .get(
-                    usize::try_from(ingestor.instance_index())
-                        .assured("an ingestor unit index fits usize"),
-                )
-                .assured("rendering retains one mount slot per global instance")
-                .clone()
-                .into_iter()
-                .collect(),
-        }
-        .open::<MqttTopicIngestor>(runtime, ingestor)
-        .await
+impl IngestorComposition for MqttTopicIngestorStartPlan {
+    type Connector = MqttTopicIngestor;
+    type Loop = BrokerLoop;
+    type Client = Arc<RenderedMqttClient>;
+
+    fn instances(&self) -> NonZeroU64 {
+        self.instances
     }
 
-    async fn resolve(
+    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+        self.mode.acknowledgement()
+    }
+
+    async fn connector_plan(
+        self,
+        unit: &ComposedUnit<'_>,
+        client: Arc<RenderedMqttClient>,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<MqttTopicIngestorPlan, IngestorStartError> {
+        // The unit's connector takes its read-ahead overflow record and the node's resolver from
+        // its handle, so the rendered plan the units share carries neither.
+        let connector = client.connector.clone();
+        let retirement = unit.runtime.outstanding_mqtt_session_retirement(
+            &unit.ingestor.domain,
+            &unit.ingestor.name,
+            unit.ingestor.instance_index(),
+        );
+        match retirement {
+            Some(retirement) => Ok(connector.with_first_connection_retirement(retirement)),
+            None => Ok(connector),
+        }
+    }
+}
+
+/// An MQTT client's configuration names the instance that connects, and its connector compares the
+/// sessions of every instance, so each unit takes the one rendering of them all its node keeps.
+impl IngestorClient<MqttTopicIngestorStartPlan> for Arc<RenderedMqttClient> {
+    async fn render(
+        plan: &MqttTopicIngestorStartPlan,
+        runtime: &Runtime,
+        ingestor: &IngestorSpec,
+    ) -> error_stack::Result<Self, IngestorStartError> {
+        plan.rendered(runtime, ingestor)
+            .await
+            .change_context_lazy(|| ingestor.initialize_failure())
+    }
+
+    fn mounts(&self, ingestor: &IngestorSpec) -> Option<Arc<ClientResourceMounts>> {
+        let instance =
+            usize::try_from(ingestor.instance_index()).assured("an ingestor unit index fits usize");
+        self.mounts
+            .get(instance)
+            .assured("rendering retains one mount slot per global instance")
+            .clone()
+    }
+}
+
+impl MqttTopicIngestorStartPlan {
+    /// This input's client, rendered once for every instance and kept with the domain's execution
+    /// for as long as the execution declares this input.
+    async fn rendered(
         &self,
         runtime: &Runtime,
         ingestor: &IngestorSpec,
-    ) -> error_stack::Result<ResolvedMqttIngestor, IngestorConnectorStartError> {
-        let dispatcher = runtime.inner.remote_dispatcher.load();
-        let read_ahead_overflow = runtime.inner.metrics.ingestor_read_ahead_dropped_payloads(
-            &ingestor.domain,
-            &ingestor.name,
-            ingestor.unit,
-            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-            ingestor.declared_input.entity_kind(),
-        );
+    ) -> error_stack::Result<Arc<RenderedMqttClient>, IngestorConnectorStartError> {
         let cached = match runtime.inner.executions.get(&ingestor.domain) {
             Some(execution) => match execution.mqtt_ingestor_clients.get(&ingestor.name) {
                 Some(prepared) if prepared.declaration == *self => Some(prepared.rendered.clone()),
@@ -181,85 +228,89 @@ impl MqttTopicIngestorStartPlan {
             },
             None => None,
         };
-        let rendered = match cached {
-            Some(rendered) => rendered,
-            None => {
-                let mut entries = Vec::with_capacity(self.instances.get().arch_into());
-                let mut mounts = Vec::with_capacity(self.instances.get().arch_into());
-                for index in 0..self.instances.get() {
-                    nervix_primitives::task::consume_budget().await;
-                    let resolved = runtime
-                        .resolve_client_config_with_instance(
-                            &ingestor.domain,
-                            self.client.mount.as_ref(),
-                            &self.client.config,
-                            index,
-                        )
-                        .change_context(IngestorConnectorStartError::ClientConfiguration)?;
-                    entries.push(resolved.entries);
-                    mounts.push(resolved.mounts);
-                }
-                let Some(dns) = runtime.dns() else {
-                    return Err(Report::new(IngestorConnectorStartError::NodeDnsUnavailable));
-                };
-                let default_client_id =
-                    format!("{}~{}", ingestor.domain.as_str(), ingestor.name.as_str());
-                let connector = MqttTopicIngestorPlan::new(MqttTopicIngestorSettings {
-                    instances: entries.into(),
-                    share_group: default_client_id.clone(),
-                    default_client_id,
-                    topic: self.topic.as_str().to_string(),
-                    session: self.session,
-                    qos: self.qos,
-                    acknowledgement_window: self.mode.acknowledgement_window(),
-                    dns: dns.clone(),
-                    read_ahead_overflow: read_ahead_overflow.clone(),
-                    read_ahead: runtime.inner.connector_host.mqtt,
-                });
-                let rendered = Arc::new(RenderedMqttClient {
-                    connector,
-                    mounts: mounts.into(),
-                });
-                if let Some(mut execution) = runtime.inner.executions.get_mut(&ingestor.domain) {
-                    execution.mqtt_ingestor_clients.insert(
-                        ingestor.name.clone(),
-                        PreparedMqttIngestorClient {
-                            declaration: self.clone(),
-                            rendered: rendered.clone(),
-                        },
-                    );
-                }
-                rendered
-            }
-        };
-        let connector = rendered
-            .connector
-            .clone()
-            .with_read_ahead_overflow(read_ahead_overflow);
-        Ok(ResolvedMqttIngestor {
+        if let Some(rendered) = cached {
+            return Ok(rendered);
+        }
+        let mut entries = Vec::with_capacity(self.instances.get().arch_into());
+        let mut mounts = Vec::with_capacity(self.instances.get().arch_into());
+        for index in 0..self.instances.get() {
+            nervix_primitives::task::consume_budget().await;
+            let resolved = runtime
+                .resolve_connector_client_config(
+                    &ingestor.domain,
+                    MqttTopicIngestor::KIND.connector(),
+                    self.client.mount.as_ref(),
+                    &self.client.config,
+                    index,
+                )
+                .change_context(IngestorConnectorStartError::ClientConfiguration)?;
+            entries.push(resolved.entries);
+            mounts.push(resolved.mounts);
+        }
+        let default_client_id = format!("{}~{}", ingestor.domain.as_str(), ingestor.name.as_str());
+        let connector = MqttTopicIngestorPlan::new(MqttTopicIngestorSettings {
+            instances: entries.into(),
+            share_group: default_client_id.clone(),
+            default_client_id,
+            topic: self.topic.as_str().to_string(),
+            session: self.session,
+            qos: self.qos,
+            acknowledgement_window: self.mode.acknowledgement_window(),
+            read_ahead: runtime.inner.connector_host.mqtt,
+        });
+        let rendered = Arc::new(RenderedMqttClient {
             connector,
-            client_mounts: rendered.mounts.clone(),
+            mounts: mounts.into(),
+        });
+        if let Some(mut execution) = runtime.inner.executions.get_mut(&ingestor.domain) {
+            execution.mqtt_ingestor_clients.insert(
+                ingestor.name.clone(),
+                PreparedMqttIngestorClient {
+                    declaration: self.clone(),
+                    rendered: rendered.clone(),
+                },
+            );
+        }
+        Ok(rendered)
+    }
+
+    /// Resolves this input for a retirement, which connects to its broker sessions itself.
+    async fn resolve(
+        &self,
+        runtime: &Runtime,
+        ingestor: &IngestorSpec,
+    ) -> error_stack::Result<ResolvedMqttIngestor, IngestorConnectorStartError> {
+        // A cleanup connection takes the resolver from its handle; a node without one refuses the
+        // input here, before anything of the connector runs.
+        if runtime.dns().is_none() {
+            return Err(Report::new(IngestorConnectorStartError::NodeDnsUnavailable));
+        }
+        let rendered = self.rendered(runtime, ingestor).await?;
+        Ok(ResolvedMqttIngestor {
+            connector: rendered.connector.clone(),
+            _client_mounts: rendered.mounts.clone(),
+            host: runtime.ingestor_connector_host(ingestor, IngestorEntityServices::default()),
         })
     }
 
-    /// Retires this replaced input's broker state in one step where nothing puts the previous
-    /// input back, as a domain rebuild: every obsolete session of this input best-effort, then every
-    /// session the replacement changes, whose first failure fails the step.
-    pub(super) async fn retire_before(
+    /// Retires, best-effort and through the instances of `units` that end here, the broker sessions
+    /// this input leaves behind once nothing puts it back, and reports every failure: those
+    /// `replacement` does not keep with the same subscription, or all of them when the change
+    /// removes the input.
+    pub(super) async fn retire_obsolete(
         &self,
         runtime: &Runtime,
         ingestor: &IngestorSpec,
         units: &[Unit],
         replacement: Option<&Self>,
-    ) -> error_stack::Result<(), RuntimeError> {
+    ) {
         let ending = MqttInputTransition::instances_of(units);
-        let transition =
-            MqttInputTransition::resolve(runtime, ingestor, ending, self, replacement).await?;
-        transition.report_previous_failure(runtime);
-        transition.retire_previous(runtime).await;
-        transition
-            .prepare_replacement(runtime, ReplacementSessions::Changed)
-            .await
+        match MqttInputTransition::resolve(runtime, ingestor, ending, self, replacement).await {
+            Ok(transition) => {
+                transition.retire_ended(runtime).await;
+            }
+            Err(error) => runtime.events().report_error(format!("{error:#}")),
+        }
     }
 
     /// Prepares the replacement of this input while the swap that replaces it can still be undone.
@@ -278,9 +329,7 @@ impl MqttTopicIngestorStartPlan {
         let ending = MqttInputTransition::instances_of(units);
         let transition =
             MqttInputTransition::resolve(runtime, ingestor, ending, self, replacement).await?;
-        transition
-            .prepare_replacement(runtime, ReplacementSessions::Unshared)
-            .await
+        transition.prepare_replacement(runtime).await
     }
 
     /// Retires this replaced input's broker sessions once the swap that replaced it can no longer
@@ -304,8 +353,7 @@ impl MqttTopicIngestorStartPlan {
                 return BTreeSet::new();
             }
         };
-        transition.report_previous_failure(runtime);
-        let retired = transition.retire_previous(runtime).await;
+        let retired = transition.retire_ended(runtime).await;
         transition.clean_replacement_instances(&retired)
     }
 
@@ -350,16 +398,6 @@ impl MqttTopicIngestorStartPlan {
             && previous.session == nervix_models::MqttSession::Persistent;
         persistent && (self.topic != previous.topic || self.qos != previous.qos)
     }
-}
-
-/// Which of a replacement's changed sessions its preparation cleans.
-#[derive(Debug, Clone, Copy)]
-enum ReplacementSessions {
-    /// Every session the replacement changes, where nothing puts the previous input back.
-    Changed,
-    /// Only those at a broker session the previous input never connects, which a swap cleans while
-    /// it can still be undone.
-    Unshared,
 }
 
 /// One MQTT input's replacement on this node: both inputs resolved, and the replaced input's
@@ -470,6 +508,40 @@ impl MqttInputTransition {
         Some(sessions)
     }
 
+    /// Reports why the replaced input's configuration no longer serves, when it does not, and
+    /// retires its ending instances' sessions as [`Self::retire_previous`] does.
+    async fn retire_ended(&self, runtime: &Runtime) -> BTreeSet<u64> {
+        self.report_previous_failure(runtime);
+        self.retire_previous(runtime).await
+    }
+
+    /// The replacement's instances among `instances` whose broker session may still hold a
+    /// subscription the replacement does not declare, once the `retired` instances of the replaced
+    /// input gave up their sessions: each owes its session a retirement before it first subscribes.
+    /// A session the replaced input keeps with the same subscription owes nothing. Without the
+    /// replaced input's sessions every one of the instances counts.
+    fn owed_replacement_instances(
+        &self,
+        instances: &BTreeSet<u64>,
+        retired: &BTreeSet<u64>,
+    ) -> BTreeSet<u64> {
+        let Some(sessions) = self.replacement_sessions() else {
+            return BTreeSet::new();
+        };
+        let previous_sessions = self.previous_sessions();
+        let clean = match &previous_sessions {
+            Some(previous) => sessions.instances_sharing(previous, retired),
+            None => BTreeSet::new(),
+        };
+        let mut owed = BTreeSet::new();
+        for instance in sessions.retiring_instances(previous_sessions.as_ref()) {
+            if instances.contains(&instance) && !clean.contains(&instance) {
+                owed.insert(instance);
+            }
+        }
+        owed
+    }
+
     /// Retires every session of the replaced input's ending instances that the replacement does
     /// not keep with the same subscription, best-effort, and reports every failure. Returns the
     /// instances whose session is gone.
@@ -496,9 +568,10 @@ impl MqttInputTransition {
         retirements.retired
     }
 
-    /// The replacement's changed sessions of the ending instances that `reach` selects. Without
-    /// the replaced input's sessions every changed session counts as unshared.
-    fn changed_replacement_instances(&self, reach: ReplacementSessions) -> BTreeSet<u64> {
+    /// The replacement's changed sessions of the ending instances at a broker session the previous
+    /// input never connects. Without the replaced input's sessions every changed session counts as
+    /// unshared.
+    fn unshared_replacement_instances(&self) -> BTreeSet<u64> {
         let Some(sessions) = self.replacement_sessions() else {
             return BTreeSet::new();
         };
@@ -506,32 +579,25 @@ impl MqttInputTransition {
         let unshared = sessions.unshared_instances(previous_sessions.as_ref());
         let mut instances = BTreeSet::new();
         for instance in sessions.retiring_instances(previous_sessions.as_ref()) {
-            if !self.ending.contains(&instance) {
-                continue;
+            if self.ending.contains(&instance) && unshared.contains(&instance) {
+                instances.insert(instance);
             }
-            if let ReplacementSessions::Unshared = reach
-                && !unshared.contains(&instance)
-            {
-                continue;
-            }
-            instances.insert(instance);
         }
         instances
     }
 
-    /// Cleans the replacement's changed sessions that `reach` selects, so the replacement starts
-    /// from a clean session at its endpoint even when cleanup at the preceding endpoint failed.
-    /// Sessions unchanged by the transition stay. The first failure is returned and the others are
-    /// reported.
+    /// Cleans the replacement's changed sessions at a broker session the previous input never
+    /// connects, so the replacement starts from a clean session at its endpoint even when cleanup
+    /// at the preceding endpoint failed. Sessions unchanged by the transition stay. The first
+    /// failure is returned and the others are reported.
     async fn prepare_replacement(
         &self,
         runtime: &Runtime,
-        reach: ReplacementSessions,
     ) -> error_stack::Result<(), RuntimeError> {
         let Some(replacement) = self.replacement.as_ref() else {
             return Ok(());
         };
-        let instances = self.changed_replacement_instances(reach);
+        let instances = self.unshared_replacement_instances();
         let retirements = replacement.retire_instances(instances).await;
         self.fail_on_first(runtime, retirements.failures).await
     }
@@ -600,13 +666,8 @@ impl MqttInputTransition {
         let Some(previous_sessions) = self.previous_sessions() else {
             return BTreeSet::new();
         };
-        let unshared = sessions.unshared_instances(Some(&previous_sessions));
         let mut clean = sessions.instances_sharing(&previous_sessions, retired);
-        for instance in sessions.retiring_instances(Some(&previous_sessions)) {
-            if self.ending.contains(&instance) && unshared.contains(&instance) {
-                clean.insert(instance);
-            }
-        }
+        clean.extend(self.unshared_replacement_instances());
         clean
     }
 }
@@ -713,6 +774,254 @@ impl Runtime {
                 ingestor: plan.ingestor.clone(),
                 instances,
             },
+        );
+    }
+
+    /// Records that the instances `owed` of the MQTT ingestor `name`, under `declaration`, owe
+    /// their broker sessions a retirement here before they first subscribe. What other instances
+    /// already owe stays.
+    pub(super) fn owe_mqtt_session_retirements_of(
+        &self,
+        domain: &DomainName,
+        name: &IngestorName,
+        declaration: &MqttTopicIngestorStartPlan,
+        ingestor: &IngestorSpec,
+        owed: BTreeSet<u64>,
+    ) {
+        if owed.is_empty() {
+            return;
+        }
+        let mut instances = BTreeMap::new();
+        for instance in owed {
+            instances.insert(instance, MqttSessionRetirement::outstanding());
+        }
+        let key = Self::owed_mqtt_session_retirements_key(domain, name);
+        if let Some(mut record) = self.inner.mqtt_session_retirements.get_mut(&key) {
+            record.declaration = declaration.clone();
+            record.ingestor = ingestor.clone();
+            record.instances.extend(instances);
+            return;
+        }
+        self.inner.mqtt_session_retirements.insert(
+            key,
+            OwedMqttSessionRetirements {
+                declaration: declaration.clone(),
+                ingestor: ingestor.clone(),
+                instances,
+            },
+        );
+    }
+
+    /// The MQTT topic ingestors a rebuild from `previous` to `desired` replaces on this node: those
+    /// whose units end here, which `retiring` holds, and those whose declaration it changes and
+    /// whose units it runs here, wherever they ran before. In both cases the declarations are read
+    /// from revisions that cover the whole domain, so an instance this node starts running owes its
+    /// session what the change left in it even when another node ran it before.
+    fn rebuilt_mqtt_ingestors(
+        previous: Option<&ExecutionRevision>,
+        desired: Option<&ExecutionRevision>,
+        #[cfg_attr(
+            nervix_lint,
+            nervix::identity(
+                node,
+                reason = "identifies the node applying this execution revision"
+            )
+        )]
+        local_node_id: Option<&ClusterNodeName>,
+        mut retiring: BTreeMap<IngestorName, RetiringIngestorInput>,
+    ) -> Vec<RebuiltMqttIngestor> {
+        let mut names = BTreeSet::new();
+        for name in retiring.keys() {
+            names.insert(name.clone());
+        }
+        if let (Some(previous), Some(desired)) = (previous, desired) {
+            for node in desired.nodes.values() {
+                if node.kind() != ModelKind::Ingestor {
+                    continue;
+                }
+                let name = IngestorName::from(&node.identifier);
+                let Some(before) = MqttTopicIngestorStartPlan::declared_in(previous, &name) else {
+                    continue;
+                };
+                let Some(after) = MqttTopicIngestorStartPlan::declared_in(desired, &name) else {
+                    continue;
+                };
+                if before == after {
+                    continue;
+                }
+                if Self::local_mqtt_units(desired, &name, local_node_id).is_empty() {
+                    continue;
+                }
+                names.insert(name);
+            }
+        }
+        let mut rebuilt = Vec::new();
+        for name in names {
+            let retirement = retiring.remove(&name);
+            let preceding = if let Some(retirement) = &retirement {
+                retirement.mqtt_previous()
+            } else {
+                previous
+                    .and_then(|previous| MqttTopicIngestorStartPlan::declared_in(previous, &name))
+            };
+            let Some(preceding) = preceding.cloned() else {
+                continue;
+            };
+            let replacement = desired.and_then(|desired| {
+                Self::rebuilt_mqtt_replacement(&preceding, desired, &name, local_node_id)
+            });
+            let (ingestor, ending) = match &retirement {
+                Some(retirement) => (
+                    Some(retirement.previous.ingestor.clone()),
+                    MqttInputTransition::instances_of(&retirement.units),
+                ),
+                None => {
+                    let mut ingestor = None;
+                    if let Some(replacement) = &replacement
+                        && let Some(owing) = &replacement.owing
+                    {
+                        ingestor = Some(owing.ingestor.clone());
+                    }
+                    (ingestor, BTreeSet::new())
+                }
+            };
+            let Some(ingestor) = ingestor else {
+                continue;
+            };
+            rebuilt.push(RebuiltMqttIngestor {
+                preceding,
+                ingestor,
+                ending,
+                replacement,
+            });
+        }
+        rebuilt
+    }
+
+    /// The replacement `desired` gives the MQTT topic ingestor `name` whose preceding input is
+    /// `preceding`, as this node runs it. Absent when `desired` declares it as no MQTT topic input.
+    /// Only the instances the preceding input had can have left a session behind that a new one
+    /// must retire: an instance the replacement adds resumes what its own session holds. A
+    /// replacement whose sessions start clean drops what they hold as it connects.
+    fn rebuilt_mqtt_replacement(
+        preceding: &MqttTopicIngestorStartPlan,
+        desired: &ExecutionRevision,
+        name: &IngestorName,
+        #[cfg_attr(
+            nervix_lint,
+            nervix::identity(
+                node,
+                reason = "identifies the node applying this execution revision"
+            )
+        )]
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> Option<RebuiltMqttReplacement> {
+        let declaration = MqttTopicIngestorStartPlan::declared_in(desired, name)?;
+        let mut instances = BTreeSet::new();
+        let mut plan = None;
+        if declaration.session == nervix_models::MqttSession::Persistent {
+            for (instance, unit) in Self::local_mqtt_units(desired, name, local_node_id) {
+                let Some(local) = desired.entrypoints.ingestor(name, unit) else {
+                    continue;
+                };
+                plan.get_or_insert_with(|| local.ingestor.clone());
+                if instance < preceding.instances.get() {
+                    instances.insert(instance);
+                }
+            }
+        }
+        let owing = match plan {
+            Some(ingestor) if !instances.is_empty() => Some(OwingInstances {
+                ingestor,
+                instances,
+            }),
+            Some(_) | None => None,
+        };
+        Some(RebuiltMqttReplacement {
+            declaration: declaration.clone(),
+            owing,
+        })
+    }
+
+    /// Settles, in a rebuild that replaces `previous` with `desired`, the broker sessions of the
+    /// MQTT topic ingestors it replaces on this node. It retires, best-effort, the obsolete sessions
+    /// of the instances that end here through the inputs of `retiring`. Then it records what each
+    /// instance `desired` runs here owes its session before it first subscribes: a session that may
+    /// hold a subscription the replacement does not declare, unless the cleanup here just retired
+    /// it. Nothing puts the previous execution back, so none of this fails the rebuild: a broker
+    /// that does not answer is the transient error of the instance that retires its session.
+    ///
+    /// The ingestors retire at once, so the rebuild waits for brokers that do not answer no longer
+    /// than the budget of one connection, however many ingestors it replaces. It opens at most one
+    /// connection for each instance that ended here.
+    pub(in crate::runtime) async fn retire_rebuilt_mqtt_inputs(
+        &self,
+        previous: Option<&ExecutionRevision>,
+        desired: Option<&ExecutionRevision>,
+        local_node_id: Option<&ClusterNodeName>,
+        retiring: BTreeMap<IngestorName, RetiringIngestorInput>,
+    ) {
+        let mut retirements = FuturesUnordered::new();
+        for rebuilt in Self::rebuilt_mqtt_ingestors(previous, desired, local_node_id, retiring) {
+            retirements.push(Box::pin(self.retire_rebuilt_mqtt_ingestor(rebuilt)));
+        }
+        while retirements.next().await.is_some() {
+            nervix_primitives::task::consume_budget().await;
+        }
+    }
+
+    /// Retires and records what [`Self::retire_rebuilt_mqtt_inputs`] does for one ingestor.
+    async fn retire_rebuilt_mqtt_ingestor(&self, rebuilt: RebuiltMqttIngestor) {
+        let RebuiltMqttIngestor {
+            preceding,
+            ingestor,
+            ending,
+            replacement,
+        } = rebuilt;
+        let declaration = replacement
+            .as_ref()
+            .map(|replacement| &replacement.declaration);
+        let resolved =
+            MqttInputTransition::resolve(self, &ingestor, ending, &preceding, declaration).await;
+        let transition = match resolved {
+            Ok(transition) => transition,
+            Err(error) => {
+                self.events().report_error(format!("{error:#}"));
+                // The replacement's own start reports the same failure. Until it resolves, what
+                // its declaration alone shows about its sessions is still owed.
+                let Some(replacement) = replacement else {
+                    return;
+                };
+                let Some(owing) = replacement.owing else {
+                    return;
+                };
+                if !replacement.declaration.may_find_subscription_of(&preceding) {
+                    return;
+                }
+                self.owe_mqtt_session_retirements_of(
+                    &ingestor.domain,
+                    &ingestor.name,
+                    &replacement.declaration,
+                    &owing.ingestor,
+                    owing.instances,
+                );
+                return;
+            }
+        };
+        let retired = transition.retire_ended(self).await;
+        let Some(replacement) = replacement else {
+            return;
+        };
+        let Some(owing) = replacement.owing else {
+            return;
+        };
+        let owed = transition.owed_replacement_instances(&owing.instances, &retired);
+        self.owe_mqtt_session_retirements_of(
+            &ingestor.domain,
+            &ingestor.name,
+            &replacement.declaration,
+            &owing.ingestor,
+            owed,
         );
     }
 

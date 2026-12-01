@@ -342,8 +342,8 @@ mod tests {
 
     #[test]
     fn a_statement_holding_a_comment_is_left_exactly_as_written() {
-        let input = "USE    demo;\n\nCREATE RELAY orders // keep me\n  SCHEMA order UNBRANCHED \
-                     CAPACITY 1;\n";
+        let input = "USE    demo;\n\nCREATE RELAY orders // keep me\n  SCHEMA order \
+                     UNPARAMETRIZED CAPACITY 1;\n";
         let formatted = format_source(input).expect("must format");
 
         assert!(
@@ -351,8 +351,9 @@ mod tests {
             "the neighbour must be formatted: {formatted}"
         );
         assert!(
-            formatted
-                .contains("CREATE RELAY orders // keep me\n  SCHEMA order UNBRANCHED CAPACITY 1;"),
+            formatted.contains(
+                "CREATE RELAY orders // keep me\n  SCHEMA order UNPARAMETRIZED CAPACITY 1;"
+            ),
             "the commented statement must be verbatim: {formatted}"
         );
     }

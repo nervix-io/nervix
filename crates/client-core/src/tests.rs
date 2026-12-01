@@ -20,6 +20,7 @@ mod foreign_execution;
 mod host_stack;
 #[cfg(not(feature = "shuttle"))]
 mod leader_routing;
+mod outcomes;
 #[cfg(not(feature = "shuttle"))]
 mod progress;
 #[cfg(not(feature = "shuttle"))]
@@ -66,9 +67,9 @@ use nervix_client_wire::{
 };
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DomainName, DomainPace, DomainStatus, FieldName,
-    ImpactPlanningBasis, ImpactReportCompleteness, ParseAsType, RelayName, ResourceDescription,
-    ResourceName, ResourceUploadIdentity, SchemaField, SubscriptionName, TransactionImpactReport,
-    TransactionInspection, TransactionLifecycle, TransactionOperationNumber, TransactionPosition,
+    ImpactPlanningBasis, ImpactReportCompleteness, ParseAsType, RelayName, ResourceUploadIdentity,
+    SchemaField, SubscriptionName, TransactionImpactReport, TransactionInspection,
+    TransactionLifecycle, TransactionOperationNumber, TransactionPosition,
     TransactionPreviewIdentity, TransactionStatus,
 };
 use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc, watch};
@@ -171,6 +172,8 @@ fn wire_outcome(
         resource: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     }
 }
 
@@ -268,8 +271,8 @@ fn notice_frame(message: &str) -> VerifiedFrame<ServerFrame> {
 }
 
 fn rows_frame(handle: SubscriptionHandle, rows: &[(u64, &str)]) -> VerifiedFrame<ServerFrame> {
-    let mut batch = SubscriptionRowsEncoder::unbranched(handle, &SESSION_LIMITS)
-        .assured("an unbranched batch starts within the limits");
+    let mut batch = SubscriptionRowsEncoder::unparametrized(handle, &SESSION_LIMITS)
+        .assured("an unparametrized batch starts within the limits");
     for (id, name) in rows {
         batch
             .push_row(|cells| {
@@ -1522,119 +1525,6 @@ async fn client_domain_can_be_updated() {
     assert_eq!(client.domain().await, Some(domain("tenant_b")));
     client.set_domain(None).await;
     assert_eq!(client.domain().await, None);
-}
-
-#[test]
-fn wire_outcomes_convert_into_public_outcomes() {
-    let leader = NodeEndpoints {
-        node: ClusterNodeName::parse("node-2").assured("the test node name is valid"),
-        grpc_uri: Some(Url::parse("http://127.0.0.1:47393").assured("a literal URL")),
-        web_console_uri: None,
-    };
-    let mut refused = wire_outcome(
-        "command-1",
-        CommandDisposition::NotLeader(LeaderRedirect {
-            leader: Some(leader.clone()),
-        }),
-        "parse failed",
-    );
-    refused.diagnostics = vec![Diagnostic {
-        message: "bad token".to_string(),
-        span: Some(SourceSpan::new(3, 7).assured("the span starts before it ends")),
-    }];
-    refused.transaction = Some(open_transaction("tx-1", 2));
-    let description = ResourceDescription {
-        resource: ResourceName::parse("bundle").assured("the test resource name is valid"),
-        latest_version: None,
-        versions: Vec::new(),
-        usages: Vec::new(),
-    };
-    refused.resource = Some(Box::new(description.clone()));
-
-    let outcome = CommandOutcome::from(refused);
-
-    assert!(!outcome.succeeded());
-    assert!(!outcome.already_existed());
-    assert_eq!(outcome.execution_reference, Some(reference("command-1")));
-    assert_eq!(outcome.origin, Some(OutcomeOrigin::Executed));
-    assert_eq!(
-        outcome.disposition,
-        CommandDisposition::NotLeader(LeaderRedirect {
-            leader: Some(leader)
-        })
-    );
-    assert_eq!(outcome.message, "parse failed");
-    assert_eq!(outcome.diagnostics.len(), 1);
-    assert_eq!(outcome.transaction, Some(open_transaction("tx-1", 2)));
-    assert_eq!(outcome.subscription, None);
-    assert_eq!(outcome.resource_upload, None);
-    assert_eq!(outcome.resource.as_deref(), Some(&description));
-
-    let existing = CommandOutcome::from(wire_outcome(
-        "command-2",
-        CommandDisposition::Completed {
-            already_existed: true,
-        },
-        "exists",
-    ));
-    assert!(existing.succeeded());
-    assert!(existing.already_existed());
-
-    let server = ServerEvent::from(ServerNotice {
-        level: NoticeLevel::Warning,
-        kind: NoticeKind::ControlPlane,
-        message: "watch out".to_string(),
-        error: None,
-    });
-    assert_eq!(
-        server,
-        ServerEvent {
-            level: NoticeLevel::Warning,
-            kind: NoticeKind::ControlPlane,
-            message: "watch out".to_string(),
-            error: None,
-        }
-    );
-
-    let reported = nervix_models::ReportedError {
-        class: nervix_models::MessageErrorClass::REFUSED,
-        node: nervix_models::NodeRef::new(
-            nervix_models::ModelKind::Emitter,
-            nervix_models::ModelName::parse("orders_db").assured("a valid emitter name"),
-        ),
-    };
-    let runtime = ServerEvent::from(ServerNotice {
-        level: NoticeLevel::Error,
-        kind: NoticeKind::Runtime,
-        message: "emitter 'orders_db' message error in domain 'shop': refused".to_string(),
-        error: Some(reported.clone()),
-    });
-    assert_eq!(runtime.error, Some(reported));
-}
-
-#[test]
-fn an_attach_to_a_finished_transaction_reports_its_final_status_without_holding_it() {
-    let committed = TransactionStatus::new(
-        "tx-1".to_string(),
-        domain("tenant"),
-        TransactionLifecycle::Committed,
-        TransactionPosition::new(1),
-        1,
-    )
-    .assured("a committed transaction that applied everything is consistent");
-
-    let outcome = CommandOutcome::from(AttachOutcome {
-        disposition: AttachDisposition::AlreadyFinished(committed.clone()),
-        message: "transaction 'tx-1' finished with outcome COMMITTED".to_string(),
-        diagnostics: Vec::new(),
-    });
-
-    assert!(!outcome.succeeded());
-    assert_eq!(outcome.transaction, Some(committed));
-    assert_eq!(
-        outcome.message,
-        "transaction 'tx-1' finished with outcome COMMITTED"
-    );
 }
 
 #[test]

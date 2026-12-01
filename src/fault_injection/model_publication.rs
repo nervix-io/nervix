@@ -3,11 +3,13 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** The domain-scoped, one-shot refusal of the next model step publication and of the
-//!   domain pause release its coordinator attempts next, how the leader refuses them, and the
-//!   record of whether both were delivered.
+//!   domain pause release its coordinator attempts next, how the leader refuses them, the record of
+//!   whether both were delivered, and whether delivering the release refusal forces the next drain
+//!   of the domain's paused work to time out.
 //! - **Depends on.** Vocabulary identities.
 //! - **Must not know.** Model planning, transaction progress, consensus or command recovery.
 
+use meticulous::OptionExt as _;
 use nervix_models::DomainName;
 
 use super::FaultInjection;
@@ -40,6 +42,9 @@ enum ModelPublicationRefusalStage {
 pub(super) struct ModelPublicationRefusal {
     kind: ModelPublicationRefusalKind,
     stage: ModelPublicationRefusalStage,
+    /// Whether delivering the pause release refusal forces the next drain of the domain's paused
+    /// work to time out.
+    then_drain_timeout: bool,
 }
 
 impl FaultInjection {
@@ -55,8 +60,22 @@ impl FaultInjection {
             ModelPublicationRefusal {
                 kind,
                 stage: ModelPublicationRefusalStage::Armed,
+                then_drain_timeout: false,
             },
         );
+    }
+
+    /// Makes the pause release refusal that follows the refused model step publication armed for
+    /// `domain` force the next drain of the domain's paused work to time out, once that refusal is
+    /// delivered. The refused release follows the pausing coordinator's own finished drain, so the
+    /// drain that times out is the one of the coordinator that adopts the pause.
+    pub fn force_drain_timeout_after_pause_release_refusal(&self, domain: &DomainName) {
+        let mut refusal = self
+            .inner
+            .refused_model_publications
+            .get_mut(domain)
+            .assured("the scenario arms the publication refusal before this extension");
+        refusal.then_drain_timeout = true;
     }
 
     /// Whether both refusals armed for `domain`'s next model step publication were delivered.
@@ -87,11 +106,17 @@ impl FaultInjection {
         &self,
         domain: &DomainName,
     ) -> Option<ModelPublicationRefusalKind> {
-        let mut refusal = self.inner.refused_model_publications.get_mut(domain)?;
-        if refusal.stage != ModelPublicationRefusalStage::ReleaseArmed {
-            return None;
+        let refusal = {
+            let mut refusal = self.inner.refused_model_publications.get_mut(domain)?;
+            if refusal.stage != ModelPublicationRefusalStage::ReleaseArmed {
+                return None;
+            }
+            refusal.stage = ModelPublicationRefusalStage::Delivered;
+            *refusal
+        };
+        if refusal.then_drain_timeout {
+            self.force_next_domain_drain_timeout(domain.clone());
         }
-        refusal.stage = ModelPublicationRefusalStage::Delivered;
         Some(refusal.kind)
     }
 }

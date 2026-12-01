@@ -8,8 +8,8 @@
 use meticulous::ResultExt as _;
 use nervix_models::{
     AckMode, AckWindow, Assignment, AssignmentTarget, ClientConsumerEmitter,
-    ClientConsumerSessionBytes, ClientEmitter, EmitterBody, ErrorPolicies, Expression,
-    Float64Literal, Literal, ParseAsType, ProcessorInputs, RetryPolicy, RouteConstruction,
+    ClientConsumerSessionBytes, ClientEmitter, EmitterBody, Expression, Float64Literal,
+    GeneralErrorPolicy, Literal, ParseAsType, ProcessorInputs, RetryPolicy, RouteConstruction,
 };
 
 use super::*;
@@ -48,7 +48,8 @@ impl Default for EndpointFixture {
                 ))),
                 batch: None,
                 flush_policy: FlushPolicy::Immediate,
-                error_policies: ErrorPolicies::handled_by_log(),
+                error_arms: nervix_models::ErrorArms::NONE,
+                general_error_policy: GeneralErrorPolicy::Log,
                 mode: AckMode::Attached,
                 construction: RouteConstruction {
                     assignments: vec![Assignment {

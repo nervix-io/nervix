@@ -22,11 +22,11 @@ use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, ErrorPolicies, Expression,
-    FlushPolicy, GeneralErrorPolicy, IngestorName, MessageErrorOperation, MessageErrorPolicy,
-    Model, ModelKind, ModelName, NodeRef, NodeUnitRef, OutputBranch, ParametrizerName,
-    ProcessorOutput, ReingestorName, RelayName, ResolvedBranching, RouteConstruction,
-    ScheduledNodes, SchemaName, Unit,
+    AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, Expression, FlushPolicy,
+    GeneralErrorPolicy, IngestorName, MessageErrorOperation, Model, ModelKind, ModelName, NodeRef,
+    NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
+    ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
+    Unit,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -145,8 +145,10 @@ pub(crate) enum EntrypointPlanError {
         node: ModelName,
         relay: RelayName,
     },
-    #[error("{kind:?} '{node}' route to '{relay}' declares a branch its relay is not branched by")]
-    RouteBranchMismatch {
+    #[error(
+        "{kind:?} '{node}' route to '{relay}' declares a branch its relay is not parametrized by"
+    )]
+    RouteParametrizationMismatch {
         kind: ModelKind,
         node: ModelName,
         relay: RelayName,
@@ -275,7 +277,7 @@ impl LoweredBranchConstruction {
 
 /// Where the ACK of a record an entrypoint route writes ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BranchInstanceAckBoundary {
+pub(crate) enum BranchAckBoundary {
     /// The record keeps the ACK of the source message an ingestor received.
     Preserve,
     /// The record ends the ACK of the relay message a reingestor read, as its attachment declares.
@@ -287,7 +289,7 @@ pub(crate) enum BranchInstanceAckBoundary {
 pub(in crate::registry) struct EntrypointOwner<'a> {
     kind: ModelKind,
     identifier: &'a ModelName,
-    ack_boundary: BranchInstanceAckBoundary,
+    ack_boundary: BranchAckBoundary,
     general_error_policy: GeneralErrorPolicy,
 }
 
@@ -309,7 +311,7 @@ impl<'a> EntrypointOwner<'a> {
         Self {
             kind: ModelKind::Ingestor,
             identifier,
-            ack_boundary: BranchInstanceAckBoundary::Preserve,
+            ack_boundary: BranchAckBoundary::Preserve,
             general_error_policy: ingestor.general_error_policy.clone(),
         }
     }
@@ -323,7 +325,7 @@ impl<'a> EntrypointOwner<'a> {
         Self {
             kind: ModelKind::Reingestor,
             identifier,
-            ack_boundary: BranchInstanceAckBoundary::Reingestor(reingestor.mode),
+            ack_boundary: BranchAckBoundary::Reingestor(reingestor.mode),
             general_error_policy: GeneralErrorPolicy::Log,
         }
     }
@@ -336,37 +338,36 @@ pub(crate) struct RouteBranchRetention {
     pub(crate) parametrizer: ParametrizerName,
     /// How long a branch stays without traffic before it expires.
     pub(crate) ttl: Duration,
-    /// How many branches the relay keeps before it evicts one, when its branch declaration bounds
+    /// How many branches the relay keeps before it evicts one, when its parametrization bounds
     /// them.
-    pub(crate) max_instances: Option<NonZeroUsize>,
+    pub(crate) max_branches: Option<NonZeroUsize>,
 }
 
 impl RouteBranchRetention {
-    /// How `relay`, which is branched by `branch`, retains the branches of that declaration.
+    /// How `relay`, which is parametrized by `branch`, retains the branches of that declaration.
     fn of(relay: &PlannedRelay, parametrizer: &ParametrizerName) -> Self {
-        let ttl = relay
-            .retention
-            .branch_ttl
-            .assured("the activation plan retains the branches of every branched relay for a TTL");
+        let ttl = relay.retention.branch_ttl.assured(
+            "the activation plan retains the branches of every parametrized relay for a TTL",
+        );
         Self {
             parametrizer: parametrizer.clone(),
             ttl,
-            max_instances: relay.retention.branch_capacity,
+            max_branches: relay.retention.branch_capacity,
         }
     }
 }
 
 /// How the records of one route receive their outgoing branch key.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PlannedRouteBranch {
-    /// The records leave unbranched for an unbranched relay.
-    Unbranched,
+pub(crate) enum PlannedRouteParametrization {
+    /// The records leave unparametrized for an unparametrized relay.
+    Unparametrized,
     /// The records receive the branch key this program constructs.
     Constructed {
         retention: RouteBranchRetention,
         program: LoweredBranchConstruction,
     },
-    Inherited(Box<PlannedInheritedBranch>),
+    Inherited(Box<PlannedInheritedParametrization>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,18 +379,18 @@ pub(crate) struct InheritedBranchProjection {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PlannedInheritedBranch {
+pub(crate) struct PlannedInheritedParametrization {
     pub(crate) retention: RouteBranchRetention,
     pub(crate) program: LoweredBranchConstruction,
     pub(crate) projection: InheritedBranchProjection,
 }
 
-impl PlannedRouteBranch {
+impl PlannedRouteParametrization {
     /// The branch the route's records belong to and how their relay retains it, unless they leave
-    /// unbranched.
+    /// unparametrized.
     pub(crate) fn retention(&self) -> Option<&RouteBranchRetention> {
         match self {
-            Self::Unbranched => None,
+            Self::Unparametrized => None,
             Self::Constructed { retention, .. } => Some(retention),
             Self::Inherited(branch) => Some(&branch.retention),
         }
@@ -401,16 +402,10 @@ impl PlannedRouteBranch {
 pub(crate) struct PlannedEntryRoute {
     pub(crate) relay: RelayName,
     pub(crate) construction: LoweredConstruction,
-    pub(crate) branch: PlannedRouteBranch,
-    pub(crate) ack_boundary: BranchInstanceAckBoundary,
+    pub(crate) parametrization: PlannedRouteParametrization,
+    pub(crate) ack_boundary: BranchAckBoundary,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) error_policies: ErrorPolicies,
-}
-
-impl PlannedEntryRoute {
-    pub(crate) fn message_error_policy(&self) -> &MessageErrorPolicy {
-        &self.error_policies.message
-    }
+    pub(crate) general_error_policy: GeneralErrorPolicy,
 }
 
 /// The relays the routes of one domain revision lower against.
@@ -464,24 +459,24 @@ impl EntrypointRouteContext<'_> {
                     node: owner.identifier().clone(),
                     relay: output.relay.clone(),
                 })?;
-        let declared_branch = output.branch.as_ref().assured(
-            "the registry requires every route of these nodes to declare its branch behavior",
+        let declared_parametrization = output.parametrization.as_ref().assured(
+            "the registry requires every route of these nodes to declare its parametrization",
         );
-        let branch = match (declared_branch, &relay.branching) {
-            (OutputBranch::Unbranched, ResolvedBranching::Unbranched) => {
-                PlannedRouteBranch::Unbranched
+        let parametrization = match (declared_parametrization, &relay.parametrization) {
+            (RouteParametrization::Unparametrized, ResolvedParametrization::Unparametrized) => {
+                PlannedRouteParametrization::Unparametrized
             }
             (
-                OutputBranch::BranchedBy {
+                RouteParametrization::ParametrizedBy {
                     parametrizer,
                     assignments,
                 },
-                ResolvedBranching::Branched {
+                ResolvedParametrization::Parametrized {
                     parametrizer: relay_branch,
                     schema: branch_schema,
                     ..
                 }
-                | ResolvedBranching::AwaitingTopology {
+                | ResolvedParametrization::AwaitingTopology {
                     parametrizer: relay_branch,
                     schema: branch_schema,
                 },
@@ -501,14 +496,16 @@ impl EntrypointRouteContext<'_> {
                         relay: output.relay.clone(),
                     },
                 )?;
-                PlannedRouteBranch::Constructed { retention, program }
+                PlannedRouteParametrization::Constructed { retention, program }
             }
             _ => {
-                return Err(Report::new(EntrypointPlanError::RouteBranchMismatch {
-                    kind: owner.kind(),
-                    node: owner.identifier().clone(),
-                    relay: output.relay.clone(),
-                }));
+                return Err(Report::new(
+                    EntrypointPlanError::RouteParametrizationMismatch {
+                        kind: owner.kind(),
+                        node: owner.identifier().clone(),
+                        relay: output.relay.clone(),
+                    },
+                ));
             }
         };
         let flush_policy = output
@@ -518,13 +515,10 @@ impl EntrypointRouteContext<'_> {
         Ok(PlannedEntryRoute {
             relay: output.relay.clone(),
             construction,
-            branch,
+            parametrization,
             ack_boundary: owner.ack_boundary,
             flush_policy,
-            error_policies: ErrorPolicies {
-                message: output.message_error_policy.clone(),
-                general: owner.general_error_policy.clone(),
-            },
+            general_error_policy: owner.general_error_policy.clone(),
         })
     }
 }
@@ -588,14 +582,14 @@ impl EntrypointPlans {
                             .relays
                             .get(&route.relay)
                             .verified("route planning resolved the relay");
-                        if relay.branching.is_awaiting_topology()
+                        if relay.parametrization.is_awaiting_topology()
                             || relay
-                                .branching
+                                .parametrization
                                 .partitions()
                                 .is_some_and(|layout| layout.is_inherited())
                         {
-                            route.branch = match route.branch {
-                                PlannedRouteBranch::Constructed { retention, program } => {
+                            route.parametrization = match route.parametrization {
+                                PlannedRouteParametrization::Constructed { retention, program } => {
                                     let nervix_models::IngestorExternalPartitions::Enumerated(
                                         field,
                                     ) = ingestor
@@ -619,8 +613,8 @@ impl EntrypointPlans {
                                         .parametrizers
                                         .get(&retention.parametrizer)
                                         .copied();
-                                    PlannedRouteBranch::Inherited(Box::new(
-                                        PlannedInheritedBranch {
+                                    PlannedRouteParametrization::Inherited(Box::new(
+                                        PlannedInheritedParametrization {
                                             retention,
                                             program,
                                             projection: InheritedBranchProjection {
@@ -747,11 +741,11 @@ mod tests {
     use crate::registry::test_fixtures::{
         branch_for_relay, branch_schema, client_model, codec, ingestor, ingestor_statement,
         ingestor_with_params, named, parametrizer_name_for_relay, planned_entrypoints, reingestor,
-        relay, relay_branched_by_relay_branch, schema, unplaced_schedule, wire_schema,
+        relay, relay_parametrized_by_relay_branch, schema, unplaced_schedule, wire_schema,
         with_inherit_all,
     };
 
-    /// A payload relay the ingestor fills and a relay branched by its `value` field.
+    /// A payload relay the ingestor fills and a relay parametrized by its `value` field.
     fn domain_models() -> Vec<Model> {
         vec![
             schema("payload"),
@@ -761,7 +755,7 @@ mod tests {
             relay("events", "payload"),
             branch_schema("value_key", &["value"]),
             branch_for_relay("by_value", "value_key"),
-            relay_branched_by_relay_branch("by_value", "payload"),
+            relay_parametrized_by_relay_branch("by_value", "payload"),
         ]
     }
 
@@ -778,7 +772,7 @@ mod tests {
         RouteBranchRetention {
             parametrizer: parametrizer_name_for_relay("by_value"),
             ttl: Duration::from_secs(300),
-            max_instances: None,
+            max_branches: None,
         }
     }
 
@@ -795,9 +789,14 @@ mod tests {
     #[test]
     fn lowers_inherited_routes_and_decides_how_each_route_branches() {
         let mut models = domain_models();
-        models.push(ingestor("unbranched_source", "events", "json", "broker"));
+        models.push(ingestor(
+            "unparametrized_source",
+            "events",
+            "json",
+            "broker",
+        ));
         models.push(ingestor_with_params(
-            "branching_source",
+            "parametrization_source",
             "by_value",
             "json",
             "broker",
@@ -807,47 +806,53 @@ mod tests {
         let plans = planned_entrypoints(models).assured("the fixture schedule plans");
 
         assert_eq!(plans.routes().count(), 3);
-        let unbranched = plans
-            .ingestor(&named("unbranched_source"), Unit::FIRST_INSTANCE)
-            .assured("the unbranched ingestor is planned");
-        let route = only_route(&unbranched.ingestor.routes);
+        let unparametrized = plans
+            .ingestor(&named("unparametrized_source"), Unit::FIRST_INSTANCE)
+            .assured("the unparametrized ingestor is planned");
+        let route = only_route(&unparametrized.ingestor.routes);
         assert_eq!(route.relay, named("events"));
-        assert_eq!(route.branch, PlannedRouteBranch::Unbranched);
-        assert_eq!(route.ack_boundary, BranchInstanceAckBoundary::Preserve);
+        assert_eq!(
+            route.parametrization,
+            PlannedRouteParametrization::Unparametrized
+        );
+        assert_eq!(route.ack_boundary, BranchAckBoundary::Preserve);
         assert_eq!(
             route.construction.set_operations(),
             vec![MessageErrorOperation::Inherit]
         );
 
-        let branching = plans
-            .ingestor(&named("branching_source"), Unit::FIRST_INSTANCE)
-            .assured("the branching ingestor is planned");
-        let route = only_route(&branching.ingestor.routes);
+        let parametrization = plans
+            .ingestor(&named("parametrization_source"), Unit::FIRST_INSTANCE)
+            .assured("the parametrization ingestor is planned");
+        let route = only_route(&parametrization.ingestor.routes);
         assert!(matches!(
-            route.branch,
-            PlannedRouteBranch::Constructed { .. }
+            route.parametrization,
+            PlannedRouteParametrization::Constructed { .. }
         ));
-        if let PlannedRouteBranch::Constructed { program, .. } = &route.branch {
+        if let PlannedRouteParametrization::Constructed { program, .. } = &route.parametrization {
             assert_eq!(program.program().inner.set.len(), 1);
         }
-        assert_eq!(route.branch.retention(), Some(&by_value_retention()));
+        assert_eq!(
+            route.parametrization.retention(),
+            Some(&by_value_retention())
+        );
 
         let rebranch = plans
             .reingestor(&named("rebranch"))
-            .assured("the rebranching reingestor is planned");
+            .assured("the reparametrization reingestor is planned");
         let route = only_route(&rebranch.routes);
         assert!(matches!(
-            route.branch,
-            PlannedRouteBranch::Constructed { .. }
+            route.parametrization,
+            PlannedRouteParametrization::Constructed { .. }
         ));
         assert_eq!(
             route.ack_boundary,
-            BranchInstanceAckBoundary::Reingestor(nervix_models::AckMode::Attached)
+            BranchAckBoundary::Reingestor(nervix_models::AckMode::Attached)
         );
     }
 
     #[test]
-    fn a_branched_route_keeps_the_eviction_bound_of_its_relay_branch() {
+    fn a_parametrized_route_keeps_the_eviction_bound_of_its_relay_branch() {
         let mut models = domain_models();
         models.retain(|model| !matches!(model, Model::Parametrizer(_)));
         models.push(Model::Parametrizer(CreateParametrizer {
@@ -857,7 +862,7 @@ mod tests {
             ttl: "90s".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
             eviction: Some(ParametrizerEviction::Lru {
-                max_instances: NonZeroU64::new(8)
+                max_branches: NonZeroU64::new(8)
                     .assured("the fixture's branch capacity is a nonzero literal"),
             }),
         }));
@@ -879,11 +884,11 @@ mod tests {
         );
 
         assert_eq!(
-            route.branch.retention(),
+            route.parametrization.retention(),
             Some(&RouteBranchRetention {
                 parametrizer: parametrizer_name_for_relay("by_value"),
                 ttl: Duration::from_secs(90),
-                max_instances: NonZeroUsize::new(8),
+                max_branches: NonZeroUsize::new(8),
             })
         );
     }
@@ -953,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_branch_construction_toward_an_unbranched_relay() {
+    fn rejects_a_branch_construction_toward_an_unparametrized_relay() {
         let mut models = domain_models();
         let mut source = ingestor_statement("source", "by_value", "json", "broker", &["value"]);
         source.output_routes.routes[0].relay = named("events");
@@ -963,7 +968,7 @@ mod tests {
 
         assert_eq!(
             error.current_context(),
-            &EntrypointPlanError::RouteBranchMismatch {
+            &EntrypointPlanError::RouteParametrizationMismatch {
                 kind: ModelKind::Ingestor,
                 node: named("source"),
                 relay: named("events"),
@@ -972,15 +977,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_unbranched_route_toward_a_branched_relay() {
+    fn rejects_an_unparametrized_route_toward_a_parametrized_relay() {
         let mut models = domain_models();
         models.push(reingestor("flatten", "events", "by_value", &[]));
 
-        let error = planned_entrypoints(models).expect_err("the relay is branched");
+        let error = planned_entrypoints(models).expect_err("the relay is parametrized");
 
         assert_eq!(
             error.current_context(),
-            &EntrypointPlanError::RouteBranchMismatch {
+            &EntrypointPlanError::RouteParametrizationMismatch {
                 kind: ModelKind::Reingestor,
                 node: named("flatten"),
                 relay: named("by_value"),

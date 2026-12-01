@@ -16,7 +16,7 @@
 
 use error_stack::ResultExt as _;
 use nervix_connector::{
-    EmitterRecordAcknowledgements, EmitterRetryDelay,
+    BackoffHint, EmitterRecordAcknowledgements,
     physical_time::{PhysicalDeadline, PhysicalDeadlineCapability},
 };
 use nervix_models::ExternalErrorCode;
@@ -103,6 +103,9 @@ pub(super) struct EmitterRetryDeferral<'a> {
     pub(super) kind: EmitterRetryKind,
     /// When the emitter gives up the oldest unit it retries, which the operator is told too.
     pub(super) give_up_at: Option<PhysicalDeadline>,
+    /// The outside system's back-off hint the wait honours, which the operator is told with its
+    /// source.
+    pub(super) hint: Option<BackoffHint>,
 }
 
 #[derive(Default)]
@@ -304,12 +307,13 @@ impl EmitterRetrySchedule {
             reason,
             kind,
             give_up_at,
+            hint,
         } = deferral;
         match self.schedule(wait, acks, waiting_for_stall_clear) {
             Ok(()) => {
                 context.interactions.record_retry(cause, wait);
                 if let Some(reason) = reason {
-                    context.record_retry(reason, wait, kind, give_up_at);
+                    context.record_retry(reason, wait, kind, give_up_at, hint);
                 }
             }
             Err(error) => {
@@ -518,15 +522,22 @@ impl EmitterGiveUp {
     }
 }
 
-/// How long the emitter asked this emitter to wait, which bounds its next attempt from below.
+/// How long the connector asked its host to wait before resuming the emitter's transport again,
+/// as `EmitterResume::Waiting` states it. It is the connector's own lifecycle wait, never an outside
+/// system's back-off hint, so the retry policy's `MAX` does not bound it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EmitterResumeWait(pub(super) Duration);
+
+/// How long the connector asked to wait before it resumes the transport, which bounds the next
+/// attempt from below.
 ///
-/// A delay whose end the monotonic clock cannot represent asks for an attempt that could never be
+/// A wait whose end the monotonic clock cannot represent asks for an attempt that could never be
 /// scheduled, so it contributes nothing and the declared backoff alone decides the wait.
-pub(super) fn emitter_minimum_retry_delay(error: &Report<EmitterRuntimeError>) -> Duration {
-    let Some(attachment) = error.downcast_ref::<EmitterRetryDelay>() else {
+pub(super) fn emitter_resume_wait(error: &Report<EmitterRuntimeError>) -> Duration {
+    let Some(wait) = error.downcast_ref::<EmitterResumeWait>() else {
         return Duration::ZERO;
     };
-    let delay = attachment.0;
+    let delay = wait.0;
     if PhysicalDeadlineCapability::operational()
         .after(delay)
         .is_err()
@@ -536,13 +547,44 @@ pub(super) fn emitter_minimum_retry_delay(error: &Report<EmitterRuntimeError>) -
     delay
 }
 
-pub(super) fn emitter_retry_delay(
+/// The wait before an emitter's next attempt, and the outside system's back-off hint it honours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EmitterRetryWait {
+    pub(super) wait: Duration,
+    pub(super) hint: Option<BackoffHint>,
+}
+
+/// A misconfiguration waits the maximum from the first failed attempt. A transient failure uses
+/// the declared backoff's next step, extended to
+/// the connector's resume wait and to the honoured back-off hint, the hint only up to the retry
+/// policy's `MAX`. The declared step itself never exceeds `MAX`, so a hint can lengthen a wait to
+/// `MAX` and no further.
+pub(super) fn emitter_retry_wait(
     backoff: &mut RuntimeReconnectBackoff,
     error: &Report<EmitterRuntimeError>,
-) -> Duration {
-    backoff
-        .take_next_delay()
-        .max(emitter_minimum_retry_delay(error))
+) -> EmitterRetryWait {
+    let misconfigured = error.current_context().is_misconfiguration();
+    let declared = reconnect_backoff::connector_retry_delay(
+        misconfigured,
+        backoff.take_next_delay(),
+        backoff.max_delay(),
+    );
+    if misconfigured {
+        return EmitterRetryWait {
+            wait: declared,
+            hint: None,
+        };
+    }
+    let resume = emitter_resume_wait(error);
+    let hint = error.downcast_ref::<BackoffHint>().copied();
+    let hinted = match hint {
+        Some(hint) => hint.delay().min(backoff.max_delay()),
+        None => Duration::ZERO,
+    };
+    EmitterRetryWait {
+        wait: declared.max(resume).max(hinted),
+        hint,
+    }
 }
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -904,46 +946,88 @@ mod tests {
         assert_eq!(backoff.next_delay(), Duration::from_millis(1));
     }
 
-    #[test]
-    fn emitter_retry_delay_honors_the_server_minimum() {
-        let mut backoff = RuntimeReconnectBackoff::from_policy(
+    fn backoff_with_max(backoff: Duration, max: Duration) -> RuntimeReconnectBackoff {
+        RuntimeReconnectBackoff::from_policy(
             ParsedRetryPolicy {
-                backoff: Duration::from_millis(10),
-                max_backoff: Duration::from_millis(100),
+                backoff,
+                max_backoff: max,
             },
             nervix_connector::RetryBackoffSettings::default(),
-        );
-        let error = emitter_publish_failure(
-            Report::new(EmitterWriteError::Publish { connector: "test" })
-                .attach(EmitterRetryDelay(Duration::from_secs(2))),
-        );
+        )
+    }
 
-        assert_eq!(
-            emitter_retry_delay(&mut backoff, &error),
-            Duration::from_secs(2)
-        );
-        assert_eq!(backoff.next_delay(), Duration::from_millis(20));
+    fn hinted(error: Report<EmitterWriteError>, delay: Duration) -> Report<EmitterRuntimeError> {
+        let hint = BackoffHint::new(delay, nervix_connector::BackoffHintSource::RetryAfter)
+            .assured("the test delay is positive");
+        emitter_publish_failure(error.attach(hint))
     }
 
     #[test]
-    fn a_server_delay_the_monotonic_clock_cannot_represent_leaves_the_declared_backoff() {
-        let mut backoff = RuntimeReconnectBackoff::from_policy(
-            ParsedRetryPolicy {
-                backoff: Duration::from_millis(10),
-                max_backoff: Duration::from_millis(100),
-            },
-            nervix_connector::RetryBackoffSettings::default(),
-        );
-        let error = emitter_publish_failure(
-            Report::new(EmitterWriteError::Publish { connector: "test" })
-                .attach(EmitterRetryDelay(Duration::MAX)),
-        );
+    fn a_back_off_hint_lengthens_the_wait_up_to_the_retry_policys_max() {
+        let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
+        let publish = || Report::new(EmitterWriteError::Publish { connector: "test" });
 
+        let within =
+            emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::from_millis(60)));
+        assert_eq!(within.wait, Duration::from_millis(60));
         assert_eq!(
-            emitter_retry_delay(&mut backoff, &error),
-            Duration::from_millis(10)
+            within.hint.map(|hint| hint.delay()),
+            Some(Duration::from_millis(60))
         );
         assert_eq!(backoff.next_delay(), Duration::from_millis(20));
+
+        let beyond = emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::from_secs(60)));
+        assert_eq!(beyond.wait, Duration::from_millis(100), "MAX caps the hint");
+        assert_eq!(
+            beyond.hint.map(|hint| hint.delay()),
+            Some(Duration::from_secs(60)),
+            "the honoured hint keeps the wait its outside system asked for"
+        );
+
+        let unschedulable = emitter_retry_wait(&mut backoff, &hinted(publish(), Duration::MAX));
+        assert_eq!(unschedulable.wait, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_back_off_hint_never_shortens_the_declared_backoff() {
+        let mut backoff = backoff_with_max(Duration::from_millis(50), Duration::from_millis(100));
+        let error = hinted(
+            Report::new(EmitterWriteError::Publish { connector: "test" }),
+            Duration::from_millis(10),
+        );
+        let wait = emitter_retry_wait(&mut backoff, &error);
+        assert_eq!(wait.wait, Duration::from_millis(50));
+        assert!(wait.hint.is_some());
+    }
+
+    #[test]
+    fn a_misconfigured_destination_waits_the_maximum_from_the_first_failure() {
+        let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
+        let error = hinted(
+            Report::new(EmitterWriteError::Misconfigured { connector: "test" }),
+            Duration::from_millis(60),
+        );
+        assert!(error.current_context().is_misconfiguration());
+        let wait = emitter_retry_wait(&mut backoff, &error);
+        assert_eq!(wait.wait, Duration::from_millis(100));
+        assert_eq!(wait.hint, None);
+        let next = emitter_retry_wait(&mut backoff, &error);
+        assert_eq!(next, wait);
+    }
+
+    #[test]
+    fn a_connectors_resume_wait_bounds_the_next_attempt_beyond_max() {
+        let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
+        let waiting = Report::new(EmitterRuntimeError::ConnectorWaiting)
+            .attach(EmitterResumeWait(Duration::from_secs(2)));
+        assert_eq!(emitter_resume_wait(&waiting), Duration::from_secs(2));
+        let wait = emitter_retry_wait(&mut backoff, &waiting);
+        assert_eq!(wait.wait, Duration::from_secs(2));
+        assert_eq!(wait.hint, None);
+
+        let unschedulable = Report::new(EmitterRuntimeError::ConnectorWaiting)
+            .attach(EmitterResumeWait(Duration::MAX));
+        assert_eq!(emitter_resume_wait(&unschedulable), Duration::ZERO);
     }
 
     #[test]

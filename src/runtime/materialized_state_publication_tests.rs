@@ -19,7 +19,10 @@ use nervix_models::{
 
 use super::*;
 use crate::{
-    runtime::{RetainedStateOpening, RuntimeState, materialized_snapshot::SealedSource},
+    runtime::{
+        RetainedStateOpening, RuntimeState,
+        materialized_snapshot::{RelayContainerSource, SealedSource},
+    },
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue, compile_schema},
 };
 
@@ -90,7 +93,7 @@ fn row(value: i64, low: i64, high: i64) -> RuntimeRow {
 fn owner(state: &Arc<ReplicatedMaterializedRelayState>) -> MaterializedRelayStateOriginator {
     ReplicatedMaterializedRelayState::bind(state, StateReplicationRoles::owned_by(None), None, 2)
         .originator
-        .assured("an unassigned concrete branch originates locally")
+        .assured("an unassigned branch originates locally")
 }
 
 fn assert_row(actual: &RuntimeRow, expected: &RuntimeRow) {
@@ -374,7 +377,7 @@ async fn each_materialized_relay_installs_its_branch_owner_in_the_same_routing_e
             RuntimeMaterializedRelaySpec::new(
                 row(1, 1, 1).arrow_schema(),
                 VmSchemaSensitivity::default(),
-                ResolvedBranching::unbranched(),
+                ResolvedParametrization::unparametrized(),
             ),
         );
     }
@@ -478,7 +481,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                 first.arrow_schema(),
             ));
             let mut originator = owner(&state);
-            // One relay is either unbranched or has concrete branch identities throughout its
+            // One relay is either unparametrized or has branch identities throughout its
             // lifecycle. Exercise both layouts while preserving that public container contract.
             let keys = if bytes.first().is_some_and(|byte| byte & 1 == 0) {
                 vec![key("acme"), key("beta"), key("gamma")]
@@ -572,9 +575,11 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                         RestoredMaterializedSnapshot::open_relay(
                             &executor,
                             &first.arrow_schema(),
-                            SealedSource::artifact(sealed.artifact)
-                                .await
-                                .assured("the retained sealed artifact opens"),
+                            RelayContainerSource::Sealed(
+                                SealedSource::artifact(sealed.artifact)
+                                    .await
+                                    .assured("the retained sealed artifact opens"),
+                            ),
                         )
                         .await
                     })
@@ -778,7 +783,7 @@ mod shuttle_checks {
                 RuntimeMaterializedRelaySpec::new(
                     state_schema,
                     VmSchemaSensitivity::default(),
-                    ResolvedBranching::unbranched(),
+                    ResolvedParametrization::unparametrized(),
                 ),
             )]);
             let routing = DomainRoutingSnapshot {
@@ -870,15 +875,20 @@ fn inspection_and_backup_capture_share_carriers_within_the_resolved_metadata_bud
             .assured("each branch is new");
     }
     let read = ReplicatedMaterializedRelayState::read(&state);
-    let mut memory = nervix_execution::GrowingCharge::new(
-        executor
-            .try_reserve(MemoryClass::Bulk, 0)
-            .assured("no bytes always fit"),
-    );
+    // Inspection admits the row views it counted before it captures them.
+    let views = executor
+        .try_reserve(
+            nervix_execution::MemoryClass::Bulk,
+            u64::try_from(
+                read.inspection_records() * std::mem::size_of::<MaterializedGenerationRecord>(),
+            )
+            .assured("a bounded fixture's views fit u64"),
+        )
+        .assured("the bulk budget admits the counted row views");
     let captured = read
-        .capture_for_inspection(&mut memory)
+        .capture_for_inspection(views)
         .assured("inspection admits row views independently of backup grouping metadata");
-    let generation = &captured.generation;
+    let generation = &captured.0;
     assert_eq!(generation.records().len(), count);
     assert!(
         generation

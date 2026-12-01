@@ -12,12 +12,11 @@ Feature: Connector entities share their declared presentation
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT reader CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = '1000' };
       CREATE PROMETHEUS QUERY INGESTOR incoming FROM reader QUERY 'up' <body_limit> EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       DESCRIBE INGESTOR incoming;
       """
     Then the last command output contains
@@ -47,11 +46,11 @@ Feature: Connector entities share their declared presentation
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       DESCRIBE EMITTER outgoing;
       """
     Then the last command output contains
@@ -80,11 +79,11 @@ Feature: Connector entities share their declared presentation
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW EMITTERS;
       """
     Then the last command output contains

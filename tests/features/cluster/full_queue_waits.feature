@@ -22,18 +22,17 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
-      CREATE RELAY records SCHEMA incoming BRANCHED BY tenants;
+      CREATE RELAY records SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO records INHERIT ALL BRANCHED BY tenants SET tenant = message.tenant
-          FLUSH EACH 250ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG
+        TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+          FLUSH EACH 250ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER output FROM records
         TO SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY records ONTO NODE node-2 IGNORE PREFERENCES;
@@ -68,13 +67,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA reading (id STRING, value I64);
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (id string, value integer);
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
       CREATE VHOST edge fanout-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY readings ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -127,19 +126,18 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA reading_summary ( samples I64, total I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY reading_summaries SCHEMA reading_summary UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY reading_summaries SCHEMA reading_summary UNPARAMETRIZED;
       CREATE VHOST edge stop-checkpoint-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
-        WIDTH 2 MESSAGES STEP 1 MESSAGES UNBRANCHED
-        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
+        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
       CREATE SUBSCRIPTION reading_summaries_subscription TO reading_summaries;
       START;
       SHOW CLUSTER STATUS;
@@ -203,19 +201,18 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA reading_summary ( samples I64, total I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY reading_summaries SCHEMA reading_summary UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY reading_summaries SCHEMA reading_summary UNPARAMETRIZED;
       CREATE VHOST edge inspection-wait-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
-        WIDTH 2 MESSAGES STEP 1 MESSAGES UNBRANCHED
-        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
+        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
       CREATE SUBSCRIPTION reading_summaries_subscription TO reading_summaries;
       START;
       SHOW CLUSTER STATUS;
@@ -236,7 +233,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
     When bulk execution on node "{{window_owner}}" is saturated
     And these Plexus commands begin executing in the background
       """
-      SHOW WINDOW PROCESSOR sliding_readings STATE FOR UNBRANCHED FORMAT JSON;
+      SHOW WINDOW PROCESSOR sliding_readings STATE FOR UNPARAMETRIZED FORMAT JSON;
       """
     Then within "30s" a bulk job waits for a place on node "{{window_owner}}"
     And the background Plexus execution is still running after "1s"
@@ -274,19 +271,18 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA reading_summary ( samples I64, total I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY reading_summaries SCHEMA reading_summary UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY reading_summaries SCHEMA reading_summary UNPARAMETRIZED;
       CREATE VHOST edge backup-wait-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
-        WIDTH 2 MESSAGES STEP 1 MESSAGES UNBRANCHED
-        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value)
-        ON MESSAGE ERROR LOG;
+        WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
+        TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
       CREATE SUBSCRIPTION reading_summaries_subscription TO reading_summaries;
       START;
       SHOW CLUSTER STATUS;
@@ -341,14 +337,14 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY profiles SCHEMA profile BRANCHED BY by_tenant
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge checkpoint-files-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT profile_ingress ON edge PATH '/profiles';
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
-        TO profiles INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -407,14 +403,14 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE RELAY profiles SCHEMA profile BRANCHED BY by_tenant
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge handoff-capture-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT profile_ingress ON edge PATH '/profiles';
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
-        TO profiles INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY profiles ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -471,25 +467,25 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA enriched_event ( tenant STRING, seq I64, tier STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY profiles SCHEMA profile BRANCHED BY by_tenant
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY enriched_events SCHEMA enriched_event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY enriched_events SCHEMA enriched_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge partition-move-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT profile_ingress ON edge PATH '/profiles';
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
-        TO profiles INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION enrich FROM events BRANCHED BY by_tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION enrich FROM events PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE profiles REQUIRED SKIP
         TO enriched_events INHERIT ALL SET tier = relay_state.profiles.tier
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION enriched_subscription TO enriched_events;
       START;
       """
@@ -551,22 +547,21 @@ Feature: Work no caller waits on waits for a place in a full worker class
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary BRANCHED BY by_tenant;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge window-claim-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT metric_ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
-        TO metrics INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR pair_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO summaries
           SET tenant = FIRST(input.tenant), samples = COUNT(input.value),
-              first_value = FIRST(input.value), last_value = LAST(input.value)
-          ON MESSAGE ERROR LOG;
+              first_value = FIRST(input.value), last_value = LAST(input.value);
       CREATE SUBSCRIPTION summaries_seen TO summaries;
       START;
       """
@@ -632,25 +627,25 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA enriched_event ( tenant STRING, seq I64, tier STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
-      CREATE RELAY profiles SCHEMA profile BRANCHED BY by_tenant
+      CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY enriched_events SCHEMA enriched_event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY enriched_events SCHEMA enriched_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge remote-fetch-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT profile_ingress ON edge PATH '/profiles';
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
-        TO profiles INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION enrich FROM events BRANCHED BY by_tenant
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION enrich FROM events PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE profiles REQUIRED SKIP
         TO enriched_events INHERIT ALL SET tier = relay_state.profiles.tier
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PLACEMENT profiles_on_node_2 FOR profiles REQUIRE NODES WHERE node.name = 'node-2';
       CREATE PLACEMENT enrich_on_node_3 FOR enrich REQUIRE NODES WHERE node.name = 'node-3';
       CREATE SUBSCRIPTION enriched_subscription TO enriched_events;
@@ -687,13 +682,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SCHEMA event ( id STRING, value I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY accepted SCHEMA event UNBRANCHED;
-      CREATE RELAY delivered SCHEMA event UNBRANCHED;
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge compile-udf-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR IGNORE;
       CREATE SUBSCRIPTION output TO delivered;
       START;
@@ -704,9 +699,9 @@ Feature: Work no caller waits on waits for a place in a full worker class
       """
       CREATE UDF add_one WITH ROTO_0_13 ARGS (value I64) RETURNS I64
         CODE $roto$ fn add_one(value: I64Column) -> I64Column { value.add_s(1) } $roto$;
-      CREATE JUNCTION transform FROM accepted UNBRANCHED
+      CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = udf::add_one(input.value)
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then within "30s" a bulk job waits for a place on node "{{leader}}"
     And the background Plexus execution is still running after "1s"
@@ -748,14 +743,14 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY raw_metrics SCHEMA metric BRANCHED BY by_tenant;
-      CREATE RELAY filtered_metrics SCHEMA metric BRANCHED BY by_tenant;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE VHOST edge compile-wasm-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
-        TO raw_metrics INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO raw_metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -769,10 +764,9 @@ Feature: Work no caller waits on waits for a place in a full worker class
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO filtered_metrics
         SET value = value, tenant = tenant
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       """
     Then within "30s" a bulk job waits for a place on node "{{leader}}"

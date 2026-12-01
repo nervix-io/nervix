@@ -25,11 +25,11 @@ use nervix_consensus::{
 };
 use nervix_interconnect::{TlsConfigBundle, Transport, TransportClock};
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, CommandExecutionReference, CreateDeduplicator,
-    CreateEmitter, CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig,
-    DomainName, DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity,
-    IngestorEntity, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind,
-    ModelName, NodeEndpoint, NodeRef, NodeServiceUrl, PlacementGroupSchedule, ProcessorInputs,
+    AckMode, ClusterNodeName, CommandExecutionReference, CreateDeduplicator, CreateEmitter,
+    CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig, DomainName,
+    DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity, IngestorEntity,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeEndpoint,
+    NodeParametrization, NodeRef, NodeServiceUrl, PlacementGroupSchedule, ProcessorInputs,
     ProcessorOutputs, ScheduledNode, SchemaFingerprint, SyslogCollectorEmitter, SyslogEmitter,
     TransactionLifecycle, TransactionPosition, WasmProcessorLimits,
 };
@@ -47,6 +47,7 @@ use rcgen::{
 #[cfg(feature = "shuttle")]
 use super::shutdown::{
     ShutdownCoordinator, ShutdownMoveOutcome, ShutdownPhaseOutcome, ShutdownRequest,
+    TerminalTeardownStep,
 };
 use super::{
     Args,
@@ -99,9 +100,14 @@ impl SessionServiceImpl {
             .licensing
             .refresh(&self.inner.consensus.observer());
         let admission = RequestAdmission::default();
-        self.process_command(request, subscriptions, &admission)
-            .await
-            .verified("no test cancels the admission it created above")
+        self.process_command(
+            request,
+            subscriptions,
+            &admission,
+            &mut super::command_result::discard_wasm_state_record,
+        )
+        .await
+        .verified("no test cancels the admission it created above")
     }
 
     /// Serves `request` as one command of the session `subscriptions` holds.
@@ -431,6 +437,26 @@ fn test_session_service(
     }
 }
 
+/// The ceiling a unit test gives its transport's teardown: ten seconds, so a stream a test still
+/// holds is cut instead of hanging the test.
+pub(crate) fn test_teardown_ceiling() -> Option<nervix_interconnect::ExchangeDeadline> {
+    Some(nervix_interconnect::ExchangeDeadline::OperationCeiling(
+        nervix_primitives::time::Instant::now()
+            .checked_add(Duration::from_secs(10))
+            .assured("ten seconds from now fits the monotonic clock"),
+    ))
+}
+
+/// Publishes to `service`'s transport a membership that lists this node alone, so every other node
+/// a test names has left the cluster and a request to it ends at once with `TargetLeft`.
+pub(in crate::application) fn publish_membership_of_this_node_alone(service: &SessionServiceImpl) {
+    let local = service.inner.consensus.local_node_id().clone();
+    service
+        .inner
+        .interconnect
+        .replace_live_nodes(&std::collections::BTreeSet::from([local]));
+}
+
 /// A loopback interconnect for `node_id` in `cluster_id`, under an authority of its own.
 pub(crate) async fn test_interconnect(cluster_id: &str, node_id: &ClusterNodeName) -> Transport {
     TestCertificateAuthority::generate()
@@ -493,7 +519,8 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             ))),
             batch: None,
             flush_policy: nervix_models::FlushPolicy::Immediate,
-            error_policies: nervix_models::ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: nervix_models::GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -503,7 +530,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -515,7 +542,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             output_routes: ProcessorOutputs::new(Vec::new()),
             deduplicate_on: Vec::new(),
             max_time: "1m".to_string(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -525,7 +552,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("guest_bundle"),
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),
@@ -740,6 +767,7 @@ pub(in crate::application) async fn build_test_service_inner(
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
+        largest_membership: crate::cluster::LARGEST_MEMBERSHIP,
     };
     #[cfg(feature = "testing")]
     let consensus = match probe {
@@ -985,6 +1013,18 @@ pub(in crate::application) async fn shut_down_in_phase_order(
     shutdown.begin_save(ShutdownPhaseOutcome::Completed);
     shutdown.begin_moves(ShutdownPhaseOutcome::Completed);
     shutdown.begin_terminal_teardown(ShutdownMoveOutcome::NowhereToMove);
+    for step in [
+        TerminalTeardownStep::ServiceTasks,
+        TerminalTeardownStep::Installations,
+        TerminalTeardownStep::Runtime,
+        TerminalTeardownStep::FailureDetection,
+        TerminalTeardownStep::Consensus,
+        TerminalTeardownStep::Membership,
+        TerminalTeardownStep::Interconnect,
+        TerminalTeardownStep::Storage,
+    ] {
+        shutdown.enter_teardown_step(step);
+    }
     shutdown.finish(ShutdownPhaseOutcome::Completed);
     request
 }

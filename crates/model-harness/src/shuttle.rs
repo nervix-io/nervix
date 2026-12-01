@@ -39,9 +39,10 @@ use shuttle::{
 };
 
 /// The stack of each modeled thread. A test binary's allocator instrumentation and debug frames
-/// can exceed Shuttle's 60 KiB default before a model reaches its first scheduling point, which the
-/// guard page reports as a segmentation fault rather than a panic.
-const MODEL_STACK_SIZE: usize = 1_048_576;
+/// can exceed Shuttle's 60 KiB default before a model reaches its first scheduling point, and the
+/// debug frames of one production worker's publication can exceed a MiB, which the guard page
+/// reports as a segmentation fault rather than a panic.
+const MODEL_STACK_SIZE: usize = 2_097_152;
 /// The most steps one schedule may take. A schedule that needs more fails its check.
 const MAX_SCHEDULE_STEPS: usize = 10_000;
 /// The random schedules the uncontrolled-nondeterminism check explores.

@@ -311,7 +311,8 @@ consensus_record() {
 
 # Prints one JSON record of a node's own SHOW CLUSTER STATUS answer in FILE: the node that
 # answered, its Raft state, leader, term and log positions, its voters, the nodes its gossip reports
-# live including itself, and the owner of each scheduled ingestor, relay and emitter.
+# live including itself, the nodes whose runs are recorded lost, and the owner of each scheduled
+# ingestor, relay and emitter.
 status_record() {
     local file="$1"
     local host="$2"
@@ -348,12 +349,14 @@ status_record() {
         --arg applied "$(status_value "${file}" raft.last_applied)" \
         --arg live "$(status_gossip_live "${file}")" \
         --arg voters "${voters}" \
+        --arg lost "$(status_value "${file}" raft.lost_nodes)" \
         --arg owners "${owners}" '
         def lines: split("\n") | map(select(length > 0));
         {host: $host, at_ns: $at_ns, answered: true, node: $node, state: $state, leader: $leader,
          term: ($term | tonumber? // null), last_log_index: ($last_log | tonumber? // null),
          last_applied: ($applied | tonumber? // null),
          live: ([$node] + ($live | lines) | unique), voters: ($voters | lines),
+         lost: (if $lost == "(none)" then [] else ($lost | split(", ") | map(split(" ")[0])) end),
          owners: ($owners | lines | map(split(" ") | {key: .[0], value: .[1]}) | from_entries)}'
 }
 

@@ -1,10 +1,10 @@
-//! Holding a restarted voter's first relayed heartbeat while its leader decides whether to wait,
-//! and telling a restart fixture when the restarted cluster's leader stops waiting.
+//! Holding a restarted voter's first relayed heartbeat while its leader schedules, and telling a
+//! restart fixture when a leader of the restarted cluster has judged every voter.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** A receiver-scoped heartbeat freeze, the fixture's reconciliation start gate, a
-//!   one-shot scheduling observation barrier, and the end of a restarted leader's observation.
+//!   one-shot scheduling barrier, and when a restarted leader's probes decided about every voter.
 //! - **Depends on.** Typed node identities and the fault harness's existing pause primitive.
 //! - **Must not know.** Schedules, runtime state, or the gossip failure detector's decisions.
 
@@ -17,11 +17,11 @@ use nervix_primitives::sync::{Arc, atomic::Ordering, watch};
 use super::{FaultInjection, TestPause};
 
 #[derive(Debug)]
-pub(super) struct StartupVoterGossip {
+pub(super) struct RelayedVoterGossip {
     voter: ClusterNodeName,
     first_heartbeat: watch::Sender<Option<CapturedHeartbeat>>,
     reconciliation: Arc<TestPause>,
-    observation: Arc<TestPause>,
+    scheduling: Arc<TestPause>,
 }
 
 #[derive(Debug, Clone)]
@@ -30,17 +30,17 @@ struct CapturedHeartbeat {
     heartbeat: u64,
 }
 
-/// Whether a restart fixture waits for the restarted cluster's leader to end its startup voter
-/// observation, and whether one has.
+/// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter, and
+/// whether one has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StartupObservationEnd {
+pub(super) enum RestartedVoterJudgement {
     /// No restart fixture waits for it.
     Unarmed,
-    /// A fixture armed the wait after every node stopped, and no leader has ended it yet.
+    /// A fixture armed the wait after every node stopped, and no leader has judged every voter yet.
     Awaited,
-    /// A leader of the restarted cluster passed its startup voter observation: it observed every
-    /// voter live or its grace expired, so its automatic scheduling now decides.
-    Ended,
+    /// The probes of a leader of the restarted cluster decided about every voter: each answered, or
+    /// stayed silent for the whole node-unavailability timeout.
+    Reached,
 }
 
 impl FaultInjection {
@@ -50,24 +50,24 @@ impl FaultInjection {
         observer: ClusterNodeName,
         voter: ClusterNodeName,
     ) {
-        self.inner.startup_voter_gossip.insert(
+        self.inner.relayed_voter_gossip.insert(
             observer,
-            StartupVoterGossip {
+            RelayedVoterGossip {
                 voter,
                 first_heartbeat: watch::channel(None).0,
                 reconciliation: Arc::new(TestPause::default()),
-                observation: Arc::new(TestPause::default()),
+                scheduling: Arc::new(TestPause::default()),
             },
         );
     }
 
-    pub(crate) fn startup_voter_gossip_exchange_is_blocked(
+    pub(crate) fn relayed_voter_gossip_exchange_is_blocked(
         &self,
         sender: &ClusterNodeName,
         receiver: &ClusterNodeName,
     ) -> bool {
         for (observer, peer) in [(sender, receiver), (receiver, sender)] {
-            if let Some(fault) = self.inner.startup_voter_gossip.get(observer)
+            if let Some(fault) = self.inner.relayed_voter_gossip.get(observer)
                 && &fault.voter == peer
             {
                 return true;
@@ -76,13 +76,13 @@ impl FaultInjection {
         false
     }
 
-    pub(crate) fn freeze_startup_voter_heartbeat(
+    pub(crate) fn freeze_relayed_voter_heartbeat(
         &self,
         observer: &ClusterNodeName,
         identity: ClusterNodeIdentity,
         heartbeat: u64,
     ) -> u64 {
-        let Some(fault) = self.inner.startup_voter_gossip.get(observer) else {
+        let Some(fault) = self.inner.relayed_voter_gossip.get(observer) else {
             return heartbeat;
         };
         if identity.node_id() != &fault.voter {
@@ -112,7 +112,7 @@ impl FaultInjection {
         observer: &ClusterNodeName,
     ) {
         let (mut heartbeat, reconciliation) = {
-            let Some(fault) = self.inner.startup_voter_gossip.get(observer) else {
+            let Some(fault) = self.inner.relayed_voter_gossip.get(observer) else {
                 return;
             };
             (
@@ -124,27 +124,29 @@ impl FaultInjection {
         heartbeat
             .wait_for(Option::is_some)
             .await
-            .assured("the armed restart fixture retains its heartbeat sender through observation");
+            .assured("the armed restart fixture retains its heartbeat sender through scheduling");
     }
 
-    /// Starts the observer's reconciliation grace only after the fixture has established its
-    /// leadership, while the other voters' startup and policy discovery remain free to progress.
-    pub fn begin_startup_voter_observation(&self, observer: &ClusterNodeName) {
+    /// Starts the observer's reconciliation only after the fixture has established its leadership,
+    /// while the other voters' startup and policy discovery remain free to progress.
+    pub fn begin_relayed_voter_reconciliation(&self, observer: &ClusterNodeName) {
         self.inner
-            .startup_voter_gossip
+            .relayed_voter_gossip
             .get(observer)
             .verified("the restart fixture armed this observer before starting its nodes")
             .reconciliation
             .release();
     }
 
-    pub(crate) async fn pause_startup_voter_observation_if_armed(
+    /// Pauses the observer's first scheduling pass that runs while its gossip marks the relayed
+    /// voter among `dead_nodes`, before the pass decides anything.
+    pub(crate) async fn pause_relayed_voter_scheduling_if_armed(
         &self,
         observer: &ClusterNodeName,
         dead_nodes: &BTreeSet<ClusterNodeName>,
     ) {
         let pause = {
-            let Some(fault) = self.inner.startup_voter_gossip.get(observer) else {
+            let Some(fault) = self.inner.relayed_voter_gossip.get(observer) else {
                 return;
             };
             let first_heartbeat = fault.first_heartbeat.borrow();
@@ -154,7 +156,7 @@ impl FaultInjection {
             if !dead_nodes.contains(captured.identity.node_id()) {
                 return;
             }
-            fault.observation.clone()
+            fault.scheduling.clone()
         };
         if pause.claimed.swap(true, Ordering::AcqRel) {
             return;
@@ -163,61 +165,64 @@ impl FaultInjection {
         pause.wait_until_released().await;
     }
 
-    pub(crate) fn finish_startup_voter_observation(&self, observer: &ClusterNodeName) {
-        if let Some(fault) = self.inner.startup_voter_gossip.get(observer)
-            && fault.observation.claimed.load(Ordering::Acquire)
+    pub(crate) fn finish_relayed_voter_scheduling(&self, observer: &ClusterNodeName) {
+        if let Some(fault) = self.inner.relayed_voter_gossip.get(observer)
+            && fault.scheduling.claimed.load(Ordering::Acquire)
         {
-            fault.observation.mark_delivered();
+            fault.scheduling.mark_delivered();
         }
     }
 
-    pub async fn wait_for_startup_voter_observation(&self, observer: &ClusterNodeName) {
-        let pause = self.startup_voter_observation(observer);
+    pub async fn wait_for_relayed_voter_scheduling(&self, observer: &ClusterNodeName) {
+        let pause = self.relayed_voter_scheduling(observer);
         pause.wait_until_reached().await;
     }
 
-    pub async fn release_startup_voter_observation(&self, observer: &ClusterNodeName) {
-        let pause = self.startup_voter_observation(observer);
+    pub async fn release_relayed_voter_scheduling(&self, observer: &ClusterNodeName) {
+        let pause = self.relayed_voter_scheduling(observer);
         pause.release();
         pause.wait_until_delivered().await;
-        self.inner.startup_voter_gossip.remove(observer);
+        self.inner.relayed_voter_gossip.remove(observer);
+        self.inner.gossip_links.send_replace(());
     }
 
-    /// Arm only after every node has stopped, so the end a fixture waits for belongs to a leader
-    /// of the restarted cluster, not to a process that ran before the restart.
-    pub fn await_startup_voter_observation_end(&self) {
+    /// Arm only after every node has stopped, so the judgement a fixture waits for belongs to a
+    /// leader of the restarted cluster, not to a process that ran before the restart.
+    pub fn await_restarted_voter_judgement(&self) {
         self.inner
-            .startup_observation_end
-            .send_replace(StartupObservationEnd::Awaited);
+            .restarted_voter_judgement
+            .send_replace(RestartedVoterJudgement::Awaited);
     }
 
-    /// Records that this process, leading, has passed its startup voter observation. A pass reaches
-    /// this only once no voter is left unobserved, and it may make an automatic scheduling decision
-    /// right after.
-    pub(crate) fn end_startup_voter_observation(&self) {
-        self.inner.startup_observation_end.send_if_modified(|end| {
-            let StartupObservationEnd::Awaited = *end else {
-                return false;
-            };
-            *end = StartupObservationEnd::Ended;
-            true
-        });
+    /// Records that the probes of this process, leading, decided about every voter. A pass reaches
+    /// this only then, and its automatic scheduling may fail work over from any later pass.
+    pub(crate) fn end_restarted_voter_judgement(&self) {
+        self.inner
+            .restarted_voter_judgement
+            .send_if_modified(|judgement| {
+                let RestartedVoterJudgement::Awaited = *judgement else {
+                    return false;
+                };
+                *judgement = RestartedVoterJudgement::Reached;
+                true
+            });
     }
 
-    /// Waits until a leader of the restarted cluster has passed its startup voter observation.
-    pub async fn wait_for_startup_voter_observation_end(&self) {
-        let mut end = self.inner.startup_observation_end.subscribe();
-        end.wait_for(|end| *end == StartupObservationEnd::Ended)
+    /// Waits until a leader of the restarted cluster has judged every voter.
+    pub async fn wait_for_restarted_voter_judgement(&self) {
+        let mut judgement = self.inner.restarted_voter_judgement.subscribe();
+        judgement
+            .wait_for(|judgement| *judgement == RestartedVoterJudgement::Reached)
             .await
-            .assured("the fault state holds the observation sender for as long as a waiter does");
+            .assured("the fault state holds the judgement sender for as long as a waiter does");
     }
 
-    fn startup_voter_observation(&self, observer: &ClusterNodeName) -> Arc<TestPause> {
+    fn relayed_voter_scheduling(&self, observer: &ClusterNodeName) -> Arc<TestPause> {
         let fault = self
             .inner
-            .startup_voter_gossip
+            .relayed_voter_gossip
             .get(observer)
             .verified("the restart fixture armed this observer before starting its nodes");
-        fault.observation.clone()
+        fault.scheduling.clone()
     }
 }

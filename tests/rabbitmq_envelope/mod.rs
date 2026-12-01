@@ -15,6 +15,7 @@ use lapin::{
     options::{BasicGetOptions, QueueDeclareOptions},
     types::{AMQPValue, FieldTable},
 };
+use serde::Deserialize;
 
 use super::*;
 
@@ -75,6 +76,124 @@ async fn when_private_broker_restarts(world: &mut ScenarioWorld) {
         .assured("the AMQP readiness probe closes");
 }
 
+#[when("the scenario-owned RabbitMQ application is stopped")]
+async fn when_private_broker_application_stops(world: &mut ScenarioWorld) {
+    world
+        .rabbitmq_envelope_broker
+        .as_ref()
+        .assured("the scenario started its broker")
+        .stop_application()
+        .await
+        .assured("the broker closed its AMQP listeners and connections");
+}
+
+#[when("the scenario-owned RabbitMQ application is started again")]
+async fn when_private_broker_application_starts(world: &mut ScenarioWorld) {
+    world
+        .rabbitmq_envelope_broker
+        .as_ref()
+        .assured("the scenario started its broker")
+        .start_application()
+        .await
+        .assured("the broker starts on the same address");
+}
+
+#[derive(Deserialize)]
+struct ManagementConnection {
+    name: String,
+}
+
+async fn publisher_connection(world: &ScenarioWorld) -> String {
+    let broker = world
+        .rabbitmq_envelope_broker
+        .as_ref()
+        .assured("the scenario started its broker");
+    let management_address = broker
+        .management_address()
+        .assured("the broker started with its management interface");
+    let base = url::Url::parse(management_address).assured("the management address is an HTTP URL");
+    let endpoint = base
+        .join("api/connections")
+        .assured("the broker exposes its management connections endpoint");
+    let client = reqwest::Client::new();
+    nervix_primitives::time::timeout(Duration::from_secs(60), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let response = client
+                .get(endpoint.clone())
+                .basic_auth("guest", Some("guest"))
+                .send()
+                .await
+                .assured("the running broker answers on its management port")
+                .error_for_status()
+                .assured("the broker accepts the management request");
+            let mut connections: Vec<ManagementConnection> = response
+                .json()
+                .await
+                .assured("the broker lists AMQP connections as JSON");
+            // The broker is private and all fixture clients close after their probes. There is
+            // only one unparametrized emitter, so its AMQP connection is the remaining one.
+            if connections.len() == 1 {
+                let connection = connections
+                    .pop()
+                    .verified("the management list has exactly one member");
+                return connection.name;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .assured("one publisher connection remains visible within 60 seconds")
+}
+
+#[then("the resumed RabbitMQ publisher connection is recorded")]
+async fn then_record_publisher_connection(world: &mut ScenarioWorld) {
+    world.rabbitmq_publisher_connection = Some(publisher_connection(world).await);
+}
+
+#[then("RabbitMQ still shows the same publisher connection")]
+async fn then_same_publisher_connection(world: &mut ScenarioWorld) {
+    let expected = world
+        .rabbitmq_publisher_connection
+        .as_deref()
+        .assured("the preceding step recorded the resumed publisher connection");
+    assert_eq!(publisher_connection(world).await, expected);
+}
+
+#[then(expr = "RabbitMQ queue {string} yields these payloads in order")]
+async fn then_queue_payloads(world: &mut ScenarioWorld, queue: String, step: &Step) {
+    let queue = expand_placeholders(world, &queue);
+    let payloads = step
+        .docstring
+        .as_deref()
+        .assured("the step lists its expected payloads");
+    let expected: Vec<serde_json::Value> =
+        serde_json::from_str(payloads).assured("the expected payloads are a JSON array");
+    let connection = Connection::connect(address(world), ConnectionProperties::default())
+        .await
+        .assured("the broker accepts the observer");
+    let channel = connection
+        .create_channel()
+        .await
+        .assured("the observation channel opens");
+    for payload in expected {
+        nervix_primitives::task::consume_budget().await;
+        let delivery = channel
+            .basic_get(queue.as_str().into(), BasicGetOptions { no_ack: true })
+            .await
+            .assured("the queue can be read")
+            .assured("one message is waiting for each expected payload");
+        let actual: serde_json::Value = serde_json::from_slice(&delivery.delivery.data)
+            .assured("the connector published a JSON payload");
+        assert_eq!(actual, payload);
+    }
+    let extra = channel
+        .basic_get(queue.as_str().into(), BasicGetOptions { no_ack: true })
+        .await
+        .assured("the queue can be read after the expected messages");
+    assert!(extra.is_none(), "the publisher sent additional messages");
+}
+
 #[given(expr = "durable RabbitMQ queue {string} exists")]
 async fn given_durable_queue(world: &mut ScenarioWorld, queue: String) {
     let queue = expand_placeholders(world, &queue);
@@ -96,6 +215,10 @@ async fn given_durable_queue(world: &mut ScenarioWorld, queue: String) {
         )
         .await
         .assured("the operator provisions a durable queue");
+    connection
+        .close(200, "test queue provisioned".into())
+        .await
+        .assured("the provisioner closes before the publisher is measured");
 }
 
 #[then(expr = "RabbitMQ envelope queue {string} holds {int} ready messages")]
@@ -123,6 +246,10 @@ async fn then_ready_messages(world: &mut ScenarioWorld, queue: String, expected:
             .await
             .assured("the queue already exists");
         if queue.message_count() == expected {
+            connection
+                .close(200, "test queue observed".into())
+                .await
+                .assured("the observer closes before the publisher is measured");
             return;
         }
         assert!(

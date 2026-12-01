@@ -16,15 +16,15 @@ Feature: Fields named like keywords inside expressions
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA trip ( id I64, to I64, on I64, by I64, end I64, path STRING );
-      CREATE RELAY trips SCHEMA trip UNBRANCHED;
-      CREATE RELAY routed SCHEMA trip UNBRANCHED;
+      CREATE RELAY trips SCHEMA trip UNPARAMETRIZED;
+      CREATE RELAY routed SCHEMA trip UNPARAMETRIZED;
       CREATE JUNCTION route_trips
         FROM trips WHERE input.to > 0 AND input.end > input.on
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed
           SET id = input.id, to = input.to, on = to + 1, by = input.by, `end` = input.end,
             path = input.path
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       SHOW CREATE JUNCTION route_trips;
       """
     Then the last command output contains
@@ -32,7 +32,7 @@ Feature: Fields named like keywords inside expressions
       CREATE JUNCTION route_trips
         FROM trips WHERE input.to > 0 AND input.end > input.on
         ATTACHED
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed
           SET id = input.id,
               to = input.to,
@@ -40,8 +40,7 @@ Feature: Fields named like keywords inside expressions
               by = input.by,
               `end` = input.end,
               path = input.path
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -54,7 +53,7 @@ Feature: Fields named like keywords inside expressions
         FROM trips WHERE input.to > 0 AND input.end > input.on
         DETACHED
         FILTER WHERE input.by > input.on
-        UNBRANCHED
+        UNPARAMETRIZED
       """
     When these Plexus commands are executed on the leader node
       """
@@ -63,7 +62,7 @@ Feature: Fields named like keywords inside expressions
         FROM trips WHERE input.to > 0 AND input.end > input.on
         DETACHED
         FILTER WHERE input.by > input.on
-        UNBRANCHED
+        UNPARAMETRIZED
         TO routed
           SET id = input.id,
               to = input.to,
@@ -71,8 +70,7 @@ Feature: Fields named like keywords inside expressions
               by = input.by,
               `end` = input.end,
               path = input.path
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       SHOW CREATE JUNCTION route_trips;
       """
     Then the last command output contains

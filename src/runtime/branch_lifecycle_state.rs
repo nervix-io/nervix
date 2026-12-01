@@ -205,7 +205,7 @@ impl ReplicatedBranchLifecycle {
 pub(super) struct AnnouncedCheckpoints {
     /// The newest branch lifecycle revision the owner announced.
     pub(super) lifecycle: Option<u64>,
-    /// The newest checkpoint the owner announced for each branch. Unbranched work is the absent
+    /// The newest checkpoint the owner announced for each branch. Unparametrized work is the absent
     /// key.
     #[cfg_attr(
         nervix_lint,
@@ -244,8 +244,8 @@ pub(super) struct BranchLifecycleCheckpoint {
 /// The branches one lifecycle checkpoint names.
 #[derive(Debug, Default)]
 pub(super) struct NamedBranches {
-    /// Whether the entity held unbranched work, which has no concrete branch key.
-    unbranched: bool,
+    /// Whether the entity held unparametrized work, which has no branch key.
+    unparametrized: bool,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -421,7 +421,7 @@ impl BranchLifecycleCheckpoint {
                 Some(key) => {
                     named.concrete.insert(key);
                 }
-                None => named.unbranched = true,
+                None => named.unparametrized = true,
             }
         }
         self.branches.set(named).discarded(
@@ -436,12 +436,12 @@ impl BranchLifecycleCheckpoint {
 }
 
 impl NamedBranches {
-    /// Whether the checkpoint names the branch `key` identifies. An absent key names unbranched
+    /// Whether the checkpoint names the branch `key` identifies. An absent key names unparametrized
     /// work.
     pub(super) fn names(&self, key: Option<&BranchKey>) -> bool {
         match key {
             Some(key) => self.concrete.contains(key),
-            None => self.unbranched,
+            None => self.unparametrized,
         }
     }
 
@@ -454,7 +454,7 @@ impl NamedBranches {
                 Some(key) => {
                     named.concrete.insert(key);
                 }
-                None => named.unbranched = true,
+                None => named.unparametrized = true,
             }
         }
         named

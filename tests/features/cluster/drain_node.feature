@@ -7,10 +7,10 @@ Feature: Drain node
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA handoff_event ( id I64 );
-      CREATE RELAY handoff_input SCHEMA handoff_event UNBRANCHED;
-      CREATE RELAY handoff_output SCHEMA handoff_event UNBRANCHED;
-      CREATE JUNCTION handoff_junction FROM handoff_input UNBRANCHED
-        TO handoff_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY handoff_input SCHEMA handoff_event UNPARAMETRIZED;
+      CREATE RELAY handoff_output SCHEMA handoff_event UNPARAMETRIZED;
+      CREATE JUNCTION handoff_junction FROM handoff_input UNPARAMETRIZED
+        TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -37,10 +37,10 @@ Feature: Drain node
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA transport_event ( id I64 );
-      CREATE RELAY transport_input SCHEMA transport_event UNBRANCHED;
-      CREATE RELAY transport_output SCHEMA transport_event UNBRANCHED;
-      CREATE JUNCTION transport_junction FROM transport_input UNBRANCHED
-        TO transport_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY transport_input SCHEMA transport_event UNPARAMETRIZED;
+      CREATE RELAY transport_output SCHEMA transport_event UNPARAMETRIZED;
+      CREATE JUNCTION transport_junction FROM transport_input UNPARAMETRIZED
+        TO transport_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -67,10 +67,10 @@ Feature: Drain node
       CORDON NODE node-3;
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA owner_loss_event ( seq I64 );
-      CREATE RELAY owner_loss_input SCHEMA owner_loss_event UNBRANCHED;
-      CREATE RELAY owner_loss_output SCHEMA owner_loss_event UNBRANCHED;
-      CREATE JUNCTION owner_loss_junction FROM owner_loss_input UNBRANCHED
-        TO owner_loss_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY owner_loss_input SCHEMA owner_loss_event UNPARAMETRIZED;
+      CREATE RELAY owner_loss_output SCHEMA owner_loss_event UNPARAMETRIZED;
+      CREATE JUNCTION owner_loss_junction FROM owner_loss_input UNPARAMETRIZED
+        TO owner_loss_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-1;
       UNCORDON NODE node-3;
@@ -109,16 +109,16 @@ Feature: Drain node
       CREATE WIRE JSON CODEC drain_event_codec
         FROM WIRE SCHEMA drain_event_wire
         TO SCHEMA drain_event;
-      CREATE RELAY stalled_output SCHEMA drain_event UNBRANCHED CAPACITY 1;
-      CREATE RELAY control_input SCHEMA drain_event UNBRANCHED;
-      CREATE RELAY control_output SCHEMA drain_event UNBRANCHED;
+      CREATE RELAY stalled_output SCHEMA drain_event UNPARAMETRIZED CAPACITY 1;
+      CREATE RELAY control_input SCHEMA drain_event UNPARAMETRIZED;
+      CREATE RELAY control_output SCHEMA drain_event UNPARAMETRIZED;
       CREATE VHOST edge drain-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT drain_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR drain_ingestor
         FROM drain_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING drain_event_codec
-        TO stalled_output INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO stalled_output INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT drain_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -126,9 +126,9 @@ Feature: Drain node
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM stalled_output
         TO drain_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING drain_event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION movable_junction FROM control_input UNBRANCHED
-        TO control_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION movable_junction FROM control_input UNPARAMETRIZED
+        TO control_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -213,9 +213,9 @@ Feature: Drain node
 
       CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
 
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_source_txns;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_source_txns;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
 
@@ -228,20 +228,18 @@ Feature: Drain node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO deduped
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       DESCRIBE DEDUPLICATOR dedup_txns;
       """
@@ -297,10 +295,10 @@ Feature: Drain node
       CREATE WIRE JSON CODEC wait_event_codec
         FROM WIRE SCHEMA wait_event_wire
         TO SCHEMA wait_event;
-      CREATE RELAY event_state SCHEMA wait_event UNBRANCHED
+      CREATE RELAY event_state SCHEMA wait_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY waiting_input SCHEMA wait_event UNBRANCHED;
-      CREATE RELAY waiting_output SCHEMA wait_event UNBRANCHED;
+      CREATE RELAY waiting_input SCHEMA wait_event UNPARAMETRIZED;
+      CREATE RELAY waiting_output SCHEMA wait_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT wait_kafka
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -313,9 +311,8 @@ Feature: Drain node
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
         TO waiting_input
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC INGESTOR state_ingestor
         FROM wait_kafka TOPIC 'wait_state_{{test_id}}'
@@ -324,17 +321,15 @@ Feature: Drain node
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
         TO event_state
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
-      CREATE JUNCTION wait_for_state FROM waiting_input UNBRANCHED
+      CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE event_state REQUIRED WAIT
         TO waiting_output
         INHERIT ALL
         SET source = relay_state.event_state.source
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_waiting_ack_local
         FROM event_ingestor
         TO wait_for_state
@@ -424,7 +419,7 @@ Feature: Drain node
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -436,9 +431,8 @@ Feature: Drain node
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE KAFKA TOPIC INGESTOR kafka_b
@@ -446,9 +440,8 @@ Feature: Drain node
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE KAFKA TOPIC INGESTOR kafka_c
@@ -456,9 +449,8 @@ Feature: Drain node
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       DRAIN NODE node-2;

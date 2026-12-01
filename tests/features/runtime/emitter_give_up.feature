@@ -20,11 +20,14 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event (id STRING);
-      CREATE SCHEMA failed_event (id STRING, error_code STRING, operation STRING, message STRING);
+      CREATE SCHEMA failed_event (
+        id STRING, error_code STRING, operation STRING, message STRING,
+        external_code STRING OPTIONAL
+      );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY failed_events SCHEMA failed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
       CREATE VHOST edge give-up-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -32,9 +35,8 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -43,11 +45,12 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         TO api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 3s WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id,
               error_code = error.class,
               operation = error.operation,
-              message = error.message
+              message = error.message,
+              external_code = error.external_code
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
@@ -66,7 +69,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
       """
     Then within "60s" the relay subscription receives payloads containing all fragments
       """
-      "id":"stranded-{{test_id}}" | "error_code":"unavailable" | "operation":"publish" | "message":"gave up after 3s of retries:
+      "id":"stranded-{{test_id}}" | "error_code":"unavailable" | "operation":"publish" | "message":"gave up after 3s of retries: | "external_code":"503"
       """
     And the relay subscription does not receive a payload within "5s"
     And HTTP receiver "api" eventually captures requests that are
@@ -114,8 +117,8 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
       CREATE SCHEMA failed_event (id STRING, error_code STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY failed_events SCHEMA failed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
       CREATE VHOST edge give-up-short-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -123,9 +126,8 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -134,7 +136,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         TO api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 5m WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, error_code = error.class
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
@@ -176,8 +178,8 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
       CREATE SCHEMA failed_event (id STRING, error_code STRING, operation STRING);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY failed_events SCHEMA failed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
       CREATE VHOST edge give-up-never-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -185,9 +187,8 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -196,7 +197,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         TO api METHOD 'POST' PATH concat('/events/', input.id)
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 0s WITHOUT BODY
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET id = input.id, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
@@ -249,8 +250,8 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
       CREATE SCHEMA failed_event (seq I64, error_code STRING);
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY failed_events SCHEMA failed_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
       CREATE VHOST edge give-up-setup-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -258,9 +259,8 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}',
@@ -272,7 +272,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO failed_events
+        ON ANY ERROR SEND TO failed_events
           SET seq = input.seq, error_code = error.class
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;

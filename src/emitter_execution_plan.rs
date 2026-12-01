@@ -21,9 +21,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::RecordEnvelope;
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, CodecName, CreateEmitter, EmitterInstances, EmitterName,
-    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, ErrorPolicies, Expression,
-    FieldName, FlushPolicy, HeaderValues, InputCollectPolicy, MaterializedStateDependency, Model,
-    ModelKind, ModelName, NodeRef, PropertyDeclaration, RelayName, ResolvedBranching,
+    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FlushPolicy,
+    GeneralErrorPolicy, HeaderValues, InputCollectPolicy, MaterializedStateDependency, Model,
+    ModelKind, ModelName, NodeRef, PropertyDeclaration, RelayName, ResolvedParametrization,
     ResolvedParametrizerPartitions, RouteConstruction, ScheduledNodes, SchemaDefinition,
     SchemaField, SchemaName, Unit, UnitKind, parse_duration_text,
 };
@@ -121,7 +121,7 @@ pub(crate) struct EmitterRoutePlan {
 pub(crate) enum EmitterOrderingGroupPlan {
     Expression {
         program: SpannedNode<Program>,
-        sources: BTreeMap<RelayName, ResolvedBranching>,
+        sources: BTreeMap<RelayName, ResolvedParametrization>,
     },
 }
 
@@ -162,7 +162,7 @@ pub(crate) struct EmitterEnvelopePlan {
     pub(crate) fixed: RecordEnvelope,
     /// The values each record computes, absent where the envelope computes none.
     pub(crate) computed: Option<ComputedEnvelopePlan>,
-    pub(crate) sources: BTreeMap<RelayName, ResolvedBranching>,
+    pub(crate) sources: BTreeMap<RelayName, ResolvedParametrization>,
     pub(crate) partition_from_branch: bool,
 }
 
@@ -241,7 +241,7 @@ impl EmitterUnitPlan {
 struct DecidedInputs<'a> {
     inputs: Vec<EmitterInputPlan>,
     schema: StdArc<arrow_schema::Schema>,
-    branching: &'a ResolvedBranching,
+    parametrization: &'a ResolvedParametrization,
 }
 
 /// The units of one input relay that one unit of an emitter reads.
@@ -273,7 +273,9 @@ pub(crate) struct EmitterExecutionPlan {
     /// The envelope every record carries, absent where the emitter writes none.
     pub(crate) envelope: Option<EmitterEnvelopePlan>,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) error_policies: ErrorPolicies,
+    /// Whether handling an error with the emitter's arms can read the row it names.
+    pub(crate) error_arms_read_rows: bool,
+    pub(crate) general_error_policy: GeneralErrorPolicy,
     pub(crate) materialized_state: Vec<MaterializedStateDependency>,
 }
 
@@ -323,7 +325,7 @@ impl EmitterExecutionPlan {
                 relay: relay.clone(),
                 from_where,
                 retention: planned.retention,
-                partitions: planned.branching.partitions(),
+                partitions: planned.parametrization.partitions(),
             });
         }
         let first_input = first_input.ok_or_else(|| {
@@ -334,7 +336,7 @@ impl EmitterExecutionPlan {
         Ok(DecidedInputs {
             inputs,
             schema: first_input.schema.arrow_schema(),
-            branching: &first_input.branching,
+            parametrization: &first_input.parametrization,
         })
     }
 
@@ -343,17 +345,17 @@ impl EmitterExecutionPlan {
     fn decide_units<'a>(
         emitter: &CreateEmitter,
         units: impl Iterator<Item = &'a Unit>,
-        branching: &ResolvedBranching,
+        parametrization: &ResolvedParametrization,
     ) -> error_stack::Result<EmitterUnitPlan, EmitterExecutionPlanError> {
         let plan = if emitter.instances == EmitterInstances::PerPartition
-            && branching.is_awaiting_topology()
+            && parametrization.is_awaiting_topology()
         {
             EmitterUnitPlan::AWAITING_TOPOLOGY
         } else {
             let declared = match emitter.instances {
                 EmitterInstances::Count(count) => count,
                 EmitterInstances::PerPartition => {
-                    let partitions = branching.partitions().ok_or_else(|| {
+                    let partitions = parametrization.partitions().ok_or_else(|| {
                         Report::new(EmitterExecutionPlanError::UnitDeclaration {
                             emitter: emitter.name.clone(),
                         })
@@ -415,7 +417,7 @@ impl EmitterExecutionPlan {
         let DecidedInputs {
             inputs,
             schema: input_schema,
-            branching,
+            parametrization,
         } = Self::decide_inputs(emitter, activation)?;
         let scheduled = nodes
             .get(&NodeRef::new(ModelKind::Emitter, &emitter.name))
@@ -424,7 +426,7 @@ impl EmitterExecutionPlan {
                     emitter: emitter.name.clone(),
                 })
             })?;
-        let units = Self::decide_units(emitter, scheduled.units.keys(), branching)?;
+        let units = Self::decide_units(emitter, scheduled.units.keys(), parametrization)?;
         let codec = emitter.body.codec().cloned();
         let output_schema = match emitter.connector.as_ref() {
             nervix_models::EmitterEntity::Client(nervix_models::ClientEmitter::Consumer(
@@ -496,7 +498,8 @@ impl EmitterExecutionPlan {
             ordering_group,
             envelope,
             flush_policy: emitter.flush_policy.clone(),
-            error_policies: emitter.error_policies.clone(),
+            error_arms_read_rows: emitter.error_arms.read_rows(),
+            general_error_policy: emitter.general_error_policy.clone(),
             materialized_state: emitter.materialized_state.clone(),
         })
     }
@@ -520,14 +523,14 @@ impl EmitterExecutionPlan {
     fn sources(
         emitter: &CreateEmitter,
         activation: &DomainActivationPlan,
-    ) -> BTreeMap<RelayName, ResolvedBranching> {
+    ) -> BTreeMap<RelayName, ResolvedParametrization> {
         let mut sources = BTreeMap::new();
         for relay in emitter.from.relays() {
             let planned = activation
                 .relays
                 .get(relay)
                 .verified("all emitter sources were resolved");
-            sources.insert(relay.clone(), planned.branching.clone());
+            sources.insert(relay.clone(), planned.parametrization.clone());
         }
         sources
     }
@@ -899,8 +902,8 @@ impl EmitterExecutionPlans {
 )]
 mod tests {
     use nervix_models::{
-        AckMode, ClientName, EmitterBody, EmitterEntity, ErrorPolicies, FlushPolicy, HttpEmitter,
-        HttpRequestEmitter, ProcessorInputs, RetryPolicy, SqsEmitter, SqsQueueEmitter,
+        AckMode, ClientName, EmitterBody, EmitterEntity, FlushPolicy, GeneralErrorPolicy,
+        HttpEmitter, HttpRequestEmitter, ProcessorInputs, RetryPolicy, SqsEmitter, SqsQueueEmitter,
         ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nonzero_ext::nonzero;
@@ -930,7 +933,8 @@ mod tests {
             connector: Box::new(connector),
             batch: None,
             flush_policy: FlushPolicy::Immediate,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -970,8 +974,8 @@ mod tests {
         }
     }
 
-    fn branching(partitions: ResolvedParametrizerPartitions) -> ResolvedBranching {
-        ResolvedBranching::branched(named("by_tenant"), key_schema(), partitions)
+    fn parametrization(partitions: ResolvedParametrizerPartitions) -> ResolvedParametrization {
+        ResolvedParametrization::parametrized(named("by_tenant"), key_schema(), partitions)
     }
 
     fn input(relay: &str, partitions: Option<ResolvedParametrizerPartitions>) -> EmitterInputPlan {
@@ -1007,7 +1011,7 @@ mod tests {
 
     #[test]
     fn scheduled_units_must_be_exactly_the_declared_instances() {
-        let four = branching(partitions(4));
+        let four = parametrization(partitions(4));
         let single = EmitterExecutionPlan::decide_units(
             &instanced(EmitterInstances::ONE),
             [Unit::SINGLE].iter(),
@@ -1040,7 +1044,7 @@ mod tests {
             EmitterExecutionPlan::decide_units(
                 &instanced(EmitterInstances::PerPartition),
                 [Unit::SINGLE].iter(),
-                &branching(ResolvedParametrizerPartitions::ONE),
+                &parametrization(ResolvedParametrizerPartitions::ONE),
             )
             .expect("one partition runs as the single unit"),
             EmitterUnitPlan::SINGLE
@@ -1067,9 +1071,10 @@ mod tests {
 
     #[test]
     fn an_emitter_awaiting_inherited_topology_has_no_running_units() {
-        let branching = ResolvedBranching::awaiting_topology(named("by_tenant"), key_schema());
+        let parametrization =
+            ResolvedParametrization::awaiting_topology(named("by_tenant"), key_schema());
         let emitter = instanced(EmitterInstances::PerPartition);
-        let plan = EmitterExecutionPlan::decide_units(&emitter, [].iter(), &branching)
+        let plan = EmitterExecutionPlan::decide_units(&emitter, [].iter(), &parametrization)
             .expect("an unresolved inherited branch has no execution units");
         assert_eq!(plan, EmitterUnitPlan::AWAITING_TOPOLOGY);
         assert_eq!(
@@ -1082,8 +1087,9 @@ mod tests {
             EmitterInputUnits::Units(Vec::new())
         );
         for units in [vec![Unit::SINGLE], vec![instance(0)]] {
-            let error = EmitterExecutionPlan::decide_units(&emitter, units.iter(), &branching)
-                .expect_err("an unresolved branch cannot invent an execution unit");
+            let error =
+                EmitterExecutionPlan::decide_units(&emitter, units.iter(), &parametrization)
+                    .expect_err("an unresolved branch cannot invent an execution unit");
             assert!(matches!(
                 error.current_context(),
                 EmitterExecutionPlanError::UnitDeclaration { .. }

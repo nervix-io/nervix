@@ -7,9 +7,9 @@ use meticulous::OptionExt as _;
 use ubyte::ByteUnit;
 
 use crate::{
-    AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, ExecutionConfig,
-    ExecutionConfigError, Executor, MemoryBudgets, MemoryClass, OperationLimits, StorageClass,
-    WorkerCounts,
+    ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
+    ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets, MemoryClass, OperationLimits,
+    StorageClass, WorkerCounts,
 };
 
 fn one() -> NonZeroUsize {
@@ -1029,6 +1029,35 @@ async fn a_charge_drawn_from_an_allowance_keeps_its_share_and_reports_growth_bey
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
+/// An optional extra an operation goes without, a growth its share has no room for now, never
+/// makes the operation run again: its own answer without the extra stands.
+#[nervix_primitives::test]
+async fn an_optional_growth_its_share_has_no_room_for_never_runs_the_operation_again() {
+    let executor = small_executor();
+    let mut attempts = 0_u32;
+    let went_without = executor
+        .within_allowance(MemoryClass::Bulk, 8192, |bulk| {
+            attempts += 1;
+            async move {
+                let mut charge = bulk.reserve(MemoryClass::Bulk, 4096).await?;
+                charge
+                    .try_grow_to(8192)
+                    .expect("the share has room for the first extra");
+                let refused = charge.try_grow_to(12_288).is_err();
+                Ok::<_, error_stack::Report<AdmissionError>>(refused)
+            }
+        })
+        .await
+        .expect("the class grants the share")
+        .expect("the operation answers");
+    assert!(went_without, "the share has no room for the second extra");
+    assert_eq!(
+        attempts, 1,
+        "an optional growth the share has no room for runs nothing again"
+    );
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+}
+
 /// A charge in a class without room for it outside any allowance still waits, and a growth
 /// refusal there reports the charge's own target.
 #[nervix_primitives::test]
@@ -1088,7 +1117,7 @@ async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_
     let (started, has_started) = nervix_primitives::sync::oneshot::channel();
     let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
     let occupying = executor
-        .try_reserve(MemoryClass::Bulk, 1)
+        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .expect("the untouched bulk class has room");
     let occupied = executor.clone();
     let running = nervix_primitives::task::spawn(async move {
@@ -1108,7 +1137,7 @@ async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_
         .await
         .expect("the occupying job reports once it holds the one worker");
     let first_charge = executor
-        .try_reserve(MemoryClass::Bulk, 1)
+        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .expect("the bulk class has room for the first waiting job");
     let first_submitter = executor.clone();
     let first = nervix_primitives::task::spawn(async move {
@@ -1122,7 +1151,7 @@ async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_
     }
 
     let second_charge = executor
-        .try_reserve(MemoryClass::Bulk, 1)
+        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .expect("the bulk class has room for the second waiting job");
     let mut second = Box::pin(executor.run_storage(
         StorageClass::Filesystem,
@@ -1235,7 +1264,7 @@ async fn a_snapshot_reads_each_worker_class_by_its_name() {
     for class in submitted {
         nervix_primitives::task::consume_budget().await;
         let charge = executor
-            .try_reserve(MemoryClass::Bulk, 1)
+            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .expect("the bulk class has room for one job at a time");
         executor
             .run_storage(class, charge, |_charge, _| ())

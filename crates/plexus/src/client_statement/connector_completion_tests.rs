@@ -126,7 +126,7 @@ fn connector_expression_positions_keep_their_declared_function_scope() {
     ));
     for (input, scope) in [
         (
-            "CREATE JUNCTION j FROM incoming UNBRANCHED TO outgoing INVOKE co",
+            "CREATE JUNCTION j FROM incoming UNPARAMETRIZED TO outgoing INVOKE co",
             BuiltinFunctionScope::Ordinary,
         ),
         (

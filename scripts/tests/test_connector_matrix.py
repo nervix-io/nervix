@@ -25,7 +25,12 @@ def declarations():
             "headers": {"layout": "ordered_repeats", "names": "exact",
                         "layout_meaning": "every header in the order it was written",
                         "names_meaning": "a name matches only itself", "values": None},
-            "every_node": False, "position": "replayable",
+            "host": {"every_node": False, "drive": "reads",
+                     "runs": ["the host reads one batch after another",
+                              "unacknowledged intake flushes once its ingest group is full or idle",
+                              "input taken in while paused is dispatched, because a pause reads nothing further"],
+                     "resolver": "not used"},
+            "position": "replayable",
             "confirmation": "answered",
             "bounds": {
                 "buffers": [{"holds": "messages prefetched per partition", "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
@@ -47,13 +52,16 @@ def declarations():
             "batch": "optional", "batch_maximum": None, "frame_limits": None,
             "body": "ENCODE USING <codec>", "batch_transformation": False,
             "envelope": [], "properties": [], "value_contract": None,
+            "external_code": {"space": "librdkafka error name",
+                              "form": "upper-case words joined by underscores",
+                              "example": "MSG_SIZE_TOO_LARGE", "outcomes": []},
             "bounds": {
                 "buffers": [],
                 "waits": [{"wait": "produce request", "bound": "`timeout_ms`; unbounded when omitted"}],
                 "driver_limits": [],
                 "deadline_keys": ["timeout_ms"],
             },
-            "template": "CREATE EMITTER <name>\n  FROM <relay> TO KAFKA <client> TOPIC orders\n  MODE <mode> ENCODE USING <codec>\n  FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;",
+            "template": "CREATE EMITTER <name>\n  FROM <relay> TO KAFKA <client> TOPIC orders\n  MODE <mode> ENCODE USING <codec>\n  FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
         }],
         "clients": [{"kind": "KAFKA", "pool": "unpooled", "config_owner": "driver", "options": [],
                      "keys": [{"name": "sasl.password", "presence": "optional", "type": "string",
@@ -74,6 +82,31 @@ def reasons():
 
 
 class ConnectorMatrixTests(unittest.TestCase):
+    def test_external_outcomes_follow_the_compiled_declaration(self):
+        surface = declarations()
+        surface["emit"][0]["external_code"]["outcomes"] = [
+            {"answer": "403", "outcome": "misconfigured"},
+            {"answer": "08006", "outcome": "transient"},
+        ]
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| External outcomes | `403`: misconfigured<br>`08006`: transient |", text)
+
+    def test_the_host_policy_follows_the_declaration(self):
+        surface = declarations()
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| Every live node | no; scheduled owner |", text)
+        self.assertIn("| How the host runs it | the host reads one batch after another<br>"
+                      "unacknowledged intake flushes once its ingest group is full or idle<br>"
+                      "input taken in while paused is dispatched, because a pause reads nothing further |", text)
+        self.assertIn("| Node resolver | not used |", text)
+        surface["ingest"][0]["host"] = {"every_node": True, "drive": "requests",
+                                        "runs": ["this node's listeners hand the host each request as it arrives"],
+                                        "resolver": "required; the connector resolves every host it dials through it"}
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| Every live node | yes |", text)
+        self.assertIn("| How the host runs it | this node's listeners hand the host each request as it arrives |", text)
+        self.assertIn("| Node resolver | required; the connector resolves every host it dials through it |", text)
+
     def test_payload_facts_render_the_declared_required_counts(self):
         surface = declarations()
         surface["ingest"][0]["payload"] = ["payload.bytes: U64", "payload.rows: U64"]
@@ -223,8 +256,23 @@ class ConnectorMatrixTests(unittest.TestCase):
                       "`STALLED PEER timeout_ms`", "holds no buffer between its transport",
                       "no client deadline key bounds a wait",
                       "`write_header`; `ordered_repeats`, exact names: every header in the order "
-                      "it was written; a name matches only itself"]:
+                      "it was written; a name matches only itself",
+                      "| External code (`error.external_code`) | librdkafka error name: upper-case "
+                      "words joined by underscores; for example `MSG_SIZE_TOO_LARGE` |"]:
             self.assertIn(value, text)
+
+    def test_an_emitter_without_an_external_code_needs_a_reason(self):
+        surface = declarations()
+        surface["emit"][0]["external_code"] = None
+        with self.assertRaisesRegex(ValueError, "external_code"):
+            matrix.render_matrix(surface, reasons())
+        notes = reasons()
+        notes["KAFKA TOPIC"]["external_code"] = "The broker answers with no code of its own."
+        text = matrix.render_matrix(surface, notes)
+        self.assertIn("| External code (`error.external_code`) | Not offered: The broker answers "
+                      "with no code of its own. |", text)
+        with self.assertRaisesRegex(ValueError, "external_code"):
+            matrix.render_matrix(declarations(), notes)
 
     def test_header_models_group_each_side_and_absent_headers_need_a_reason(self):
         surface = declarations()

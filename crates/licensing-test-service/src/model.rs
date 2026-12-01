@@ -176,6 +176,7 @@ pub struct Model {
     activations: BTreeMap<Uuid, HeldActivation>,
     responses: BTreeMap<RequestIdentity, SavedResponse>,
     faults: VecDeque<Fault>,
+    refresh_tampering: Option<Tamper>,
     fault_observations: Vec<FaultObservation>,
     held_response: Option<ResponseGate>,
     refusal: Option<ProblemKind>,
@@ -247,6 +248,7 @@ impl Model {
             activations: BTreeMap::new(),
             responses: BTreeMap::new(),
             faults: VecDeque::new(),
+            refresh_tampering: None,
             fault_observations: Vec::new(),
             held_response: None,
             refusal: None,
@@ -257,6 +259,11 @@ impl Model {
     pub fn script(&mut self, fault: Fault) {
         assert!(self.faults.len() < MAX_ENTRIES);
         self.faults.push_back(fault);
+    }
+
+    /// Holds the same response fault across attempts to refresh a committed activation.
+    pub fn tamper_committed_refreshes(&mut self, tampering: Option<Tamper>) {
+        self.refresh_tampering = tampering;
     }
 
     pub fn hold_next_response(&mut self) {
@@ -364,6 +371,16 @@ impl Model {
         let request = match self.verify_request(compact, route) {
             Ok(request) => request,
             Err(error) => return (problem(error.current_context().kind.clone(), None), None),
+        };
+        let fault = match (fault, &request) {
+            (
+                None,
+                Request::Refresh {
+                    state: RefreshState::Committed(_),
+                    ..
+                },
+            ) => self.refresh_tampering.map(Fault::Tamper),
+            (fault, _) => fault,
         };
         if self.requests.len() >= MAX_ENTRIES {
             return (

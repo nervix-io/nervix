@@ -34,14 +34,16 @@ use super::{
 };
 use crate::{
     AcknowledgementConfirmation, BatchUnavailability, ByteSizeUnit, ClientName, ConnectorKind,
-    DeclaredDelivery, DeclaredQuiesce, DomainClockPeriod, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, EndpointIngestMode, EndpointName, EndpointType,
-    Expression, HeaderLayout, HeaderModel, HttpApplicationHeaders, HttpHeaderName, HttpHeaderValue,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReference, IngestorReferenceKind, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PayloadSizeLimit, PositionClass,
+    DeclaredDelivery, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod, EmitterBatchLegality,
+    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
+    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EndpointIngestMode,
+    EndpointName, EndpointType, Expression, FirstPoll, HeaderLayout, HeaderModel,
+    HttpApplicationHeaders, HttpHeaderName, HttpHeaderValue, IngestAcknowledgement,
+    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit,
+    PollIntakeBatch, PositionClass,
 };
 
 configured_client!(Http: unpooled, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
@@ -407,7 +409,15 @@ impl IngestorDeclaration for HttpRequestIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: HTTP_REQUEST_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Polls(DeclaredPolls {
+                first: FirstPoll::Immediate,
+                // A poll answers at most one message, its response body.
+                batch: PollIntakeBatch::OneMessage,
+            }),
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Http),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -519,7 +529,11 @@ impl IngestorDeclaration for HttpEndpointIngestor {
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: HTTP_ENDPOINT_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: true,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::EveryNode,
+            drive: IngestorDrive::Requests,
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Endpoint(EndpointType::Http),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -729,6 +743,15 @@ impl EmitterDeclaration for HttpRequestEmitter {
         ],
         envelope: &[],
         properties: &[],
+        external_code: Some(crate::ExternalCodeDeclaration {
+            space: "HTTP status code",
+            form: "three decimal digits",
+            example: "422",
+            outcomes: &[crate::ExternalOutcomeDeclaration {
+                answer: crate::ExternalResponseCode::Number(403),
+                outcome: crate::ConnectorOutcome::Misconfiguration,
+            }],
+        }),
         bounds: HTTP_REQUEST_EMITTER_BOUNDS,
     };
 }

@@ -93,6 +93,7 @@ shuttle = [
 # Test-only feature used by the standard test recipes for fault injection, random multinode
 # scheduling, and lower intentionally expensive password hashing parameters.
 testing = [
+  "dep:nervix-connector-fake",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
   "nervix-consensus/testing",
@@ -151,7 +152,7 @@ multer = { workspace = true }
 nervix-approx-into = { workspace = true }
 nervix-backup = { workspace = true }
 nervix-bounded-write = { workspace = true }
-nervix-branch-instances = { workspace = true }
+nervix-branches = { workspace = true }
 nervix-checkpoint-replication = { workspace = true }
 nervix-client-wire = { workspace = true, features = ["grpc"] }
 nervix-columnar-json = { workspace = true }
@@ -182,6 +183,7 @@ nervix-crypto-policy = { workspace = true }
 nervix-dataflow-graph = { workspace = true }
 nervix-deadlock = { workspace = true, optional = true }
 nervix-dns = { workspace = true }
+nervix-duration-interchange = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-expiry-map = { workspace = true }
 nervix-interconnect = { workspace = true }
@@ -348,7 +350,7 @@ members = [
   "crates/backup",
   "crates/benchmark",
   "crates/bounded-write",
-  "crates/branch-instances",
+  "crates/branches",
   "crates/checkpoint-replication",
   "crates/client-core",
   "crates/client-ffi",
@@ -386,6 +388,7 @@ members = [
   "crates/dataflow-graph",
   "crates/deadlock",
   "crates/dns",
+  "crates/duration-interchange",
   "crates/execution",
   "crates/expiry-map",
   "crates/interconnect",
@@ -630,7 +633,7 @@ nervix-approx-into = { package = "nervix-approx-into", path = "crates/approx-int
 nervix-arbitrary = { package = "nervix-arbitrary", path = "crates/arbitrary" }
 nervix-backup = { package = "nervix-backup", path = "crates/backup" }
 nervix-bounded-write = { package = "nervix-bounded-write", path = "crates/bounded-write" }
-nervix-branch-instances = { package = "nervix-branch-instances", path = "crates/branch-instances" }
+nervix-branches = { package = "nervix-branches", path = "crates/branches" }
 nervix-checkpoint-replication = { package = "nervix-checkpoint-replication", path = "crates/checkpoint-replication" }
 nervix-client-core = { package = "nervix-client-core", path = "crates/client-core" }
 nervix-client-ffi = { package = "nervix-client-ffi", path = "crates/client-ffi" }
@@ -664,6 +667,7 @@ nervix-crypto-policy = { path = "crates/crypto/policy" }
 nervix-dataflow-graph = { package = "nervix-dataflow-graph", path = "crates/dataflow-graph" }
 nervix-deadlock = { package = "nervix-deadlock", path = "crates/deadlock" }
 nervix-dns = { package = "nervix-dns", path = "crates/dns" }
+nervix-duration-interchange = { package = "nervix-duration-interchange", path = "crates/duration-interchange" }
 nervix-execution = { package = "nervix-execution", path = "crates/execution" }
 nervix-expiry-map = { package = "nervix-expiry-map", path = "crates/expiry-map" }
 nervix-interconnect = { package = "nervix-interconnect", path = "crates/interconnect" }
@@ -748,7 +752,9 @@ rcgen = { version = "0.13", default-features = false, features = [
 # Keep the AWS-LC support from PR #850 and the librdkafka 2.12.1 backport of duplicate FETCH_STOP fix #5574.
 # The fork builds librdkafka's TLS on the aws-lc-sys that aws-lc-rs links, so an aws-lc-rs upgrade
 # that moves to another aws-lc-sys moves the fork too; `just ratchet` refuses a second AWS-LC.
-rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop", default-features = false }
+# It also names an error code as librdkafka's rd_kafka_err2name does, which the Kafka emitter
+# reports to its error routes, and tells a broker's codes from librdkafka's own.
+rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
 redis = { version = "1.1.0", default-features = false, features = [
   "aio",
   "bb8",
@@ -895,6 +901,11 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # parsed from an acknowledgement subject without constructing another client context.
 # The same maintained driver also exposes borrowed credentials for external nonce signers.
 async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042d3afaeb2eff67896843599cd7ee5c6f7" }
+# Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
+# one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
+# one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
+# runs rather than outgrow the message, until a release bounds them.
+chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

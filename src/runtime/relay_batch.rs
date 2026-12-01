@@ -180,7 +180,7 @@ impl RelayRecordBatch {
         self.batch.batch()
     }
 
-    /// The concrete branch of every row, in row order.
+    /// The branch of every row, in row order.
     pub(crate) fn branch_keys(&self) -> &[Option<BranchKey>] {
         &self.keys
     }
@@ -212,9 +212,9 @@ impl RelayRecordBatch {
         Self::from_messages(schema, vec![RelayMessage { key, record, acks }])
     }
 
-    /// One unbranched row of `schema` without acknowledgements, for tests outside the runtime.
+    /// One unparametrized row of `schema` without acknowledgements, for tests outside the runtime.
     #[cfg(test)]
-    pub(crate) fn unbranched_for_test(schema: Arc<CompiledSchema>, record: RuntimeRow) -> Self {
+    pub(crate) fn unparametrized_for_test(schema: Arc<CompiledSchema>, record: RuntimeRow) -> Self {
         meticulous::ResultExt::assured(
             Self::single(schema, None, record, AckSet::empty()),
             "a test row is built for the schema it is batched under",

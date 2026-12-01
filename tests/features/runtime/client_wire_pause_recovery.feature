@@ -8,24 +8,24 @@ Feature: Transaction-owned domain pause recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       """
     Given the next model command in domain "{{domain}}" finds an orphaned pause after admission
     When this Plexus command request with execution reference "orphaned-pause-{{test_id}}" is executed on the leader node
       """
-      CREATE RELAY recovered_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY recovered_input SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the orphaned pause in domain "{{domain}}" was delivered to the model command
     And the last command request succeeded
     When this Plexus command request with execution reference "orphaned-pause-{{test_id}}" is executed on the leader node
       """
-      CREATE RELAY recovered_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY recovered_input SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the last command request succeeded
     When these Plexus statements are executed on the leader node
       """
-      CREATE RELAY after_orphan SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY after_orphan SCHEMA pause_event UNPARAMETRIZED;
       SHOW CREATE RELAY after_orphan;
       """
     Then the last command output contains
@@ -46,7 +46,7 @@ Feature: Transaction-owned domain pause recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "first_leader"
@@ -79,7 +79,7 @@ Feature: Transaction-owned domain pause recovery
     Then the last command request succeeded
     When these Plexus statements are executed on the leader node
       """
-      CREATE RELAY after_pause SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY after_pause SCHEMA pause_event UNPARAMETRIZED;
       SHOW CREATE SCHEMA pause_event;
       """
     Then the last command output contains
@@ -94,7 +94,7 @@ Feature: Transaction-owned domain pause recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       BEGIN;
       ALTER SCHEMA pause_event ADD FIELD note STRING OPTIONAL;
@@ -122,13 +122,13 @@ Feature: Transaction-owned domain pause recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       """
     Given the leader refuses the next model publication in domain "{{domain}}" and the pause release after it with "a lapsed leader lease"
     When these Plexus statements are executed on the leader node
       """
-      CREATE RELAY lapsed_publication SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY lapsed_publication SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the last command output contains
       """
@@ -137,7 +137,7 @@ Feature: Transaction-owned domain pause recovery
     And the refusal of the model publication in domain "{{domain}}" and of its pause release was delivered
     When these Plexus statements are executed on the leader node
       """
-      CREATE RELAY after_lapsed_publication SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY after_lapsed_publication SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the last command output contains
       """
@@ -157,13 +157,13 @@ Feature: Transaction-owned domain pause recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       """
     Given the leader refuses the next model publication in domain "{{domain}}" and the pause release after it with "a saturated consensus log"
     When these Plexus statements are executed on the leader node
       """
-      CREATE RELAY saturated_publication SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY saturated_publication SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the last command output contains
       """
@@ -172,7 +172,66 @@ Feature: Transaction-owned domain pause recovery
     And the refusal of the model publication in domain "{{domain}}" and of its pause release was delivered
     When these Plexus statements are executed on the leader node
       """
-      CREATE RELAY after_saturated_publication SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY after_saturated_publication SCHEMA pause_event UNPARAMETRIZED;
+      """
+    Then the last command output contains
+      """
+      quiesce level: DOMAIN_PAUSE
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @client_wire_pause_adopted_drain_timeout @deloxide_stress
+  Scenario Outline: A model command whose adopted pause does not drain in time releases the pause and records one outcome on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA pause_event (key I64);
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
+      START;
+      """
+    Given the leader refuses the next model publication in domain "{{domain}}" and the pause release after it with "a lapsed leader lease"
+    And the refused pause release in domain "{{domain}}" also forces the next domain drain to time out
+    When this Plexus command request with execution reference "adopted-drain-{{test_id}}" is executed on the leader node
+      """
+      CREATE RELAY adopted_drain SCHEMA pause_event UNPARAMETRIZED;
+      """
+    Then the last command error contains
+      """
+      timed out draining domain
+      """
+    And the last command request has a known failed outcome
+    And the refusal of the model publication in domain "{{domain}}" and of its pause release was delivered
+    When this Plexus command request is executed on the leader node
+      """
+      SHOW TRANSACTIONS;
+      """
+    Then the only failed transaction id is saved as placeholder "transaction_id"
+    And transaction "{{transaction_id}}" eventually has state "FAILED"
+    And transaction "{{transaction_id}}" report step 1 eventually records planned quiesce "DOMAIN_PAUSE", actual quiesce "DOMAIN_PAUSE", execution "FAILED", and outcomes "REQUESTED,CONFIRMED,FAILED,RELEASED"
+    When this Plexus command request with execution reference "adopted-drain-{{test_id}}" is executed on the leader node
+      """
+      CREATE RELAY adopted_drain SCHEMA pause_event UNPARAMETRIZED;
+      """
+    Then the last command error contains
+      """
+      timed out draining domain
+      """
+    And the last command request has a known failed outcome
+    When this Plexus command request is executed on the leader node
+      """
+      SHOW TRANSACTIONS;
+      """
+    Then the only failed transaction id is saved as placeholder "repeated_transaction_id"
+    And placeholder "repeated_transaction_id" equals placeholder "transaction_id"
+    When these Plexus statements are executed on the leader node
+      """
+      CREATE RELAY after_adopted_drain SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the last command output contains
       """
@@ -192,7 +251,7 @@ Feature: Transaction-owned domain pause recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       BEGIN;
       ALTER SCHEMA pause_event ADD FIELD note STRING OPTIONAL;
@@ -250,7 +309,7 @@ Feature: Transaction-owned domain pause recovery
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       BEGIN;
       ALTER SCHEMA pause_event ADD FIELD note STRING OPTIONAL;

@@ -22,7 +22,7 @@ Feature: SQS emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -33,10 +33,9 @@ Feature: SQS emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SQS CLIENT sqs_main
         CONFIG {
@@ -48,7 +47,6 @@ Feature: SQS emission
         CREATE SQS QUEUE EMITTER sqs_notifications FROM notifications TO sqs_main QUEUE 'notifications_out_{{test_id}}' SEND <publishing_mode> MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -104,8 +102,8 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -116,9 +114,8 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -135,7 +132,7 @@ Feature: SQS emission
       INHERIT ALL
       INVOKE write_header(input.header_name, "test")
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO emitter_errors
+      ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           source_user_id = input.user_id
       ON GENERAL ERROR LOG;
@@ -191,8 +188,8 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC note_codec
       FROM WIRE SCHEMA note_wire
       TO SCHEMA note_event;
-      CREATE RELAY notes SCHEMA note_event UNBRANCHED;
-      CREATE RELAY emitter_errors SCHEMA emitter_error UNBRANCHED;
+      CREATE RELAY notes SCHEMA note_event UNPARAMETRIZED;
+      CREATE RELAY emitter_errors SCHEMA emitter_error UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -203,9 +200,8 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING note_codec
       TO notes
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -221,7 +217,7 @@ Feature: SQS emission
       ENCODE USING note_codec
       INHERIT ALL
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO emitter_errors
+      ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           source_user_id = input.user_id
       ON GENERAL ERROR LOG;
@@ -276,7 +272,7 @@ Feature: SQS emission
       TO SCHEMA order_event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -288,10 +284,9 @@ Feature: SQS emission
       TIMESTAMP NOW
       TO orders
       INHERIT ALL
-      BRANCHED BY by_tenant
+      PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -311,7 +306,6 @@ Feature: SQS emission
       ENCODE USING order_codec
       INHERIT ALL
       FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -365,7 +359,7 @@ Feature: SQS emission
       TO SCHEMA order_event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY orders SCHEMA order_event BRANCHED BY by_tenant;
+      CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -377,10 +371,9 @@ Feature: SQS emission
       TIMESTAMP NOW
       TO orders
       INHERIT ALL
-      BRANCHED BY by_tenant
+      PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -398,7 +391,6 @@ Feature: SQS emission
       INHERIT ALL
       WHERE input.sequence != (2 AS I64)
       FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -455,8 +447,8 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC order_codec
       FROM WIRE SCHEMA order_wire
       TO SCHEMA order_event;
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
-      CREATE RELAY rejected_orders SCHEMA rejected_order UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE RELAY rejected_orders SCHEMA rejected_order UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -468,9 +460,8 @@ Feature: SQS emission
       TIMESTAMP NOW
       TO orders
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -491,7 +482,7 @@ Feature: SQS emission
       INHERIT ALL
       WHERE input.sequence != (3 AS I64)
       FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR SEND TO rejected_orders
+      ON ANY ERROR SEND TO rejected_orders
         SET tenant = input.tenant,
             sequence = input.sequence,
             error_code = error.class,
@@ -555,7 +546,7 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC reading_codec
       FROM WIRE SCHEMA reading_wire
       TO SCHEMA reading;
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -566,9 +557,8 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING reading_codec
       TO readings
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -588,7 +578,6 @@ Feature: SQS emission
         write_header('user', input.user_id),
         write_header('digest', hex_decode('00ff10'))
       FLUSH EACH 100ms MAX BATCH SIZE 2MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -637,7 +626,7 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC order_codec
       FROM WIRE SCHEMA order_wire
       TO SCHEMA order_event;
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -648,9 +637,8 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING order_codec
       TO orders
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -668,7 +656,6 @@ Feature: SQS emission
       DEDUPLICATION ID input.order_id
       INHERIT ALL
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -712,7 +699,7 @@ Feature: SQS emission
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress
       CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -723,9 +710,8 @@ Feature: SQS emission
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE SQS CLIENT sqs_main
       CONFIG {
@@ -742,7 +728,6 @@ Feature: SQS emission
       DELAY 5s
       INHERIT ALL
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -758,4 +743,86 @@ Feature: SQS emission
     Examples:
       | cluster_size | send   |
       | 1            | SINGLE |
+      | 3            | BATCH  |
+
+  @sqs_publish_give_up
+  Scenario Outline: An SQS emitter whose queue is deleted gives up its row with the queue service's error code
+    Given SQS is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "deleted_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE SCHEMA failed_event (
+        seq I64,
+        error_code STRING,
+        operation STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge sqs-give-up-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE EMITTER deleted FROM events
+        TO sqs_main QUEUE 'deleted_{{test_id}}' SEND <send>
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 2s
+          ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events
+          SET seq = input.seq,
+              error_code = error.class,
+              operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    And http payload is posted to host "sqs-give-up-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1}]
+      """
+    Then the observed broker receives a payload
+      """
+      {"seq":1}
+      """
+    # The emitter keeps the queue URL it resolved, and the queue service answers every later send
+    # to it with QueueDoesNotExist, which the emitter retries as a failure of its destination until
+    # GIVE UP AFTER passes. The row then fails as unavailable and names that code.
+    When SQS queue "deleted_{{test_id}}" is deleted
+    And http payload is posted to host "sqs-give-up-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":2}]
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":2 | "error_code":"unavailable" | "operation":"publish" | "external_code":"QueueDoesNotExist"
+      """
+
+    Examples:
+      | cluster_size | send   |
+      | 1            | SINGLE |
+      | 3            | SINGLE |
+      | 1            | BATCH  |
       | 3            | BATCH  |

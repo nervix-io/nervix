@@ -2,11 +2,12 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Projecting an observed failure to its fixed refusal, growing an inspection's charge
-//!   without waiting while it holds part of its class, the unit owner an inspection asks, the
-//!   resume position of a continuation within one unit, complete count accumulation, the distinct
-//!   names of the columns a section appends to its payload, and the command result that carries a
-//!   read's envelope beside its requested projection.
-//! - **Depends on.** Committed schedules, typed inspection identities and bounded execution.
+//!   without waiting while it holds part of its class, the node runs a read is bound to, the unit
+//!   owner an inspection asks, the resume position of a continuation within one unit, complete
+//!   count accumulation, the distinct names of the columns a section appends to its payload, and
+//!   the command result that carries a read's envelope beside its requested projection.
+//! - **Depends on.** Committed schedules, gossip's live runs, typed inspection identities and
+//!   bounded execution.
 //! - **Must not know.** How any kind of state is held, captured, carried or encoded.
 
 #![cfg_attr(
@@ -14,19 +15,39 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use nervix_client_wire::{StateInspection, StateInspectionResult};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, FieldName, InspectionFormat, ParseAsType, ScheduledNode,
-    SchemaField, StateInspectionCounts, StateInspectionPosition, StateInspectionRejection, Unit,
+    BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, FieldName, InspectionFormat,
+    ParseAsType, ScheduledNode, SchemaField, StateInspectionCounts, StateInspectionPosition,
+    StateInspectionRejection, Unit,
 };
 
 use crate::{
     application::{
         command_result::{CommandResult, RenderedStateInspection},
         model_mutation::{command_error, command_ok},
+        session_service::SessionServiceImpl,
     },
     state_inspection_cursor::StateInspectionCursor,
 };
+
+impl SessionServiceImpl {
+    /// The runs gossip lists live, which a read of runtime state is bound to.
+    pub(super) async fn live_node_incarnations(
+        &self,
+    ) -> BTreeMap<ClusterNodeName, ClusterNodeIncarnation> {
+        self.inner
+            .cluster
+            .gossip_state()
+            .await
+            .latest_nodes_by_id()
+            .into_iter()
+            .map(|(node_id, node)| (node_id, node.incarnation))
+            .collect()
+    }
+}
 
 /// The command result of one state read: its requested projection as the message, a refusal as
 /// a failed command, and the typed envelope beside either.
@@ -81,6 +102,56 @@ pub(super) fn grow_inspection(
         refusal,
         StateInspectionRejection::NotReady,
     ))
+}
+
+/// Runs one owner page `read` within allowances of the state-read, restore metadata and bulk
+/// classes, passing it the bulk allowance's executor, through which the page and its reply take
+/// every charge. The bulk share starts at `bulk` bytes. A read whose share has no room for a
+/// charge it requires gives everything back and runs again within the share it needed, which it
+/// waits for while it holds nothing, so a full class holds the read back and never refuses it. A
+/// row after a page's first joins only while the share has room for it now, so it never makes the
+/// read run again. It returns the read's own outcome, or the refusal of a share larger than the
+/// whole class.
+pub(super) async fn within_owner_page_shares<T, F, Fut>(
+    executor: &nervix_execution::Executor,
+    bulk: u64,
+    read: F,
+) -> Result<T, error_stack::Report<nervix_execution::AdmissionError>>
+where
+    F: Fn(nervix_execution::Executor) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    use nervix_execution::{AdmissionError, MemoryClass};
+
+    let read = &read;
+    executor
+        .within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
+            state_read
+                .within_allowance(MemoryClass::RestoreMetadata, 0, |metadata| async move {
+                    metadata
+                        .within_allowance(MemoryClass::Bulk, bulk, |share| async move {
+                            Ok::<_, error_stack::Report<AdmissionError>>(read(share).await)
+                        })
+                        .await?
+                })
+                .await?
+        })
+        .await?
+}
+
+/// The refusal of an owner page whose allowance could not be had: a share larger than the whole
+/// class is a page this node could never hold, and any other refusal means the node admits no
+/// more work.
+pub(super) fn owner_page_refusal(
+    refusal: error_stack::Report<nervix_execution::AdmissionError>,
+) -> StateInspectionRejection {
+    let reason = match refusal.current_context() {
+        nervix_execution::AdmissionError::ExceedsBudget { .. } => {
+            StateInspectionRejection::ReplyTooLarge
+        }
+        _ => StateInspectionRejection::NotReady,
+    };
+    inspection_refusal(refusal, reason)
 }
 
 /// Project an observed internal failure to the fixed inspection protocol refusal.

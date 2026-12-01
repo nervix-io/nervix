@@ -17,10 +17,11 @@ use nervix_models::{
     BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigFile,
     ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
     ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind, DeclaredBounds,
-    EmitterBatchLegality, EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind,
-    EmitterInstancingCapability, EmitterReferenceKind, HeaderModel, IngestorEntityCapabilities,
-    IngestorEntityKind, IngestorReferenceKind, LocatorDeclaration, LocatorName, OmittedDeadline,
-    OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField,
+    DeclaredPolls, EmitterBatchLegality, EmitterBodyForm, EmitterEntityCapabilities,
+    EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalCodeDeclaration,
+    HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
+    IngestorReferenceKind, LocatorDeclaration, LocatorName, OmittedDeadline, OptionDeclaration,
+    OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
     RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
@@ -147,7 +148,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         headers,
         metadata,
         payload,
-        executes_on_every_cluster_node,
+        host,
         reference: source_reference,
         position_class,
         acknowledgement_confirmation,
@@ -217,8 +218,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
     let location = locator_template(&declared_locators);
     let template = format!(
         "CREATE {} INGESTOR <name>\n  FROM {from}{location}{}\n  MODE <mode>\n  ON QUIESCE \
-         <quiesce>{decode}\n  TO <relay> UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG\n  ON \
-         GENERAL ERROR LOG;",
+         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
         kind.phrase(),
         option_template(declared_options),
     );
@@ -228,10 +228,45 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "payload": payload,
         "reference": reference, "locator": locators(&declared_locators), "options": options,
         "modes": modes, "quiesce": quiesce, "rate_limit": rate_limit, "metadata": metadata,
-        "headers": header_model(headers), "every_node": executes_on_every_cluster_node,
+        "headers": header_model(headers), "host": host_policy(kind, host),
         "position": position_class.as_ref(),
         "confirmation": acknowledgement_confirmation.as_ref(),
         "bounds": bounds(declared_bounds), "template": template,
+    })
+}
+
+/// How the host runs every ingestor of `kind`, each part as the matrix states it.
+fn host_policy(kind: IngestorEntityKind, policy: IngestorHostPolicy) -> Value {
+    let IngestorHostPolicy {
+        execution,
+        drive,
+        resolver,
+    } = policy;
+    let mut parts = vec![drive.meaning().to_owned()];
+    match drive {
+        IngestorDrive::Reads { flush } => {
+            parts.push(format!("unacknowledged intake flushes {}", flush.meaning()));
+        }
+        IngestorDrive::Polls(DeclaredPolls { first, batch }) => {
+            parts.push(first.meaning().to_owned());
+            parts.push(match batch {
+                PollIntakeBatch::OneMessage => "a poll answers at most one message".to_owned(),
+                PollIntakeBatch::Declared(intake) => format!(
+                    "a poll's messages enter in batches of at most {} {}, or of one ingest group \
+                     where that holds fewer",
+                    intake.messages, intake.unit
+                ),
+            });
+        }
+        IngestorDrive::Requests | IngestorDrive::Sessions => {}
+    }
+    parts.push(format!(
+        "input taken in while paused {}",
+        kind.capabilities().quiesced_intake().meaning()
+    ));
+    json!({
+        "every_node": execution.is_every_node(), "drive": drive.as_ref(), "runs": parts,
+        "resolver": resolver.meaning(),
     })
 }
 
@@ -369,6 +404,7 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         options,
         envelope,
         properties,
+        external_code,
         bounds: declared_bounds,
     } = kind.capabilities();
     let reference = match reference {
@@ -415,8 +451,22 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         "batch": batch, "batch_maximum": maximum, "body": body,
         "batch_transformation": requires_batch_transformation,
         "envelope": envelope, "properties": properties,
+        "external_code": external_code.map(external_code_declaration),
         "bounds": bounds(declared_bounds), "template": emitter_template(kind, body),
         "value_contract": otel_value_contract(kind), "frame_limits": frame_limits(kind),
+    })
+}
+
+/// What an emitter entity declares its `error.external_code` holds.
+fn external_code_declaration(declared: ExternalCodeDeclaration) -> Value {
+    let outcomes: Vec<_> = declared
+        .outcomes
+        .iter()
+        .map(|rule| json!({"answer": rule.answer.to_string(), "outcome": rule.outcome.as_ref()}))
+        .collect();
+    json!({
+        "space": declared.space, "form": declared.form, "example": declared.example,
+        "outcomes": outcomes,
     })
 }
 
@@ -528,8 +578,7 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
     };
     format!(
         "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO {destination}\n    MODE \
-         <mode>{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON MESSAGE ERROR \
-         LOG\n  ON GENERAL ERROR LOG;",
+         <mode>{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
         kind.phrase()
     )
 }

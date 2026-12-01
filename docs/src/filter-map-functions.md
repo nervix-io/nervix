@@ -66,7 +66,7 @@ in:
 | Context | Window aggregates | `read_header`, `read_headers` | `LOOKUP_HASH_MAP` | `now()`, `uuid_v4()`, `uuid_v7()` |
 | --- | --- | --- | --- | --- |
 | Ingestor `FILTER WHERE` and route `INHERIT`, `SET`, and `WHERE` | No | On a header-capable ingestor | Yes | Yes |
-| `BRANCHED BY ... SET` on ingestors and reingestors | No | No | Yes | Yes |
+| `PARAMETRIZED BY ... SET` on ingestors and reingestors | No | No | Yes | Yes |
 | Processor `FROM ... WHERE` and `FILTER WHERE`, and the routes of junctions, deduplicators, reorderers, reingestors, inferencers, and WASM processors | No | No | Yes | Yes |
 | Window route `SET` | Yes, and only here | No | No | Yes |
 | Window route `WHERE` | No | No | Yes | Yes |
@@ -74,7 +74,7 @@ in:
 | `DEDUPLICATE ON`, reorderer `BY`, and inferencer `INPUTS` | No | No | No | Yes |
 | Emitter `FROM ... WHERE`, route `SET`, `WHERE`, and `INVOKE`, `KEY` and other computed envelope values, HTTP `METHOD` and `PATH`, and SQS `FIFO GROUP` | No | No | Yes | Yes |
 | Emitter `VALUES` and OpenTelemetry `ATTRIBUTES` | No | No | No | Yes |
-| `ON MESSAGE ERROR SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
+| `ON ... ERROR` arm's `WHERE` and `SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
 | Materialized-state `DEFAULT` | No | No | No | No |
 | Session subscription `WHERE` | No | No | No | Yes |
 | Node selector | No | No | No | No |
@@ -148,9 +148,10 @@ transcendental functions, whose last places come from the platform's C math libr
 
 The compiler applies three optimizations that preserve results in the same way:
 
-- A deterministic call that cannot fail and whose arguments are all literals may be computed once
-  instead of for every batch. It produces exactly the value that evaluating it for each message
-  would, so `upper('grüßen')` and `upper(input.text)` agree when `input.text` holds `grüßen`.
+- A deterministic call whose arguments are all literals may be computed once instead of for every
+  batch, when it cannot fail or, as for `10s + 5s`, when computing it succeeds. It produces exactly
+  the value that evaluating it for each message would, so `upper('grüßen')` and `upper(input.text)`
+  agree when `input.text` holds `grüßen`.
 - Identical deterministic expressions that cannot fail may be computed once and shared within one
   assignment or clause. Calls that return a new value for every message, such as `uuid_v4()`, and
   calls that can report a per-message error are evaluated at each occurrence, so each occurrence
@@ -180,7 +181,7 @@ Every builtin follows these rules unless its own description says otherwise:
 | Optional results | A result is optional when any argument is. `is_null`, `IS [NOT] DISTINCT FROM`, `now`, `uuid_v4`, `uuid_v7`, and `read_headers` are never optional; `coalesce`, `greatest`, and `least` are optional only when every argument is; and `TRY_CAST`, `JSON_VALUE`, `TRY_JSON_VALUE`, `nullif`, `LOOKUP_HASH_MAP`, `read_header`, `url_host`, `url_port`, `url_query`, `url_fragment`, `url_query_value`, the list functions `first`, `last`, `nth`, `sum`, `min`, `max`, and `mean`, and the [list statistics](#list-statistics) are always optional. An optional result initializes a required field only through an expression that is never null, such as `coalesce(<result>, <default>)`; assigning it directly is rejected when the statement is applied with `SET field '<field>' may be null but the output field is required`. |
 | Sensitivity | A result is sensitive when any argument is sensitive, including results such as `length(...)`, `is_null(...)`, and `count(...)` that do not contain the argument's value. A conditional is sensitive when its operand, any condition, or any result is. Literals and calls without arguments are not sensitive. Only `leak_sensitive(...)` removes sensitivity. |
 | Volatility | Every builtin is deterministic except `now()`, which returns one value for an execution, and `uuid_v4()` and `uuid_v7()`, which return a new value for every message. |
-| Errors | A function that can fail reports a per-message error and yields null for that message. Inside a conditional, only the selected arm can report one. [Errors](#errors) describes how an error reaches the message's error policy. |
+| Errors | A function that can fail reports a per-message error and yields null for that message. Inside a conditional, only the selected arm can report one. [Errors](#errors) describes how an error reaches the route's error arms. |
 
 Sensitivity is checked where a value is stored, never where it is only tested. Assigning a
 sensitive value to an output field that is not sensitive is rejected with `SET field '<field>'
@@ -197,7 +198,7 @@ A function that cannot compute its result for a message reports an error of one 
 | Kind | Meaning | Examples |
 | --- | --- | --- |
 | `division_by_zero` | An integer division or remainder by zero | `integer division by zero`, `integer remainder by zero` |
-| `overflow` | A result its type or its column cannot hold | `integer addition overflowed`, `date_add result is outside the DATETIME range`, `repeat result exceeds the text one STRING column holds` |
+| `overflow` | A result its type or its column cannot hold | `integer addition overflowed`, `date_add result is outside the DATETIME range`, `duration addition result does not fit a DURATION`, `repeat result exceeds the text one STRING column holds` |
 | `cast_failed` | A value that does not read as the requested type | `cannot cast value to Int64`, `cannot cast list element to Int64`, `base64_decode input is not valid encoded bytes`, `JSON_VALUE document is not valid JSON` |
 | `invalid_argument` | An argument outside the function's domain, or a result that is not finite | `floating-point operation produced a non-finite result`, `invalid regular expression: ...`, `vector lengths differ: left has 3, right has 2` |
 
@@ -205,9 +206,9 @@ The sections below name the kind and message of every failure. A failed message 
 the failed operation, and the message then takes its context's error handling:
 
 - A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`), in an ingestor's
-  `FILTER WHERE` or `BRANCHED BY ... SET`, in a generator route, and in an emitter's
-  `FROM ... WHERE`, route, or `VALUES` hands the message to the route's `ON MESSAGE ERROR` policy;
-  an ingestor `FILTER WHERE` failure goes to the policy of every route. `SET` runs before route
+  `FILTER WHERE` or `PARAMETRIZED BY ... SET`, in a generator route, and in an emitter's
+  `FROM ... WHERE`, route, or `VALUES` offers the message to the route's error arms; an ingestor
+  `FILTER WHERE` failure is offered to the arms of every route. `SET` runs before route
   `WHERE`, so a `SET` failure is reported even for a message that `WHERE` would drop. A failed
   branch `SET` reports the `set` operation and the message `branch SET failed with`, the kind, the
   reason and the operation's range, and the error route reads the route's finalized output as
@@ -217,18 +218,18 @@ the failed operation, and the message then takes its context's error handling:
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
 - Deduplication keys, reorderer `BY` expressions, `CORRELATE WHERE` conditions, inferencer `INPUTS`
-  mappings, and a reingestor's `BRANCHED BY ... SET` have no message-error route. A reingestor whose
-  branch construction fails for one message fails every message of that batch: the failure is
+  mappings, and a reingestor's `PARAMETRIZED BY ... SET` are offered to no error arm. A reingestor
+  whose branch construction fails for one message fails every message of that batch: the failure is
   logged, and none of them is acknowledged. Keep expressions that can fail out of them, or guard
   them with a conditional, `TRY_CAST`, or `TRY_JSON_VALUE`.
 
-In an `ON MESSAGE ERROR SEND TO ... SET`, a function failure has the `error` scope below. Every
-failure an expression reports has the class `evaluation`; the kind appears in the message, which
-names the node, the program, the kind, and the reason, such as `junction 'enrich' FILTER-MAP side
-error division_by_zero: integer division by zero at 12..18`. The range at the end locates the
-failed operation within the route's program. When several operations fail for one message, the
-record reports the first. The scope is the one error record every error of a node has; [Runtime
-Message Errors](errors-and-diagnostics.md#runtime-message-errors) lists its ten classes.
+In the `WHERE` and the `SEND TO ... SET` of an error arm, a function failure has the `error` scope
+below. Every failure an expression reports has the class `evaluation`; the kind appears in the
+message, which names the node, the program, the kind, and the reason, such as `junction 'enrich'
+FILTER-MAP side error division_by_zero: integer division by zero at 12..18`. The range at the end
+locates the failed operation within the route's program. When several operations fail for one
+message, the record reports the first. The scope is the one error record every error of a node has;
+[Runtime Message Errors](errors-and-diagnostics.md#runtime-message-errors) lists its eleven classes.
 
 | Field | Type | Holds |
 | --- | --- | --- |
@@ -301,8 +302,10 @@ units ns, us, ms, s, m, h and d`. Each part holds its own unit, so `1h30m` is no
 `1h 30m`. A part may have a fraction, `1.5s`, when it names a whole number of nanoseconds, and a
 fraction finer than that, `1.5ns`, is refused rather than rounded. The parts add up to one value,
 which must fit a `DURATION`: `106752d` is refused with `it does not fit a DURATION, which holds at
-most 106751d 23h 47m 16s 854ms 775us 807ns`. A literal is never negative, and `-30s` applies unary
-minus, which a `DURATION` does not take.
+most 106751d 23h 47m 16s 854ms 775us 807ns`. A literal is never negative: `-30s` applies unary
+minus to `30s`, so it is the negative duration thirty seconds long, and `-1h 30m` negates the
+whole literal. [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) describes the
+operators a duration takes, and [Durations](schemas-and-codecs.md#durations) the type as a whole.
 
 Text, the CLI and the web console show a duration in the same literal form, its non-zero parts
 from days down to nanoseconds: `1h 30m`, `1s 500ms`, `1d 12h`. Zero shows as `0s`, and a duration
@@ -546,14 +549,14 @@ The `AND` that closes a low bound belongs to the range, so `x BETWEEN 1 AND 5 AN
 
 ## Arithmetic
 
-`+`, `-`, `*`, `/`, and `%` require both operands to have the same exact numeric type, and the result
-has that type. Unary `-` applies to signed integer and floating-point operands; an unsigned operand
-is rejected with `operator Neg is not valid for UInt8`. A null operand makes the result null.
-Integer literals are `I64`, so `input.count + 1` over a `U32` field is rejected with `binary
-operator Add requires matching operand types, found UInt32 and Int64`; write `input.count + 1 AS
-U32`. `+` does not join text, which [`concat`](#string-functions) does, and `DATETIME` values have no
-arithmetic operators: move and measure them with [`date_add` and `date_diff`](#datetime-functions),
-or convert them to `I64` nanoseconds explicitly.
+`+`, `-`, `*`, `/`, and `%` over numbers require both operands to have the same exact numeric type,
+and the result has that type. Unary `-` applies to signed integer and floating-point operands; an
+unsigned operand is rejected with `operator Neg is not valid for UInt8`. A null operand makes the
+result null. Integer literals are `I64`, so `input.count + 1` over a `U32` field is rejected with
+`binary operator Add requires matching operand types, found UInt32 and Int64`; write
+`input.count + 1 AS U32`. `+` does not join text, which [`concat`](#string-functions) does. A
+`DURATION` and a `DATETIME` take only the operators [Duration And Datetime
+Arithmetic](#duration-and-datetime-arithmetic) lists.
 
 Arithmetic is checked. An operation whose result its type cannot hold reports a per-message error
 and yields null for that message, instead of wrapping, saturating, or producing NaN or an infinity.
@@ -585,6 +588,93 @@ negation overflowed` for an `overflow`; `integer division by zero` or `integer r
 for a `division_by_zero`; and `floating-point operation produced a non-finite result` for an
 `invalid_argument`.
 
+### Duration And Datetime Arithmetic
+
+A `DURATION` and a `DATETIME` take these operators, and no others:
+
+| Expression | Result | Meaning |
+| --- | --- | --- |
+| `DURATION + DURATION`, `DURATION - DURATION` | `DURATION` | The sum or the difference of two durations |
+| `-DURATION` | `DURATION` | A duration as long as the operand, pointing the other way |
+| `DATETIME + DURATION`, `DURATION + DATETIME` | `DATETIME` | The instant the duration lies after the datetime, or before it when the duration is negative |
+| `DATETIME - DURATION` | `DATETIME` | The instant the duration lies before the datetime |
+| `DATETIME - DATETIME` | `DURATION` | The duration from the right instant to the left one, negative when the left one is earlier |
+
+`input.finished_at - input.started_at` is how long something took, `input.sent_at + 30s` is thirty
+seconds later, and `input.sent_at - 1h 30m` is ninety minutes earlier. A duration is elapsed time,
+so `+ 1d` always moves an instant by exactly 24 hours; [`date_add`](#datetime-functions) moves it by
+calendar days, months, or years in a time zone instead.
+
+The operands keep their exact types: a duration takes no `*`, `/`, or `%`, two `DATETIME` values do
+not add, a `DATETIME` cannot be subtracted from a `DURATION`, and no number combines with either.
+Such a statement is rejected when it is applied, with a message that names the operator and the
+types it was given, such as `operator Mul is not valid for Duration(Nanosecond) and Int64` for
+`input.wait * 2` and `operator Add is not valid for Timestamp(Nanosecond, Some("+00:00"))` for the
+sum of two `DATETIME` values. To scale a duration, convert it to a count of units and back, as
+`to_duration('nanosecond', duration_floor('nanosecond', input.wait) * 2)` does. A null operand makes
+the result null.
+
+The arithmetic is exact to the nanosecond and checked like integer arithmetic. A result its type
+cannot hold reports an `overflow` error and yields null for that message, instead of wrapping or
+saturating:
+
+- A `DURATION` holds from `-106751d 23h 47m 16s 854ms 775us 808ns` to
+  `106751d 23h 47m 16s 854ms 775us 807ns`, so a sum or a difference of durations fails beyond
+  either end, with `duration addition result does not fit a DURATION` or `duration subtraction
+  result does not fit a DURATION`. Unary `-` fails only for the shortest duration, whose negation
+  is one nanosecond longer than the longest, with `duration negation result does not fit a
+  DURATION`.
+- An instant moved outside the `DATETIME` range fails with `datetime addition result is outside
+  the DATETIME range` or `datetime subtraction result is outside the DATETIME range`.
+- The difference of two instants more than about 292 years apart does not fit a `DURATION`, and
+  fails with `datetime subtraction result does not fit a DURATION`.
+
+An expression whose operands are all literals is computed once, when the statement is applied:
+`10s + 5s` is the constant `15s`. A constant whose result its type cannot hold is not computed
+ahead, so every message that evaluates it reports the error.
+
+### Durations As Whole Units
+
+Four functions convert between a `DURATION` and a whole number of one unit, each with the
+rounding its name states:
+
+| Function | Returns | Notes |
+| --- | --- | --- |
+| `duration_floor(unit, value)` | `I64` | The whole units in `value`, rounded toward negative infinity |
+| `duration_ceil(unit, value)` | `I64` | The whole units in `value`, rounded toward positive infinity |
+| `duration_round(unit, value)` | `I64` | The whole units nearest to `value`. A value exactly halfway between two counts rounds away from zero, as [`round`](#numeric-functions) does |
+| `to_duration(unit, count)` | `DURATION` | The duration `count` units long, negative when `count` is negative. `count` may be any integer type |
+
+`unit` is a `STRING` literal written in the call: `nanosecond`, `microsecond`, `millisecond`,
+`second`, `minute`, `hour`, or `day`, in any letter case, where a day is always 24 hours. A name
+must match exactly apart from letter case, so `ms`, `seconds`, and the calendar units `week`,
+`month`, `quarter`, and `year` are refused, with a message such as `function 'duration_floor' does
+not accept time unit 'week'; expected one of nanosecond, microsecond, millisecond, second, minute,
+hour, day`. A unit that is not a literal is refused with `function 'duration_ceil' requires its time
+unit to be a STRING literal`, and a `value` that is not a `DURATION` with `function
+'duration_round' requires Duration input, found Int64`.
+
+| `value` | `duration_floor('second', value)` | `duration_ceil('second', value)` | `duration_round('second', value)` |
+| --- | --- | --- | --- |
+| `1m 30s 400ms` | `90` | `91` | `90` |
+| `1s 500ms` | `1` | `2` | `2` |
+| `-1s 500ms` | `-2` | `-1` | `-2` |
+| `-1m 27s 900ms` | `-88` | `-87` | `-88` |
+
+A count of whole units is never longer than the nanoseconds it counts, so `duration_floor`,
+`duration_ceil`, and `duration_round` never fail a message. `to_duration` multiplies exactly and
+reports an `overflow` error, `to_duration result does not fit a DURATION`, for a count whose
+duration is longer than a `DURATION` holds, such as `to_duration('day', 106752)`. A null argument
+produces a null result.
+
+```plexus,ignore
+SET took = input.finished_at - input.started_at,
+    retry_at = input.finished_at + to_duration('millisecond', input.backoff_ms),
+    retry_after_seconds = duration_ceil('second', input.backoff),
+    took_ms = duration_round('millisecond', input.finished_at - input.started_at),
+    deadline = input.sent_at + 30s
+```
+
 ## Conversions
 
 A value never changes its type implicitly. Two explicit forms convert it to another type. They
@@ -608,7 +698,9 @@ for either is rejected with `BYTES conversions require bytes_from_utf8, bytes_to
 hex functions`, which name the functions that convert explicitly. A `DURATION` converts to no other
 type and no other type converts to a `DURATION`, in either form and as a list element alike; a
 statement that asks for either is rejected with `a DURATION converts to no other type, and no other
-type converts to a DURATION`. Converting a `DURATION` to `DURATION` returns it unchanged. A null operand is not a failure:
+type converts to a DURATION`; the functions of [Durations As Whole Units](#durations-as-whole-units)
+convert between a duration and a count of units, with the rounding written out. Converting a
+`DURATION` to `DURATION` returns it unchanged. A null operand is not a failure:
 it converts to a typed null in both forms, so `input.amount AS I64` over a message without an
 `amount` yields null and reports nothing. Test the operand to tell a missing value from one that did
 not convert:
@@ -856,7 +948,7 @@ SET amount = TRY_JSON_VALUE(input.payload, '$.amount' AS F64),
 ```
 
 To tell a malformed document from a missing value, route the message through `JSON_EXISTS` or
-`JSON_VALUE` and read the error in `ON MESSAGE ERROR`, where the error names the defect.
+`JSON_VALUE` and read the error in an `ON EVALUATION ERROR` arm, where the error names the defect.
 
 As with `TRY_CAST`, the result of `TRY_JSON_VALUE` and `JSON_VALUE` is optional, so it initializes a
 required field only through an expression that is never null, such as
@@ -928,13 +1020,12 @@ values the earliest argument is returned, so `greatest(-0.0, 0.0)` is `-0.0` and
 `greatest(0.0, -0.0)` is `0.0`. Every argument is evaluated, whichever one is returned.
 
 `clamp` takes three arguments of one exact type: any numeric type, `STRING`, `DATETIME`, or
-`DURATION`. It
-compares exactly as `<` and `>` do, so it returns a NaN value unchanged and keeps `-0.0` inside a
-range that starts at `0.0`. A null argument produces a null result. A message whose low bound is
-above its high bound, or whose floating-point bound is NaN, reports an `invalid_argument` error,
-`clamp lower bound is above its upper bound` or `clamp bound is NaN`, and yields null, so give a
-route whose bounds can cross an `ON MESSAGE ERROR` policy. A message with a null argument is never
-failed.
+`DURATION`. It compares exactly as `<` and `>` do, so it returns a NaN value unchanged and keeps
+`-0.0` inside a range that starts at `0.0`. A null argument produces a null result. A message whose
+low bound is above its high bound, or whose floating-point bound is NaN, reports an
+`invalid_argument` error, `clamp lower bound is above its upper bound` or `clamp bound is NaN`, and
+yields null, so give a route whose bounds can cross an `ON EVALUATION ERROR` arm. A message with a
+null argument is never failed.
 
 ## Context And Identity
 
@@ -1571,6 +1662,7 @@ expression as a value only through `now()`, which returns the execution-local do
 | `date_part(part, value[, zone])` | `I64` | One part of `value`'s local date and time in `zone`, named by `part` from the table of date parts below |
 | `date_trunc(unit, value[, zone])` | `DATETIME` | The first instant of the local `unit` that holds `value` in `zone`. See [Calendar Arithmetic](#calendar-arithmetic) |
 | `date_bin(unit, width, value, origin)` | `DATETIME` | The start of the bin that holds `value`, for bins `width` units wide that start at `origin` and at every whole number of widths before and after it |
+| `date_bin(width, value, origin)` | `DATETIME` | The same bins, `width` long, for a `DURATION` literal `width` such as `15m` |
 | `date_add(unit, amount, value[, zone])` | `DATETIME` | `value` moved by `amount` units in `zone`, backward when `amount` is negative. `amount` may be any integer type |
 | `date_diff(unit, start, end[, zone])` | `I64` | The whole units from `start` to `end` in `zone`, rounded toward zero. Negative when `end` is before `start` |
 | `to_unix(unit, value)` | `I64` | The whole units from `1970-01-01T00:00:00Z` to `value`, rounded down |
@@ -1583,7 +1675,11 @@ expressions, and they are checked when the statement is applied: a zone is resol
 compiled once then, never for each message. `unit`, `part`, `zone`, and `disambiguation` are
 `STRING` literals whose names are case-insensitive, and `format` is a `STRING` literal. `width` is a
 positive integer literal, and `width` units must not exceed 9,223,372,036,854,775,807 nanoseconds,
-about 292 years. A name must match exactly apart from letter case, so plurals and abbreviations such
+about 292 years. In the three-argument form of `date_bin`, `width` is a positive `DURATION`
+literal instead, such as `15m` or `1h 30m`, so `date_bin(15m, value, origin)` and
+`date_bin('minute', 15, value, origin)` place every value in the same bin; a width of `0s` or less
+is refused with `function 'date_bin' requires a positive width, found 0s`, and one that is not a
+literal with `function 'date_bin' requires its width to be a DURATION literal`. A name must match exactly apart from letter case, so plurals and abbreviations such
 as `days` or `ms` are unknown. A call with an unknown name, a non-literal argument, an invalid
 format, or a width that is not positive is rejected, and its message names what the call accepts,
 such as `function 'date_bin' does not accept time unit 'month'; expected one of nanosecond,
@@ -2015,7 +2111,7 @@ Eight functions describe the values of one `ARRAY` or `VEC`, beside `sum`, `mean
 | `list_var_samp(list)`, `list_stddev_samp(list)` | numeric | optional `F64` | the list has fewer than two elements |
 | `list_median(list)` | numeric | optional `F64` | the list is empty |
 | `list_quantile(list, percentile)` | numeric; `percentile` a numeric literal from 0 to 100 | optional `F64` | the list is empty |
-| `list_argmin(list)`, `list_argmax(list)` | numeric, `BOOL`, `STRING`, `DATETIME` | optional `I64` | the list is empty |
+| `list_argmin(list)`, `list_argmax(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION` | optional `I64` | the list is empty |
 
 The results are always optional, as those of `mean`, `min`, and `first` are, and a null list gives
 null.
@@ -2156,7 +2252,7 @@ rows themselves, so even a large value that left the window leaves no rounding b
 expression fails for it, when a floating-point argument of `SUM`, `AVG`, a variance, standard
 deviation, covariance, `CORR`, `PERCENTILE_LINEAR_HISTOGRAM`, or a sketch is NaN or infinite, or
 when it would exceed the window's [`MAX STATE SIZE`](processors.md#window-processor) or pane limit.
-A refused row is logged and not acknowledged, whatever the route's `ON MESSAGE ERROR` policy says;
+A refused row is logged and not acknowledged, and no route's error arms receive it;
 a non-finite argument is reported by the first function, in alphabetical order, of the structure
 that reads it, such as `AVG requires finite floating-point arguments`. At emission, a `SUM` that
 does not fit its type, such as `SUM of the window does not fit Float32`, or a statistic that
@@ -2202,9 +2298,10 @@ bytes per bucket for each histogram, which `MAX STATE SIZE` does not count.
 ### Approximate Sketches
 
 `APPROX_COUNT_DISTINCT`, `APPROX_QUANTILE`, and `APPROX_TOP_K` answer from bounded sketches instead
-of the retained values. A route that uses one needs its window processor to declare `MAX STATE SIZE`,
-duration `WIDTH` and `STEP`, and, when it is branched, a branch with `MAX INSTANCES ... EVICT LRU`,
-as [Window processor](processors.md#window-processor) describes. The sketches ignore nulls and
+of the retained values. A route that uses one needs its window processor to declare `MAX STATE SIZE`
+and duration `WIDTH` and `STEP`. A parametrized window also needs its parametrizer to declare
+`MAX BRANCHES ... EVICT LRU`, as [Window processor](processors.md#window-processor) describes.
+The sketches ignore nulls and
 refuse non-finite floating-point values as described under **Errors** above.
 
 | Sketch | Algorithm | Accuracy | Reserved per pane |
@@ -2226,8 +2323,8 @@ in the window when it emits. A window with duration `WIDTH` `w` and pane length 
 `window processor '<name>' ... requires <bytes> bytes for <panes> sketch panes, above MAX STATE SIZE
 <limit> bytes`. At run time each branch charges the reservation of every sketch in every active pane,
 and of the merged sketch it builds at emission, beside the retained rows and their argument columns,
-and a row that would exceed `MAX STATE SIZE` is refused. The configured worst case across branches
-is therefore bounded by `MAX STATE SIZE * MAX INSTANCES`; an unbranched window has one state.
+and a row that would exceed `MAX STATE SIZE` is refused. The configured worst case per partition
+is `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
 
 **Expiry.** Panes are merged only from rows still in the active window and rebuilt after stepping,
 so a row that left the window never contributes to a later result. Mergeability does not make a
@@ -2260,12 +2357,13 @@ local execution admission and caches follow the node's
 | JSON document | 16,777,216 bytes and 128 levels of nesting | `JSON_VALUE` and `JSON_EXISTS`, with `invalid_argument`; `TRY_JSON_VALUE` yields null |
 | JSON path | 64 steps; array index up to 4,294,967,295 | Rejected when the statement is parsed |
 | `DATETIME` | `1677-09-21T00:12:43.145224192Z` through `2262-04-11T23:47:16.854775807Z`, in nanoseconds | Datetime functions and conversions, with `overflow` |
+| `DURATION` | `-106751d 23h 47m 16s 854ms 775us 808ns` through `106751d 23h 47m 16s 854ms 775us 807ns` | A literal, rejected when the statement is parsed; duration arithmetic and `to_duration`, with `overflow` |
 | Datetime format | 256 bytes per value, counting every directive at its longest | Rejected when the statement is applied |
 | `date_bin` width | 9,223,372,036,854,775,807 nanoseconds, about 292 years | Rejected when the statement is applied |
 | Fixed list width | 1 through 2,147,483,647 elements per fixed level | Declared list types and the fixed widths computed by list expressions and `COLLECT_ARRAY` |
 | Collected list offsets | At most 2,147,483,647 retained rows, cumulative bytes per text level or children per variable-list level | `COLLECT_VEC` and `COLLECT_ARRAY` at emission |
 | Window sketches | Precision 4–16; capacity 32–4096; `k` at most the capacity | Rejected when the processor is applied |
-| Window sketch state | `MAX STATE SIZE` per branch, and at most `MAX INSTANCES` branches | Rows refused at admission; see [Approximate Sketches](#approximate-sketches) |
+| Window sketch state | `MAX STATE SIZE` per branch, and at most `MAX BRANCHES` branches | Rows refused at admission; see [Approximate Sketches](#approximate-sketches) |
 
 The one bound on how long a builtin runs is the size of its input: every builtin finishes the batch
 it is evaluating, bounded by the limits above, so stopping a node or a processor takes effect
@@ -2334,6 +2432,9 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | Name | Returns | Section |
 | --- | --- | --- |
 | `+`, `-`, `*`, `/`, `%`, unary `-` | numeric `T` | [Arithmetic](#arithmetic) |
+| `+`, `-`, unary `-` over `DURATION` and `DATETIME` | `DURATION` or `DATETIME` | [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) |
+| `duration_floor`, `duration_ceil`, `duration_round` | `I64` | [Durations As Whole Units](#durations-as-whole-units) |
+| `to_duration` | `DURATION` | [Durations As Whole Units](#durations-as-whole-units) |
 | `AND`, `OR`, `NOT` | `BOOL` | [Logical Operators](#logical-operators) |
 | `=`, `!=`, `<`, `<=`, `>`, `>=` | `BOOL` | [Comparison And Equality](#comparison-and-equality) |
 | `IS [NOT] DISTINCT FROM` | `BOOL`, never null | [Comparison And Equality](#comparison-and-equality) |
@@ -2472,11 +2573,11 @@ CREATE SCHEMA latency_window (
   distinct_clients I64
 );
 
-CREATE RELAY access_events SCHEMA access_event UNBRANCHED;
+CREATE RELAY access_events SCHEMA access_event UNPARAMETRIZED;
 
-CREATE RELAY access_summaries SCHEMA access_summary UNBRANCHED;
+CREATE RELAY access_summaries SCHEMA access_summary UNPARAMETRIZED;
 
-CREATE RELAY latency_windows SCHEMA latency_window UNBRANCHED;
+CREATE RELAY latency_windows SCHEMA latency_window UNPARAMETRIZED;
 
 CREATE VHOST functions_edge access.example.com;
 
@@ -2489,14 +2590,13 @@ CREATE HTTP ENDPOINT INGESTOR access_intake
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING access_codec
   TO access_events
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE JUNCTION describe_access
   FROM access_events
-  UNBRANCHED
+  UNPARAMETRIZED
   TO access_summaries
     SET client_address = ip_from_string(input.client),
         client_subnet = ip_to_string(ip_trunc(output.client_address, IF ip_family(output.client_address) = 4 THEN 24 ELSE 48 END)),
@@ -2515,21 +2615,19 @@ CREATE JUNCTION describe_access
         event_id = uuid_v7(),
         url_digest = hex_encode(sha256(bytes_from_utf8(lower(trim(input.url)))))
     WHERE NOT output.internal OR output.latency_band != 'fast'
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE WINDOW PROCESSOR access_latency
   FROM access_events
   WIDTH 10s DURATION
   STEP 10s DURATION
   MAX STATE SIZE 1MiB
-  UNBRANCHED
+  UNPARAMETRIZED
   TO latency_windows
     SET requests = COUNT(input.client),
         mean_latency = AVG(input.latency_ms),
         p90_latency = APPROX_QUANTILE(input.latency_ms, 90, 64),
-        distinct_clients = APPROX_COUNT_DISTINCT(input.client, 12)
-    ON MESSAGE ERROR LOG;
+        distinct_clients = APPROX_COUNT_DISTINCT(input.client, 12);
 
 COMMIT;
 ```

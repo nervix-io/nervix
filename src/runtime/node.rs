@@ -28,7 +28,6 @@ pub struct Runtime {
 /// their own have a second owner that outlives the handle's borrow, and each names that owner.
 pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) data_plane: nervix_models::DataPlaneSettings,
-    pub(in crate::runtime) interconnect_request_timeout: Duration,
     /// Process-local lifetimes of materialized state, allocated once at construction.
     pub(in crate::runtime) inspection_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
@@ -176,6 +175,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Also held by the attached `RemoteDispatcher`, which must allocate correlation ids from the
     /// same registry the runtime resolves incoming acknowledgements against.
     pub(in crate::runtime) remote_dispatch: Arc<RemoteDispatchRegistry>,
+    /// Where the stop of what this runtime runs stands, published as each step begins. Only a
+    /// terminal teardown that outlives its node's shutdown timeout reads it.
+    pub(in crate::runtime) stop_step: watch::Sender<RuntimeStopStep>,
     /// Cancels remote acknowledgement watchers once this runtime has drained its domain tasks.
     pub(in crate::runtime) remote_ack_watcher_shutdown: CancellationToken,
     /// Owns acknowledgement progress tasks so none can retain an interconnect after shutdown.
@@ -329,7 +331,7 @@ pub(in crate::runtime) struct RuntimeInner {
     /// The guest-requested branch state resets this node's branch tasks are waiting for. A branch
     /// fences itself and leaves its request here; the control-plane coordinator drains them.
     pub(in crate::runtime) guest_wasm_state_resets: PendingGuestWasmStateResets,
-    pub(in crate::runtime) branch_instance_expiration_scan_interval: Duration,
+    pub(in crate::runtime) branch_expiration_scan_interval: Duration,
     pub(in crate::runtime) state_store: Option<Arc<RuntimeStateStore>>,
     /// The bounded disk incoming sealed snapshots land on before they are verified and opened.
     pub(in crate::runtime) snapshot_staging: SnapshotStaging,
@@ -338,6 +340,10 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) outward_tls: nervix_tls::OutwardTlsPolicy,
     pub(in crate::runtime) cluster_parameters: ArcSwap<nervix_models::ClusterParameterValues>,
     pub(in crate::runtime) state_replication_poll_interval: Duration,
+    pub(in crate::runtime) checkpoint_announcement_retry:
+        nervix_models::Setting<nervix_models::RuntimeCheckpointAnnouncementRetry>,
+    pub(in crate::runtime) replica_confirmation_recheck:
+        nervix_models::Setting<nervix_models::RuntimeReplicaConfirmationRecheck>,
     pub(in crate::runtime) temp_dir: PathBuf,
     /// The node's bounded execution and transient-memory admission. Every variable-size encode,
     /// decode, validation and hash the runtime performs is submitted through it, so none of them

@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 
 use nervix_models::{
     DomainSchedule, DynamicModelUpdate, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
-    QuiesceLevel, RelayName, ResolvedBranching, ScheduledNode, WasmStateResetPhase,
+    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledNode, WasmStateResetPhase,
 };
 use sorted_vec::SortedSet;
 
@@ -376,8 +376,8 @@ impl ScheduleDelta {
         }
         let mut relays = BTreeSet::<RelayName>::new();
         for node in schedule.nodes.values() {
-            let branch = match node.resolved_branching.as_ref() {
-                Some(branching) => branching.parametrizer(),
+            let branch = match node.resolved_parametrization.as_ref() {
+                Some(parametrization) => parametrization.parametrizer(),
                 None => None,
             };
             let Some(branch) = branch else {
@@ -422,9 +422,9 @@ impl ScheduleDelta {
 
     /// Whether two resolutions name the same branch with the same key schema, whatever partition
     /// count each places keys by.
-    fn same_branching_apart_from_partitions(
-        existing: Option<&ResolvedBranching>,
-        desired: Option<&ResolvedBranching>,
+    fn same_parametrization_apart_from_partitions(
+        existing: Option<&ResolvedParametrization>,
+        desired: Option<&ResolvedParametrization>,
     ) -> bool {
         match (existing, desired) {
             (Some(existing), Some(desired)) => existing.same_key_as(desired),
@@ -446,13 +446,13 @@ impl ScheduleDelta {
         } = allowed;
         let ScheduledNode {
             identifier: existing_identifier,
-            resolved_branching: existing_resolved_branching,
+            resolved_parametrization: existing_resolved_parametrization,
             schema_fingerprint: existing_schema_fingerprint,
             ..
         } = existing;
         let ScheduledNode {
             identifier: desired_identifier,
-            resolved_branching: desired_resolved_branching,
+            resolved_parametrization: desired_resolved_parametrization,
             schema_fingerprint: desired_schema_fingerprint,
             ..
         } = desired;
@@ -465,15 +465,15 @@ impl ScheduleDelta {
         }
 
         if !allow_model_derived_residue_change {
-            let resolved_branching_matches = if allow_partition_change {
-                Self::same_branching_apart_from_partitions(
-                    existing_resolved_branching.as_ref(),
-                    desired_resolved_branching.as_ref(),
+            let resolved_parametrization_matches = if allow_partition_change {
+                Self::same_parametrization_apart_from_partitions(
+                    existing_resolved_parametrization.as_ref(),
+                    desired_resolved_parametrization.as_ref(),
                 )
             } else {
-                existing_resolved_branching == desired_resolved_branching
+                existing_resolved_parametrization == desired_resolved_parametrization
             };
-            if !resolved_branching_matches {
+            if !resolved_parametrization_matches {
                 return false;
             }
 
@@ -495,15 +495,16 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use nervix_models::{
-        AckMode, BranchKeyFingerprint, BranchSelection, ClusterNodeName, CommandExecutionReference,
-        CreateEmitter, CreateIngestor, CreateJunction, CreatePlacement, CreateRelay, CreateVhost,
+        AckMode, BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, CreateEmitter,
+        CreateIngestor, CreateJunction, CreatePlacement, CreateRelay, CreateVhost,
         CreateWasmProcessor, DomainName, DomainSchedule, DynamicModelUpdate, EmitterEntity,
-        EndpointIngestMode, ErrorPolicies, Expression, FlushPolicy, GeneralErrorPolicy,
-        HttpEndpointIngestor, HttpIngestor, IngestorEntity, Literal, Model, ModelKind, NodeRef,
-        NodeUnitRef, OutputBranch, PlacementPolicy, ProcessorInputs, ProcessorOutput,
-        ProcessorOutputs, QuiesceLevel, RelayBranching, ResolvedBranching, RetryPolicy,
-        RouteConstruction, ScheduledNode, SchemaFingerprint, VhostTlsResource, WasmProcessorLimits,
-        WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
+        EndpointIngestMode, Expression, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor,
+        HttpIngestor, IngestorEntity, Literal, Model, ModelKind, NodeParametrization, NodeRef,
+        NodeUnitRef, PlacementPolicy, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
+        QuiesceLevel, RelayParametrization, ResolvedParametrization, RetryPolicy,
+        RouteConstruction, RouteParametrization, ScheduledNode, SchemaFingerprint,
+        VhostTlsResource, WasmProcessorLimits, WasmStateResetScope, ZeroMqEmitter,
+        ZeroMqPushEmitter,
     };
     use nonzero_ext::nonzero;
 
@@ -555,12 +556,12 @@ mod tests {
                         name: named("events"),
                         schema: named("event"),
                         buffer: capacity,
-                        branching: RelayBranching::unbranched(),
+                        parametrization: RelayParametrization::unparametrized(),
                         materialized_state: None,
                     }),
                     SchemaFingerprint::from_digest([1; 32]),
                 )
-                .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+                .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
                 .placed_on(
                     Some(ClusterNodeName::parse("node-1").expect("valid name")),
                     vec![ClusterNodeName::parse("node-1").expect("valid name")],
@@ -582,8 +583,8 @@ mod tests {
                             relay: named("events"),
                             construction: RouteConstruction::default(),
                             flush_policy: Some(FlushPolicy::Immediate),
-                            message_error_policy: nervix_models::MessageErrorPolicy::Log,
-                            branch: Some(OutputBranch::Unbranched),
+                            error_arms: nervix_models::ErrorArms::NONE,
+                            parametrization: Some(RouteParametrization::Unparametrized),
                         }]),
                         input: nervix_models::IngestorInput::Transport(
                             nervix_models::TransportIngestorInput {
@@ -626,7 +627,7 @@ mod tests {
                         name: named("counting_guest"),
                         from: ProcessorInputs::single(named("events")),
                         output_routes: ProcessorOutputs::single(named("counted_events")),
-                        branched_by: BranchSelection::unbranched(),
+                        parametrized_by: NodeParametrization::unparametrized(),
                         resource: named("counting_bundle"),
                         resource_version: 1,
                         file: "processors/counting.wasm".to_string(),
@@ -819,7 +820,7 @@ mod tests {
                     max_batch_size: "1MiB".to_string(),
                 },
             )]),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -831,7 +832,7 @@ mod tests {
                     Model::Junction(junction.clone()),
                     SchemaFingerprint::from_digest([1; 32]),
                 )
-                .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+                .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
                 .placed_on(
                     Some(ClusterNodeName::parse("node-1").expect("valid name")),
                     vec![ClusterNodeName::parse("node-1").expect("valid name")],
@@ -930,7 +931,8 @@ mod tests {
                 interval: "30s".to_string(),
                 max_batch_size: "1MiB".to_string(),
             },
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -942,7 +944,7 @@ mod tests {
                     Model::Emitter(emitter.clone()),
                     SchemaFingerprint::from_digest([1; 32]),
                 )
-                .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+                .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
                 .placed_on(
                     Some(ClusterNodeName::parse("node-1").expect("valid name")),
                     vec![ClusterNodeName::parse("node-1").expect("valid name")],
@@ -1199,7 +1201,7 @@ mod tests {
             .expect("the reset reference must be valid");
         assert!(publishing.nodes[0].begin_wasm_state_reset(
             request.clone(),
-            WasmStateResetScope::Unbranched,
+            WasmStateResetScope::Unparametrized,
             nervix_models::WasmStateResetReason::Operator,
         ));
         let publishing_reset = publishing.nodes[0]
@@ -1271,13 +1273,13 @@ mod tests {
                     name: named(name),
                     schema: named("event"),
                     buffer: nonzero!(8usize),
-                    branching: RelayBranching::branched_by(parametrizer()),
+                    parametrization: RelayParametrization::parametrized_by(parametrizer()),
                     materialized_state: materialized
                         .then_some(nervix_models::MaterializedRelayState::LastByTimestamp),
                 }),
                 SchemaFingerprint::from_digest([1; 32]),
             )
-            .with_resolved_branching(Some(ResolvedBranching::branched(
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
                 parametrizer(),
                 key_schema.clone(),
                 partitions(8),

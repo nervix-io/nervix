@@ -29,7 +29,7 @@ Feature: Process termination signals
       CREATE WIRE JSON CODEC held_event_codec
         FROM WIRE SCHEMA held_event_wire
         TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge held-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -37,9 +37,8 @@ Feature: Process termination signals
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING held_event_codec
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT stalled_api CONFIG {
         'endpoint' = 'http://{{stalled_api}}', 'timeout_ms' = 600000
@@ -47,7 +46,7 @@ Feature: Process termination signals
       CREATE HTTP REQUEST EMITTER held_output FROM held_events
         TO stalled_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     When http payload is posted to the server process with host "held-{{test_id}}.example.com" path "/events"

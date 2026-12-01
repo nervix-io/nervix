@@ -73,6 +73,8 @@ use futures_util::{
 };
 use http_endpoint::{serve_http, serve_https};
 use interconnect_relay::InterconnectRelayPayloadLane;
+use member_probes::{EndedProbe, ScheduledProbe, UnlistedMembers};
+use member_runs::MemberRuns;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::NoticeKind;
 use nervix_consensus::{ConsensusSettings, TransactionState};
@@ -99,8 +101,8 @@ use nervix_interconnect::{
     EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
     EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
-    Envelope, LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
-    OwnershipHandoffFailure, PeerResolver,
+    Envelope, HealthProbeAnswer, LookupRequest as RemoteLookupRequest,
+    LookupResponse as RemoteLookupResponse, OwnershipHandoffFailure, PeerResolver,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     RemoteOperationFailure, RemoteOperationSubject, RuntimeErrorEvent as RemoteRuntimeErrorEvent,
     StreamHandlerError, StreamingResponse,
@@ -117,10 +119,10 @@ use nervix_primitives::{
     sync::{StdArc, broadcast, watch},
     time::sleep,
 };
+use node_loss::NodeLossJudge;
 use observability_http::serve_observability_http;
 use partition_topology::run_partition_topology_watchers;
 use public_listener::{PublicListener, PublicListenerKind};
-use scheduling::StartupVoterObservations;
 use session::grpc::SessionGrpcService;
 pub use session_service::SessionServiceImpl;
 use session_service::{ApplicationBound, SessionEvents, SessionServiceInner};
@@ -170,12 +172,15 @@ mod entity_drop;
 mod entity_gate;
 mod entity_labels;
 mod error;
+mod gossip_supervision;
 mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
 mod leader_redirect;
 mod license_description;
 pub mod licensing;
+mod member_probes;
+mod member_runs;
 mod membership_reconciliation;
 mod model_mutation;
 mod model_validation;
@@ -183,6 +188,7 @@ mod node_detection;
 mod node_identity;
 mod node_initialization;
 mod node_inspection;
+mod node_loss;
 mod node_records;
 mod node_settings;
 mod observability_http;
@@ -226,6 +232,7 @@ mod state_replication_requests;
 mod statement_grammar;
 mod statement_routing;
 mod subscription;
+mod teardown_report;
 mod termination_signals;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
@@ -239,7 +246,7 @@ mod web_console;
 pub use command_execution::{
     CommandExecutionCapacity, CommandExecutionPolicy, CommandRetryValidity,
 };
-use join_supervision::{JoinOutcome, JoinStanding, JoinSupervision};
+use join_supervision::{JoinStanding, JoinSupervision};
 use nervix_primitives::sync::Arc;
 pub use node_detection::NodeDetection;
 pub use node_identity::{GrpcTransport, NodeIdentity};
@@ -249,9 +256,10 @@ pub use scheduling::{ReplicaCount, SchedulingSettings};
 use service_tasks::ServiceTasks;
 pub use shutdown::{
     ShutdownCoordinator, ShutdownDeadline, ShutdownMoveOutcome, ShutdownOutcome, ShutdownPhase,
-    ShutdownPhaseOutcome, ShutdownRequest, ShutdownRequestOutcome, ShutdownSettings,
-    ShutdownTimeout,
+    ShutdownPhaseOutcome, ShutdownProgress, ShutdownRequest, ShutdownRequestOutcome,
+    ShutdownSettings, ShutdownTimeout, TerminalTeardownStep,
 };
+use teardown_report::TerminalTeardownReport;
 use tracing::{Instrument as _, debug, error, info, warn};
 pub use transaction::{
     TransactionBounds, TransactionIdleTimeout, TransactionLimits, TransactionMaxOpen,
@@ -267,6 +275,7 @@ use crate::{
         EntityGateLease, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
         RuntimeEnvironment, RuntimeEvent,
     },
+    task_shutdown::JoinShutdown as _,
 };
 
 /// One live peer whose advertised interconnect endpoint this health round can reach.
@@ -570,7 +579,6 @@ impl Application {
         let runtime = {
             let mapping_input = Runtime::with_environment(
                 RuntimeEnvironment {
-                    interconnect_request_timeout: settings.interconnect.request_timeout(),
                     executor,
                     client_endpoints,
                     outward_tls: outward_tls.clone(),
@@ -625,6 +633,7 @@ impl Application {
             runtime,
             consensus: None,
             interconnect: None,
+            task_grace_period: settings.shutdown.task_grace_period(),
             fault_injection: fault_injection.clone(),
         };
         startup
@@ -681,6 +690,7 @@ impl Application {
             raft_retention,
             operations: settings.consensus_operations,
             database: capabilities.consensus_database,
+            largest_membership: cluster::largest_membership(&fault_injection),
         };
         let consensus_result = startup.open_consensus(consensus_settings).await;
         let consensus = match consensus_result {
@@ -845,6 +855,7 @@ impl Application {
             runtime,
             consensus,
             interconnect,
+            task_grace_period: _,
             fault_injection: _,
         } = startup;
         let consensus =
@@ -881,8 +892,6 @@ impl Application {
             .install_control_plane_cadences(&settings.operational.control_plane);
         let membership_interval = settings.operational.control_plane.membership_interval();
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
-        let voter_observation_grace =
-            StartupVoterObservations::grace_for(settings.membership.gossip_interval());
         let health_interval = settings.operational.control_plane.health_probe_interval();
         let resource_interval = settings
             .operational
@@ -898,6 +907,9 @@ impl Application {
             .control_plane
             .restore_staging_sweep_interval();
         let mut background_tasks = Vec::new();
+        // The node's failure detection, once initialization has started it: the one background task
+        // that outlives the others, until the runtime has stopped.
+        let mut failure_detection = None;
         background_tasks.push(nervix_primitives::task::spawn(
             licensing
                 .clone()
@@ -953,6 +965,9 @@ impl Application {
             )
             .await;
         }));
+        let (gossip_watch, gossip_failure) =
+            gossip_supervision::spawn(&cluster, shutdown.clone(), shutdown_coordinator.clone());
+        background_tasks.push(gossip_watch);
         let (join_refusal_sender, join_refusal) = watch::channel(None);
         if has_bootstrap_candidates {
             let supervision = JoinSupervision {
@@ -964,22 +979,11 @@ impl Application {
                 clock_skew_tolerance: settings.membership.clock_skew_tolerance(),
                 probe_retry_interval: settings.membership.gossip_interval(),
             };
-            let join_shutdown = shutdown.clone();
-            let join_coordinator = shutdown_coordinator.clone();
-            background_tasks.push(nervix_primitives::task::spawn(async move {
-                let outcome = supervision.run(join_shutdown).await;
-                let JoinOutcome::Refused(refusal) = outcome else {
-                    return;
-                };
-                error!(refusal = %refusal, "this node was refused at join and stops");
-                join_refusal_sender.send_replace(Some(refusal));
-                match join_coordinator.request_stop() {
-                    ShutdownRequestOutcome::Accepted(_) => {}
-                    ShutdownRequestOutcome::AlreadyRequested(_) => {
-                        debug!("the node was already stopping when its join was refused");
-                    }
-                }
-            }));
+            background_tasks.push(nervix_primitives::task::spawn(supervision.supervise(
+                shutdown.clone(),
+                shutdown_coordinator.clone(),
+                join_refusal_sender,
+            )));
         }
         if let Some(controller) = memory_pressure_controller {
             let memory_runtime = runtime.clone();
@@ -1312,8 +1316,6 @@ impl Application {
                     return;
                 }
             }
-            let reconcile_started = nervix_primitives::time::Instant::now();
-            let mut startup_voter_observations = StartupVoterObservations::new(voter_observation_grace);
             let mut default_user_resolved = false;
             let mut missing_init_default_user_password_warned = false;
             let mut node_rule_observation =
@@ -1324,12 +1326,6 @@ impl Application {
                 // once the peers have stopped. The pass therefore ends with drain support rather
                 // than holding terminal teardown until the grace period aborts the whole task.
                 let reconcile_pass = async {
-                    // Keep process-local live observations through follower passes and leadership
-                    // changes. A dead verdict alone can also mean an initial relayed heartbeat.
-                    startup_voter_observations.observe(
-                        &cluster_for_reconcile.gossip_state().await,
-                        reconcile_started.elapsed(),
-                    );
                     if consensus_for_reconcile.current_leader().await.as_ref()
                         != Some(consensus_for_reconcile.local_node_id())
                     {
@@ -1456,72 +1452,29 @@ impl Application {
                             })
                             .map(|transaction| transaction.domain)
                             .collect::<HashSet<_>>();
-                        let health_snapshot = cluster_for_reconcile.peer_health_snapshot();
-                        let health_scheduling_revision = health_snapshot.scheduling_revision();
-                        let scheduling_availability =
-                            cluster_for_reconcile.availability_state().await;
-                        let live_node_ids = scheduling_availability.live_node_ids();
-                        let placement_candidate_node_ids =
-                            scheduling_availability.placement_candidate_node_ids();
-                        let mut live_node_incarnations = BTreeMap::new();
-                        for node in &scheduling_availability.live_nodes {
-                            if scheduling_availability
-                                .dead_node_ids
-                                .contains(&node.node_id)
-                            {
-                                continue;
+                        let topology = automatic_schedule_input.topology();
+                        let run_evidence = cluster_for_reconcile.run_evidence().await;
+                        let member_runs = MemberRuns::of(topology, &run_evidence);
+                        #[cfg(feature = "testing")]
+                        {
+                            fault_injection_for_reconcile
+                                .pause_relayed_voter_scheduling_if_armed(
+                                    consensus_for_reconcile.local_node_id(),
+                                    &cluster_for_reconcile.gossip_state().await.dead_node_ids,
+                                )
+                                .await;
+                            if MemberRuns::every_voter_is_judged(topology, &run_evidence) {
+                                fault_injection_for_reconcile.end_restarted_voter_judgement();
                             }
-                            live_node_incarnations
-                                .insert(node.node_id.clone(), node.incarnation);
                         }
                         let publication = AutomaticSchedulePublication {
                             committed: &automatic_schedule_input,
-                            availability: &scheduling_availability,
-                            health_revision: health_scheduling_revision,
-                            live_node_incarnations: &live_node_incarnations,
+                            member_runs: &member_runs,
                         };
-                        let topology = automatic_schedule_input.topology();
-                        // A leader that has just started cannot yet tell a voter that is still
-                        // starting from one that failed, and treating it as failed would move its
-                        // work without the state it holds. Wait for a live observation of every
-                        // voter in this process, bounded by the startup grace. Chitchat's initial
-                        // dead verdict from one relayed sample cannot satisfy that observation.
-                        let observation_elapsed = reconcile_started.elapsed();
-                        startup_voter_observations
-                            .observe(&scheduling_availability, observation_elapsed);
-                        let unobserved_voters = startup_voter_observations
-                            .unobserved_voters(topology.voters(), observation_elapsed);
-                        #[cfg(feature = "testing")]
-                        if observation_elapsed < voter_observation_grace {
-                            fault_injection_for_reconcile
-                                .pause_startup_voter_observation_if_armed(
-                                    consensus_for_reconcile.local_node_id(),
-                                    &scheduling_availability.dead_node_ids,
-                                )
-                                .await;
-                        }
-                        if !unobserved_voters.is_empty() {
-                            debug!(
-                                unobserved_voters = unobserved_voters.len(),
-                                "automatic scheduling waits for gossip to observe every voter"
-                            );
-                            break;
-                        }
-                        #[cfg(feature = "testing")]
-                        fault_injection_for_reconcile.end_startup_voter_observation();
-                        let live_voters = live_node_ids
-                            .into_iter()
-                            .filter(|node| topology.voters().contains(node))
-                            .collect::<Vec<_>>();
-                        let schedulable_node_ids = placement_candidate_node_ids
-                            .into_iter()
-                            .filter(|node| {
-                                topology.voters().contains(node)
-                                    && !topology.cordoned().contains(node)
-                                    && topology.records().get(node).is_some_and(|committed| live_node_incarnations.get(node) == Some(&committed.record.identity().incarnation()))
-                            })
-                            .collect::<Vec<_>>();
-                        let scheduling_records = topology.records().iter().filter(|(node, committed)| live_node_incarnations.get(*node) == Some(&committed.record.identity().incarnation())).map(|(node, committed)| (node.clone(), committed.clone())).collect::<BTreeMap<_, _>>();
+                        let live_voters = member_runs.voters().cloned().collect::<Vec<_>>();
+                        let schedulable_node_ids =
+                            member_runs.candidates().cloned().collect::<Vec<_>>();
+                        let scheduling_records = member_runs.current_records(topology);
                         let current_schedule = &automatic_schedule_input.runtime_state().schedule;
                         let live_voter_set = live_voters.iter().cloned().collect::<BTreeSet<_>>();
                         let schedulable_node_set = schedulable_node_ids
@@ -1681,20 +1634,36 @@ impl Application {
                 };
                 #[cfg(feature = "testing")]
                 fault_injection_for_reconcile
-                    .finish_startup_voter_observation(consensus_for_reconcile.local_node_id());
+                    .finish_relayed_voter_scheduling(consensus_for_reconcile.local_node_id());
                 nervix_primitives::select! {
                     _ = reconcile_shutdown.cancelled() => break,
                     _ = sleep(scheduling_interval) => {}
                 }
             }
         }));
+        background_tasks.push(
+            NodeLossJudge {
+                proposer: consensus.proposer(),
+                cluster: cluster.clone(),
+                cadence: health_interval,
+                shutdown: shutdown.clone(),
+            }
+            .spawn(),
+        );
         let interconnect_for_health = interconnect.clone();
+        #[cfg(feature = "testing")]
+        let fault_injection_for_health = fault_injection.clone();
         let cluster_for_health = cluster.clone();
+        let consensus_for_health = consensus.observer();
         let mut health_topology = cluster.subscribe_live_node_states().await;
         let local_node_id = node_id;
         let mut awaiting_initial_bootstrap_peer = has_bootstrap_candidates;
-        let health_shutdown = shutdown.clone();
-        background_tasks.push(nervix_primitives::task::spawn(async move {
+        // This is the node's failure detection: nothing else publishes which peers are live. The
+        // runtime's stop relies on it, since a delivery that stop ends may wait for its receiver to
+        // be judged gone, so it outlives every other background task and ends once the runtime has
+        // stopped.
+        let health_shutdown = shutdown_coordinator.runtime_support_token();
+        failure_detection = Some(nervix_primitives::task::spawn(async move {
             if health_shutdown.run_until_cancelled(sleep(startup_delay)).await.is_none() { return; }
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1702,6 +1671,14 @@ impl Application {
                     break;
                 }
                 drop(health_topology.borrow_and_update());
+                let recorded_members = consensus_for_health.recorded_members();
+                cluster_for_health.follow_member_runs(
+                    &recorded_members
+                        .iter()
+                        .filter(|(member, _)| **member != local_node_id)
+                        .map(|(member, recorded)| (member.clone(), recorded.run))
+                        .collect(),
+                );
                 let gossip = cluster_for_health.gossip_state().await;
                 let mut probed_nodes = gossip
                     .live_nodes
@@ -1709,14 +1686,24 @@ impl Application {
                     .map(|node| (node.node_id.clone(), node))
                     .collect::<BTreeMap<_, _>>();
                 let previous_health = cluster_for_health.peer_health_snapshot();
-                for (node_id, node) in cluster_for_health.known_nodes().await {
+                let known_nodes = cluster_for_health.known_nodes().await;
+                // Members gossip gives no health target: each is probed at the endpoint gossip last
+                // knew for it, or the one the committed membership records.
+                let unlisted_members = UnlistedMembers::of(
+                    &recorded_members,
+                    &local_node_id,
+                    &probed_nodes,
+                    &known_nodes,
+                    |node| previous_health.retains_known_node(node),
+                );
+                for (node_id, node) in known_nodes {
                     if !probed_nodes.contains_key(&node_id)
                         && previous_health.retains_known_node(&node)
                     {
                         probed_nodes.insert(node_id, node);
                     }
                 }
-                let live_node_ids = probed_nodes.keys().cloned().collect::<BTreeSet<_>>();
+                let mut live_node_ids = probed_nodes.keys().cloned().collect::<BTreeSet<_>>();
                 // A peer whose interconnect endpoint has never been discovered is neither
                 // observable nor reachable. A previously established target stays reachable
                 // while application health determines whether a gossip miss is a real failure.
@@ -1754,57 +1741,51 @@ impl Application {
                     let Some(health_target) = health_targets.get(&peer.node_id).cloned() else {
                         continue;
                     };
-                    outbound_targets.insert(peer.node_id, peer.endpoint);
-                    scheduled_probes.push(health_target);
+                    outbound_targets.insert(peer.node_id.clone(), peer.endpoint);
+                    scheduled_probes.push(ScheduledProbe {
+                        node_id: peer.node_id,
+                        target: Some(health_target),
+                    });
+                }
+                // A member whose recorded run answers is live whatever gossip says of it, so it
+                // keeps its target and its connections like any other. Any other member gossip
+                // does not list keeps a target its probe travels by, at the endpoint it has.
+                let present_members = cluster_for_health
+                    .present_runs()
+                    .into_iter()
+                    .map(|run| run.node_id().clone())
+                    .collect::<BTreeSet<_>>();
+                let mut unanswering_members = BTreeMap::new();
+                for (member, endpoint) in unlisted_members.into_endpoints() {
+                    if present_members.contains(&member) {
+                        live_node_ids.insert(member.clone());
+                        outbound_targets.insert(member.clone(), endpoint);
+                    } else {
+                        unanswering_members.insert(member.clone(), endpoint);
+                    }
+                    scheduled_probes.push(ScheduledProbe {
+                        node_id: member,
+                        target: None,
+                    });
                 }
                 if !outbound_targets.is_empty() {
                     awaiting_initial_bootstrap_peer = false;
                 }
+                interconnect_for_health.keep_outbound_targets(&unanswering_members);
                 if !awaiting_initial_bootstrap_peer {
                     interconnect_for_health.replace_live_nodes(&live_node_ids);
+                    #[cfg(feature = "testing")]
+                    fault_injection_for_health
+                        .observe_published_live_targets(&local_node_id, &live_node_ids);
                     interconnect_for_health.replace_outbound_targets(&outbound_targets);
                 }
 
                 // One round probes every peer together: each peer's management connection
                 // reserves streams of its own for health probes.
-                let probe_results = scheduled_probes.into_iter().map(|target| {
-                    let interconnect = interconnect_for_health.clone();
-                    async move {
-                        let outcome = match interconnect
-                            .request_with_timeout(target.node_id(), ApplicationHealthProbe, interconnect.liveness().probe_timeout())
-                            .await
-                        {
-                            Ok(identity) if &identity == target.identity() => {
-                                cluster::PeerHealthProbeOutcome::Healthy(identity)
-                            }
-                            Ok(identity) => {
-                                tracing::debug!(
-                                    ?target,
-                                    ?identity,
-                                    "application health probe returned a different identity"
-                                );
-                                cluster::PeerHealthProbeOutcome::Failure
-                            }
-                            Err(error) if error.current_context().is_capacity_exhaustion() => {
-                                cluster::PeerHealthProbeOutcome::CapacityExhausted
-                            }
-                            Err(error) => {
-                                tracing::debug!(
-                                    ?target,
-                                    error = %format_args!("{error:#}"),
-                                    "application health probe failed"
-                                );
-                                cluster::PeerHealthProbeOutcome::Failure
-                            }
-                        };
-                        cluster::PeerHealthProbeResult::new(
-                            target,
-                            outcome,
-                            nervix_primitives::time::Instant::now(),
-                        )
-                    }
-                })
-                .collect::<FuturesUnordered<_>>();
+                let probe_results = scheduled_probes
+                    .into_iter()
+                    .map(|probe| probe.send(interconnect_for_health.clone()))
+                    .collect::<FuturesUnordered<_>>();
                 tokio::pin!(probe_results);
                 // Let each bounded probe finish even when gossip publishes another update.
                 // Cancelling the round on every update can indefinitely hide an unreachable
@@ -1815,8 +1796,30 @@ impl Application {
                     nervix_primitives::select! {
                         _ = health_shutdown.cancelled() => return,
                         result = probe_results.next() => match result {
-                            Some(result) => {
-                                cluster_for_health.record_peer_health_result(result).await;
+                            Some(EndedProbe {
+                                probe,
+                                answered,
+                                observed_at,
+                            }) => {
+                                if let Some(recorded) = recorded_members.get(&probe.node_id) {
+                                    cluster_for_health.record_run_probe(
+                                        &probe.node_id,
+                                        recorded.run,
+                                        &HealthProbeAnswer::of(&answered),
+                                        observed_at,
+                                    );
+                                }
+                                if let Some(target) = probe.target {
+                                    cluster_for_health
+                                        .record_peer_health_result(
+                                            cluster::PeerHealthProbeResult::of_probe(
+                                                target,
+                                                answered,
+                                                observed_at,
+                                            ),
+                                        )
+                                        .await;
+                                }
                             }
                             None => break,
                         }
@@ -2303,7 +2306,7 @@ impl Application {
                                 )));
                             }
                             SessionServiceImpl::verify_ownership_handoff_node_incarnation(
-                                &service.live_node_incarnations().await,
+                                &service.available_node_incarnations().await,
                                 &request.source,
                                 request.source_incarnation,
                                 "source",
@@ -2840,8 +2843,16 @@ impl Application {
             None => ShutdownMoveOutcome::NowhereToMove,
         };
         shutdown_coordinator.begin_terminal_teardown(moves);
+        // A teardown still running past the shutdown timeout names the step it stays on. The task
+        // ends with the teardown.
+        let teardown_report = nervix_primitives::task::spawn(
+            TerminalTeardownReport::new(shutdown_coordinator.clone(), runtime.stop_steps())
+                .run()
+                .in_current_span(),
+        );
 
         let grace_period = shutdown_coordinator.task_grace_period();
+        // Failure detection is not among them: it stops only once the runtime has, below.
         let background_task_shutdowns = background_tasks.into_iter().map(|task| {
             await_background_task_shutdown(task, "application background task", grace_period)
         });
@@ -2852,20 +2863,37 @@ impl Application {
         }
         // A service task spawned since the node turned off ends before it starts; this reaps any
         // still tracked, so none outlives the runtime.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,
         // and keeping it means none begins afterwards, so the runtime never stops in the middle of
         // an installation.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Installations);
         runtime_admission.finish_installations().await;
         // The services below own this node's remaining tasks, connections, and storage, and
         // stopping them is what releases those, so each stop runs to completion rather than being
         // abandoned. A stop that hangs is ended by the platform supervising the node.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Runtime);
         runtime.shutdown().await;
+        // Failure detection judged the node's peers while the runtime stopped, since a delivery the
+        // runtime ended may have waited for it to judge a peer gone. Nothing waits for it any more.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::FailureDetection);
+        if let Some(failure_detection) = failure_detection {
+            let outcome = await_background_task_shutdown(
+                failure_detection,
+                "failure detection",
+                grace_period,
+            )
+            .await;
+            terminal_teardown_outcome = terminal_teardown_outcome.combine(outcome);
+        }
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Consensus);
         ApplicationStartup::stop_consensus(&consensus, &fault_injection).await;
         // Gossip is the last thing the node gives up: its peers must hear that it is terminating
         // before it goes silent.
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Membership);
         cluster
             .let_terminating_advertisement_propagate(
                 terminating,
@@ -2876,8 +2904,12 @@ impl Application {
             .shutdown()
             .await
             .change_context(AppError::ShutdownCluster);
-        interconnect.shutdown().await;
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Interconnect);
+        interconnect
+            .shutdown(Some(startup::teardown_ceiling(grace_period)))
+            .await;
 
+        shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Storage);
         let executor = runtime.executor().clone();
         #[cfg(feature = "testing")]
         let stopping_fault_injection = fault_injection.clone();
@@ -2903,11 +2935,16 @@ impl Application {
                 terminal_teardown_outcome.combine(ShutdownPhaseOutcome::Abandoned);
         }
         shutdown_coordinator.finish(terminal_teardown_outcome);
+        // The teardown has ended, so the report of it has too.
+        teardown_report
+            .join_after_shutdown("terminal teardown report")
+            .await;
 
         let refused_join = join_refusal.borrow().clone();
         if let Some(refusal) = refused_join {
             return Err(Report::new(refusal).change_context(AppError::JoinRefused));
         }
+        gossip_failure.result()?;
         initialization_result?;
         listeners.result?;
         cluster_shutdown_result?;

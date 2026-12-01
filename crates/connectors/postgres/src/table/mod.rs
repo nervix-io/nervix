@@ -24,6 +24,15 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        metrics,
+        pool,
+        reason = "the Postgres table emitter writes through the pool its host leased for it and \
+                  records the inserts it prepares"
+    )
+)]
 
 use std::{ops::Range, time::Duration};
 
@@ -42,8 +51,9 @@ use nervix_connector::{
     ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
     EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, MappedEmitterMember, MappedEmitterRows, MeasuredRequest,
-    PerRecordOutcome, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
-    client_tls_paths, optional_bool_client_config_value, optional_client_config_value,
+    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
+    RowEmitter, RowRequest, RowRequestLimits, client_tls_paths, optional_bool_client_config_value,
+    optional_client_config_value,
 };
 use nervix_models::{
     ClientConfigEntry, ClientDeadline, ClientPoolBounds, ConnectorKind, EmitterBatchPolicy,
@@ -112,16 +122,50 @@ pub(crate) struct PostgresConnectionOptions {
     statement: Option<PostgresStatementDeadline>,
 }
 
-/// The node-owned pool this emitter borrows connections from while its host holds the lease.
+/// Where this emitter checks its connections out: the pool its host leased for it, or the stand-in
+/// of a test that opens no connection.
 #[async_trait]
-pub trait PostgresConnections: Send + Sync + 'static {
-    /// Borrow one connection for one operation, with the host's pool wait recorded around it.
+trait ConnectionCheckout: Send + Sync + 'static {
+    /// Borrow one connection for one operation, with the wait published while the pool hands no
+    /// connection over.
     async fn connection(&self) -> EmitterWriteResult<PostgresConnection>;
 }
 
+#[async_trait]
+impl ConnectionCheckout for PooledClientLease<PostgresPool> {
+    /// Borrow a connection for one insert, publishing the wait until the pool hands one over.
+    ///
+    /// The borrow covers one bounded insert, together with the write's metadata lookup on its first
+    /// insert and the isolation of the rows of an insert the database refused, and no more: between
+    /// inserts, and across a flush interval or a retry backoff, this emitter holds no connection.
+    async fn connection(&self) -> EmitterWriteResult<PostgresConnection> {
+        self.checkout(self.client().connection()).await
+    }
+}
+
+/// The node's shared pool is the pooled client of a Postgres `CLIENT`, which the host opens once
+/// and leases to every local emitter of that client.
+#[async_trait]
+impl PooledClient for PostgresPool {
+    const CONNECTOR: ConnectorKind = ConnectorKind::Postgres;
+
+    type OpenError = EmitterOpenError;
+
+    /// The driver resolves and dials the server itself, so the pool takes nothing from its node.
+    async fn open(
+        config: &[ClientConfigEntry],
+        bounds: ClientPoolBounds,
+        _host: &PooledClientHost,
+    ) -> EmitterStartResult<Self> {
+        Self::open(config, bounds).await
+    }
+}
+
 /// What one Postgres emitter inserts with, from its typed emitter plan.
+///
+/// The pool it borrows its connections from reaches the emitter through its host handle, which
+/// carries the lease its host took on the node's instance of the emitter's client.
 pub struct PostgresTableEmitterConfig {
-    pub connections: Box<dyn PostgresConnections>,
     pub table: PostgresTableName,
     pub conflict_action: PostgresConflictAction,
     /// The emitter's `BATCH` limits, which bound the rows and the measured bytes of every insert.
@@ -139,7 +183,7 @@ pub enum PostgresConflictAction {
 /// The Postgres emitter, which binds each mapped column as one text array of an `unnest` insert.
 pub struct PostgresTableEmitter {
     host: EmitterHost,
-    connections: Box<dyn PostgresConnections>,
+    connections: Box<dyn ConnectionCheckout>,
     table: PostgresTableName,
     conflict_action: PostgresConflictAction,
     /// The emitter's `BATCH` limits, narrowed to the longest protocol message the Postgres server
@@ -193,6 +237,20 @@ fn is_record_sqlstate(code: &str) -> bool {
     code.starts_with("21") || code.starts_with("22") || code.starts_with("23")
 }
 
+/// The SQLSTATE PostgreSQL answers a statement it canceled with, `query_canceled`.
+const QUERY_CANCELED: &str = "57014";
+
+/// The SQLSTATE of a driver error the server answered, in the server's own spelling.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "SQLx's external database-error trait provides the SQLSTATE")
+)]
+fn database_code(error: &sqlx::Error) -> Option<ExternalErrorCode> {
+    let database = error.as_database_error()?;
+    let code = database.code()?;
+    ExternalErrorCode::new(code.into_owned())
+}
+
 impl PostgresWriteError {
     #[cfg_attr(
         nervix_lint,
@@ -205,7 +263,7 @@ impl PostgresWriteError {
         let deadline = deadline?;
         let database = error.as_database_error()?;
         let code = database.code()?;
-        if code == "57014" {
+        if code == QUERY_CANCELED {
             return Some(Report::new(Self::StatementCanceled { deadline }));
         }
         None
@@ -255,15 +313,34 @@ impl PostgresWriteError {
         position: EmitterRecordPosition,
         occurred_at: Timestamp,
     ) -> RejectedEmitterMember<EmitterRecordPosition> {
-        let rejection =
-            RejectedEmitterMember::external(position, occurred_at, self.record_reason());
-        let Self::Server { code: Some(code) } = self else {
-            return rejection;
-        };
-        match ExternalErrorCode::new(code.clone()) {
-            Some(code) => rejection.with_external_code(code),
-            None => rejection,
+        RejectedEmitterMember::external(
+            position,
+            occurred_at,
+            self.record_reason(),
+            self.server_code(),
+        )
+    }
+
+    /// The SQLSTATE the server answered this failure with, which an error route reads as
+    /// `error.external_code`, where the server answered at all.
+    fn server_code(&self) -> Option<ExternalErrorCode> {
+        match self {
+            Self::Server { code: Some(code) } => ExternalErrorCode::new(code.clone()),
+            Self::StatementCanceled { .. } => ExternalErrorCode::new(QUERY_CANCELED),
+            Self::Metadata(error) => database_code(error),
+            _ => None,
         }
+    }
+
+    /// The SQLSTATE the server answered the failure `report` describes with: the one its own
+    /// context names, or the one of a connection checkout the server refused, whose driver error is
+    /// beneath the context.
+    fn failure_code(report: &Report<Self>) -> Option<ExternalErrorCode> {
+        if let Some(code) = report.current_context().server_code() {
+            return Some(code);
+        }
+        let driver = report.downcast_ref::<sqlx::Error>()?;
+        database_code(driver)
     }
 
     fn record_reason(&self) -> String {
@@ -277,7 +354,10 @@ impl PostgresWriteError {
         }
     }
 
+    /// The emitter's failure for `report`, which keeps the server's SQLSTATE where the server
+    /// answered, so a write the emitter gives up on names it as `error.external_code`.
     fn into_report(report: Report<Self>) -> Report<EmitterWriteError> {
+        let code = Self::failure_code(&report);
         let reason = match report.current_context() {
             Self::Server { code } => {
                 let code = code.as_deref().unwrap_or("unknown");
@@ -291,9 +371,12 @@ impl PostgresWriteError {
             Self::Pool | Self::Deadline => None,
             error => Some(error.to_string()),
         };
-        let report = report.change_context(EmitterWriteError::Publish {
+        let mut report = report.change_context(EmitterWriteError::Publish {
             connector: POSTGRES,
         });
+        if let Some(code) = code {
+            report = report.attach(code);
+        }
         match reason {
             Some(reason) => report.attach_printable(reason),
             None => report,
@@ -533,13 +616,17 @@ impl PostgresTableEmitter {
     )]
     fn prepare(config: PostgresTableEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
         let PostgresTableEmitterConfig {
-            connections,
             table,
             conflict_action,
             batch,
         } = config;
+        let pool = host
+            .pool::<PostgresPool>()
+            .change_context(EmitterOpenError::Initialize {
+                connector: POSTGRES,
+            })?;
         Ok(Self {
-            connections,
+            connections: Box::new(pool),
             table,
             conflict_action,
             limits: RowRequestLimits::from(batch)
@@ -723,7 +810,7 @@ impl PostgresTableEmitter {
     /// and returns the failure that ends the write when the insert fails for every row alike.
     ///
     /// When the server refuses a multi-row insert for one of its rows, each row is inserted alone
-    /// on the same connection: healthy rows land, only the refused ones follow the error policy,
+    /// on the same connection: healthy rows land, only the refused ones follow the error arms,
     /// and the write learns which rows those are without waiting on the pool again, where a shared
     /// client's other borrowers or a new connection's establishment could hold it for long.
     async fn write_insert(
@@ -1534,6 +1621,51 @@ mod tests {
         }
     }
 
+    /// A record the server refused carries its SQLSTATE as `error.external_code`, and a record error
+    /// the server gave no SQLSTATE leaves the code absent.
+    #[test]
+    fn a_rejected_record_carries_the_server_sqlstate() {
+        let at = Timestamp::from_unix_nanos(1);
+        let position = EmitterRecordPosition {
+            batch_index: 0,
+            row_index: 0,
+        };
+        let refused = PostgresWriteError::Server {
+            code: Some("23514".to_string()),
+        }
+        .record_rejection(position, at);
+        assert_eq!(refused.error.external_code, ExternalErrorCode::new("23514"));
+        assert_eq!(
+            refused.error.message,
+            "Postgres rejected record with SQLSTATE 23514"
+        );
+
+        let unnamed = PostgresWriteError::Server { code: None }.record_rejection(position, at);
+        assert_eq!(unnamed.error.external_code, None);
+    }
+
+    /// A failed write the server answered keeps the SQLSTATE it answered with, which a write the
+    /// emitter gives up on reports as `error.external_code`; a failure no server answered has none.
+    #[test]
+    fn a_failure_the_server_answered_keeps_its_sqlstate() {
+        let retried = PostgresWriteError::into_report(Report::new(PostgresWriteError::Server {
+            code: Some("40001".to_string()),
+        }));
+        assert_eq!(
+            retried.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("40001").as_ref()
+        );
+        assert_eq!(
+            first_description(&retried).as_deref(),
+            Some("Postgres request failed with SQLSTATE 40001")
+        );
+
+        let unanswered = PostgresWriteError::into_report(Report::new(PostgresWriteError::Execute(
+            sqlx::Error::PoolClosed,
+        )));
+        assert_eq!(unanswered.downcast_ref::<ExternalErrorCode>(), None);
+    }
+
     #[test]
     fn binds_one_text_array_per_mapped_column() {
         let schema = StdArc::new(Schema::new(vec![
@@ -1944,7 +2076,7 @@ mod tests {
     struct NoConnections;
 
     #[async_trait]
-    impl PostgresConnections for NoConnections {
+    impl ConnectionCheckout for NoConnections {
         async fn connection(&self) -> EmitterWriteResult<PostgresConnection> {
             Err(Report::new(EmitterWriteError::NotInitialized {
                 connector: POSTGRES,
@@ -2014,6 +2146,104 @@ mod tests {
             panic!("a write without a connection fails as a whole");
         };
         assert!(format!("{error:?}").contains("pool-acquire-detail"));
+    }
+
+    /// A pool that opened no connection, whose every checkout the port it names refuses until the
+    /// checkout runs out of its deadline.
+    fn refused_pool() -> PostgresPool {
+        let config = client_config(&[("pool_acquire_timeout_ms", "200")]);
+        let PostgresConnectionOptions { driver, statement } = connect_options(
+            "postgres://nervix@127.0.0.1:1/nervix?sslmode=disable",
+            &config,
+        )
+        .expect("the address is a valid Postgres URL");
+        let policy =
+            PostgresPoolPolicy::read(&config).expect("the declared checkout deadline is valid");
+        let bounds =
+            ClientPoolBounds::new(0, NonZeroU32::MIN).expect("an empty minimum fits any maximum");
+        PostgresPool {
+            connections: policy.pool_options(bounds).connect_lazy_with(driver),
+            checkout: policy.checkout,
+            statement,
+        }
+    }
+
+    fn table_config() -> PostgresTableEmitterConfig {
+        PostgresTableEmitterConfig {
+            table: PostgresTableName::parse("events").expect("the test table name is valid"),
+            conflict_action: PostgresConflictAction::None,
+            batch: EmitterBatchPolicy {
+                max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)
+                    .expect("three is a valid message limit"),
+                max_size: "1KiB".parse().expect("1KiB is a valid size"),
+            },
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_whose_host_leased_no_pool_fails_to_open_and_names_the_lease() {
+        let opened = <PostgresTableEmitter as nervix_connector::EmitterConnector>::open(
+            table_config(),
+            nervix_connector_fake::FakeEmitterHost::default().host(),
+        )
+        .await;
+        let error = match opened {
+            Ok(_) => panic!("a pooled emitter writes only through the pool its host leased"),
+            Err(error) => error,
+        };
+
+        // The failure is the host's, not the configuration's, so the host opens the emitter again.
+        assert_eq!(
+            *error.current_context(),
+            EmitterOpenError::Initialize {
+                connector: POSTGRES
+            }
+        );
+        assert_eq!(
+            error
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
+            Some(&nervix_connector::HostServiceError::PooledClientNotLeased)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_checks_out_of_the_pool_its_host_leased_and_publishes_the_wait() {
+        let waits = nervix_connector_fake::FakePooledClientWaits::default();
+        let lease = PooledClientLease::new(
+            nervix_primitives::sync::Arc::new(refused_pool()),
+            waits.clone(),
+            (),
+        );
+        let connector = <PostgresTableEmitter as nervix_connector::EmitterConnector>::open(
+            table_config(),
+            nervix_connector_fake::FakeEmitterHost::default().leasing(lease),
+        )
+        .await
+        .expect("the host leased this connector's pool");
+
+        let Err(error) = connector.borrow().await else {
+            panic!("a checkout from a port that refuses connections must fail");
+        };
+
+        assert!(matches!(error.current_context(), PostgresWriteError::Pool));
+        assert!(
+            error.contains::<EmitterWriteError>(),
+            "the pool's own failure stays beneath the emitter's: {error:?}"
+        );
+        // SQLx tries a refused connection again until the checkout's deadline.
+        let elapsed = error
+            .downcast_ref::<DeadlineElapsed>()
+            .expect("the deadline the checkout ran out of stays beneath the pool's failure");
+        assert_eq!(elapsed.key, DeadlineKey::PoolAcquireTimeout);
+        assert_eq!(elapsed.bound, Duration::from_millis(200));
+        let published = waits.observations();
+        assert_eq!(
+            (published.begun, published.ended),
+            (1, 1),
+            "the checkout the pool did not answer at once published one wait and ended it"
+        );
+        assert_eq!(published.waiting_since, None);
     }
 
     #[test]

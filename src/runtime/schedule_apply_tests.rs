@@ -15,10 +15,10 @@
 use std::collections::BTreeMap;
 
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateJunction,
-    CreateRelay, CreateSchema, DeduplicatorName, DomainConfig, DomainPace, DomainSchedule,
-    DomainState, DomainStatus, ModelKind, ModelName, NodeRef, ParseAsType, ProcessorInputs,
-    ProcessorOutputs, RelayBranching, RelayName, ScheduledNode, SchemaField, SchemaName,
+    AckMode, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateJunction, CreateRelay,
+    CreateSchema, DeduplicatorName, DomainConfig, DomainPace, DomainSchedule, DomainState,
+    DomainStatus, ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
+    ProcessorOutputs, RelayName, RelayParametrization, ScheduledNode, SchemaField, SchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -66,7 +66,7 @@ async fn scheduled_relay_placement_does_not_create_metric_replication_state() {
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
         ],
@@ -128,7 +128,7 @@ async fn paused_schedule_keeps_full_execution_without_rebuilding_unchanged_graph
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
         ],
@@ -215,7 +215,7 @@ async fn stale_cluster_state_cannot_replace_a_newer_runtime_schedule() {
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
         ],
@@ -327,7 +327,7 @@ async fn the_largest_revision_still_suppresses_a_later_stale_cluster_state() {
                 name: relay.clone(),
                 schema,
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
         ],
@@ -385,7 +385,7 @@ async fn a_failed_application_leaves_its_revision_ready_to_apply_again() {
         name: relay.clone(),
         schema: schema.clone(),
         buffer: nonzero!(2usize),
-        branching: RelayBranching::unbranched(),
+        parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     }));
     let unbuildable_schedule = ClusterSchedule::from_iter([DomainSchedule::new(
@@ -462,7 +462,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
             name: named(name),
             schema: order_schema.clone(),
             buffer: nonzero!(2usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         }))
     };
@@ -497,7 +497,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
                 name: named("dedup_orders"),
                 from: ProcessorInputs::single(named("orders")),
                 output_routes: processor_routes("projected_orders"),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 deduplicate_on: vec![expression("input.order_id")],
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
@@ -512,7 +512,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
                     Vec::new(),
                 ),
                 output_routes: processor_routes("joined_orders"),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
@@ -574,7 +574,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
                 name: named("events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
@@ -582,7 +582,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
                 name: named("unique_events"),
                 schema: event_schema,
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
@@ -594,7 +594,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
                         interval: "100ms".to_string(),
                         max_batch_size: "1MiB".to_string(),
                     }),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 deduplicate_on: vec![expression("input.event_id")],
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
@@ -653,6 +653,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
                 state_purges: BTreeMap::new(),
                 gate_relays: Vec::new(),
                 forced_recovery_relays: Vec::new(),
+                stop_order: crate::registry::SwapStopOrder::default(),
             },
         )
         .await
@@ -709,7 +710,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
                 name: named("events"),
                 schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
@@ -717,7 +718,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
                 name: named("unique_events"),
                 schema: event_schema,
                 buffer: nonzero!(2usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             })),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
@@ -729,7 +730,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
                         interval: "100ms".to_string(),
                         max_batch_size: "1MiB".to_string(),
                     }),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 deduplicate_on: vec![expression("input.event_id")],
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
@@ -779,6 +780,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
                 state_purges: BTreeMap::new(),
                 gate_relays: Vec::new(),
                 forced_recovery_relays: Vec::new(),
+                stop_order: crate::registry::SwapStopOrder::default(),
             },
         )
         .await

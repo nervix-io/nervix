@@ -49,6 +49,7 @@ struct StatusWireCase {
     reconnect_backoff: Option<String>,
     reconnect_wait_millis: Option<u64>,
     give_up_wait_millis: Option<u64>,
+    server_backoff: Option<String>,
 }
 
 impl StatusWireCase {
@@ -62,6 +63,7 @@ impl StatusWireCase {
                 reconnect_backoff: self.reconnect_backoff.clone(),
                 reconnect_wait_millis: self.reconnect_wait_millis,
                 give_up_wait_millis: self.give_up_wait_millis,
+                server_backoff: self.server_backoff.clone(),
             }),
         }
     }

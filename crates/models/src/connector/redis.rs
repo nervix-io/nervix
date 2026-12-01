@@ -34,10 +34,11 @@ use crate::{
     AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReference, IngestorReferenceKind, LocatorDeclaration,
-    LocatorName, PositionClass,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
+    IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
+    PositionClass,
 };
 
 configured_client!(Redis: pooled, config CLIENT_CONFIG, CreateClientRedis => RedisConfigEntry);
@@ -237,7 +238,13 @@ impl IngestorDeclaration for RedisPubSubIngestor {
         headers: None,
         metadata: REDIS_PUBSUB_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            resolver: NodeResolverUse::Required,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Redis),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -371,6 +378,12 @@ impl EmitterDeclaration for RedisPubSubEmitter {
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: Some(crate::ExternalCodeDeclaration {
+            space: "Redis error prefix",
+            form: "the upper-case word the server's error reply begins with",
+            example: "ERR",
+            outcomes: &[],
+        }),
         bounds: REDIS_EMITTER_BOUNDS,
     };
 }

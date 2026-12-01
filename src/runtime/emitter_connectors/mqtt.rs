@@ -1,8 +1,9 @@
-//! Mqtt emitter composition from its typed start plan.
+//! MQTT topic emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the Mqtt connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided MQTT topic plan to its connector's plan, under the emitter's
+//!   retry policy and the domain-qualified identity its client connects with.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,46 +11,38 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use nervix_connector_mqtt::{MqttTopicEmitter, MqttTopicEmitterConfig};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, EncodedRecords},
+};
 
 const _: () = assert!(matches!(
     MqttTopicEmitter::KIND,
     nervix_models::EmitterEntityKind::Mqtt(nervix_models::MqttEmitterEntity::Topic)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn mqtt(
-        connector: &MqttTopicEmitterPlan,
-        context: &EmitterConnectorContext,
-        codec: Option<&Arc<CompiledCodec>>,
-        label: &str,
-        batch: Option<EmitterBatchPolicy>,
-        plan: &EmitterStartPlan,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = Self::record(
-            label,
-            codec,
-            batch,
-            MqttTopicEmitter::open(
-                MqttTopicEmitterConfig {
-                    config: connector.client.config.entries.clone(),
-                    topic: connector.topic.clone(),
-                    mode: connector.mode,
-                    retry_policy: plan.retry_policy,
-                    retry_settings: context.runtime.inner.connector_host.retry,
-                    default_client_id: format!(
-                        "{}~{}",
-                        context.domain.as_str(),
-                        context.emitter.as_str()
-                    ),
-                    dns: context.dns()?,
-                },
-                context.emitter_host(),
-            )
-            .await,
-        )?;
-        Ok(opened)
+impl EmitterComposition for MqttTopicEmitterPlan {
+    type Connector = MqttTopicEmitter;
+    type Input = EncodedRecords;
+
+    fn connector_plan(
+        &self,
+        unit: &EmitterUnit<'_>,
+        _input: &EncodedRecords,
+    ) -> MqttTopicEmitterConfig {
+        MqttTopicEmitterConfig {
+            config: self.client.config.entries.clone(),
+            topic: self.topic.clone(),
+            mode: self.mode,
+            retry_policy: unit.plan.retry_policy,
+            retry_settings: unit.context.runtime.inner.connector_host.retry,
+            default_client_id: format!(
+                "{}~{}",
+                unit.context.domain.as_str(),
+                unit.context.emitter.as_str()
+            ),
+        }
     }
 }

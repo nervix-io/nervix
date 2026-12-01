@@ -25,7 +25,6 @@ CREATE IF NOT EXISTS KAFKA TOPIC EMITTER kafka_notifications
     ENCODE USING notification_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -63,7 +62,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
   [<construction>]
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH <policy>
-  ON MESSAGE ERROR <policy>
+  [<error arm> ...]
   ON GENERAL ERROR <policy>;
 ```
 
@@ -100,8 +99,8 @@ bare identifiers. The [capability reference](connector-capabilities.md) gives ea
 the same connector/entity phrase. `SHOW EMITTERS;` lists the domain's emitters with that phrase
 as `to=<CONNECTOR> <ENTITY>`, the codec or `none`, and attachment mode. `SHOW CREATE EMITTER` renders
 the complete current statement. The shared [inspection block](connector-contract.md#shared-entity-presentation)
-shows options, mode, quiesce, envelope, batch, flush and error policies in that order. Emitter
-quiesce and envelope are `none` for the current Models.
+shows options, mode, quiesce, envelope, batch, flush and errors in that order, with every error arm
+numbered. Emitter quiesce and envelope are `none` for the current Models.
 
 ## Branch Semantics
 
@@ -117,39 +116,45 @@ CREATE KAFKA TOPIC EMITTER combined_notifications
     ENCODE USING notification_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
 Every listed relay must declare the exact same schema name. Unlike ordinary multi-input
-processors, emitter inputs may be unbranched or use different parametrizers. Each source keeps
+processors, emitter inputs may be unparametrized or use different parametrizers. Each source keeps
 its own branch identity until its records cross the successful external boundary.
 
 That means:
 
-- the emitter consumes from all concrete branches of every source relay
+- the emitter consumes from all branches of every source relay
 - each optional source `WHERE` is evaluated only for that relay
 - the current branch remains available internally for compatible materialized-state lookup
 - `branch.field` is unavailable to successful emitter expressions
 - branch identity collapses only after successful external publication
 
-A node-wide materialized-state dependency and an `ON MESSAGE ERROR SEND TO` route must be
+A node-wide materialized-state dependency and a relay the error arms send to must be
 exact-branch compatible with every source. Consequently, an emitter whose inputs use different
 parametrizers cannot configure one branch-bound dependency or error relay across those inputs.
 
-Nervix applies each source's declared branch TTL and `MAX INSTANCES ... EVICT LRU` to the work
-this emitter still holds for that source, with the instance limit applied per source partition.
-Equal keys from different source relays remain separate, and an unbranched source has no branch
-instances to expire. An upstream relay and another emitter keep their own branch lifetimes; see
+Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
+this emitter still holds for that source, with the branch limit applied per source partition.
+Equal keys from different source relays remain separate. An unparametrized source has no branches
+to expire. An upstream relay and another emitter keep their own branch lifetimes. See
 [TTL](relay.md#ttl).
 
-Expiry or LRU eviction discards the affected source branch's unresolved host-buffered rows,
-prepared output and pending materialized-state wait. Discarded members are left unacknowledged.
-Rows already transferred to a staging connector keep its commit and acknowledgement lifecycle.
-State becoming ready later cannot revive the discarded input, and a later input with the same key
-starts fresh work. Surviving branches keep their prepared bytes, member mappings and accepted
-execution snapshots. This retention rule applies with and without `BATCH`, and retains no history
-of completed work.
+A branch's TTL never retires work this emitter still holds. When the TTL of a source branch
+passes while the emitter holds unresolved host-buffered rows for it, or is processing a batch of it,
+such as one waiting for materialized state, the branch stays and its TTL counts again from that
+maintenance scan. A destination that is slow or unavailable therefore costs those rows latency,
+however long it holds them back, and never a negative acknowledgement. A branch whose held rows
+have all been delivered expires at its next TTL.
+
+LRU eviction discards the evicted source branch's unresolved host-buffered rows, prepared output
+and pending materialized-state wait, and leaves the discarded members unacknowledged. Rows already
+transferred to a staging connector keep its commit and acknowledgement lifecycle. State becoming
+ready later cannot revive the discarded input, and a later input with the same key starts fresh
+work. Surviving branches keep their prepared bytes, member mappings and accepted execution
+snapshots. These retention rules apply with and without `BATCH`, and retain no history of completed
+work.
 
 All emitters declare `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE`, and
 `DESCRIBE EMITTER` reports the declared policy on its `flush:` line. `FLUSH`
@@ -166,17 +171,17 @@ See [Domains And Time](domains-and-time.md) for the full clock split. The
 For most emitters the collected batch is encoded and published on the flush boundary. Iceberg
 additionally requires `COMMIT EACH <duration> MAX SIZE <bytes>` as part of its emitter clause: flush
 appends the batch's rows to a local Arrow IPC staging file, and commit writes their rows into
-Parquet data files and appends those files to the table in one catalog commit. `ON MESSAGE ERROR SEND TO`
-buffers failed-message error records separately and delivers them using the emitter's same `FLUSH`
-interval or maximum batch-size boundary. Which emitters gain from larger flush batches, and which
-publish per record regardless of batch size, is covered by the
-[flush tuning guidance](plexus-overview.md).
+Parquet data files and appends those files to the table in one catalog commit. The `SEND TO` of an
+error arm buffers failed-message error records separately and delivers them using the emitter's same
+`FLUSH` interval or maximum batch-size boundary. Which emitters gain from larger flush batches, and
+which publish per record regardless of batch size, is covered by the [flush tuning
+guidance](plexus-overview.md).
 
 An emitter may place `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` immediately after the
 complete `FROM <relay> [WHERE ...] [, ...]` list. This input policy runs before emitter filtering,
 construction, encoding, and the required output `FLUSH` policy. Omission means no additional input
 collection: each incoming relay batch enters emitter execution directly. When configured,
-collection is independent for each source relay and concrete branch and releases on the timer or
+collection is independent for each source relay and branch and releases on the timer or
 optional size boundary. Equal keys from branches of different parametrizers are never collected together.
 Branch identity still collapses only after successful publication.
 
@@ -186,6 +191,51 @@ snapshot with the pending batch across physical retry backoff; retry does not re
 expressions at a later domain time. Explicit source event timestamps remain unchanged. Fields
 whose public contract is observation time, such as OTEL `observed_time_unix_nano`, read actual UTC
 only at the external export boundary.
+
+## Error arms
+
+An emitter handles the errors of its rows with the [error arms](processors.md#message-errors) it
+writes after `FLUSH`, which match, act and resolve a row as a route's arms do. This chapter says
+that a record *follows the error arms* when its error is offered to them. An emitter that writes
+none has every such error reported and its row refused. `ON GENERAL ERROR` handles the failures that
+belong to no single row.
+
+An arm is written against the emitter's input, whichever row error it handles. Its `WHERE` and the
+`SET` of each `SEND TO` read the failed row's original source record as `input`, the materialized
+state its batch was read with as `relay_state.<relay>`, and the structured `error`. When the
+emitter's route builds the record it publishes, a codec record or a client consumer emitter's `TO
+SCHEMA` record, the arm also reads that record as `partial_output`. Its fields are those of the
+codec's or the `TO SCHEMA` schema, every one optional: a field the route had not built when the row
+failed reads as null, so the error relay field it is written to is `OPTIONAL`. An emitter whose
+route builds no record offers no `partial_output`.
+
+```plexus
+CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+  TO SCHEMA outgoing
+    MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+  INHERIT id
+  SET cents = input.amount * 100
+  BATCH MAX MESSAGES 16 MAX SIZE 1MiB
+  FLUSH IMMEDIATE
+  ON REJECTED ERROR SEND TO failed_orders
+    SET id = input.id,
+        amount = input.amount,
+        cents = partial_output.cents,
+        code = error.class
+  ON UNAVAILABLE ERROR RETHROW
+  ON GENERAL ERROR LOG;
+```
+
+The arms read the same scopes for every row error the emitter raises: a failure of its own route, a
+record its codec cannot encode, a destination or an application that refuses a record, a publish
+that fails for good, and a row given up under [`GIVE UP AFTER`](#giving-up). An error record stays
+in the source row's branch. To offer a row that fails after its route ran to arms that read it, the
+emitter keeps, with every batch it holds, the source rows its route built the batch's records from,
+sharing the source batch rather than copying it, and the batch's materialized state. Arms that read
+the error alone, as `LOG`, `DROP`, `RETHROW` and a `WHERE` over `error` do, need neither, so an
+emitter whose arms are all such keeps nothing more than the records it publishes. What the emitter
+keeps for its error arms is bounded by its `FLUSH` policy, as [Emitter
+Batching](./emitter-batching.md#from-a-validated-policy-to-a-payload) describes.
 
 ## Emitter instances
 
@@ -201,7 +251,6 @@ CREATE KAFKA TOPIC EMITTER orders_out
     ENCODE USING order_codec
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -220,11 +269,11 @@ Every instance is its own placement unit and task, with its own buffer, `FLUSH` 
 schedule and backoff, open destination, confirmation window and acknowledgement keepalive. A relay
 partition delivers its records only to the instance that serves it, on that instance's node,
 whether the partition's owner is the same node or another one. `COLLECT FOR` still collects each
-source relay and concrete branch on its own. A pooled destination leases from the pool of the node
+source relay and branch on its own. A pooled destination leases from the pool of the node
 its instance runs on.
 
 The input relays of an emitter with more than one instance share one branch, as the inputs of a
-multi-input processor do, or are all unbranched; `INSTANCES PER PARTITION` requires a branch. An
+multi-input processor do, or are all unparametrized; `INSTANCES PER PARTITION` requires a branch. An
 input that does not share the branch is refused when the emitter is created or altered. A
 `PER PARTITION` emitter whose branch has one partition runs one instance.
 
@@ -281,6 +330,11 @@ lifecycle observations under `destination:`. Use `incoming_edges` for traffic fr
 [Connector Interaction Metrics](metrics-and-observability.md#connector-interaction-metrics)
 inventory defines the matching Prometheus families and their counting points.
 
+A connector that verifies a provisioned destination checks it before publishing. A missing
+destination appears by kind and name in `DESCRIBE EMITTER`. See
+[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities)
+for the checks and their permissions.
+
 ## Publishing modes
 
 Every emitter entity requires `MODE <body>` before its body selection, immediately before
@@ -302,8 +356,11 @@ The shared variables are:
   duplicate on this path.
 - `RETRY POLICY BACKOFF <duration> MAX <duration> [GIVE UP AFTER <duration>]` is required by every
   mode. Infrastructure retry delays begin at `BACKOFF`, double on each attempt, and cap at `MAX`. A
-  server-requested delay, such as an HTTP rate-limit interval, can extend an individual delay; one
-  the node's monotonic clock cannot schedule extends nothing. Without `GIVE UP AFTER`, retries
+  server-requested delay, such as an HTTP rate-limit interval, can extend an individual transient
+  delay up to `MAX`. A misconfigured destination waits `MAX` from the first failure and ignores
+  server-requested delays. `DESCRIBE EMITTER` shows the delay the server asked for and the field it was
+  stated in on its `server back-off:` line, such as `server back-off: Retry-After 1h`, beside the
+  `reconnect backoff:` it actually waits. Without `GIVE UP AFTER`, retries
   continue with backpressure until the external system recovers or an operator repairs its
   provisioning. [Giving up](#giving-up) describes the limit `GIVE UP AFTER` puts on them.
 
@@ -313,11 +370,12 @@ The shared variables are:
 node's physical clock from the unit's first failed attempt, across reconnects. Until the limit
 passes, a retried unit is not an error: it waits and holds back its sources as it would without the
 clause. Once it passes, the emitter stops retrying the unit, and every row the unit still holds
-fails with an `unavailable` error of the `publish` operation, which the route's `ON MESSAGE ERROR`
-handles like any row error. The error's message names the limit and the latest failure, such as
+fails with an `unavailable` error of the `publish` operation, which the error arms handle like any
+row error. The error's message names the limit and the latest failure, such as
 `gave up after 10m of retries: HTTP request returned status 503 Service Unavailable`, and its
-`error.external_code` carries the outside system's own code for that failure where the connector
-reported one. `GIVE UP AFTER 0s` never retries: the first failed attempt fails its unit's rows.
+`error.external_code` carries [the outside system's code](#the-outside-systems-code) of that
+failure, such as `503`, where the outside system answered with one. `GIVE UP AFTER 0s` never
+retries: the first failed attempt fails its unit's rows.
 
 ```text
 MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP AFTER 10m
@@ -354,12 +412,10 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   presented again, and writing `GIVE UP AFTER` on it is a parse error, as
   [Delivery Modes](ingestors.md#delivery-modes) explains.
 
-A destination that refuses the writes as it is configured, such as an OTLP receiver answering with
-a status the protocol never asks a client to retry, is retried on the same policy as an outage:
-nothing is wrong with the rows, so none of them fails while the emitter waits for an operator to
-repair the setup. `DESCRIBE EMITTER` shows the reason on its `misconfigured:` line instead of
-`transient error:`, and the connector-interaction metrics count those attempts as
-`misconfigured`. Under `GIVE UP AFTER` the limit counts the wait like any other.
+A destination that refuses the writes as it is configured, such as an HTTP service answering
+`403`, leaves the rows pending. The emitter waits the retry policy's `MAX` from the first failure.
+`DESCRIBE EMITTER` shows the reason on its `misconfigured:` line, and the connector-interaction
+metrics count those attempts as `misconfigured`. `GIVE UP AFTER` still counts the wait.
 
 `DESCRIBE EMITTER` writes the clause on its `mode:` line and shows `give up in:` with how long
 remains before the emitter gives up the oldest unit it retries, or `-` while no unit's clock runs.
@@ -373,7 +429,7 @@ emitter clients require it. An Iceberg emitter's object-store client bounds each
 call with its own optional `timeout_ms`, while Nervix sets no deadline on its REST catalog
 requests, as [Iceberg retries](#iceberg-retries) describes. For every emitter, Nervix accounts for
 records individually wherever the transport exposes individual results: delivered records acknowledge
-upstream, definitively invalid records follow `ON MESSAGE ERROR`, and a retry resends only records
+upstream, definitively invalid records follow the error arms, and a retry resends only records
 that are neither delivered nor rejected. An ambiguous or infrastructure-wide failure is never used
 to discard a record.
 
@@ -397,6 +453,23 @@ to discard a record.
 | HTTP | `ACK` | Complete successful response headers |
 | Client | `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | A current consumer attempt's explicit application ACK |
 
+### The outside system's code
+
+When an outside system refuses a row, or answers a failed attempt, with a code of its own, the
+row's error carries that code as `error.external_code`, spelled exactly as that system spells it:
+`23505` from Postgres, `1062 (23000)` from MySQL, `422` from an HTTP server, `MSG_SIZE_TOO_LARGE`
+from a Kafka broker. Each entity's reference below states under **External code** which code space
+it fills and the form a code takes there; an entity whose destination answers with no code of its
+own says so, and its field is null. A row the emitter or its client refuses before the outside
+system answers, such as a record over `MAX SIZE` or over a limit the client checks itself, carries
+no code either, nor does a failed attempt that got no answer, such as a connection that never
+opened. A code never quotes a row's values, so a route can copy it into a field of its error
+record:
+
+```text
+ON ANY ERROR SEND TO rejected SET seq = input.seq, external_code = error.external_code
+```
+
 ### Client emitters
 
 <!-- connector-matrix:emit-client-consumer:start -->
@@ -408,7 +481,6 @@ CREATE CLIENT CONSUMER EMITTER <name>
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -429,6 +501,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Not offered: A consumer refuses a delivery with a reason of its own text, which carries no code. |
 | Buffers | batches retained for consumers on a node: at most 134217728 bytes; when full, holds back what fills it |
 | Network waits | a delivery attempt: `ACK TIMEOUT` |
 | Driver limits | None declared. |
@@ -443,30 +516,31 @@ construction, competing consumers, application ACK, buffering and lifecycle in a
 `CLIENT CONSUMER EMITTER ... TO SCHEMA <output_schema>` constructs native Arrow output for applications. It has no
 connector `CLIENT` object, codec, header operations, or direct `VALUES` form. The emitter still
 uses its ordinary `FROM` predicates, optional collection, materialized dependencies, ordered
-`INHERIT` and `SET`, route `WHERE`, error policies, placement, and `ATTACHED` or `DETACHED`
-boundary. A client emitter requires `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>`, an explicit
-`ACK TIMEOUT` and `RETRY POLICY`, `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`, and its
+`INHERIT` and `SET`, route `WHERE`, error arms, general error policy, placement, and `ATTACHED` or
+`DETACHED` boundary. A client emitter requires `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>`,
+an explicit `ACK TIMEOUT` and `RETRY POLICY`, `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`, and its
 ordinary required `FLUSH` policy. `SHOW CREATE EMITTER` preserves this full contract.
 
 The declared output schema is exact. Construction starts empty; only explicitly inherited or set
 fields are exported. A sensitive input cannot be copied into output without explicit
 `leak_sensitive(...)`. Branch fields do not become expression values. Every prepared Arrow IPC
-stream contains rows from one source relay and one concrete branch, within both declared row and
-encoded byte limits. One row larger than the limit follows `ON MESSAGE ERROR`; it does not weaken
+stream contains rows from one source relay and one branch, within both declared row and
+encoded byte limits. One row larger than the limit follows the error arms; it does not weaken
 the batch bound. A delivery carries an opaque branch fingerprint, not the branch key's values.
 
 Consumers of one emitter compete for its output. `ACK SEQUENTIAL` permits one outstanding batch
-per source relay and concrete branch; `ACK PARALLEL MAX <n>` permits at most `n` across all
+per source relay and branch; `ACK PARALLEL MAX <n>` permits at most `n` across all
 workers of that source and branch. The application may `ack`, `retry`, or `reject` a live attempt.
 Only `ack` confirms the batch. A retry keeps the original IPC bytes, member positions, identity,
 and execution snapshot and waits on physical backoff before a fresh attempt. A timeout or lost
 consumer revokes its ACK reference before reassignment. A later ACK for that reference is stale;
 repeating a confirmed ACK is idempotent while its bounded result is retained. `reject` applies the
-route's message error policy to every batch member with a bounded, non-sensitive reason. With
-[`GIVE UP AFTER`](#giving-up), a batch whose attempts keep ending in a retry, a timeout or a lost
-consumer stops being offered once the limit has passed since its first such attempt, and its
-members fail as `unavailable`. An
-`ATTACHED` emitter keeps its source acknowledgement waiting for the application ACK; a `DETACHED`
+emitter's error arms to every batch member with a bounded, non-sensitive reason. With [`GIVE UP
+AFTER`](#giving-up), a batch whose attempts keep ending in a retry, a timeout or a lost consumer
+stops being offered once the limit has passed since its first such attempt, and its members fail as
+`unavailable`. An error arm reads each failed member's source row as `input` and the row the emitter
+constructed in the `TO SCHEMA` schema as `partial_output`, as [Error arms](#error-arms) describes.
+An `ATTACHED` emitter keeps its source acknowledgement waiting for the application ACK; a `DETACHED`
 emitter keeps its existing earlier source boundary. There is no durable consumer cursor or
 delivery history: an owner loss can require upstream replay, and a lost ACK can duplicate an
 application effect.
@@ -496,7 +570,6 @@ CREATE HTTP REQUEST EMITTER <name>
     ENCODE USING <codec> | WITHOUT BODY
   <construction>
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -517,6 +590,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads and declared headers; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | HTTP status code: three decimal digits; for example `422` |
+| External outcomes | `403`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
@@ -589,7 +664,6 @@ CREATE HTTP REQUEST EMITTER deliver_event
          write_header('X-Tenant', input.tenant),
          write_header('Idempotency-Key', input.event_id)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE HTTP REQUEST EMITTER delete_event
@@ -601,7 +675,6 @@ CREATE HTTP REQUEST EMITTER delete_event
     WITHOUT BODY
   INVOKE write_header('Idempotency-Key', input.event_id)
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -614,16 +687,16 @@ finalization of its codec record; route `WHERE`; `METHOD`; `PATH`; and each `wri
 invocation as it is written. A record that route `WHERE` filters evaluates no request field and
 sends nothing, even when one of its request fields would fail.
 
-The first request field that fails rejects its record through `ON MESSAGE ERROR` before any part of
+The first request field that fails rejects its record through the error arms before any part of
 its request is sent. A failed expression keeps its `evaluation` class; a value that is not a valid
 request field has the class `validation`. A method or path failure has the operation `publish` and
 names the request field, `method` or `path`, beside the fields its expression reads. A header write
 failure has the operation `invoke` and the zero-based position of its invocation. A record whose
 body the codec cannot encode when a flush releases it is rejected the same way with the operation
 `encode`. The message never quotes a method, target or header value. The error handler of every
-such rejection, and of any later rejection of an admitted request, reads the original input and the
-materialized state its batch was admitted with; with a codec it also reads the attempted record as
-`partial_output`.
+such rejection, and of any later rejection, failed publish or give-up of an admitted request, reads
+the original input and the materialized state its batch was admitted with; with a codec it also
+reads the attempted record as `partial_output`.
 
 The method keeps its spelling. The request goes to exactly the normalized target: encoded
 separators such as `%2F`, repeated query parameters, a literal `+`, and the empty query of a
@@ -680,11 +753,11 @@ record, including `202` and `204`; a stalled or failed body after those headers 
 delivery. The emitter never waits for a body or uses bodies and trailers as graph data.
 
 `408`, `425`, `429`, and `500`–`599` retain the current request and all later work for host retry.
-`401`, `403`, and `407` do the same and report an authentication or authorization infrastructure
-failure. DNS, connection, TLS, send, timeout, malformed response and loss before complete final
+`401` and `407` retain the work and report a transient authentication failure. A `403` retains
+the work and reports a permission refusal as misconfigured. DNS, connection, TLS, send, timeout, malformed response and loss before complete final
 headers are also infrastructure failures, and so are a declared proxy that cannot be reached and a
 tunnel the proxy refuses. Other `300`–`499` statuses and `101` reject only their record through
-`ON MESSAGE ERROR`; later records proceed after that policy completes. A redirect the client does
+the error arms; later records proceed once the arms resolved it. A redirect the client does
 not follow is such a status, `304` is not delivery, and `409` never implies an earlier delivery.
 Rejection diagnostics include the numeric status but no evaluated URL, header value, request body
 or response body.
@@ -739,18 +812,19 @@ CREATE HTTP CLIENT partner CONFIG {
 A flush sends its requests in order and stops at the first one whose outcome is unresolved. That
 request and every request prepared after it stay retained, and records admitted while they wait
 queue behind them. A delivered request completes exactly its own record, and a rejected one resolves
-its record through `ON MESSAGE ERROR`; neither is sent again, even when its flush held other records
+its record through the error arms; neither is sent again, even when its flush held other records
 that are retried. The retry resends the unresolved requests exactly as they were first sent, ahead
 of any request prepared later.
 
-Retries wait on the declared physical backoff: the first waits `BACKOFF`, each later one twice the
-previous wait up to `MAX`, and a flush that completes resets the wait to `BACKOFF`. There is no
-attempt limit; retrying continues until the request resolves or the emitter stops. A retryable
-status (`408`, `425`, `429`, `500`–`599`, `401`, `403` or `407`) whose final headers carry exactly
+Transient retries start at `BACKOFF` and grow up to `MAX`. A `403` waits `MAX` from the first
+failure. A completed flush resets the backoff. The emitter retains unresolved work until it
+resolves, the emitter stops or `GIVE UP AFTER` applies. A transient
+status (`408`, `425`, `429`, `500`–`599`, `401` or `407`) whose final headers carry exactly
 one valid `Retry-After` field asks for a delay of its own: whole seconds, or an HTTP date in
 IMF-fixdate, RFC 850 or asctime form, compared with actual UTC when the response arrives. A date
 already past asks for no delay. The next attempt waits for the longer of that delay and the
-backoff, even beyond `MAX`, and the backoff sequence itself continues unchanged. A `Retry-After`
+backoff, up to `MAX` and no further, and the backoff sequence itself continues unchanged. A
+`Retry-After`
 that is missing, repeated in more than one field, malformed, such as fractional seconds, or
 unrepresentable, such as a delay ending after the year 2262, asks for nothing. `Retry-After` never
 turns a delivery or a rejection into a retry.
@@ -761,7 +835,7 @@ never these waits, and `FLUSH IMMEDIATE` keeps its physical batching window.
 
 An `ATTACHED` emitter keeps the upstream acknowledgement of every unresolved request alive until
 the request resolves: a delivery acknowledges it, and a rejection leaves it to the emitter's
-message error policy. A `DETACHED` emitter acknowledges upstream at relay fan-out, yet still
+error arms. A `DETACHED` emitter acknowledges upstream at relay fan-out, yet still
 retries, keeps later work waiting behind an unresolved request, and routes rejections. Prepared
 requests and retry state live in memory only.
 
@@ -821,7 +895,8 @@ quiesce: none
 envelope: none
 batch: none
 flush: FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-errors: ON MESSAGE ERROR LOG ON GENERAL ERROR LOG
+error arms: none
+errors: ON GENERAL ERROR LOG
 from: outgoing
 codec: event_body_codec
 body: codec
@@ -831,24 +906,29 @@ body: codec
 Header invocations appear in `SHOW CREATE EMITTER` rather than in `DESCRIBE`.
 
 While a request is pending after a failed attempt — waiting out its backoff or `Retry-After`,
-or sent again and not yet answered — `DESCRIBE EMITTER` reports that failure as its
-[transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle), with the `reconnect backoff` the retry waited and the `reconnect wait` still
-left, and the node reports it as a runtime event. It clears once the pending request is delivered.
+or sent again and not yet answered — `DESCRIBE EMITTER` reports that failure on its
+[`transient error:` or `misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle),
+with the `reconnect backoff` the retry waited and the `reconnect wait` still
+left, and the `server back-off` its `Retry-After` asked for, and the node reports it as a runtime
+event. It clears once the pending request is delivered.
 The failure names its cause and, for a response, its status, such as
 `HTTP endpoint answered with retryable status 503`,
 `HTTP endpoint answered with authentication or authorization status 401`,
+`HTTP endpoint answered with authentication or authorization status 403`,
 `HTTP request timed out before complete final response headers`, or
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`. A DNS, connection, TLS, send
 or response-header failure keeps the cause beneath it, such as the resolver's
 `resolving 'api.example.com' failed: the name does not exist`. `ON GENERAL ERROR` has no say over a
 response: a retryable failure stays pending and keeps attached acknowledgements alive, and a
-refusal follows `ON MESSAGE ERROR`, even with `ON GENERAL ERROR IGNORE`.
+refusal follows the error arms, even with `ON GENERAL ERROR IGNORE`.
 
 A record's message error names the operation that rejected it and where applicable the request
 field or invocation: `publish` with the field `method` or `path`, `invoke` with the zero-based
 position of the header write, `encode` for a body the codec cannot produce, and, for a refused
-request, the class `refused` with the operation `publish` and a message carrying the numeric status,
-such as `HTTP endpoint answered with status 404`. Message errors, emitter status, runtime events,
+request, the operation `publish` and a message carrying the numeric status, such as
+`HTTP endpoint answered with status 404`, with the class `destination_limit` for `413 Content Too
+Large`, which refuses a request larger than the endpoint takes, and `refused` for every other
+status. Message errors, emitter status, runtime events,
 logs and metric labels never carry an evaluated target, a header value, a credential, a request body
 or a response body.
 
@@ -891,7 +971,6 @@ CREATE KAFKA TOPIC EMITTER kafka_notifications
   INHERIT ALL
   BATCH MAX MESSAGES 500 MAX SIZE 1MiB
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -956,7 +1035,7 @@ transformation built instead.
 
 The emitter walks the Arrow carriers released by one flush in arrival order, and each carrier's
 eligible rows in source order. A payload can span carriers only while their source relay, exact
-named and concrete branch, key, ordered written headers, ordering group, envelope and, with a
+named and branch, key, ordered written headers, ordering group, envelope and, with a
 `SYSLOG` codec,
 syslog header other than the timestamp agree. A different value seals the open payload before the
 next row is considered; no row is skipped over or reordered. A carrier retains its own execution
@@ -983,9 +1062,9 @@ only: keys, headers and the framing a transport adds around the payload are outs
 
 Schemaful JSON rows use the same bounded writer as other codecs. Their columnar encoder stops at
 the first write over the limit; its string classifier and direct column writes do not change exact
-byte measurement, halving, or the per-record error policy.
+byte measurement, halving, or which rows follow the error arms.
 
-A record is rejected alone, through `ON MESSAGE ERROR` with operation `encode`, when its member value
+A record is rejected alone, through the error arms with operation `encode`, when its member value
 cannot be produced — its `ON EMITTING` transformation fails, or, without a batch transformation, its
 value is not one the format can write — and when a payload of it alone still exceeds `MAX SIZE`.
 The second case has class `limit` and a message naming the codec, its encoding and the limit,
@@ -993,7 +1072,7 @@ such as `emitter 'bounded_events' codec 'event_codec' JSON payload exceeds MAX S
 around it are packed as usual.
 
 A batch transformation that yields no output, more than one output, fails to evaluate, or yields a
-value the format cannot write fails the whole candidate. Every member follows `ON MESSAGE ERROR`
+value the format cannot write fails the whole candidate. Every member follows the error arms
 with operation `encode`, the same error reference and a message naming the emitter, the codec, the
 cause and the member count, such as
 `emitter 'kafka_notifications' codec 'notification_envelope' ON EMITTING BATCH produced no output
@@ -1061,33 +1140,39 @@ counting what it writes around the payload:
 | SQS | 1 MiB | Message attribute names, types and values, and the FIFO message group |
 | Syslog COLLECTOR | UDP: at most 65,507 payload bytes; octet-counted TCP/TLS: at most 9,999,999,999 payload bytes; non-transparent TCP: no LF in the payload | UDP adds no transport framing; octet counting adds the decimal payload length and one space (at most 11 bytes); non-transparent framing appends one LF |
 
-A batch message that does not fit is never written. Every member follows `ON MESSAGE ERROR` with
-class `refused`, operation `publish` and one shared reference, and the message names the size and
-the limit, such as `mqtt rejected record: MQTT PUBLISH packet of 1200090 bytes exceeds the broker's
-maximum packet size of 1048576 bytes`. The messages around it are still written. Declare a
-`MAX SIZE` that leaves room for the metadata to keep batches from reaching the limit.
+A batch message that does not fit is never written. Every member follows the error arms with
+class `destination_limit`, which refines `limit`, operation `publish` and one shared reference,
+and the message names the size and the limit, such as `MQTT PUBLISH packet of 1200090 bytes
+exceeds the broker's maximum packet size of 1048576 bytes`. No outside system answered it, so it
+carries no `error.external_code`. The messages around it are still written. Declare a `MAX SIZE`
+that leaves room for the metadata to keep batches from reaching the limit.
 
 The Syslog limits apply to the complete encoded payload, including a codec's batch container.
 Transport framing is added afterwards and does not count toward `MAX SIZE`. A payload containing LF
-under non-transparent framing follows the same `ON MESSAGE ERROR` path, with a reason naming the LF
+under non-transparent framing follows the error arms as a `validation` error,
+since it is a value the frame cannot hold rather than one too large, with a reason naming the LF
 refusal. The generated [SYSLOG COLLECTOR reference](#syslog) states the shared frame limits.
 
-A Pulsar broker announces its `maxMessageSize` on every connection, so a producer that reconnects
-to another broker checks against the new one's. A Pulsar topic can also set a smaller
-`maxMessageSize` policy of its own. Only the broker applies it, measuring the metadata and payload
-with ten bytes of framing, so such a message is written and refused afterwards. In `MODE ACK` the
-refusal rejects every member the same way, with the broker's reason, such as
-`PULSAR rejected record: the Pulsar broker does not allow the message: Exceed maximum message
-size`. In `MODE NO ACK` the message was already delivered when the producer accepted it, so the
-refusal is reported at finish through the emitter's typed failure, after that earlier completion.
+A Pulsar broker announces its `maxMessageSize` on every connection, so a producer that reconnects to
+another broker checks against the new one's. A Pulsar topic can also set a smaller `maxMessageSize`
+policy of its own. Only the broker applies it, measuring the metadata and payload with ten bytes of
+framing, so such a message is written and refused afterwards. In `MODE ACK` the refusal rejects
+every member the same way, as `destination_limit` with the broker's reason and its server error
+`NotAllowedError` as `error.external_code`, such as `the Pulsar broker does not allow the message:
+Exceed maximum message size`. The protocol gives that refusal no code of its own, so the connector
+tells it from the broker's other `NotAllowedError` refusals, such as a delivery delay beyond what
+its namespace allows, which stay `refused`, by the reason Pulsar's broker gives it. In `MODE NO ACK`
+the message was already delivered when the producer accepted it, so the refusal is reported at
+finish through the emitter's typed failure, after that earlier completion.
 
 The remaining limits are not visible to the client. RabbitMQ's `max_message_size` is a broker
 setting that AMQP never tells a client, and the broker compares it with the message body alone. A
 batch message whose body is larger reaches the broker, which refuses it by closing the channel it
 arrived on and names the limit, and Nervix rejects the message on that answer, in every publishing
-mode: every member follows `ON MESSAGE ERROR` with class `refused`, operation `publish` and one
-shared reference, and the message names the size and the limit, such as `rabbitmq rejected record:
-message body of 1200090 bytes exceeds the broker's max_message_size of 1048576 bytes`. The broker
+mode: every member follows the error arms with class `destination_limit`, operation `publish`,
+one shared reference and the reply code the broker closed the channel with as
+`error.external_code`, and the message names the size and the limit, such as `message body of
+1200090 bytes exceeds the broker's max_message_size of 1048576 bytes`. The broker
 discards the messages written after the refused one with the channel, and Nervix writes them again
 on a new channel. A message written ahead of it that the broker had not confirmed yet may have
 reached its queue, as it can on a quorum queue, so the write then fails as an infrastructure
@@ -1096,14 +1181,15 @@ Headers do not count, so a `MAX SIZE` no larger than `max_message_size` keeps ev
 within it.
 
 Redis rejects a value above its `proto-max-bulk-len` itself, and that rejection follows
-`ON MESSAGE ERROR` like the ones above. ZeroMQ fixes no limit; a receiving socket configured with a
+the error arms like the ones above, as `destination_limit` with the reply's error prefix as
+`error.external_code`. ZeroMQ fixes no limit; a receiving socket configured with a
 maximum message size drops a larger message after the sending socket has accepted it.
 
 ### Database writes
 
 ClickHouse, Postgres, MySQL and MongoDB write native rows rather than codec containers, so their
 emitters require the clause, including for a singleton write. A flush hands the emitter every run
-of rows from successive Arrow carriers of one source relay and concrete branch, in the order the
+of rows from successive Arrow carriers of one source relay and branch, in the order the
 emitter would have published them, and the emitter
 writes the run as inserts or bulk writes of at most `MAX MESSAGES` rows. Every source record stays
 one row or one document: an array or `VEC` value is one column value, never a set of rows, and no
@@ -1123,7 +1209,7 @@ and the command and operation fields around MongoDB documents, the fields the dr
 command, and the wire-protocol header. The measured size is exact, and a write of exactly
 `MAX SIZE` bytes is sent. A candidate that measures more is halved, and its first half is measured
 again while the rest returns to the front of the next candidate. A row whose own write still
-measures more follows `ON MESSAGE ERROR` with class `limit`, operation `encode`, and a message
+measures more follows the error arms with class `limit`, operation `encode`, and a message
 naming the limit, such as `Postgres insert of one row measures 1219 bytes, above MAX SIZE 600B`.
 The rows around it are written.
 
@@ -1132,16 +1218,16 @@ placeholders, so an insert carries at most as many rows as fit them: 13,107 rows
 columns, whatever `MAX MESSAGES` allows. Postgres reads no protocol message above 1,073,741,822
 bytes, so a Postgres emitter accepts `MAX SIZE` up to `1073741822B` and is refused above it at
 `CREATE`; a write's measured size is never smaller than the message that carries its arrays, so
-every Postgres insert stays within the message the server reads. A MongoDB document holds at most
-16 MiB, so a row whose document exceeds it follows `ON MESSAGE ERROR` as a `refused` `publish`
-error naming 16777216 bytes before any write, and the rows around it are written. MongoDB takes
-100,000 writes in one command, more than `MAX MESSAGES` allows, and its driver divides a write
+every Postgres insert stays within the message the server reads. A MongoDB document holds at most 16
+MiB, so a row whose document exceeds it follows the error arms as a `destination_limit`
+`publish` error naming 16777216 bytes before any write, and the rows around it are written. MongoDB
+takes 100,000 writes in one command, more than `MAX MESSAGES` allows, and its driver divides a write
 larger than the `maxMessageSizeBytes` the server reports into several commands whose documents it
 still answers for one by one.
 
 A write that fails for a reason specific to its rows — a constraint, a value its column cannot
 hold, a packet the server refuses as too large — is written again one row at a time, so the rows
-the destination accepts land and only the rows it refuses follow `ON MESSAGE ERROR`, each with the
+the destination accepts land and only the rows it refuses follow the error arms, each with the
 destination's own reason. This includes a Postgres `ON CONFLICT DO UPDATE` whose insert carries one
 key twice, which Postgres refuses for the whole statement: row by row, the later row updates the
 one before it, exactly as the rows would one insert at a time. MySQL applies the rows of one insert
@@ -1220,6 +1306,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <emitter>
   | DROP BATCH
   | SET FLUSH EACH <duration> MAX BATCH SIZE <bytes>
   | SET FLUSH IMMEDIATE
+  | <error arm change>
   | SET GENERAL ERROR IGNORE
   | SET GENERAL ERROR LOG
   [, ...];
@@ -1273,6 +1360,9 @@ The other operations change one part of the stored emitter and keep the rest of 
   [instances](#emitter-instances), revalidating its inputs' shared branch and every placement rule
   that names it. An entity that runs one instance does not offer the operation and refuses it with
   its reason.
+- `ADD <arm> [AT <n>]`, `DROP ON ERROR [<n>]`, `REPLACE ON ERROR <n> <arm>` and `SET <arm> …` change
+  the emitter's error arms, as [Altering Error Arms](processors.md#altering-error-arms) describes
+  them, without `ALTER ROUTE TO`, since an emitter writes one list.
 - `SET GENERAL ERROR` replaces the emitter's general error policy.
 
 An operation whose result the entity does not keep is refused once every operation of the
@@ -1286,12 +1376,13 @@ fails when the source has no predicate.
 Changing only `FLUSH` is a `DYNAMIC` update. The live emitter keeps its pending Arrow batches,
 installs the new cadence, and receives a force-flush kick, so buffered output is neither discarded
 nor re-encoded. Source-predicate, destination, option, publishing-mode, client, codec, envelope,
-construction, collection, batching, attachment, instance and general error policy changes use
-`ENTITY_PAUSE`: Nervix gates all of the emitter's source relays, drains collected input and pending
-emitter output, replaces that emitter's tasks, one per instance, and releases the gates. Changing
-source membership uses `DOMAIN_PAUSE` because it changes graph topology. Other relays continue flowing during an entity
-pause; sibling consumers of a gated source may see bounded backpressure until the gate is released.
-The complete candidate graph is validated before any change is committed.
+construction, collection, batching, attachment, instance, error arm and general error policy changes
+use `ENTITY_PAUSE`: Nervix gates all of the emitter's source relays, drains collected input and
+pending emitter output, replaces that emitter's tasks, one per instance, and releases the gates.
+Changing source membership uses `DOMAIN_PAUSE` because it changes graph topology. Other relays
+continue flowing during an entity pause; sibling consumers of a gated source may see bounded
+backpressure until the gate is released. The complete candidate graph is validated before any change
+is committed.
 
 ## Codec-emitter construction
 
@@ -1312,7 +1403,6 @@ CREATE IF NOT EXISTS KAFKA TOPIC EMITTER kafka_notifications
   INVOKE write_header("tenant", input.tenant),
          write_header("route", output.normalized)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1345,11 +1435,11 @@ Nervix checks these mappings against the source schema during `CREATE` and `ALTE
 the destination. Database and Iceberg columns accept Plexus scalar, array and vector types, except a
 `DURATION`, alone or as a list element, which each of them declares rejected: `VALUES key 'wait' is
 a DURATION, which POSTGRES TABLE declares rejected`. OTEL fields require their documented exact
-types. For example, an I32 source field can supply
-`severity_number`, while the integer literal `9` is inferred as I64 and is refused for that field.
-OTEL attributes accept supported scalar values and arrays or vectors of those values; `RESOURCE`
-entries must be literal expressions. Mapping types are never implicitly coerced. A refused
-alteration preserves the emitter's accepted configuration.
+types. For example, an I32 source field can supply `severity_number`, while the integer literal `9`
+is inferred as I64 and is refused for that field. OTEL attributes accept supported scalar values and
+arrays or vectors of those values; no OTEL field or attribute takes a `DURATION`. `RESOURCE` entries
+must be literal expressions. Mapping types are never implicitly coerced. A refused alteration
+preserves the emitter's accepted configuration.
 
 ## Header invocations
 
@@ -1488,7 +1578,7 @@ records with different keys or destination-partition selections never share a ba
 
 Nervix evaluates the envelope once for every batch it admits, after the route kept and finalized
 its rows, with the execution time and materialized-state snapshot the route used. A record whose
-envelope expression fails or produces no value is not sent. It follows `ON MESSAGE ERROR` as an
+envelope expression fails or produces no value is not sent. It follows the error arms as an
 `evaluation` error of the `publish` operation whose message begins `envelope` and names the clause
 or key, such as `envelope MESSAGE ID expression failed with division_by_zero at …`, and the
 emitter's other records are still sent. A record the route's `WHERE` drops is never evaluated.
@@ -1528,9 +1618,9 @@ Transport-specific expectations:
   `'security.protocol' = 'ssl'`, `'ssl.ca.location' = '{{ tls_resource }}/ca.pem'`, and optional
   `'ssl.certificate.location'` plus `'ssl.key.location'`.
 - `RABBITMQ`: use `amqps://...` in `addr`; Nervix honors `tls_ca_file` and presents `tls_cert_file` with `tls_key_file` as its client certificate; see [RabbitMQ](./ingestors.md#rabbitmq).
-- `REDIS`: use `rediss://...` in `addr`; Nervix trusts the host's trust store, or only
-  `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
-  certificate. A plaintext `redis://` address reads none of the three files; see
+- `REDIS`: use `rediss://...` or `valkeys://...` in `addr`; Nervix trusts the host's trust store, or
+  only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client
+  certificate. A plaintext `redis://` or `valkey://` address reads none of the three files; see
   [Redis Pub/Sub](#redis-pubsub).
 - `MQTT`: use `mqtts://...` in `addr`; Nervix requires `tls_ca_file` and supports `tls_cert_file` plus `tls_key_file`. A plaintext `mqtt://` address reads no TLS file, so `CREATE MQTT CLIENT` refuses all three with it.
 - `NATS`: use `tls://...` in `addr`; Nervix trusts the platform's native roots, or only `tls_ca_file` when it is set, and presents `tls_cert_file` with `tls_key_file` as its client certificate; a `nats://` address uses TLS only when the server requires it. See [NATS](./ingestors.md#nats).
@@ -1620,7 +1710,6 @@ CREATE KAFKA TOPIC EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1641,9 +1730,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | KEY 'record-key'<br>PARTITION FROM BRANCH<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Kafka broker error, by librdkafka's name: upper-case words joined by underscores, as rd_kafka_err2name names the code the broker answered with; for example `MSG_SIZE_TOO_LARGE` |
 | Buffers | PARTITION FROM BRANCH native topic metadata response: driver default, receive.message.max.bytes 100000000; when full, fails the publish for the host to retry<br>records the producer queues under ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, holds back what fills it<br>records the producer queues under NO ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | PARTITION FROM BRANCH topic metadata, including connector executor admission: driver default, socket.timeout.ms, 60 s; maximum 300 s<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through ON MESSAGE ERROR.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-emit).
@@ -1663,13 +1753,13 @@ Nervix writes the millisecond that contains the value: `2001-02-03T04:05:06.7899
 or unanswered publish writes the time the first attempt wrote. librdkafka reads a zero timestamp as
 the time it takes the record, and a Kafka record carries no time before the Unix epoch, so a record
 whose millisecond is not after the epoch, any time before `1970-01-01T00:00:00.001Z`, is rejected
-through `ON MESSAGE ERROR` before the producer takes it, as a `refused` error of the `publish`
-operation whose message names its timestamp, and the emitter's other records are still sent.
-Without `TIMESTAMP`, librdkafka gives each record the time the producer takes it. A topic whose
+through the error arms before the producer takes it, as a `validation` error of the `publish`
+operation whose message names its timestamp, and the emitter's other records are still sent. Without
+`TIMESTAMP`, librdkafka gives each record the time the producer takes it. A topic whose
 `message.timestamp.type` is `LogAppendTime` replaces either time with the time the broker appends
 the record. A broker whose `log.message.timestamp.before.max.ms` or
 `log.message.timestamp.after.max.ms` refuses a record's time answers `INVALID_TIMESTAMP`; under
-`ACK` that answer rejects the record through `ON MESSAGE ERROR`. Under `NO ACK` the record counts
+`ACK` that answer rejects the record through the error arms. Under `NO ACK` the record counts
 as delivered once the producer takes it, so it is lost, like any other record its broker refuses
 after that.
 
@@ -1704,7 +1794,7 @@ gave up the records it held and every answer given by then was settled, and only
 are retried. In `NO ACK`, a temporarily full
 queue is an infrastructure condition paced by the declared retry policy. In either mode, a record
 whose payload exceeds the entire `queue.buffering.max.kbytes` capacity is rejected through
-`ON MESSAGE ERROR`, with its payload size and the capacity in bytes. This queue capacity counts
+the error arms, with its payload size and the capacity in bytes. This queue capacity counts
 the payload alone; `message.max.bytes` separately bounds the encoded Kafka record.
 
 librdkafka also sends a failed produce request again by itself, up to `message.send.max.retries`
@@ -1737,13 +1827,12 @@ queue beside them, and a replacement that cannot flush fails and keeps the runni
 a record counts until its delivery report arrives, the producer always reports every record.
 `delivery.report.only.error` is reserved for Nervix and refused in the client's `CONFIG` at CREATE.
 A definitive record-specific
-rejection, such as an oversized message, follows `ON MESSAGE ERROR`.
-Once the emitter and its flush are done with the producer, the node destroys it on its connector
-control workers, never on the task that served the emitter. The destruction purges what the producer
-still holds and waits up to half a second for librdkafka to report it, so a record the flush could
-not send by its deadline is lost then. A node that cannot reserve the job that will destroy the
-producer when the emitter starts reports the emitter's transient error and starts the emitter again
-after its retry delay; see
+rejection, such as an oversized message, follows the error arms. Once the emitter and its flush are
+done with the producer, the node destroys it on its connector control workers, never on the task
+that served the emitter. The destruction purges what the producer still holds and waits up to half a
+second for librdkafka to report it, so a record the flush could not send by its deadline is lost
+then. A node that cannot reserve the job that will destroy the producer when the emitter starts
+reports the emitter's transient error and starts the emitter again after its retry delay; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
 
 
@@ -1763,7 +1852,6 @@ CREATE PULSAR TOPIC EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1784,6 +1872,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | KEY 'record-key'<br>PARTITION FROM BRANCH<br>TIMESTAMP occurred_at<br>DELIVER AFTER 5s |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Pulsar protocol ServerError: the name of the ServerError value the broker answered with; for example `NotAllowedError` |
 | Buffers | receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its connection: driver default, 100 messages; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 10 s per address<br>topic lookup, producer creation and receipts: driver default, the operation timeout: ACK TIMEOUT under ACK, 30 s under NO ACK |
 | Driver limits | Messages above the broker's announced maximum are rejected. |
@@ -1811,11 +1900,11 @@ capacity. At that bound, another hand-over waits for a receipt to free a place; 
 records keep their earlier completion point.
 
 A record whose message is larger than the `maxMessageSize` the broker announced for the producer's
-connection, counting its metadata and properties, follows `ON MESSAGE ERROR` in either mode: the
-producer refuses it before writing it, because the broker would close the connection and fail
-every message in flight on it. With `ACK`, a message the broker receives and refuses with
-`NotAllowedError`, such as one above the topic's own `maxMessageSize` policy, follows
-`ON MESSAGE ERROR` too, while any other broker error is retried.
+connection, counting its metadata and properties, follows the error arms in either mode: the
+producer refuses it before writing it, because the broker would close the connection and fail every
+message in flight on it. With `ACK`, a message the broker receives and refuses with
+`NotAllowedError`, such as one above the topic's own `maxMessageSize` policy, follows the error arms
+too, while any other broker error is retried.
 
 The emitter declares the `KEY`, `PARTITION FROM BRANCH`, `TIMESTAMP` and `DELIVER AFTER` envelope clauses
 and no `PROPERTIES` block: its header writes are a message's properties. A message's ordering key is
@@ -1826,7 +1915,7 @@ counts nanoseconds and a Pulsar message counts whole milliseconds, so Nervix wri
 that contains the value: `2001-02-03T04:05:06.789999999Z` becomes `2001-02-03T04:05:06.789Z`. Pulsar
 reads a zero event time as none, and a message carries no time before the Unix epoch, so a record
 whose millisecond is not after the epoch, any time before `1970-01-01T00:00:00.001Z`, is rejected
-through `ON MESSAGE ERROR` before the producer takes it, as a `refused` error of the `publish`
+through the error arms before the producer takes it, as a `validation` error of the `publish`
 operation whose message names its timestamp, and the emitter's other records are still sent. Without
 `TIMESTAMP`, a message carries no event time and its `publish_time` is the only time it has.
 
@@ -1860,7 +1949,7 @@ the topic:
   at once, and one ahead of it waits for that time.
 - A broker's `delayedDeliveryMaxDelayInMillis` or a topic's delayed delivery policy may bound the
   delay. The broker answers a message past that bound with `NotAllowedError`, so with `ACK` its
-  record follows `ON MESSAGE ERROR`.
+  record follows the error arms.
 
 Pulsar emitters use the same client config surface as Pulsar ingestors:
 
@@ -1910,7 +1999,6 @@ CREATE RABBITMQ QUEUE EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1931,6 +2019,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
+| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return or channel close; for example `312` |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the queue check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection. |
@@ -1954,7 +2043,6 @@ CREATE RABBITMQ EXCHANGE EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -1975,6 +2063,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
+| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return or channel close; for example `312` |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the exchange check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection.<br>A routing key longer than the 255 bytes an AMQP short string carries is not sent; its record is rejected. |
@@ -1999,7 +2088,7 @@ exact, non-null, non-sensitive `STRING`, as `CREATE` and `ALTER` check with the 
 `ROUTING KEY requires an exact, non-null, non-sensitive STRING value`; `leak_sensitive` admits a
 sensitive key. Nervix evaluates it once for every batch it admits, together with the envelope,
 after the route kept and finalized its rows. A record whose routing key fails or produces no value
-is not sent: it follows `ON MESSAGE ERROR` as an `evaluation` error of the `publish` operation whose
+is not sent: it follows the error arms as an `evaluation` error of the `publish` operation whose
 message begins `ROUTING KEY`, such as `ROUTING KEY expression produced NULL`. A key longer than the
 255 bytes an AMQP short string carries is not sent either: its record is rejected as a `refused`
 error of the `publish` operation that names the key's length. The exchange's type decides where the
@@ -2019,9 +2108,10 @@ create a queue or make a transient queue durable, and it does not remove the dup
 a lost confirmation.
 
 `TIMESTAMP` computes a non-null `DATETIME`, encoded as a whole unsigned Unix second. A timestamp
-before the Unix epoch or with a fractional second rejects its record without sending it; Nervix
-never truncates or clamps it. The Unix epoch itself is a valid timestamp, distinct from an omitted
-property. RabbitMQ preserves this application-provided time rather than generating one.
+before the Unix epoch or with a fractional second rejects its record without sending it, as a
+`validation` error of the `publish` operation; Nervix never truncates or clamps it. The Unix epoch
+itself is a valid timestamp, distinct from an omitted property. RabbitMQ preserves this
+application-provided time rather than generating one.
 
 | `PROPERTIES` key | Exact non-null type | AMQP property |
 | --- | --- | --- |
@@ -2057,7 +2147,7 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
                'priority' = 5 AS U8 }
   INHERIT ALL
-  FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE ON GENERAL ERROR LOG;
 ```
 
 `ALTER RABBITMQ QUEUE EMITTER notifications SET PERSISTENT` and `DROP PERSISTENT` change the flag;
@@ -2077,7 +2167,7 @@ A message no binding routes, such as one whose key no binding of a direct exchan
 a queue deleted under a `RABBITMQ QUEUE` emitter, is the broker's to drop unless the emitter writes
 `MANDATORY`. Without it the broker drops the message and answers it as taken, so the emitter reports
 its record delivered and the record is lost. With `MANDATORY`, on either entity, the broker returns
-the message, and the emitter rejects its record through `ON MESSAGE ERROR` as a `refused` error of
+the message, and the emitter rejects its record through the error arms as a `refused` error of
 the `publish` operation naming the broker's reply, such as `rabbitmq returned the message unrouted
 with reply code 312: NO_ROUTE`, in every mode, and keeps publishing the write's other records.
 Under `ACK` the broker returns the message ahead of its confirmation, but the driver can attach
@@ -2116,7 +2206,7 @@ repeat a message the broker already accepted, so consumers must tolerate duplica
 
 The broker's `max_message_size`, 16 MiB by default in RabbitMQ 4.x, bounds each message body;
 headers do not count. The broker closes the channel a larger body arrives on, and the emitter
-rejects that message through `ON MESSAGE ERROR` in either mode, instead of retrying it or
+rejects that message through the error arms in either mode, instead of retrying it or
 acknowledging it, then keeps publishing on a new channel of the same connection; see
 [Broker and message emitters](#broker-and-message-emitters).
 
@@ -2153,7 +2243,6 @@ CREATE REDIS PUBSUB EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2174,6 +2263,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Redis error prefix: the upper-case word the server's error reply begins with; for example `ERR` |
 | Buffers | connections the command pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | checking out a connection, the PING that tests it and a new one's name resolution, connection, TLS and Redis setup included: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
 | Driver limits | A payload above the server's proto-max-bulk-len is rejected, and Redis then closes the connection that sent it.<br>The pool tries again to open a connection that failed, after 400 ms and then twice as long each time, at most half of connect_timeout_ms, and stops at the first failure after connect_timeout_ms has passed since its first try. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
@@ -2186,7 +2276,7 @@ See the [REDIS PUBSUB capability and mirror reference](connector-capabilities.md
 of at most 1,024 UTF-8 bytes, preserved exactly. A star in `CHANNEL 'Orders:EU/*'` is part of the
 channel name. Pub/Sub has no transport headers or per-message envelope, so payload fields must
 carry application attributes. `BATCH` is optional; the emitter learns no additional size limit
-from Redis, whose `proto-max-bulk-len` refusal follows the ordinary record-error policy.
+from Redis, whose `proto-max-bulk-len` refusal follows the error arms.
 
 Redis Pub/Sub has no subscriber delivery acknowledgment. The awaited `PUBLISH` response confirms
 server acceptance only.
@@ -2200,7 +2290,8 @@ retry or subscriber-delivery guarantee. See [Connector-declared events](metrics-
 
 Nervix tells a rejected record from a failed publish by the text of Redis's error reply: a reply
 that contains `Protocol error: invalid bulk length` or `string exceeds maximum allowed size`
-rejects that record through `ON MESSAGE ERROR`. Redis answers a payload above its
+rejects that record through the error arms as `destination_limit`, since both refuse a value
+larger than Redis takes. Redis answers a payload above its
 `proto-max-bulk-len` with the first and then closes the connection that sent it; the pool replaces
 that connection at its next checkout. Every other error reply, such as an ACL's `NOPERM` refusal,
 `OOM` or a replica's `READONLY`, and every connection failure fails the publish as transient: the
@@ -2229,13 +2320,14 @@ retire a command connection that sat idle or grew old; see
 Each physical pooled command connection resolves the `addr` hostname through the node's
 asynchronous DNS resolver when it opens. A replacement connection can use a changed DNS answer;
 an established connection stays open until Redis or the network closes it or the pool retires it.
-For `rediss://`, TLS still verifies the configured hostname. It trusts the host's trust store, or
-only the certificates in `tls_ca_file` when the client sets it, and presents `tls_cert_file` with
-`tls_key_file` as its client certificate; a plaintext `redis://` address reads none of these
-files. A command connection fails to open when part of the host's trust store cannot be read,
-where a Pub/Sub subscription logs a warning and continues. Neither connects with an address that
-carries the driver's `#insecure` fragment, although `CREATE REDIS CLIENT` accepts it; see
-[Redis Pub/Sub](ingestors.md#redis-pubsub).
+For `rediss://`, TLS still verifies the configured hostname. A command connection is secured as a
+Pub/Sub subscription of the same client is: what it trusts, which client certificate it presents,
+which algorithms it negotiates, what an unreadable part of the host's trust store leaves trusted, and
+the refusal of an address with the driver's `#insecure` fragment are described once, in
+[Redis Pub/Sub](ingestors.md#redis-pubsub) ingestion. While the pool cannot open its `POOL SIZE MIN`
+connections, `DESCRIBE EMITTER` shows the same reason `DESCRIBE INGESTOR` does, such as a certificate
+that names another host; a publish that later waits for a connection that cannot be opened shows the
+`connect_timeout_ms` its checkout ran out of.
 
 ### MQTT
 
@@ -2287,7 +2379,6 @@ CREATE MQTT TOPIC EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2308,6 +2399,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | RETAIN |
 | PROPERTIES keys and exact types | content_type: STRING<br>message_expiry: U32<br>response_topic: STRING<br>correlation_data: BYTES |
+| External code (`error.external_code`) | MQTT 5 reason code: a decimal number, the reason code byte of the broker's PUBACK, PUBREC or PUBCOMP; for example `135` |
 | Buffers | publishes queued for the driver: set by 1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL; when full, fails the publish for the host to retry |
 | Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>answers to QOS 1 and 2 publishes: `ACK TIMEOUT`<br>writes to the connection: unbounded<br>a silent connection: client key `keep_alive_ms`; two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 s when omitted |
 | Driver limits | Packets above the broker's maximum packet size are rejected.<br>QOS 0 connects a clean session; QOS 1 and 2 connect a persistent one with the maximum Session Expiry Interval, and SESSION is not an emitter option: a publisher without acknowledgement needs no session, and an acknowledged one always keeps it.<br>At QOS 1 and 2 the client sends again by itself, after each reconnect whose CONNACK resumes its session, every publish the broker has not acknowledged, and at QOS 2 the PUBREL of every publish the broker answered with PUBREC. A CONNACK that resumes no session makes it fail them instead, for RETRY POLICY to retry their records. At QOS 0 it sends nothing again.<br>The client keeps a QOS 1 or 2 publish until the broker answers it, also after ACK TIMEOUT has ended the emitter's wait, so the broker can receive that record twice: the kept publish, answered late or sent again, and the new publish RETRY POLICY sends. At QOS 1 the broker also delivers again a publish it acknowledged when the connection lost that PUBACK; at QOS 2 the broker delivers a publish sent again under its packet identifier once.<br>A new client is refused while the broker keeps a session under its identity, since it holds no state to resume it with. |
@@ -2335,12 +2427,13 @@ non-sensitive type (use explicit sensitive-value leakage where intended):
 | `response_topic` | `STRING` | A nonempty MQTT publication topic, without subscription wildcards or NUL. |
 | `correlation_data` | `BYTES` | Opaque correlation bytes, including an empty value. |
 
-`INVOKE write_header(name, value)` writes MQTT 5 user properties. Both arguments are strings;
-names compare exactly, repeated names remain repeated and writes keep their order. MQTT string
-and binary property fields are limited to 65,535 bytes, and strings contain no NUL. A record that
-violates a field limit follows `ON MESSAGE ERROR` before it reaches the client. Packet admission
-counts every property and both variable-length prefixes, in addition to the topic, payload and
-packet identifier. A rejected record does not prevent its valid neighbours from being sent.
+`INVOKE write_header(name, value)` writes MQTT 5 user properties. Both arguments are strings; names
+compare exactly, repeated names remain repeated and writes keep their order. MQTT string and binary
+property fields are limited to 65,535 bytes, and strings contain no NUL. A record that violates a
+field limit follows the error arms as `validation` before it reaches the client, and a record
+whose packet is larger than the broker or the protocol takes as `destination_limit`. Packet
+admission counts every property and both variable-length prefixes, in addition to the topic, payload
+and packet identifier. A rejected record does not prevent its valid neighbours from being sent.
 
 Nervix evaluates this envelope once with its payload. Every retry carries identical flags,
 properties and user properties, including the original expiry interval. A broker may reduce
@@ -2395,7 +2488,7 @@ records without one; `DESCRIBE EMITTER` shows why, such as
 with the client until the broker answers it, and the client sends it again after a reconnect that
 resumes the session. The emitter's own retry sends the record as a new publish beside it, so the
 broker can receive it twice. A definitive record rejection, such as an
-invalid topic or payload-format rejection, follows `ON MESSAGE ERROR`. So does a record whose
+invalid topic or payload-format rejection, follows the error arms. So does a record whose
 `PUBLISH` packet would exceed the Maximum Packet Size the broker declared when the client connected,
 or the largest packet MQTT can express: the emitter rejects it before handing it to the client,
 which would otherwise lose its connection on a packet the broker refuses to receive. The client
@@ -2432,7 +2525,6 @@ CREATE NATS SUBJECT EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2453,6 +2545,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | REPLY TO reply_queue |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Not offered: Core NATS answers no publish; a record the client refuses itself carries no code. |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
 | Driver limits | Messages above the server's max_payload are rejected. |
@@ -2509,7 +2602,6 @@ CREATE NATS STREAM EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2530,6 +2622,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | MESSAGE ID id |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; its MESSAGE ID envelope and written headers travel with the payload. |
+| External code (`error.external_code`) | JetStream API error code: a decimal number, the err_code of the server's JetStream error; for example `10060` |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
 | Driver limits | Messages above the server's max_payload are rejected. |
@@ -2549,7 +2642,7 @@ publication subject, under the rule of a
 `NATS SUBJECT` emitter's subject. Every message carries the expected-stream header,
 `Nats-Expected-Stream` with the stream's name, so JetStream stores it only in that stream: a record
 whose subject the named stream does not capture, because no stream or another stream captures it,
-is rejected through `ON MESSAGE ERROR`, as is one above the server's `max_payload`.
+is rejected through the error arms, as is one above the server's `max_payload`.
 
 `MESSAGE ID <expr>` writes `Nats-Msg-Id`. JetStream drops a message whose ID the stream already
 stored within its duplicate window, an interval the stream's operator configures. The host
@@ -2582,7 +2675,6 @@ CREATE ZEROMQ PUSH EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2603,6 +2695,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: The PUSH socket sends one payload frame. Multipart envelopes and additional per-record envelope clauses are not offered. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | Buffers | bytes queued for a peer: unbounded |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
 | Driver limits | The driver has no high-water mark, maximum message size or heartbeat. |
@@ -2664,7 +2757,6 @@ CREATE SYSLOG COLLECTOR EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2686,6 +2778,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Not offered: A syslog collector answers no record, so nothing refuses one with a code. |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, address attempts and TLS: `connect_timeout_ms`; 30s when omitted<br>writing and flushing a frame: `timeout_ms`; unbounded when omitted |
 | Driver limits | None declared. |
@@ -2724,7 +2817,6 @@ CREATE SQS QUEUE EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2745,6 +2837,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | DELAY 5s<br>DEDUPLICATION ID id |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | queue service error code: the error code the queue service names a refused entry or a failed request with; for example `InvalidMessageContents` |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup at start and a send: `timeout_ms`; unbounded when omitted |
 | Driver limits | A batch request holds at most 10 entries and 1 MiB; a record above 1 MiB is rejected. |
@@ -2758,24 +2851,27 @@ See the [SQS QUEUE capability and mirror reference](connector-capabilities.md#sq
 `SQS CLIENT` it names declares the keys the [SQS ingestion section](ingestors.md#sqs) lists.
 
 `SEND` is the request shape, and every statement writes it. It belongs to emission alone, as the
-parallel receive belongs to ingestion, and it is independent of the [batching clause](#batching),
-as [Broker and message emitters](#broker-and-message-emitters) describes. `SEND SINGLE` issues one
+parallel receive belongs to ingestion, and it is independent of the [batching clause](#batching), as
+[Broker and message emitters](#broker-and-message-emitters) describes. `SEND SINGLE` issues one
 `SendMessage` request per message. `SEND BATCH` groups messages into `SendMessageBatch` requests
 within SQS's fixed limit of ten entries and 1 MiB per request. Both shapes publish in `MODE ACK`,
 the mode every request/response emitter uses: requests are issued sequentially, and a record is
-acknowledged once the service accepts it. A record whose contents the service refuses, and a
-message larger than 1 MiB, counting its attributes and FIFO message group, follow
-`ON MESSAGE ERROR` individually. A request or a batch entry that fails for any other reason ends
-the write: the retry resends that record and every record the write had not yet sent, never one
-the service accepted or refused. Nervix checks what SQS refuses before sending: a body that is not
-UTF-8, a body or attribute value holding a character SQS forbids, more than ten attributes, an
-attribute name SQS does not allow, an empty attribute value, and an invalid FIFO message group. A
-later `write_header` of a name replaces the earlier value, so the ten are counted after repeated
-names keep their last value: eleven writes of ten names make a message SQS accepts. SQS
-accepts the characters of the XML 1.0 `Char` production: tab, line feed, carriage return, U+0020
-to U+D7FF, U+E000 to U+FFFD and U+10000 to U+10FFFF. Every other C0 control and the noncharacters
-U+FFFE and U+FFFF are forbidden, while the other noncharacters fall inside those ranges and are
-sent.
+acknowledged once the service accepts it. A record whose contents the service refuses, and a message
+larger than 1 MiB, counting its attributes and FIFO message group, follow the error arms
+individually: a message larger than SQS takes, whether Nervix measured it or the service answered
+`MessageTooLong`, is `destination_limit`, and every other refusal `refused`. A request or a batch
+entry that fails for any other reason ends the write: the retry resends that record and every record
+the write had not yet sent, never one the service accepted or refused. Nervix checks what SQS
+refuses before sending: a body that is not UTF-8, a body or attribute value holding a character SQS
+forbids, more than ten attributes, an attribute name SQS does not allow, an empty attribute value,
+and an invalid FIFO message group. More than ten attributes and a message over 1 MiB are
+`destination_limit`; each of the others is a value SQS cannot hold, a `validation` error of the
+`publish` operation. A later `write_header` of a name replaces the earlier value, so the ten are
+counted after repeated names keep their last value: eleven writes of ten names make a message SQS
+accepts. SQS accepts the characters of the XML 1.0 `Char` production: tab, line feed, carriage
+return, U+0020 to U+D7FF, U+E000 to U+FFFD and U+10000 to U+10FFFF. Every other C0 control and the
+noncharacters U+FFFE and U+FFFF are forbidden, while the other noncharacters fall inside those
+ranges and are sent.
 
 `write_header` writes message attributes, and the value's exact type decides the attribute's data
 type: a `STRING` is a `String` attribute, a `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64` or `I64`
@@ -2797,7 +2893,7 @@ accepts a message whose id it already accepted within its five-minute deduplicat
 does not deliver it again. The expression has exact `STRING` type for every record and obeys the
 normal external-sensitivity leakage rules. A value SQS does not accept, empty, longer than 128
 characters or holding a character other than an ASCII letter, digit or punctuation mark, rejects its
-record before anything is sent, and the record follows `ON MESSAGE ERROR`. A standard queue takes no
+record before anything is sent, and the record follows the error arms. A standard queue takes no
 deduplication id, so a statement that writes `DEDUPLICATION ID` for a queue without the `.fifo`
 suffix is refused when it is validated. Every attempt to send a record carries the delay,
 deduplication id and attributes its first attempt carried.
@@ -2838,7 +2934,7 @@ reconfigures the queue.
 row after any `FROM ... WHERE` filter, and every record the emitter sends carries the group its own
 input row produced, whatever the emitter's `WHERE` and construction keep or build. A record whose
 group expression fails for its row is not sent.
-It follows `ON MESSAGE ERROR` as an `evaluation` error of the `publish` operation whose message begins
+It follows the error arms as an `evaluation` error of the `publish` operation whose message begins
 `ordering group`, and the emitter's other records are still sent under their own groups. A record
 the emitter's `WHERE` drops is never sent, so a failure of its group is never reported.
 
@@ -2855,7 +2951,6 @@ CREATE SENTRY EVENT EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2876,6 +2971,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | yes |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | HTTP status code: three decimal digits; for example `400` |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | a request: name resolution, connection, TLS and the response headers: `timeout_ms`; required |
 | Driver limits | An event above 1,000,000 bytes is rejected. |
@@ -2902,7 +2998,6 @@ CREATE SENTRY EVENT EMITTER sentry_errors
     ENCODE USING sentry_event_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -2985,7 +3080,7 @@ Preparation refuses an event before anything is sent when the payload is not a J
 a field is one the Sentry event protocol cannot read, such as a numeric `level`, an `event_id`
 that is not a UUID or a `timestamp` that is neither Unix seconds nor an RFC 3339 string, and when
 the event exceeds the 1,000,000-byte limit. Every record the payload carries then follows
-`ON MESSAGE ERROR` with one `refused` message error of the `publish` operation, which names the
+the error arms with one `refused` message error of the `publish` operation, which names the
 cause; the envelope is neither sent nor retained for a retry.
 
 A write sends its envelopes one at a time, in order, and the answer to each decides its event:
@@ -2993,17 +3088,18 @@ A write sends its envelopes one at a time, in order, and the answer to each deci
 | Answer | Outcome |
 | --- | --- |
 | A `2xx` status | The event is delivered and its records are acknowledged. |
-| `400`, `413` or `422` | Sentry rejected the event. Its records follow `ON MESSAGE ERROR` with a `refused` message error of the `publish` operation naming the status, and the write continues with the next envelope. |
+| `400`, `413` or `422` | Sentry rejected the event. Its records follow the error arms with a message error of the `publish` operation naming the status, `destination_limit` for `413`, which refuses an event larger than Sentry takes, and `refused` for the others, and the write continues with the next envelope. |
 | Any other status, such as `401`, `403`, `404`, `408`, `429` or a `5xx` | The write stops. This event and every later one stay retained and are sent again on the mode's `RETRY POLICY`, while the events delivered before it stay delivered. |
 | No answer within `timeout_ms`, or a failed lookup, connection or TLS handshake | As for a retried status. |
 
 Such an event is sent again until Sentry delivers or rejects it, so a revoked key or a deleted
 project holds the emitter in retry until an operator repairs its client. On every retried status,
-Nervix reads `Retry-After`, as a number of seconds or as an HTTP date taken against actual UTC,
-and `X-Sentry-Rate-Limits`, taking the longest delay any of its quotas names, whatever their
-categories. When the longer of the two exceeds the policy's next backoff delay, the next attempt
-waits for it instead, even beyond `MAX`; a value Nervix cannot read, and a delay the node's
-monotonic clock cannot schedule, extends nothing.
+Nervix reads `Retry-After` the one way every connector reads it, as whole seconds or an HTTP date
+taken against actual UTC, and `X-Sentry-Rate-Limits`, taking the longest delay any of its quotas
+names, whatever their categories. When the longer of the two exceeds the policy's next backoff
+delay, the next attempt waits for it instead, up to `MAX` and no further; a value Nervix cannot
+read, such as fractional `Retry-After` seconds or a date in a zone other than `GMT`, extends
+nothing.
 
 ### OTEL
 
@@ -3022,7 +3118,6 @@ CREATE OTEL LOGS EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3043,6 +3138,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
@@ -3070,7 +3166,6 @@ CREATE OTEL TRACES EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3091,6 +3186,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
@@ -3119,7 +3215,6 @@ CREATE OTEL METRICS EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3140,6 +3235,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
@@ -3232,7 +3328,6 @@ CREATE OTEL LOGS EMITTER audit_to_otel
     'deployment.environment.name' = 'prod'
   }
   SCOPE 'nervix/audit' VERSION '1.0' FLUSH EACH 2s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3285,7 +3380,7 @@ divides them by `MAX MESSAGES` and the exact protobuf size of each request, keep
 scope in every one. A request never combines records of two Arrow batches, even when one flush
 hands over several batches of the same relay and branch that `MAX MESSAGES` and `MAX SIZE` would
 hold together. When a candidate exceeds `MAX SIZE`, it is halved until each request fits, and a
-record whose request alone exceeds it follows `ON MESSAGE ERROR` as a `validation` error of the
+record whose request alone exceeds it follows the error arms as a `validation` error of the
 `encode` operation. The byte limit measures the uncompressed protobuf request before optional gzip;
 HTTP and gRPC framing and headers are outside it. `FLUSH ... MAX BATCH SIZE` continues to measure
 the Arrow batch.
@@ -3303,12 +3398,12 @@ hold.
 Connection failures, timeouts, lost responses, HTTP `429` and `5xx`, gRPC `RESOURCE_EXHAUSTED`, and
 the gRPC codes the OTLP specification lists as retryable — `CANCELLED`, `DEADLINE_EXCEEDED`,
 `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and `DATA_LOSS` — retry with backpressure.
-`Retry-After` and gRPC `RetryInfo` can extend the declared retry delay. Bad IDs, enum strings,
-severity values, numeric ranges, or histogram shapes reject only the affected record through `ON
-MESSAGE ERROR`. HTTP `400` and gRPC `INVALID_ARGUMENT` reject every record in that request without
-retry, with one shared error reference. Any other HTTP status or gRPC code the receiver answers
-with means the endpoint cannot accept the export as configured: Nervix does not retry it, and the
-emitter's unresolved records follow `ON MESSAGE ERROR` as errors of the `publish` operation. HTTP
+`Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. Bad IDs, enum strings,
+severity values, numeric ranges, or histogram shapes reject only the affected record through the
+error arms. HTTP `400` and gRPC `INVALID_ARGUMENT` reject every record in that request without
+retry, with one shared error reference. Any other HTTP status or gRPC code the receiver answers with
+means the endpoint cannot accept the export as configured: Nervix does not retry it, and the
+emitter's unresolved records follow the error arms as errors of the `publish` operation. HTTP
 `413 Payload Too Large` is such an answer, so a request the receiver finds too large is neither
 retried nor divided further; declare `BATCH` with a `MAX SIZE` within the receiver's limit. OTLP
 `partial_success` cannot be retried safely: Nervix acknowledges every record and logs a warning, so
@@ -3329,7 +3424,6 @@ CREATE CLICKHOUSE TABLE EMITTER <name>
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3350,6 +3444,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row with; for example `VIOLATED_CONSTRAINT` |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | an insert: connection, TLS, upload and the response: `timeout_ms`; required |
 | Driver limits | None declared. |
@@ -3368,7 +3463,6 @@ CREATE CLICKHOUSE TABLE EMITTER to_ch
     "clickhouse_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3464,6 +3558,7 @@ The ClickHouse `VALUES` encoding contract is:
 | `STRING` | JSON string with escaped quotes, backslashes, and control characters |
 | `BYTES` | Raw octets in a JSON string, escaping quote, backslash, and control octets; no base64 conversion |
 | `DATETIME` | RFC 3339 JSON string |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY<T>` and `VEC<T>` | JSON array, recursively applying the element encoding, including for nested `BYTES` |
 
 An optional mapped value writes `null`, including an optional list element. Mappings whose inferred
@@ -3480,21 +3575,25 @@ ClickHouse answers a failed insert with an exception whose name its response tex
 parentheses, such as `(CANNOT_PARSE_NUMBER)`. The emitter treats an insert as refused for its rows
 only when that name is `CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `CANNOT_PARSE_DATE`,
 `CANNOT_PARSE_DATETIME`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_TEXT`, `TOO_LARGE_STRING_SIZE` or
-`VIOLATED_CONSTRAINT`, or when the answer's text contains `413 Payload Too Large` or
-`413 Request Entity Too Large`, as a proxy in front of ClickHouse answers an oversized body; the
-emitter names that refusal `PAYLOAD_TOO_LARGE`. Every other failure is infrastructure-wide: another
-exception name, a lost connection, an expired `timeout_ms` or a failed lookup leaves the insert's
-rows unresolved, and the emitter retries them on its `RETRY POLICY`.
-For ClickHouse, Postgres, and MySQL, a failed multi-row insert is classified first as
-record-specific or infrastructure-wide. Infrastructure failures retry with backpressure. A
-record-specific failure is isolated by re-executing the insert one record at a time so healthy rows
-land and only poison rows follow `ON MESSAGE ERROR`. Postgres and MySQL re-execute them on the
-connection the failed insert already holds, so isolation does not wait for the client's pool again,
-as [Database client pools](./database-client-pools.md#borrowing-and-waiting) describes. Isolation can
-reapply rows from the failed insert; use the emitter's idempotent write facilities where available.
-Dividing a flush into inserts also means one flush is not an atomic database transaction.
-For a rejected row, the error names a safe ClickHouse error name, Postgres SQLSTATE, or MySQL
-SQLSTATE and code. Destination response text can quote a bound value, so it is not included in
+`VIOLATED_CONSTRAINT`, or when the answer's text contains `413 Payload Too Large` or `413 Request
+Entity Too Large`, as a proxy in front of ClickHouse answers an oversized body; the emitter names
+that refusal `PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as
+`error.external_code`, and a row of a request refused as too large is `destination_limit` with no
+code, since that answer names no ClickHouse exception. Every other failure is infrastructure-wide:
+another exception name, a lost connection, an expired `timeout_ms` or a failed lookup leaves the
+insert's rows unresolved, and the emitter retries them on its `RETRY POLICY`. For ClickHouse,
+Postgres, and MySQL, a failed multi-row insert is classified first as record-specific or
+infrastructure-wide. Infrastructure failures retry with backpressure. A record-specific failure is
+isolated by re-executing the insert one record at a time so healthy rows land and only poison rows
+follow the error arms. Postgres and MySQL re-execute them on the connection the failed insert
+already holds, so isolation does not wait for the client's pool again, as [Database client
+pools](./database-client-pools.md#borrowing-and-waiting) describes. Isolation can reapply rows from
+the failed insert; use the emitter's idempotent write facilities where available. Dividing a flush
+into inserts also means one flush is not an atomic database transaction. For a rejected row, the
+error names a safe ClickHouse error name, Postgres SQLSTATE, or MySQL SQLSTATE and code, and carries
+it as [`error.external_code`](#the-outside-systems-code): the ClickHouse exception name, such as
+`VIOLATED_CONSTRAINT`, the SQLSTATE, such as `23514`, or the MySQL error number with its SQLSTATE,
+such as `3819 (HY000)`. Destination response text can quote a bound value, so it is not included in
 diagnostics. Connection and pool failures retain their causes for diagnosing a retry.
 
 ### Postgres
@@ -3509,7 +3608,6 @@ CREATE POSTGRES TABLE EMITTER to_pg
     "postgres_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3526,7 +3624,7 @@ the table's columns applies from the next run.
 
 An insert is one statement, so an insert Postgres refuses stores none of its rows. When Postgres
 refuses one for its rows, the emitter writes them again one at a time on the same connection: each
-row Postgres accepts is stored once, and only the rows it refuses follow `ON MESSAGE ERROR`. A
+row Postgres accepts is stored once, and only the rows it refuses follow the error arms. A
 duplicate needs an insert whose answer never arrived, which the emitter retries as
 [Database writes](#database-writes) describes; use an `ON CONFLICT` policy against a stable key
 where duplicates matter.
@@ -3551,6 +3649,7 @@ it to the column's declared type:
 | `STRING` | The UTF-8 text |
 | `BYTES` | `bytea` hex text: `\x`, then two hex digits per octet |
 | `DATETIME` | RFC 3339 timestamp text at UTC offset `+00:00` |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64 and non-finite floats are `null` |
 
 A typed null binds as a `NULL` element, and so does a non-finite float, which a `NOT NULL` column
@@ -3579,7 +3678,6 @@ CREATE POSTGRES TABLE EMITTER <name>
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3600,6 +3698,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | SQLSTATE: five characters, as PostgreSQL documents them; for example `23505` |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | a pool checkout: the wait for the pool, name resolution, connection, TLS, authentication and the borrow test: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
@@ -3623,8 +3722,9 @@ Postgres answers a refused statement with a SQLSTATE. The emitter treats an inse
 its rows when the SQLSTATE's class is `21` (cardinality violation), `22` (data exception, such as a
 value its column cannot read) or `23` (integrity constraint violation, such as a `NOT NULL`,
 `CHECK`, unique or foreign-key violation), and writes its rows again one at a time. A row Postgres
-still refuses on its own follows `ON MESSAGE ERROR`, named by its SQLSTATE only, such as
-`Postgres rejected record with SQLSTATE 23505`, because the server's message can quote a value.
+still refuses on its own follows the error arms, named by its SQLSTATE only, such as
+`Postgres rejected record with SQLSTATE 23505`, because the server's message can quote a value; its
+`error.external_code` is that SQLSTATE.
 Every other answer leaves the insert's rows unresolved for `RETRY POLICY` as a transient publish
 failure: a lost connection, an expired `timeout_ms`, any other SQLSTATE, such as
 `Postgres request failed with SQLSTATE 42P10`, and a missing table or mapped column, which the
@@ -3719,7 +3819,6 @@ CREATE MYSQL TABLE EMITTER to_mysql
     "mysql_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3738,8 +3837,10 @@ bound values; it excludes packet headers, parameter types and the execute packet
 Nervix does not learn the server's `max_allowed_packet` to narrow these inserts. Set `MAX SIZE`
 below the server's configured packet limit with room for that framing, and keep individual
 values within the server's limit. Equal byte limits do not guarantee that every packet fits.
-A packet or bound value the driver or server refuses can still fail a write; automatic sizing
-against that server setting is outside the current contract.
+A packet or bound value the driver or server refuses can still fail a write: written again alone,
+a row whose packet the server still refuses as larger than `max_allowed_packet` (error 1153) is
+`destination_limit` with the code `1153 (08S01)`. Automatic sizing against that server setting is
+outside the current contract.
 
 MySQL emitters may include an insert conflict policy after `VALUES`:
 
@@ -3754,7 +3855,6 @@ CREATE MYSQL TABLE EMITTER <name>
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3775,6 +3875,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | MySQL server error number and SQLSTATE: the error number, then the SQLSTATE in parentheses, as MySQL writes an error; for example `1062 (23000)` |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | pool checkout, including connection and authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds each pool checkout when shorter: `timeout_ms`; unbounded when omitted |
 | Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
@@ -3796,7 +3897,7 @@ so the Plexus conflict policy takes no target list. `DO UPDATE` executes
 key columns. `DO NOTHING` executes `ON DUPLICATE KEY UPDATE first = first`, where `first` is
 the first mapped column. This is a duplicate-key update and can run update triggers; it is not
 an insert-ignore operation. Without `ON CONFLICT`, the connector sends an ordinary insert;
-a duplicate-key rejection follows `ON MESSAGE ERROR`. `INSERT IGNORE`, `REPLACE` and `LOAD DATA`
+a duplicate-key rejection follows the error arms. `INSERT IGNORE`, `REPLACE` and `LOAD DATA`
 are not offered by this entity.
 
 The connector binds the following exact Plexus types through MySQL's binary protocol. Nullable
@@ -3811,6 +3912,7 @@ values bind as SQL `NULL`. The target table must already exist and provide compa
 | `STRING` | UTF-8 bytes |
 | `BYTES` | The original octets |
 | `DATETIME` | RFC 3339 timestamp bytes with nanosecond precision where needed |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements and non-finite floating-point elements become JSON `null` |
 
 Other Arrow representations are outside the declared direct-value contract. Mapped expressions
@@ -3870,7 +3972,6 @@ CREATE MONGODB COLLECTION EMITTER to_mongodb
     "mongodb_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3893,12 +3994,12 @@ Every write is unordered, and MongoDB's answer to a write says what became of it
 when the write fails, so no separate isolation pass is needed. A document the server applied is
 delivered. A document the server refuses for good — one the collection's validator refuses
 (code 121), one too large to store (code 10334) or one that repeats a unique key (code 11000) —
-follows `ON MESSAGE ERROR` as a `refused` `publish` error naming the code, such as
-`MongoDB rejected document with code 11000`. Every other document stays unresolved and is written
-again on the emitter's `RETRY POLICY` backoff, so a retry never carries a document the server
-applied or refused for good. A write the server never answered, such as one whose connection
-failed and whose resend by the driver, described below, failed too, leaves every document it
-carried unresolved, so its retry can store a document twice, as
+follows the error arms as a `publish` error naming the code, such as `MongoDB rejected document with
+code 11000`: `destination_limit` for a document too large to store, and `refused` for the others.
+Every other document stays unresolved and is written again on the emitter's `RETRY POLICY` backoff,
+so a retry never carries a document the server applied or refused for good. A write the server never
+answered, such as one whose connection failed and whose resend by the driver, described below,
+failed too, leaves every document it carried unresolved, so its retry can store a document twice, as
 [Database writes](#database-writes) describes.
 
 Before a write fails, the MongoDB driver may already have sent it again by itself. On a replica
@@ -3945,6 +4046,7 @@ inside arrays, and BSON field order follows `VALUES` order.
 | `STRING` | String |
 | `BYTES` | Binary with the Generic subtype |
 | `DATETIME` | Date, rounded down to whole Unix milliseconds |
+| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | Array, with each element mapped by this table |
 
 These integer widths and native dates are the current encoding contract. Recreate collections
@@ -3954,7 +4056,7 @@ containing a NUL byte are refused at `CREATE` and `ALTER`, before a graph starts
 their spelling, including dots, dollar signs and Unicode; Nervix does not rewrite them.
 
 A `U64` value above the signed 64-bit range has no BSON integer. Such a record is rejected before its document is written: it follows
-`ON MESSAGE ERROR` with a `validation` error whose affected field is `mongodb.<column>`, it is never
+the error arms with a `validation` error whose affected field is `mongodb.<column>`, it is never
 inserted, and its value is never used as an `ON CONFLICT` target. The rejection is permanent, so the
 record does not retry. Every other record in the same write is unaffected, and a mapped value that
 is genuinely NULL is still written as BSON null.
@@ -3972,7 +4074,6 @@ CREATE MONGODB COLLECTION EMITTER <name>
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -3993,6 +4094,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | MongoDB error code: a decimal number; for example `11000` |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, the collection lookup and a write: unbounded |
 | Driver limits | A document above the declared BSON document limit is rejected.<br>The driver sends a write, or the collection lookup at open, again by itself: once after a network error or a retryable server error, a write only on a replica set or sharded cluster, and up to twice with its own backoff after an error the server labels as overload. A resent write carries the same transaction number, so the server applies each document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries what the driver leaves unresolved. |
@@ -4085,7 +4187,6 @@ CREATE ICEBERG TABLE EMITTER <name>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -4106,6 +4207,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
+| External code (`error.external_code`) | Not offered: The emitter writes rows into data files it encodes itself, and the catalog answers a commit rather than a record; its failures reach the emitter as the Iceberg library's error kinds, not as the catalog's own codes. |
 | Buffers | records staged on disk until a commit: set by COMMIT EACH ... MAX SIZE; when full, holds back what fills it |
 | Network waits | catalog requests: unbounded<br>object-store metadata operations: stat, directory creation, rename and presign: `timeout_ms`; 1m when omitted<br>object-store reads, writes, lists, copies and deletes: `timeout_ms`; 10s when omitted |
 | Driver limits | None declared. |
@@ -4139,7 +4241,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_notifications
     'user_id' = input.user_id,
     'action' = input.action
   } FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -4237,7 +4338,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_notifications
     'user_id' = input.user_id,
     'action' = input.action
   } FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -4267,7 +4367,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_notifications
     'user_id' = input.user_id,
     'action' = input.action
   } FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -4333,7 +4432,8 @@ contains it, at every depth of a mapped `VEC` or `ARRAY` value such as `VEC<VEC<
 including values before the Unix epoch. A `DATETIME` therefore maps to a `timestamptz` column, at
 the top level or as a list element, and a `timestamptz_ns` column is refused at open. An integer
 that Iceberg holds in a wider integer keeps its value: `I8`, `U8`, `I16` and `U16` write an `int`
-column and `U32` writes a `long` column, while a `U64` has no Iceberg type and is refused at open.
+column and `U32` writes a `long` column, while a `U64` has no Iceberg type and is refused at open. A
+`DURATION` is refused when the emitter is created or altered.
 An `ARRAY` value writes an Iceberg list of its elements, and `BYTES` writes a `binary` column.
 
 Every commit matches the mapped columns against the table's schema as that commit finds it, by the
@@ -4367,7 +4467,7 @@ With `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`, the emitter measures the complet
 of each candidate file, including its footer, against the table schema it has loaded. It stages
 accepted rows in segments of at most `n` rows and the declared encoded file bytes, then writes
 each segment as one data file. A single row whose own Parquet file exceeds `MAX SIZE` is rejected
-with a `limit` error of the `encode` operation through `ON MESSAGE ERROR`; rows around it
+with a `limit` error of the `encode` operation through the error arms; rows around it
 continue to staging. The file's actual size and row count are checked before the catalog append.
 If the table schema changes between staging and commit so that a staged segment no longer fits,
 the commit fails and retains its staged rows for retry rather than appending an over-limit file.
@@ -4377,7 +4477,7 @@ bytes of the staged batches, independently of each Parquet file's bound.
 
 The emitter completion point for `MODE ACK` is the successful catalog commit. Local staging is not an
 ACK boundary. Record-level expression and construction errors, and a row too large for its own
-Parquet file, are attributed through `ON MESSAGE ERROR` before staging. See [ACK Semantics And Effective
+Parquet file, are attributed through the error arms before staging. See [ACK Semantics And Effective
 Delivery](#ack-semantics-and-effective-delivery) for attachment and fan-out behavior.
 
 A commit holds the rows it reads back in memory until it has written them into data files, so it

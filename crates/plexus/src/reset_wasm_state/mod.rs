@@ -3,7 +3,7 @@
 //! Layer: language.
 //! - **Owns.** Parsing an explicit WASM guest-state reset selection.
 //! - **Depends on.** Shared Plexus tokens and vocabulary Models.
-//! - **Must not know.** Sessions, processor schedules, branch instances, or checkpoint storage.
+//! - **Must not know.** Sessions, processor schedules, branches, or checkpoint storage.
 
 #![cfg_attr(
     nervix_lint,
@@ -58,13 +58,14 @@ mod tests {
 
     #[test]
     fn parses_every_explicit_scope() {
-        let unbranched = parse_statement("RESET WASM PROCESSOR counter STATE FOR UNBRANCHED;")
-            .assured("the test command has an explicit unbranched scope");
+        let unparametrized =
+            parse_statement("RESET WASM PROCESSOR counter STATE FOR UNPARAMETRIZED;")
+                .assured("the test command has an explicit unparametrized scope");
         let all = parse_statement("RESET WASM PROCESSOR counter STATE FOR ALL BRANCHES;")
             .assured("the test command has an explicit all-branches scope");
         assert!(matches!(
-            unbranched,
-            Statement::ResetWasmState(reset) if reset.scope == StateBranchSelection::Unbranched
+            unparametrized,
+            Statement::ResetWasmState(reset) if reset.scope == StateBranchSelection::Unparametrized
         ));
         assert!(matches!(
             all,
@@ -93,7 +94,7 @@ mod tests {
     #[test]
     fn rejects_implicit_scope_missing_state_and_duplicate_fields() {
         assert!(parse_statement("RESET WASM PROCESSOR counter STATE;").is_err());
-        assert!(parse_statement("RESET WASM PROCESSOR counter FOR UNBRANCHED;").is_err());
+        assert!(parse_statement("RESET WASM PROCESSOR counter FOR UNPARAMETRIZED;").is_err());
         assert!(
             parse_statement(
                 "RESET WASM PROCESSOR counter STATE FOR BRANCH KEY { tenant = 'alpha', tenant = \
@@ -143,7 +144,7 @@ mod tests {
         let reparsed = parse_statement(&canonical)
             .assured("the canonical reset uses the same declared grammar");
         assert_eq!(reparsed, parsed);
-        for scope in ["UNBRANCHED", "ALL BRANCHES"] {
+        for scope in ["UNPARAMETRIZED", "ALL BRANCHES"] {
             let source = format!("RESET WASM PROCESSOR counter STATE FOR {scope};");
             let parsed = parse_statement(&source)
                 .assured("the test command contains an explicit reset scope");

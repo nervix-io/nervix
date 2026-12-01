@@ -10,9 +10,9 @@
 use std::fs;
 
 use nervix_models::{
-    AckMode, BranchSelection, CreateJunction, CreateReingestor, CreateWireSchema,
-    InferencerTensorSchemaError, InputCollectPolicy, JsonType, MessageErrorPolicy, Model,
-    OutputBranch, ParseAsType, ProcessorInputs, WireSchemaField, WireSchemaName,
+    AckMode, CreateJunction, CreateReingestor, CreateWireSchema, ErrorArms,
+    InferencerTensorSchemaError, InputCollectPolicy, JsonType, Model, NodeParametrization,
+    ParseAsType, ProcessorInputs, RouteParametrization, WireSchemaField, WireSchemaName,
 };
 
 use super::*;
@@ -20,9 +20,9 @@ use crate::registry::{
     storage::Registry,
     test_fixtures::{
         branch_for_relay, branch_schema, client_model, codec, deduplicator, example_graph_models,
-        explicitly_unbranched_relay, ingestor_with_params, junction, named,
-        parametrizer_name_for_relay, processor, relay, relay_branched_by_relay_branch,
-        relay_branched_like, schema, temp_db_path, unbranched_transforming_outputs,
+        explicitly_unparametrized_relay, ingestor_with_params, junction, named,
+        parametrizer_name_for_relay, processor, relay, relay_parametrized_by_relay_branch,
+        relay_parametrized_like, schema, temp_db_path, unparametrized_transforming_outputs,
         window_processor, with_inherit_all, with_output_branch,
     },
 };
@@ -42,8 +42,8 @@ fn apply_batch_accepts_inferencer_generated_output() {
         );
 
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE RELAY features SCHEMA features BRANCHED BY by_tenant_branch;
-        CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant_branch;
+        CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant_branch;
+        CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
           SCHEMA tenant_branch TTL 5m;
 
@@ -53,8 +53,8 @@ fn apply_batch_accepts_inferencer_generated_output() {
           FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
           INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector }
           OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] }
-          BRANCHED BY by_tenant_branch
-          TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          PARAMETRIZED BY by_tenant_branch
+          TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -74,15 +74,15 @@ fn apply_batch_rejects_mixed_inferencer_execution_modes() {
         r#"
         CREATE SCHEMA features ( vector ARRAY<F32, 2> );
         CREATE SCHEMA scored ( score ARRAY<F32, 1> );
-        CREATE RELAY features SCHEMA features UNBRANCHED;
-        CREATE RELAY scored SCHEMA scored UNBRANCHED;
+        CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+        CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
         CREATE INFERENCER score_model
           FROM features
           USING RESOURCE fraud_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
           INPUTS { "features" DENSE TENSOR<F32>[BATCH, 2] = input.vector }
           OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] }
-          UNBRANCHED
-          TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          UNPARAMETRIZED
+          TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -108,15 +108,15 @@ fn apply_batch_rejects_multiple_batch_axes_in_one_tensor() {
         r#"
         CREATE SCHEMA features ( vector ARRAY<F32, 2> );
         CREATE SCHEMA scored ( score ARRAY<F32, 1> );
-        CREATE RELAY features SCHEMA features UNBRANCHED;
-        CREATE RELAY scored SCHEMA scored UNBRANCHED;
+        CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+        CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
         CREATE INFERENCER score_model
           FROM features
           USING RESOURCE fraud_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
           INPUTS { "features" DENSE TENSOR<F32>[BATCH, BATCH, 2] = input.vector }
           OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[BATCH, 1] }
-          UNBRANCHED
-          TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          UNPARAMETRIZED
+          TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -153,8 +153,8 @@ fn apply_batch_accepts_window_processor_generated_output_schema() {
         );
 
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_tenant_branch;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_tenant_branch;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant_branch;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
           SCHEMA tenant_branch TTL 5m;
 
@@ -162,11 +162,10 @@ fn apply_batch_accepts_window_processor_generated_output_schema() {
           FROM metrics
           WIDTH 2 MESSAGES
           STEP 2 MESSAGES
-          BRANCHED BY by_tenant_branch
+          PARAMETRIZED BY by_tenant_branch
           TO metric_summaries
             SET tenant = FIRST(input.tenant),
-                sample_count = COUNT(input.latency)
-            ON MESSAGE ERROR LOG;
+                sample_count = COUNT(input.latency);
         "#,
     );
     let path = temp_db_path();
@@ -195,8 +194,8 @@ fn apply_batch_rejects_window_processor_unassigned_output_field() {
         );
 
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_tenant_branch;
-        CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_tenant_branch;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant_branch;
+        CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
           SCHEMA tenant_branch TTL 5m;
 
@@ -204,10 +203,9 @@ fn apply_batch_rejects_window_processor_unassigned_output_field() {
           FROM metrics
           WIDTH 10s DURATION
           STEP 5s DURATION
-          BRANCHED BY by_tenant_branch
+          PARAMETRIZED BY by_tenant_branch
           TO metric_summaries
-            SET total_latency = SUM(input.latency)
-            ON MESSAGE ERROR LOG;
+            SET total_latency = SUM(input.latency);
         "#,
     );
     let path = temp_db_path();
@@ -243,9 +241,9 @@ fn apply_batch_accepts_window_output_route_filter_on_generated_output() {
         );
 
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE RELAY metrics SCHEMA metric BRANCHED BY by_tenant_branch;
-        CREATE RELAY high_summaries SCHEMA metric_summary BRANCHED BY by_tenant_branch;
-        CREATE RELAY low_summaries SCHEMA metric_summary BRANCHED BY by_tenant_branch;
+        CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant_branch;
+        CREATE RELAY high_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
+        CREATE RELAY low_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
           SCHEMA tenant_branch TTL 5m;
 
@@ -253,18 +251,16 @@ fn apply_batch_accepts_window_output_route_filter_on_generated_output() {
           FROM metrics
           WIDTH 2 MESSAGES
           STEP 2 MESSAGES
-          BRANCHED BY by_tenant_branch
+          PARAMETRIZED BY by_tenant_branch
           TO high_summaries
             SET tenant = FIRST(input.tenant),
                 sample_count = COUNT(input.latency),
                 total_latency = SUM(input.latency)
             WHERE total_latency >= 100
-            ON MESSAGE ERROR LOG
           TO low_summaries
             SET tenant = FIRST(input.tenant),
                 sample_count = COUNT(input.latency),
-                total_latency = SUM(input.latency)
-            ON MESSAGE ERROR LOG;
+                total_latency = SUM(input.latency);
         "#,
     );
     let path = temp_db_path();
@@ -292,19 +288,18 @@ fn apply_batch_rejects_window_output_route_filter_on_live_input() {
           total_latency I64
         );
 
-        CREATE RELAY metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY metric_summaries SCHEMA metric_summary UNBRANCHED;
+        CREATE RELAY metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY metric_summaries SCHEMA metric_summary UNPARAMETRIZED;
 
         CREATE WINDOW PROCESSOR latency_window
           FROM metrics
           WIDTH 2 MESSAGES
           STEP 2 MESSAGES
-          UNBRANCHED
+          UNPARAMETRIZED
           TO metric_summaries
             SET tenant = FIRST(input.tenant),
                 total_latency = SUM(input.latency)
-            WHERE input.latency > 0
-            ON MESSAGE ERROR LOG;
+            WHERE input.latency > 0;
         "#,
     );
     let path = temp_db_path();
@@ -337,9 +332,9 @@ fn apply_batch_accepts_wasm_output_routes_on_generated_output() {
           bucket STRING
         );
 
-        CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY even_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY projected_metrics SCHEMA projected_metric UNBRANCHED;
+        CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY even_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY projected_metrics SCHEMA projected_metric UNPARAMETRIZED;
 
         CREATE WASM PROCESSOR route_guest_output
           FROM raw_metrics
@@ -347,16 +342,14 @@ fn apply_batch_accepts_wasm_output_routes_on_generated_output() {
           USING RESOURCE wasm_filter VERSION 1
           FILE 'processors/filter_even.wasm'
           MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
-          UNBRANCHED
+          UNPARAMETRIZED
           TO even_metrics
             SET value = value, source = source
             WHERE value >= 10
-            ON MESSAGE ERROR LOG
           TO projected_metrics
             SET value = value,
                 source = source,
                 bucket = lower(bucket)
-            ON MESSAGE ERROR LOG
           ON GLOBAL ERROR LOG;
         "#,
     );
@@ -380,15 +373,15 @@ fn apply_batch_accepts_processor_from_where() {
           source STRING
         );
 
-        CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY deduped_metrics SCHEMA metric UNBRANCHED;
+        CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
 
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics WHERE input.value >= 0
           DEDUPLICATE ON input.source
           MAX TIME 10m
-          UNBRANCHED
-          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          UNPARAMETRIZED
+          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -411,15 +404,15 @@ fn apply_batch_rejects_non_boolean_processor_from_where() {
           source STRING
         );
 
-        CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY deduped_metrics SCHEMA metric UNBRANCHED;
+        CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
 
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics WHERE input.value
           DEDUPLICATE ON input.source
           MAX TIME 10m
-          UNBRANCHED
-          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          UNPARAMETRIZED
+          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -451,15 +444,15 @@ fn apply_batch_rejects_processor_from_where_unavailable_scope() {
           source STRING
         );
 
-        CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY deduped_metrics SCHEMA metric UNBRANCHED;
+        CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
 
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics WHERE branch.value >= 0
           DEDUPLICATE ON input.source
           MAX TIME 10m
-          UNBRANCHED
-          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+          UNPARAMETRIZED
+          TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -467,7 +460,7 @@ fn apply_batch_rejects_processor_from_where_unavailable_scope() {
 
     let err = registry
         .apply_batch(&domain, models)
-        .expect_err("source WHERE cannot reference a branch during unbranched execution");
+        .expect_err("source WHERE cannot reference a branch during unparametrized execution");
 
     assert!(matches!(
         err.current_context(),
@@ -491,17 +484,17 @@ fn apply_batch_rejects_duplicate_wasm_output_route() {
           value I64
         );
 
-        CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-        CREATE RELAY projected_metrics SCHEMA metric UNBRANCHED;
+        CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE RELAY projected_metrics SCHEMA metric UNPARAMETRIZED;
 
         CREATE WASM PROCESSOR route_guest_output
           FROM raw_metrics
           USING RESOURCE wasm_filter VERSION 1
           FILE 'processors/filter_even.wasm'
           MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
-          UNBRANCHED
-          TO projected_metrics SET value = value ON MESSAGE ERROR LOG
-          TO projected_metrics SET value = value WHERE value >= 0 ON MESSAGE ERROR LOG
+          UNPARAMETRIZED
+          TO projected_metrics SET value = value
+          TO projected_metrics SET value = value WHERE value >= 0
           ON GLOBAL ERROR LOG;
         "#,
     );
@@ -532,8 +525,8 @@ fn apply_batch_accepts_unconditional_processor_output_route() {
             &domain,
             vec![
                 schema("event_schema"),
-                explicitly_unbranched_relay("raw_events", "event_schema"),
-                explicitly_unbranched_relay("projected_events", "event_schema"),
+                explicitly_unparametrized_relay("raw_events", "event_schema"),
+                explicitly_unparametrized_relay("projected_events", "event_schema"),
                 Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
                     name: named("dedup_events"),
@@ -542,7 +535,7 @@ fn apply_batch_accepts_unconditional_processor_output_route() {
                         "projected_events",
                     )))
                     .with_flush_policy(FlushPolicy::Immediate),
-                    branched_by: BranchSelection::unbranched(),
+                    parametrized_by: NodeParametrization::unparametrized(),
                     deduplicate_on: vec![
                         nervix_plexus::parse_expression("input.value")
                             .expect("deduplicate expression must parse"),
@@ -589,8 +582,8 @@ fn apply_batch_rejects_zero_input_collection_boundaries() {
             labels: Default::default(),
             name: named("collect_events"),
             from: inputs,
-            output_routes: unbranched_transforming_outputs("collected_events"),
-            branched_by: BranchSelection::unbranched(),
+            output_routes: unparametrized_transforming_outputs("collected_events"),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -601,8 +594,8 @@ fn apply_batch_rejects_zero_input_collection_boundaries() {
                 &domain,
                 vec![
                     schema("event_schema"),
-                    explicitly_unbranched_relay("raw_events", "event_schema"),
-                    explicitly_unbranched_relay("collected_events", "event_schema"),
+                    explicitly_unparametrized_relay("raw_events", "event_schema"),
+                    explicitly_unparametrized_relay("collected_events", "event_schema"),
                     junction,
                 ],
             )
@@ -645,8 +638,8 @@ fn apply_batch_rejects_incompatible_deduplicator_stream_schemas() {
                         },
                     ],
                 }),
-                relay_branched_by_relay_branch("notifications", "event_schema"),
-                relay_branched_like("wide", "wide_schema", "notifications"),
+                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_like("wide", "wide_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
                 branch_for_relay("notifications", "value_branch"),
                 processor("project", "notifications", "wide"),
@@ -691,9 +684,9 @@ fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
                         },
                     ],
                 }),
-                explicitly_unbranched_relay("notifications_a", "event_schema"),
-                explicitly_unbranched_relay("notifications_b", "wide_schema"),
-                explicitly_unbranched_relay("deduped", "event_schema"),
+                explicitly_unparametrized_relay("notifications_a", "event_schema"),
+                explicitly_unparametrized_relay("notifications_b", "wide_schema"),
+                explicitly_unparametrized_relay("deduped", "event_schema"),
                 Model::Deduplicator(CreateDeduplicator {
                     labels: Default::default(),
                     name: named("dedup_notifications"),
@@ -703,7 +696,7 @@ fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
                     ),
                     output_routes: (ProcessorOutputs::single(named("deduped")))
                         .with_flush_policy(FlushPolicy::Immediate),
-                    branched_by: BranchSelection::unbranched(),
+                    parametrized_by: NodeParametrization::unparametrized(),
                     deduplicate_on: vec![
                         nervix_plexus::parse_expression("input.value")
                             .expect("deduplicate expression must parse"),
@@ -788,7 +781,7 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_branched_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_branch("notifications", "event_schema"),
                 relay("deduped", "event_schema"),
                 branch_schema("value_branch", &["value"]),
                 branch_for_relay("notifications", "value_branch"),
@@ -825,9 +818,9 @@ fn apply_batch_rejects_correlate_where_non_boolean_predicate() {
           value STRING
         );
 
-        CREATE RELAY left_events SCHEMA event UNBRANCHED;
-        CREATE RELAY right_events SCHEMA event UNBRANCHED;
-        CREATE RELAY correlated_events SCHEMA correlated_event UNBRANCHED;
+        CREATE RELAY left_events SCHEMA event UNPARAMETRIZED;
+        CREATE RELAY right_events SCHEMA event UNPARAMETRIZED;
+        CREATE RELAY correlated_events SCHEMA correlated_event UNPARAMETRIZED;
 
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events
@@ -836,11 +829,10 @@ fn apply_batch_rejects_correlate_where_non_boolean_predicate() {
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP
-          UNBRANCHED
+          UNPARAMETRIZED
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -881,9 +873,9 @@ fn apply_batch_accepts_correlator_side_scoped_from_where() {
           value STRING
         );
 
-        CREATE RELAY left_events SCHEMA left_event UNBRANCHED;
-        CREATE RELAY right_events SCHEMA right_event UNBRANCHED;
-        CREATE RELAY correlated_events SCHEMA correlated_event UNBRANCHED;
+        CREATE RELAY left_events SCHEMA left_event UNPARAMETRIZED;
+        CREATE RELAY right_events SCHEMA right_event UNPARAMETRIZED;
+        CREATE RELAY correlated_events SCHEMA correlated_event UNPARAMETRIZED;
 
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events WHERE left.marker > 0
@@ -892,11 +884,10 @@ fn apply_batch_accepts_correlator_side_scoped_from_where() {
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP
-          UNBRANCHED
+          UNPARAMETRIZED
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -927,9 +918,9 @@ fn apply_batch_rejects_correlate_where_non_input_namespace() {
           value STRING
         );
 
-        CREATE RELAY left_events SCHEMA event BRANCHED BY by_tenant_branch;
-        CREATE RELAY right_events SCHEMA event BRANCHED BY by_tenant_branch;
-        CREATE RELAY correlated_events SCHEMA correlated_event BRANCHED BY by_tenant_branch;
+        CREATE RELAY left_events SCHEMA event PARAMETRIZED BY by_tenant_branch;
+        CREATE RELAY right_events SCHEMA event PARAMETRIZED BY by_tenant_branch;
+        CREATE RELAY correlated_events SCHEMA correlated_event PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
           SCHEMA tenant_branch TTL 5m;
 
@@ -940,11 +931,10 @@ fn apply_batch_rejects_correlate_where_non_input_namespace() {
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP
-          BRANCHED BY by_tenant_branch
+          PARAMETRIZED BY by_tenant_branch
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -984,10 +974,10 @@ fn apply_batch_validates_each_correlator_output_against_its_destination_schema()
           count I64
         );
 
-        CREATE RELAY left_events SCHEMA event UNBRANCHED;
-        CREATE RELAY right_events SCHEMA event UNBRANCHED;
-        CREATE RELAY correlated_events SCHEMA correlated_event UNBRANCHED;
-        CREATE RELAY correlation_counts SCHEMA correlation_count UNBRANCHED;
+        CREATE RELAY left_events SCHEMA event UNPARAMETRIZED;
+        CREATE RELAY right_events SCHEMA event UNPARAMETRIZED;
+        CREATE RELAY correlated_events SCHEMA correlated_event UNPARAMETRIZED;
+        CREATE RELAY correlation_counts SCHEMA correlation_count UNPARAMETRIZED;
 
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events
@@ -996,15 +986,13 @@ fn apply_batch_validates_each_correlator_output_against_its_destination_schema()
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP
-          UNBRANCHED
+          UNPARAMETRIZED
           TO correlated_events
             SET value = left.value
             FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG
           TO correlation_counts
             SET count = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -1044,10 +1032,10 @@ fn apply_batch_rejects_correlator_left_side_schema_mismatch() {
           value STRING
         );
 
-        CREATE RELAY left_events SCHEMA left_event UNBRANCHED;
-        CREATE RELAY other_left_events SCHEMA other_left_event UNBRANCHED;
-        CREATE RELAY right_events SCHEMA right_event UNBRANCHED;
-        CREATE RELAY correlated_events SCHEMA correlated_event UNBRANCHED;
+        CREATE RELAY left_events SCHEMA left_event UNPARAMETRIZED;
+        CREATE RELAY other_left_events SCHEMA other_left_event UNPARAMETRIZED;
+        CREATE RELAY right_events SCHEMA right_event UNPARAMETRIZED;
+        CREATE RELAY correlated_events SCHEMA correlated_event UNPARAMETRIZED;
 
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events, other_left_events
@@ -1056,11 +1044,10 @@ fn apply_batch_rejects_correlator_left_side_schema_mismatch() {
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP
-          UNBRANCHED
+          UNPARAMETRIZED
           TO correlated_events
             SET value = left.value
-            FLUSH IMMEDIATE
-            ON MESSAGE ERROR LOG;
+            FLUSH IMMEDIATE;
         "#,
     );
     let path = temp_db_path();
@@ -1093,8 +1080,8 @@ fn apply_batch_rejects_window_message_target() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_branched_by_relay_branch("notifications", "event_schema"),
-                relay_branched_like("summaries", "event_schema", "notifications"),
+                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_like("summaries", "event_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
                 branch_for_relay("notifications", "value_branch"),
                 window_processor(
@@ -1130,8 +1117,8 @@ fn apply_batch_rejects_window_aggregate_argument_outside_input() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_branched_by_relay_branch("notifications", "event_schema"),
-                relay_branched_like("summaries", "event_schema", "notifications"),
+                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_like("summaries", "event_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
                 branch_for_relay("notifications", "value_branch"),
                 window_processor(
@@ -1203,9 +1190,9 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                 }),
                 codec("event_codec", "event_schema"),
                 client_model("broker_in"),
-                relay_branched_by_relay_branch("notifications", "event_schema"),
-                relay_branched_by_relay_branch("errors", "event_schema"),
-                relay_branched_like("info", "event_schema", "errors"),
+                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_branch("errors", "event_schema"),
+                relay_parametrized_like("info", "event_schema", "errors"),
                 branch_schema("tenant_branch", &["tenant"]),
                 branch_for_relay("notifications", "tenant_branch"),
                 branch_for_relay("errors", "tenant_branch"),
@@ -1229,8 +1216,8 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                                 )
                                 .expect("route construction must parse"),
                                 flush_policy: None,
-                                message_error_policy: MessageErrorPolicy::Log,
-                                branch: None,
+                                error_arms: ErrorArms::NONE,
+                                parametrization: None,
                             },
                             ProcessorOutput::new(named("info")),
                         ]))
@@ -1238,7 +1225,7 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                             interval: "100ms".to_string(),
                             max_batch_size: "1MiB".to_string(),
                         }),
-                        OutputBranch::BranchedBy {
+                        RouteParametrization::ParametrizedBy {
                             parametrizer: parametrizer_name_for_relay("notifications"),
                             assignments: Vec::new(),
                         },

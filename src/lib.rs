@@ -84,7 +84,7 @@ pub use fault_injection::{
     BackupCutBoundary, DomainResumeBoundary, FaultInjection, ForeignExecutionObservation,
     ModelPublicationRefusalKind, ObservedOwnershipHandoffReconciliations, RelayCapabilityRefusal,
     RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
-    WasmCheckpointWindow, WasmStatePageOverflow, WasmStateResetRequestError,
+    WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;
@@ -136,13 +136,9 @@ impl ConfiguredFaultInjection {
         false
     }
 
-    pub(crate) const fn overflows_wasm_state_page_reply(
-        &self,
-        _domain: &nervix_models::DomainName,
-        _processor: &nervix_models::ModelName,
-        _page: &nervix_models::WasmUnitStatePage,
-    ) -> bool {
-        false
+    /// A node built without the test harness always has the product's largest membership.
+    pub(crate) const fn lowered_membership(&self) -> Option<usize> {
+        None
     }
 }
 

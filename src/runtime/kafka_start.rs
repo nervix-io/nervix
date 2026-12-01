@@ -330,27 +330,9 @@ impl Runtime {
             reason = "one bounded start request admits a driver before its recurring polls"
         )
     )]
+    /// Answer a Kafka start once its admission, freeze and durable record are done: the requester
+    /// waits for the answer for as long as this node lives.
     pub(crate) async fn answer_kafka_start(
-        &self,
-        request: KafkaStartRequest,
-    ) -> error_stack::Result<KafkaStartResponse, StateReplicationError> {
-        let timeout = StateReplicationError::KafkaStartDeadline {
-            domain: request.placement.domain.clone(),
-            ingestor: request.placement.identifier.clone(),
-            unit: request.placement.unit,
-        };
-        nervix_primitives::time::timeout(
-            <KafkaStartRequest as nervix_interconnect::InterconnectRequest>::DEADLINE.resolve(
-                self.inner.interconnect_request_timeout,
-                nervix_interconnect::InterconnectLiveness::default(),
-            ),
-            self.answer_kafka_start_within_deadline(request),
-        )
-        .await
-        .change_context(timeout)?
-    }
-
-    async fn answer_kafka_start_within_deadline(
         &self,
         request: KafkaStartRequest,
     ) -> error_stack::Result<KafkaStartResponse, StateReplicationError> {
@@ -539,7 +521,7 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         snapshot: PersistedRuntimeStateEntry,
         generation: u64,
-    ) -> error_stack::Result<Vec<KafkaOffsetPosition>, StateReplicationError> {
+    ) -> error_stack::Result<Vec<DomainOffsetPosition>, StateReplicationError> {
         let length =
             u64::try_from(snapshot.payload.len()).assured("a native payload length fits u64");
         let failure = || StateReplicationError::Capture {
@@ -599,11 +581,7 @@ impl Runtime {
             self.answer_kafka_start(request).await?
         } else {
             dispatcher
-                .request_with_timeout(
-                    &coordinator,
-                    request,
-                    dispatcher.request_deadline::<KafkaStartRequest>(),
-                )
+                .request(&coordinator, request)
                 .await
                 .change_context(StateReplicationError::Request {
                     target: coordinator.clone(),
@@ -761,7 +739,7 @@ impl Runtime {
         &self,
         state: &KafkaOffsetStateOriginator,
         generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
+        positions: Vec<DomainOffsetPosition>,
     ) -> error_stack::Result<(), StateReplicationError> {
         let failure = || StateReplicationError::Capture {
             placement: state.placement().clone(),
@@ -833,7 +811,7 @@ impl Runtime {
         &self,
         state: &KafkaOffsetStateOriginator,
         generation: u64,
-        positions: Vec<KafkaOffsetPosition>,
+        positions: Vec<DomainOffsetPosition>,
     ) -> error_stack::Result<(), StateReplicationError> {
         let freeze = self.kafka_start_freeze(state.placement());
         let _initializing = state
@@ -1016,7 +994,7 @@ mod shuttle_checks {
                             originator
                                 .apply_canonical_start(
                                     7,
-                                    vec![KafkaOffsetPosition {
+                                    vec![DomainOffsetPosition {
                                         topic: "events".to_owned(),
                                         partition: 0,
                                         offset: 31,

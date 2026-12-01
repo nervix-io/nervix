@@ -14,18 +14,6 @@ use nervix_execution::{CpuClass, MemoryClass};
 
 use super::*;
 
-/// What compiling one resource's protobuf sources is charged. The parser's memory is bounded by the
-/// installed sources, which the resource store's limits bound, so the charge only admits the
-/// compilation onto the bulk workers.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "one byte is an admission token for one protobuf compile job"
-    )
-)]
-const PROTOBUF_COMPILE_RESERVATION_BYTES: u64 = 1;
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(crate) enum RuntimeResourceError {
     #[error("protobuf descriptor configuration key '{key}' is unsupported")]
@@ -369,8 +357,10 @@ impl Runtime {
             version: id.version,
         };
         let executor = self.executor();
+        // The parser's memory is bounded by the installed sources, which the resource store's
+        // limits bound, so the compilation takes only the admission token onto the bulk workers.
         let reservation = executor
-            .reserve(MemoryClass::Bulk, PROTOBUF_COMPILE_RESERVATION_BYTES)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context_lazy(not_completed)?;
         let descriptor_id = id.clone();
@@ -409,7 +399,7 @@ impl Runtime {
         self.resolve_client_config_with_template_vars(domain, mount, config, BTreeMap::default())
     }
 
-    pub(crate) fn resolve_client_config_with_instance(
+    fn resolve_client_config_with_instance(
         &self,
         domain: &DomainName,
         mount: Option<&ClientResourceMount>,
@@ -422,6 +412,23 @@ impl Runtime {
             config,
             BTreeMap::from([("instance".to_string(), instance.to_string())]),
         )
+    }
+
+    /// Renders a `connector` client's configuration for the unit that connects as `instance`, which
+    /// the client's templates name where its connector renders it.
+    pub(crate) fn resolve_connector_client_config(
+        &self,
+        domain: &DomainName,
+        connector: nervix_models::ConnectorKind,
+        mount: Option<&ClientResourceMount>,
+        config: &[nervix_models::ClientConfigEntry],
+        instance: u64,
+    ) -> error_stack::Result<ResolvedClientConfig, RuntimeResourceError> {
+        if connector.renders_client_instance() {
+            self.resolve_client_config_with_instance(domain, mount, config, instance)
+        } else {
+            self.resolve_client_config(domain, mount, config)
+        }
     }
 
     pub(super) fn resolve_client_config_with_template_vars(

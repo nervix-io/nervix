@@ -21,11 +21,13 @@
 use error_stack::ResultExt as _;
 
 use super::{
+    entity_gate::EntityGateHold,
     entity_swap::{DeferredSwapWork, EntitySwapContext},
     entity_swap_restore::{EntitySwapJournal, EntitySwapStep, IngestorSwap, ReboundNodeSwap},
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
     relay_repartition::InstalledRegistrations,
+    swap_stops::{ReingestorStops, UpstreamStops},
     *,
 };
 
@@ -66,7 +68,7 @@ struct SwapTargets<'a> {
 /// What publishing a swapped revision needs once every entity of it has been replaced.
 struct SwapPublication {
     processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
-    message_error_plans: Arc<BoundMessageErrorRoutes>,
+    error_arms: Arc<BoundErrorArms>,
     materialized_routing_changed: bool,
 }
 
@@ -539,11 +541,16 @@ impl Runtime {
             if entity.kind == ModelKind::Ingestor {
                 for unit in previous_local_units.difference(&desired_local_units) {
                     let key = DomainNodeUnitRef::new(entity.in_domain(domain), *unit);
-                    if !ingestor_layout_replaced || self.inner.ingestors.contains_key(&key) {
+                    // A unit whose rows reach a relay the swap holds stopped before the swap held
+                    // any relay, recorded in the journal then.
+                    let stops_here = !journal.stopped_before_holds(&key)
+                        && (!ingestor_layout_replaced || self.inner.ingestors.contains_key(&key));
+                    if stops_here {
                         self.stop_ingestor_unit(
                             domain,
                             &IngestorName::from(&entity.identifier),
                             *unit,
+                            RouteStop::Finish,
                         )
                         .await
                         .change_context_lazy(build)?;
@@ -557,8 +564,8 @@ impl Runtime {
                 }
                 #[cfg(feature = "testing")]
                 if !previous_local_units.is_subset(&desired_local_units) {
-                    self.hold_or_fail_entity_swap(domain, entity, Some(local_node_id))
-                        .await?;
+                    self.hold_ingestor_swap(domain, entity, Some(local_node_id))
+                        .await;
                 }
                 // An instance that leaves this node while it still owes its MQTT session a
                 // retirement here has that session retired before it goes, while the swap can
@@ -625,7 +632,11 @@ impl Runtime {
                                     .remove(&RelayUnitRef::new(relay.clone(), *unit))
                             });
                     if let Some(task) = previous {
-                        let stopped = task.stop(self.branch_task_stop_timeout()).await;
+                        let stopped = task
+                            .stop(TaskStopWait::UntilStopped {
+                                report_after: self.branch_task_stop_timeout(),
+                            })
+                            .await;
                         journal.step(step).record_owner_stopped(*unit);
                         if let Err(error) = stopped
                             && drain_failure.is_none()
@@ -766,7 +777,7 @@ impl Runtime {
                     let Some(task) = previous else {
                         continue;
                     };
-                    let stopped = task.stop(self.task_stop_grace()).await;
+                    let stopped = task.stop(self.planned_task_stop()).await;
                     let withdrawn = if let Some(services) = relay_services.as_ref()
                         && !desired_node.is_holding_unit(*unit)
                     {
@@ -848,7 +859,7 @@ impl Runtime {
                                     .remove(&RelayUnitRef::new(relay.clone(), *unit))
                             });
                     if let Some(task) = previous {
-                        let stopped = task.stop(self.task_stop_grace()).await;
+                        let stopped = task.stop(self.planned_task_stop()).await;
                         let withdrawn = if let Some(services) = services.as_ref()
                             && !desired_node.is_holding_unit(*unit)
                         {
@@ -978,6 +989,7 @@ impl Runtime {
             state_purges,
             gate_relays,
             forced_recovery_relays,
+            stop_order,
         } = change;
         let explicitly_replaced = entities.iter().cloned().collect::<BTreeSet<_>>();
         let reassigned_units = reassignments.clone();
@@ -1045,9 +1057,39 @@ impl Runtime {
         relays.extend(gate_relays.iter().cloned());
         relays.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         relays.dedup();
+
+        let installed = self
+            .inner
+            .executions
+            .get(domain)
+            .map(|execution| execution.revision.clone());
+        let mut journal = EntitySwapJournal::new(installed.clone());
+        // Every part the swap stops delivers what it holds before it ends, so the swap stops them
+        // upstream first: the sources before any hold, then each reingestor once its input relays
+        // are held, so no stopping part delivers into a relay the swap already holds.
+        let upstream = UpstreamStops {
+            entities,
+            explicitly_replaced: &explicitly_replaced,
+            reassignments: &reassignments,
+            stop_order,
+            targets: &targets,
+            local_node_id,
+        };
+        if let Err(error) =
+            Box::pin(self.stop_swap_sources(domain, &revision, upstream, &mut journal)).await
+        {
+            return Err(Box::pin(self.fail_swap(domain, journal, Vec::new(), error)).await);
+        }
+        let ReingestorStops { mut holds, outcome } =
+            Box::pin(self.stop_swapped_reingestors(domain, &revision, upstream, &mut journal))
+                .await;
+        if let Err(error) = outcome {
+            return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
+        }
         // The swap changes the routes an owner's fan-out reads, so it holds that hand-on back too.
         // The fan-out waits for the swap rather than being refused: nothing the swap waits for
-        // waits for that fan-out.
+        // waits for that fan-out. A producer enters the relay only once the owner's buffer has
+        // room for its batch, so the fence never waits for one that waits for the owner.
         let mut local_gate_hold = self.engage_entity_unit_gates(
             domain,
             &relays,
@@ -1066,17 +1108,14 @@ impl Runtime {
                 local_node_id,
             );
         }
-        if !local_gate_hold.wait_quiescent().await {
-            return Err(Report::new(ExecutionBuildError::GateFenceTimeout).change_context(build()));
+        let fenced = local_gate_hold.wait_quiescent().await;
+        holds.push(local_gate_hold);
+        if !fenced {
+            let error = Report::new(ExecutionBuildError::GateFenceTimeout).change_context(build());
+            return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
         }
         self.force_flush_domain(domain);
 
-        let installed = self
-            .inner
-            .executions
-            .get(domain)
-            .map(|execution| execution.revision.clone());
-        let mut journal = EntitySwapJournal::new(installed.clone());
         let replaced = Box::pin(self.replace_swapped_entities(
             domain,
             &revision,
@@ -1095,21 +1134,12 @@ impl Runtime {
         .await;
         let SwapPublication {
             processor_plans,
-            message_error_plans,
+            error_arms,
             materialized_routing_changed,
         } = match replaced {
             Ok(publication) => publication,
             Err(error) => {
-                // The previous execution is back before the gate opens, so nothing reaches an
-                // entity between its replacement and its restore.
-                let restored = Box::pin(self.restore_entity_swap(domain, journal)).await;
-                local_gate_hold.release();
-                if restored {
-                    return Err(error);
-                }
-                return Err(error.change_context(RuntimeError::IncompleteSwapRestore {
-                    domain: domain.clone(),
-                }));
+                return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
             }
         };
         // Nothing of the swap can fail any more, so the inputs it replaced give up what they kept
@@ -1147,7 +1177,7 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
-            execution.routing.message_error_plans = message_error_plans;
+            execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);
             execution.routing.publish();
@@ -1159,8 +1189,32 @@ impl Runtime {
             self.bump_relay_state_epoch(domain);
             self.inner.materialized_state_changed.notify_waiters();
         }
-        local_gate_hold.release();
+        for hold in holds {
+            hold.release();
+        }
         Ok(())
+    }
+
+    /// Puts back what a failed swap changed, from `journal`, and only then opens every hold the
+    /// swap engaged, so nothing reaches a part between its replacement and its restore. Returns
+    /// the swap's failure, marked when the restore could not put everything back.
+    async fn fail_swap(
+        &self,
+        domain: &DomainName,
+        journal: EntitySwapJournal,
+        holds: Vec<EntityGateHold>,
+        error: Report<RuntimeError>,
+    ) -> Report<RuntimeError> {
+        let restored = Box::pin(self.restore_entity_swap(domain, journal)).await;
+        for hold in holds {
+            hold.release();
+        }
+        if restored {
+            return error;
+        }
+        error.change_context(RuntimeError::IncompleteSwapRestore {
+            domain: domain.clone(),
+        })
     }
 
     /// Replaces this node's runtime of everything `targets` swap, recording each step in
@@ -1249,7 +1303,6 @@ impl Runtime {
                         domain,
                         entity,
                         revision,
-                        &registrations,
                         local_node_id,
                         journal,
                     ))
@@ -1304,7 +1357,7 @@ impl Runtime {
         let processor_plans = self
             .bind_installed_processor_plans(domain, revision)
             .await?;
-        let message_error_plans = {
+        let error_arms = {
             let Some(execution) = self.inner.executions.get(domain) else {
                 return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
                     step: ExecutionStep::MessageErrorBinding,
@@ -1312,11 +1365,12 @@ impl Runtime {
                 .change_context(build()));
             };
             Arc::new(
-                BoundMessageErrorRoutes::bind(
+                BoundErrorArms::bind(
                     revision.message_errors.clone(),
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
@@ -1332,7 +1386,7 @@ impl Runtime {
         self.complete_deferred_swap_work(domain, &registrations, deferred, journal)?;
         Ok(SwapPublication {
             processor_plans,
-            message_error_plans,
+            error_arms,
             materialized_routing_changed,
         })
     }
@@ -1353,7 +1407,8 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.clone()));
             for unit in self.running_ingestor_units(domain, ingestor) {
                 nervix_primitives::task::consume_budget().await;
-                self.stop_ingestor_unit(domain, ingestor, unit).await?;
+                self.stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
+                    .await?;
                 journal.step(step).record_stopped(unit);
             }
             self.inner.metrics.remove_ingestor_metrics(
@@ -1416,12 +1471,13 @@ impl Runtime {
         self.apply_dynamic_model_updates(domain, &revision, updates)
             .await?;
         if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-            let message_error_plans = Arc::new(
-                BoundMessageErrorRoutes::bind(
+            let error_arms = Arc::new(
+                BoundErrorArms::bind(
                     revision.message_errors.clone(),
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
@@ -1438,7 +1494,7 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
-            execution.routing.message_error_plans = message_error_plans;
+            execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);
             execution.routing.publish();
@@ -1532,16 +1588,12 @@ impl Runtime {
                     }
                     for commands in instance_commands {
                         nervix_primitives::task::consume_budget().await;
-                        ScheduledEmitterTask::reconfigure_via(
-                            &commands,
-                            policy.clone(),
-                            self.task_stop_grace(),
-                        )
-                        .await
-                        .change_context_lazy(|| ExecutionBuildError::ReconfigureEmitterFlush {
-                            emitter: emitter.clone(),
-                        })
-                        .change_context_lazy(build)?;
+                        ScheduledEmitterTask::reconfigure_via(&commands, policy.clone())
+                            .await
+                            .change_context_lazy(|| ExecutionBuildError::ReconfigureEmitterFlush {
+                                emitter: emitter.clone(),
+                            })
+                            .change_context_lazy(build)?;
                     }
                 }
             }

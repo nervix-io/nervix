@@ -11,13 +11,15 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-mod branching;
+mod codec_encoding;
+mod parametrization;
 
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     ops::{Deref, DerefMut},
 };
 
+pub use codec_encoding::{CodecEncoding, CodecEncodingRule, DurationRounding};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -1838,39 +1840,11 @@ pub struct CodecProtobufConfig<Version = u64> {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub struct CodecEncodingRule {
-    pub field: FieldName,
-    pub encoding: CodecEncoding,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    AsRefStr,
-    EnumIter,
-)]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum CodecEncoding {
-    Rfc3339,
-    Base64,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
 pub struct CreateGenerator {
     pub labels: crate::EntityLabels,
     pub name: GeneratorName,
     pub materialized_relay: RelayName,
-    pub branched_by: BranchSelection,
+    pub parametrized_by: NodeParametrization,
     pub each: DomainClockPeriod,
     pub output_routes: ProcessorOutputs,
 }
@@ -1887,12 +1861,30 @@ pub struct AlterGenerator {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum AlterGeneratorOperation {
-    SetMaterializedState { relay: RelayName },
-    SetEach { each: DomainClockPeriod },
-    SetBranching { branching: BranchSelection },
-    AddRoute { route: ProcessorOutput },
-    DropRoute { relay: RelayName },
-    ReplaceRoute { route: ProcessorOutput },
+    SetMaterializedState {
+        relay: RelayName,
+    },
+    SetEach {
+        each: DomainClockPeriod,
+    },
+    SetParametrization {
+        parametrization: NodeParametrization,
+    },
+    AddRoute {
+        route: ProcessorOutput,
+    },
+    DropRoute {
+        relay: RelayName,
+    },
+    ReplaceRoute {
+        route: ProcessorOutput,
+    },
+    /// `ALTER ROUTE TO <relay> <alteration>`: changes the error arms of the one route to `relay`
+    /// where they stand.
+    AlterRouteErrorArms {
+        relay: RelayName,
+        alteration: crate::ErrorArmsAlteration,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1908,6 +1900,8 @@ pub enum AlterGeneratorError {
     RouteTargetAmbiguous { relay: RelayName },
     #[error("a generator must retain at least one route")]
     CannotDropLastRoute,
+    #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
+    RouteErrorArms { relay: RelayName },
 }
 
 impl CreateGenerator {
@@ -1931,8 +1925,8 @@ impl CreateGenerator {
                 AlterGeneratorOperation::SetEach { each } => {
                     candidate.each = *each;
                 }
-                AlterGeneratorOperation::SetBranching { branching } => {
-                    candidate.branched_by = branching.clone();
+                AlterGeneratorOperation::SetParametrization { parametrization } => {
+                    candidate.parametrized_by = parametrization.clone();
                 }
                 AlterGeneratorOperation::AddRoute { route } => {
                     candidate.output_routes.routes.push(route.clone());
@@ -1947,6 +1941,15 @@ impl CreateGenerator {
                 AlterGeneratorOperation::ReplaceRoute { route } => {
                     let index = candidate.unique_route_index(&route.relay)?;
                     candidate.output_routes.routes[index] = route.clone();
+                }
+                AlterGeneratorOperation::AlterRouteErrorArms { relay, alteration } => {
+                    let index = candidate.unique_route_index(relay)?;
+                    candidate.output_routes.routes[index]
+                        .error_arms
+                        .apply_alteration(alteration)
+                        .change_context(AlterGeneratorError::RouteErrorArms {
+                            relay: relay.clone(),
+                        })?;
                 }
             }
         }
@@ -1976,35 +1979,6 @@ impl CreateGenerator {
         }
         Ok(index)
     }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct ErrorPolicies {
-    pub message: MessageErrorPolicy,
-    pub general: GeneralErrorPolicy,
-}
-
-impl ErrorPolicies {
-    pub const fn handled_by_log() -> Self {
-        Self {
-            message: MessageErrorPolicy::Log,
-            general: GeneralErrorPolicy::Log,
-        }
-    }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum MessageErrorPolicy {
-    Ignore,
-    Log,
-    Dlq {
-        relay: RelayName,
-        assignments: Vec<crate::Assignment>,
-    },
 }
 
 #[derive(
@@ -2059,12 +2033,12 @@ impl CreateParametrizer {
     }
 }
 
-/// The 64-bit seed a concrete branch key is partitioned by: the first eight bytes of the key's
+/// The 64-bit seed a branch key is partitioned by: the first eight bytes of the key's
 /// fingerprint, read little-endian.
 ///
 /// It depends on the key's fields alone, never on the branch, relay or domain a key appears in, so
 /// every node reads the same seed for the same key and a key lands in the same partition of every
-/// relay its branch branches.
+/// relay that uses its parametrizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PartitionSeed(u64);
 
@@ -2131,13 +2105,13 @@ pub enum AlterParametrizerError {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum ParametrizerEviction {
-    Lru { max_instances: NonZeroU64 },
+    Lru { max_branches: NonZeroU64 },
 }
 
 impl ParametrizerEviction {
-    pub const fn max_instances(&self) -> NonZeroU64 {
+    pub const fn max_branches(&self) -> NonZeroU64 {
         match self {
-            Self::Lru { max_instances } => *max_instances,
+            Self::Lru { max_branches } => *max_branches,
         }
     }
 }
@@ -2145,58 +2119,58 @@ impl ParametrizerEviction {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum BranchSelection {
-    BranchedBy { parametrizer: ParametrizerName },
-    Unbranched,
+pub enum NodeParametrization {
+    ParametrizedBy { parametrizer: ParametrizerName },
+    Unparametrized,
 }
 
-impl BranchSelection {
-    pub fn branched_by(parametrizer: ParametrizerName) -> Self {
-        Self::BranchedBy { parametrizer }
+impl NodeParametrization {
+    pub fn parametrized_by(parametrizer: ParametrizerName) -> Self {
+        Self::ParametrizedBy { parametrizer }
     }
 
-    pub fn unbranched() -> Self {
-        Self::Unbranched
+    pub fn unparametrized() -> Self {
+        Self::Unparametrized
     }
 
     pub fn parametrizer(&self) -> Option<&ParametrizerName> {
         match self {
-            Self::BranchedBy { parametrizer } => Some(parametrizer),
-            Self::Unbranched => None,
+            Self::ParametrizedBy { parametrizer } => Some(parametrizer),
+            Self::Unparametrized => None,
         }
     }
 
-    pub fn is_unbranched(&self) -> bool {
+    pub fn is_unparametrized(&self) -> bool {
         match self {
-            Self::BranchedBy { .. } => false,
-            Self::Unbranched => true,
+            Self::ParametrizedBy { .. } => false,
+            Self::Unparametrized => true,
         }
     }
 }
 
-impl std::fmt::Display for BranchSelection {
+impl std::fmt::Display for NodeParametrization {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BranchedBy { parametrizer } => write!(formatter, "{parametrizer}"),
-            Self::Unbranched => formatter.write_str("UNBRANCHED"),
+            Self::ParametrizedBy { parametrizer } => write!(formatter, "{parametrizer}"),
+            Self::Unparametrized => formatter.write_str("UNPARAMETRIZED"),
         }
     }
 }
 
 /// The branch contract after the registry has resolved every referenced model.
 ///
-/// A branched declaration retains both identities and the complete key schema so execution does
+/// A parametrized declaration retains both identities and the complete key schema so execution does
 /// not have to reconstruct branch semantics from parallel fields or model lookups.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum ResolvedBranching {
-    Unbranched,
+pub enum ResolvedParametrization {
+    Unparametrized,
     AwaitingTopology {
         parametrizer: ParametrizerName,
         schema: crate::SchemaDefinition,
     },
-    Branched {
+    Parametrized {
         parametrizer: ParametrizerName,
         schema: crate::SchemaDefinition,
         partitions: ResolvedParametrizerPartitions,
@@ -2354,6 +2328,15 @@ impl CreateIngestor {
                         relay: relay.clone(),
                     })?;
             }
+            AlterIngestorOperation::AlterRouteErrorArms { relay, alteration } => {
+                let index = self.unique_route_index(relay)?;
+                self.output_routes.routes[index]
+                    .error_arms
+                    .apply_alteration(alteration)
+                    .change_context(AlterIngestorError::RouteErrorArms {
+                        relay: relay.clone(),
+                    })?;
+            }
             AlterIngestorOperation::SetGeneralError { policy } => {
                 self.general_error_policy = policy.clone();
             }
@@ -2453,6 +2436,12 @@ pub enum AlterIngestorOperation<Source: crate::IngestorEntityModel> {
         relay: RelayName,
         alteration: crate::ConstructionAlteration,
     },
+    /// `ALTER ROUTE TO <relay> <alteration>`: changes the error arms of the one route to `relay`
+    /// where they stand.
+    AlterRouteErrorArms {
+        relay: RelayName,
+        alteration: crate::ErrorArmsAlteration,
+    },
     SetGeneralError {
         policy: GeneralErrorPolicy,
     },
@@ -2526,6 +2515,8 @@ pub enum AlterIngestorError {
     },
     #[error("ALTER ROUTE TO `{relay}` cannot change that route's construction")]
     RouteConstruction { relay: RelayName },
+    #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
+    RouteErrorArms { relay: RelayName },
 }
 
 #[derive(
@@ -2829,7 +2820,7 @@ pub struct CreateRelay {
     #[serde(default = "default_relay_buffer")]
     #[rkyv(with = crate::CountAsU64)]
     pub buffer: NonZeroUsize,
-    pub branching: RelayBranching,
+    pub parametrization: RelayParametrization,
     #[serde(default)]
     pub materialized_state: Option<MaterializedRelayState>,
 }
@@ -2862,8 +2853,8 @@ impl CreateRelay {
             AlterRelayOperation::SetSchema { schema } => {
                 self.schema = schema.clone();
             }
-            AlterRelayOperation::SetBranching { branching } => {
-                self.branching = branching.clone();
+            AlterRelayOperation::SetParametrization { parametrization } => {
+                self.parametrization = parametrization.clone();
             }
             AlterRelayOperation::SetMaterializedState => {
                 self.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
@@ -2897,8 +2888,8 @@ pub enum AlterRelayOperation {
     SetSchema {
         schema: SchemaName,
     },
-    SetBranching {
-        branching: RelayBranching,
+    SetParametrization {
+        parametrization: RelayParametrization,
     },
     SetMaterializedState,
     DropMaterializedState,
@@ -2922,31 +2913,31 @@ pub const fn default_relay_buffer() -> NonZeroUsize {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum RelayBranching {
-    BranchedBy { parametrizer: ParametrizerName },
-    Unbranched,
+pub enum RelayParametrization {
+    ParametrizedBy { parametrizer: ParametrizerName },
+    Unparametrized,
 }
 
-impl RelayBranching {
-    pub fn branched_by(parametrizer: ParametrizerName) -> Self {
-        Self::BranchedBy { parametrizer }
+impl RelayParametrization {
+    pub fn parametrized_by(parametrizer: ParametrizerName) -> Self {
+        Self::ParametrizedBy { parametrizer }
     }
 
-    pub fn unbranched() -> Self {
-        Self::Unbranched
+    pub fn unparametrized() -> Self {
+        Self::Unparametrized
     }
 
     pub fn parametrizer(&self) -> Option<&ParametrizerName> {
         match self {
-            Self::BranchedBy { parametrizer } => Some(parametrizer),
-            Self::Unbranched => None,
+            Self::ParametrizedBy { parametrizer } => Some(parametrizer),
+            Self::Unparametrized => None,
         }
     }
 
-    pub fn is_unbranched(&self) -> bool {
+    pub fn is_unparametrized(&self) -> bool {
         match self {
-            Self::Unbranched => true,
-            Self::BranchedBy { .. } => false,
+            Self::Unparametrized => true,
+            Self::ParametrizedBy { .. } => false,
         }
     }
 }

@@ -29,7 +29,7 @@ The hot paths are:
 
 - accepting one record from an ingestor
 - admitting and fanning out one relay batch
-- executing one processor batch for a concrete branch
+- executing one processor batch for a branch
 - receiving and admitting one remote relay frame
 - creating, sharing, and resolving one acknowledgement
 
@@ -82,8 +82,10 @@ installers a single winner, replacement, teardown, and observers.
 MQTT input retirement is a cold lifecycle path. It snapshots locally owned typed entrypoint
 plans from the installed execution, releases the registry guard, stops the ingestor tasks, and
 then performs replacement preparation and network cleanup; an entity swap cleans the preceding
-sessions only once nothing else of it can fail. Each connection has one mutable
-owner; simultaneous attempts are bounded by the declared ingestor instance count. The
+sessions only once nothing else of it can fail, and a domain rebuild retires them best-effort and
+records the retirement each replacement instance it starts owes its session. Each connection has one
+mutable owner; simultaneous attempts are bounded by the declared ingestor instance count, in a
+rebuild by the instances of every ingestor it replaces on that node, which retire at once. The
 `MqttSessionRetirement` a replacement instance carries is one flag on its own allocation: the
 instance completes it from its own task once subscribed, and the host completes it before any
 instance starts, or reads it when it starts the unit's next instance or settles it before a move,
@@ -217,13 +219,15 @@ is independent of the other rows. Each side claims unused positions on demand an
 positions to its own bounded free queue, preserving admission room when delivery positions fill.
 Shutdown seals first claims before closing the queues and visits only positions that were claimed.
 Deliveries with the same captured sweep interval share a clock phase (one second by default).
-At a due tick the silence sweep reads each side's first-claim count and takes a guard only for
-the positions below it, so a node that forwards
+At a due tick the acknowledgement sweep reads each side's first-claim count and takes a guard only
+for the positions below it, so a node that forwards
 nothing takes none and a sweep's cost follows the positions its deliveries have used, not the
 configured routing capacity (16,384 positions by default). The counts bound the scan and order nothing: a position's
 guard publishes its correlation, and nothing relies on a sweep having observed a claim. A share
-whose first claim races a sweep is counted from that sweep or from the first one after its
-registration, so it still fails between the silence timeout and one sweep interval later. Runtime
+whose first claim races a sweep is seen by that sweep or by the first one after its registration,
+so a share whose receiver run already ended still fails within one sweep interval. A sweep reads
+the decision about each admitted share's receiver run from the transport's published live-node set
+and the peer run its connections bound. Runtime
 shutdown cancels the sweep task and waits for it. The task returns to its executor after every
 sweep, because a sweep that overran its interval finds the next tick already due and that tick does
 not suspend the task, so it observes the cancellation between sweeps and a sweep's guard count also
@@ -255,15 +259,18 @@ recurring beat reads it as each beat is armed, and a message-error route's beat 
 armed and again after each beat fires or once nothing is buffered. A committed change therefore
 reaches a running owner at its next keepalive, or its next beat, with no rebuild. A receiver whose relay
 budget has no room for a batch's watches holds the unadmitted batch on its own channel lane and
-reads the budget again at one thirty-thousandth of its original admission budget (10 milliseconds at the five-minute default); it registers for no release notification and never
-queues in the budget's semaphore, whose released permits would otherwise go to the held charge
+checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds by
+default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
+budget directly so each release into the class stays independent of the hold. It stays outside
+the budget's semaphore queue, whose released permits would otherwise go to the held charge
 ahead of the relay work that frees it. The batch task returns each watch's share as that watch
 ends, through its exclusively owned reservation, so the hold involves no shared state beyond the
 budget's own atomic permit count. A sender storing a delivery's record acknowledgements waits for
 room through the same hold, inside the delivery's channel slot, and a sender whose grant the
-receiver refused for capacity waits on its own timer before it asks again. Neither registers for a
-notification, so neither adds a wait-and-notify protocol: each ends on its own timer, its bound, or
-the cancellation of its channel.
+receiver refused for capacity, or whose send failed in transport, waits on its own retry timer
+before it asks again. Neither registers for a notification, so neither adds a wait-and-notify
+protocol: each ends on its own timer, the delivery's admission bound, its receiver leaving
+membership, or the cancellation of its channel.
 The registered wire number selects the position, exact generation and row without a concurrent
 map lookup. The process identity is checked before routing. Generation exhaustion seals the
 position, and cancellation, timeout, terminal resolution and shutdown compete to take each row
@@ -275,12 +282,13 @@ the membership writer's immutable incarnation publication, so registrar retireme
 charged task lifetime without a gossip lock.
 
 A watch receiving a registration from a newer run can precede that run's membership publication.
-An observed earlier incarnation therefore uses the existing undiscovered or missing grace; it
-never proves that the registrar was replaced. Only an observed newer incarnation retires the
-registrar immediately. Terminal acknowledgements remain available through the same grace: an undiscovered run is
-reported to, while a previously seen but missing run is held until it becomes visible. The registrar owner tests retain the exact discovery and
-silence bounds, and its production watcher Shuttle check races a terminal root with publication
-of the matching incarnation. This check models watcher decisions, not gossip or a network.
+An observed earlier incarnation therefore leaves the run undiscovered; it never proves that the
+registrar was replaced. Only an observed newer incarnation retires the registrar immediately. An
+undiscovered run is reported to until its delivery's admission bound, and a previously seen run that
+the live view misses is still reported to while membership keeps its node; the watch ends only when
+membership removes the node or a newer run appears. The registrar owner tests check those decisions,
+and the production watcher Shuttle check races a terminal root with publication of the matching
+incarnation. This check models watcher decisions, not gossip or a network.
 
 One authenticated peer transport owns its ordinary grant, attempt, channel, watermark and outbound
 correlation collections. Connections and operation leases retain that owner. Its guard serializes
@@ -292,8 +300,9 @@ publish routing through CAS. [Cluster Interconnect](./interconnect.md#bounded-co
 owns the capacities, grace periods and reconciliation deadlines.
 
 Production-owner Shuttle checks cover delayed events against a reused position, registration
-against shutdown, admission waiter drop against a reply, final silence sweeps against terminal and
-Alive reports, a first claim against a sweep, a sweep that completes while an unclaimed position's
+against shutdown, admission waiter drop against a reply, the sweep that gives up a share of an ended
+receiver run against terminal and Alive reports, a first claim against a sweep, a sweep that
+completes while an unclaimed position's
 guard is held, body claim against cancellation, admission against peer ending, a channel's next
 grant against the return of the outcome delivery of the attempt before it, and another peer's
 progress while one peer holds its guard. The production admission choice has a Loom model for one
@@ -303,8 +312,9 @@ Registered bounded Bolero sequences check complete verdicts, capacity and genera
 The `remote-correlation-lifetimes` sequence uses an independent sequential model to predict
 registration identities and FIFO reuse before calling the production owner. It varies both pools'
 capacity, receiver identities, attached and detached batch rows, admission receiver closure,
-single and bulk admission, Alive and sequenced parking/resume, terminal replies, clear, relay-memory
-refusal and shutdown. Every operation and every individual silence sweep checks exact root outcomes
+single and bulk admission by one of three receiver runs, Alive and sequenced parking/resume,
+terminal replies, clear, a receiver run replaced or its node removed from membership, relay-memory
+refusal and shutdown. Every operation and every individual sweep checks exact root outcomes
 and progress, drain and handoff counts, admission updates, per-receiver expiry counts, retained
 memory and the positions ever first-claimed. Stale generations and non-record admission row
 numbers are also checked through the public routing operations. This is sequential representation
@@ -316,8 +326,8 @@ ACKs. External immutable-image faults remain separate evidence.
 
 Deloxide applies to the new delivery, peer and record blocking guards and their acquisition order.
 The active and order selections run the remote ACK scenarios alongside their existing workloads,
-the lifecycle-stress selection runs their stress twins, and all three run the silence-sweep owner
-test. It
+the lifecycle-stress selection runs their stress twins, and all three run the acknowledgement-sweep
+owner test. It
 does not model publication, async channels, network waits or the atomic verdict; a clean run proves
 only the tracked acquisitions the diagnostic processes executed. Generated measurements and fault
 evidence belong on the task, and a failed required attempt remains recorded.
@@ -393,8 +403,13 @@ the next dial. [Cluster Interconnect](./interconnect.md) owns quotas, deadlines 
 
 A fresh intake selects its domain publisher from an immutable persistent table. Executing tasks
 retain the selected publisher and observe complete snapshots. Domain removal withdraws its table
-entry; terminal shutdown clears the table after ending executions. Buffered error routes similarly
-send through the worker retained by the bound plan, with no failure-path discovery acquisition.
+entry; terminal shutdown clears the table after ending executions. Buffered error records similarly
+send through the worker retained by the bound plan, with no failure-path discovery acquisition. A
+record handed over while its worker retires is published exactly once: the worker closes its queue
+and publishes every record it took, and one it did not take comes back to the row that raised it,
+which publishes it at once. The Shuttle check
+`shuttle_a_record_racing_its_workers_retirement_is_published_once_and_handles_its_row` races the two
+over the production worker.
 
 Ingestor polling writes a retained instance readiness scalar. Starting and ready may alternate;
 retired is final, so a late poll or drop cannot change a replacement instance's readiness. These
@@ -455,13 +470,13 @@ writer.
 
 | State | Publication owner and scope | Reader contract |
 | --- | --- | --- |
-| Domain routing snapshot | Each domain retains one stable publication handle across execution rebuilds. Schedule application stages and replaces the relay services, schemas, branch declarations, materialized-state ownership, lookups, UDFs, codecs, signaling protocols, and the complete map of bound processor plans together. Each plan carries a typed identity and prepared VM and WASM artifacts for one installed node revision. | A task sees the old routing revision or the new routing revision, never a mixture of their fields. Long-lived tasks use a local pointer cache instead of returning to the domain execution registry per batch. Existing processor branches compare typed plan identities between batches; new branches resolve their template from the same published map. |
-| Ingestor and reingestor programs | Schedule application installs the domain's decision-layer entrypoint plans inside its complete typed execution revision. An ingestor start binds its node filter and routes against the staged routing revision into one immutable route set before its connector opens. A reingestor start prepares the branched entrypoints of its routes and binds each input's source filter, its node filter and its routes before any entrypoint or input task starts. A running relay registers the consumer of a swapped-in input only after that. | Every ingestor instance, endpoint request and ingest group of one ingestor shares the same bound route allocation, and a reingestor input task owns its bound programs. Neither compiles a program on the hot path nor returns to the domain execution registry per batch. A reingestor start that fails leaves no entrypoint, task or registered consumer behind, so a relay never refuses attached delivery for a consumer that has no receiver. |
+| Domain routing snapshot | Each domain retains one stable publication handle across execution rebuilds. Schedule application stages and replaces the relay services, schemas, parametrizations, materialized-state ownership, lookups, UDFs, codecs, signaling protocols, and the complete map of bound processor plans together. Each plan carries a typed identity and prepared VM and WASM artifacts for one installed node revision. | A task sees the old routing revision or the new routing revision, never a mixture of their fields. Long-lived tasks use a local pointer cache instead of returning to the domain execution registry per batch. Existing processor branches compare typed plan identities between batches; new branches resolve their template from the same published map. |
+| Ingestor and reingestor programs | Schedule application installs the domain's decision-layer entrypoint plans inside its complete typed execution revision. An ingestor start binds its node filter and routes against the staged routing revision into one immutable route set before its connector opens. A reingestor start prepares the parametrized entrypoints of its routes and binds each input's source filter, its node filter and its routes before any entrypoint or input task starts. A running relay registers the consumer of a swapped-in input only after that. | Every ingestor instance, endpoint request and ingest group of one ingestor shares the same bound route allocation, and a reingestor input task owns its bound programs. Neither compiles a program on the hot path nor returns to the domain execution registry per batch. A reingestor start that fails leaves no entrypoint, task or registered consumer behind, so a relay never refuses attached delivery for a consumer that has no receiver. |
 | Emitter execution plans | The decision layer prepares the domain's typed emitter and ordered source edges with lowered expressions from one schedule revision; schedule application installs them in that revision. Startup, swaps and relocation bind a selected plan to local mounts, schemas and UDFs; relay inputs are registered during those transitions. Remote consumer edges come from the same plans. | An emitter task owns its bound programs and emitter configuration for its lifetime. Per-batch work does not read the schedule or client Models; emitter retries reuse the typed configuration. A dynamic flush change sends only its new flush policy to the running task. |
-| Message-error route plans | The registry selects each DLQ route from the committed schedule. Domain installation binds its schemas, branch declaration, flush contract, relay target and SET program before tasks start. Schedule application publishes the complete bound route map with the routing state of one typed revision. | A failed record looks up its prepared route in the task’s retained immutable routing snapshot, which publishes the bound plans together with the routing revision, before running its VM program or delivery. A buffered route compares the bound plan allocation with its running delivery task; a replacement drains the preceding task and starts a task with the new target and cadence. |
+| Error arms | The registry plans every list of error arms from the committed schedule. Domain installation binds each condition, and each `SEND TO`'s schemas, parametrization, flush contract, relay target and SET program, before tasks start. Schedule application publishes the complete bound lists with the routing state of one typed revision. | A failed record finds its list in the task’s retained immutable routing snapshot, which publishes the bound lists together with the routing revision, before running a VM program or delivery. A buffered route compares the bound plan allocation with its running delivery task; a replacement drains the preceding task and starts a task with the new target and cadence. |
 | Node identity and remote dispatcher | The node runtime publishes this once after cluster join, when the authenticated interconnect and process incarnation are known. Relay boundaries created afterwards retain the same dispatcher handle. | Readers borrow the stable node identity, incarnation, transport, admission service, and ACK registry without a write-once lock or repeated name allocation. |
 | Relay owner state | Each relay boundary publishes its scheduled owners, one per unit, as one immutable table, its installed owner buffers, one per unit this node owns, its remote runtime-consumer set, and immutable branch-reset gate set. Schedule and relay lifecycle operations replace these values whole at their cutover points; an owner task deactivates only the buffer it installed. | A batch borrows the current owner and buffer of the unit its producer resolved at binding, then takes permits only from reset gates whose typed scope selects its branch. Multi-step ownership changes use the whole-relay dispatch gate described below so teardown cannot race an admitted dispatch. An entity swap that fails puts each previous consumer's registration and receiver back before its gate releases, a receiver for a registration the swap never withdrew reading the same audience without counting it twice; the production-owner Shuttle check `shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once` races a publication with that restore. |
-| Relay branch presence | The owner task of each unit of a relay publishes the complete membership of the concrete branches it holds, and whether it admitted unbranched work, when that membership changes: a branch appears, is evicted or expires, or the owner starts or stops. Each unit's state placement keeps the same presence across execution rebuilds. See [Relay branch presence](#relay-branch-presence). | `DESCRIBE RELAY ... WHERE`, materialized reads, and the console's dataflow graph load one membership without a lock. A batch for a branch the owner already holds publishes nothing. |
+| Relay branch presence | The owner task of each unit of a relay publishes the complete membership of the branches it holds, and whether it admitted unparametrized work, when that membership changes: a branch appears, is evicted or expires, or the owner starts or stops. Each unit's state placement keeps the same presence across execution rebuilds. See [Relay branch presence](#relay-branch-presence). | `DESCRIBE RELAY ... WHERE`, materialized reads, and the console's dataflow graph load one membership without a lock. A batch for a branch the owner already holds publishes nothing. |
 | Subscription interest | The cluster live-state watcher rebuilds an immutable index from domain and relay to interested node incarnations and advertisement versions whenever gossip changes. | A relay owner performs borrowed lookups in one published index. It neither formats gossip keys nor waits on the gossip mutex per batch. Subscription creation waits until every live node has observed the exact subscriber incarnation and at least the current advertisement version before reporting success. |
 | Clock installation | Each domain-clock lifecycle on each node publishes the complete missing, stopped, uninstalled, unpaced, or paced installation. | A read validates its bound lifecycle generation against one installation, then advances that installation's nondecreasing timestamp watermark atomically. A same-generation replacement retains the watermark; a different generation cannot be clamped by a stale reader. |
 | Accepted clock progress | Each runtime domain publishes its newest accepted generation, tick id, logical boundary, and authority UTC observation through a watch. | The watch serializes comparison and replacement, so concurrent progress deliveries cannot regress the id or its authority UTC observation. Generation changes and stops publish absence. A session observer subscribes before reading, retains a sender for as long as its attachment lives, so removing the domain wakes it instead of closing its wait, and uses an execution snapshot only to add its serving node's logical reading to a tick frame. |
@@ -473,7 +488,7 @@ writer.
 | Ingestor quiesce decision | Each ingestor publishes the declared and pending modes, active causes, ingestor support, and derived intake decision as one value. Concurrent lifecycle changes derive their replacement from the current publication. | Polling and per-message intake make one load to decide whether to dispatch, suspend, skip, buffer, drop, or reject. An ingestor host retains its last observed publication across dispatch awaits; its change wait registers before comparing that publication with the current one, so an engagement or release in the gap wakes it. The retained-payload lock is reached only after the published decision selects buffering. |
 | Backup state snapshot | Branch lifecycle publications, Kafka offset commits and WASM checkpoints register on a per-domain atomic generation before changing their published state. After the domain is paused and drained, the owner closes that generation with a Release RMW and waits with Acquire loads for registered publishers to leave. It then serializes Kafka positions and branch lifecycle into the runtime state store and opens one database snapshot for those records and durable WASM saves. The closing RMW is in the release sequence that a publisher entering the next generation acquires. | A publisher that entered before the cut completes into the captured view; a publisher that enters after it waits for the next generation. An older periodic storage write cannot replace a newer forced publication. The backup reads the database snapshot off the record path and stages owned section bytes. A live backup does not close the generation and reports its weaker cut explicitly. The server's Shuttle and Loom checks drive this production fence. |
 | Restore state publication | The control plane stages checkpoints under a replicated authority, then admits one fixed-size storage job, validates a complete generation namespace and durably publishes its active pointer. It holds the consensus applied-state read guard through authority validation, synchronous storage mutation and runtime-handle clearing. The state store reuses its existing latest-snapshot installation mutex for staging, pointer publication and bounded cleanup. Checkpoint jobs retain their selected namespace and validate it under that barrier; entity replacement and purge also select the active namespace while holding the barrier. | A newer applied generation and the release of the start gate require the state-machine write guard. Every node therefore replaces a whole state set before `START` is available, and stale coordinators cannot mutate a running restored domain. The store retains authority and inventory for exact retry and monotonic rejection. Database readers select pointer, header and chunk values from one snapshot, which retains its complete set across bounded deletion of obsolete namespaces and unreferenced active chunk sets. Publication runs on stopped-domain lifecycle paths. The admitted maintenance loop also follows running checkpoint replacement and purge under the installation barrier; record delivery adds no lock. |
-| Metric series handles | Each relay, node, ingestor, emitter, or concrete branch resolves its label set, internal series, and Prometheus child when its owning task or branch is created. | Recording uses the retained series directly. Counters update atomically; a histogram records through its already-resolved per-series accumulator without a registry lookup, key construction, or map guard. A node input folds a whole batch's delivery latencies in one kernel pass over the batch's high-watermark column before recording, so each latency series locks its accumulator and reads the wall clock once per batch rather than once per row, and its Prometheus child takes the batch in one flush. Whether a series was ever observed is an atomic flag set under that lock and read without it. Registration and removal stay on lifecycle paths. |
+| Metric series handles | Each relay, node, ingestor, emitter, or branch resolves its label set, internal series, and Prometheus child when its owning task or branch is created. | Recording uses the retained series directly. Counters update atomically; a histogram records through its already-resolved per-series accumulator without a registry lookup, key construction, or map guard. A node input folds a whole batch's delivery latencies in one kernel pass over the batch's high-watermark column before recording, so each latency series locks its accumulator and reads the wall clock once per batch rather than once per row, and its Prometheus child takes the batch in one flush. Whether a series was ever observed is an atomic flag set under that lock and read without it. Registration and removal stay on lifecycle paths. |
 | Connector interaction handles | `EmitterInteractionMetrics` resolves the exact emitter unit's attempt, outcome, payload and lifecycle children at installation. `IngestorInteractionMetrics` retains its unit's read, settlement, lifecycle and intake handles by value. Endpoint bindings retain the same unit's request children. The decode-rejection policy takes its counter separately by value. | A scope guard observes one emitter publish or due commit outcome and duration, including cancellation. Ingestor observations and per-request outcomes use their retained children directly. Only lifecycle and observation code access the registry. Inspection clones handles and releases registry guards before rendering. Emitter history stays in the process. Ingestor retirement withdraws the selected unit's intake series while siblings keep theirs. Recording adds no coordination protocol or tracked lock. |
 | Connector-declared events | Installation registers only declared enum identities, including zero-valued children. Connector construction retains the resolved counter. Emitter history shares its existing target registry; ingestor event history has an independent exact-unit registry so retiring read metrics cannot erase events. | Recording invokes one retained atomic increment, with no registry, clock, rate update, allocation or wait. Inspection clones handles before releasing registry guards, then samples cumulative totals into the existing rate owner. Sampling claims each new delta once with a relaxed atomic maximum; it orders no delivery or lifecycle decision. There is no new synchronization protocol or tracked lock, so Deloxide does not apply. |
 | MQTT broker packet limit | Each MQTT emitter's event-loop task stores the Maximum Packet Size of every `CONNACK` its client receives, or the broker's silence about one, as one atomic scalar. A reconnect replaces it. | A publish loads the scalar once per record to reject a packet the broker would refuse before handing it to the client. The value stands alone, so relaxed ordering is its whole contract, and a record published before the first `CONNACK` is measured only against the protocol's largest packet. |
@@ -701,6 +716,15 @@ the wait that follows, and a restoration holds checkouts of the same pool, so `b
 connection it opens for the keeper against the maximum. The notification and the pool's waits are
 asynchronous and outside Deloxide's tracked locks; the registered Shuttle checks under
 [Protocols and their checks](#protocols-and-their-checks) drive the production keeper.
+
+Each command connection owns the task that drives its socket: the connection holds the task's handle,
+which stops it when the pool closes the connection. The command connections of one Redis client that
+trust the host each read its trust store, and share what the latest of them found: one immutable
+value, published by pointer swap when a connection opens, which another connection shares only when it
+read the same store. A subscription's configuration is made once, when its ingestor opens. No
+thread-blocking lock guards either, and opening a connection waits only on the bounded executor, the
+network and timers; the registered Shuttle check under
+[Protocols and their checks](#protocols-and-their-checks) drives the production owner.
 
 Each Redis Pub/Sub ingestor has one socket reader and one bounded asynchronous handoff. The reader
 reserves a slot before decoding its next frame, retains one parsing future across its idle probe,
@@ -965,7 +989,7 @@ tracked blocking-lock detection.
 ### Emitter payload assembly
 
 One emitter task owns the released carriers and their flush order. Its batch packer borrows each
-carrier's source relay, concrete branch key and ordered metadata while it prepares selected Arrow
+carrier's source relay, branch key and ordered metadata while it prepares selected Arrow
 rows. It clones the Arc-backed Arrow batch once per carrier passed to the packer; no row
 acquires a lock or increments an Arc reference count for source identity. The open candidate holds
 at most `BATCH MAX MESSAGES` prepared members and is sealed on metadata or source changes, a failed
@@ -978,8 +1002,8 @@ with the payload in its pending work, so a retry uses the same envelope and inpu
 An explicit record key is evaluated while the source branch is available. Its typed STRING or
 BYTES value and the source partition ordinal belong to the retained envelope, so every attempt
 uses the admitted values. The execution plan carries the resolved source partition count for
-`PARTITION FROM BRANCH`; changing that count changes the plan. The source relay and concrete
-branch remain independent packing fences even when the transport key is absent.
+`PARTITION FROM BRANCH`; changing that count changes the plan. The source relay and branch remain
+independent packing fences even when the transport key is absent.
 
 Pulsar selects a destination partition through its driver's routing callback. One emitter task
 owns the current send's ordinal and sets its selected atomic immediately before handing the
@@ -1176,7 +1200,7 @@ A common consumer's queue survives a sibling unit's handoff. The preceding owner
 admission until its batches reach each local queue or complete remote runtime admission; the next
 owner's deliveries append to those same retained queues, preserving order for each concrete key.
 
-Each concrete branch has one dispatch lane and one mutable processor runtime. The lane admits one
+Each branch has one dispatch lane and one mutable processor runtime. The lane admits one
 batch for that branch and queues later batches, which preserves processor order. Different branches
 have different runtimes and execute independently. Expiry and eviction first detach a branch from
 the instance registry and then take ownership of its runtime, so registry access is not nested over
@@ -1184,7 +1208,7 @@ branch execution.
 
 ### Deduplicator keys
 
-A deduplicator keyspace belongs to the task for one concrete branch. That task prunes, reserves, and
+A deduplicator keyspace belongs to the task for one branch. That task prunes, reserves, and
 releases keys directly. When the keyspace changes, the task marks it dirty and periodically
 publishes an immutable generation whose key allocations are shared with the live keyspace.
 
@@ -1245,7 +1269,7 @@ the snapshot task holds no lock while it seals, and the barrier is held only by 
 that writes the segments and the header. Restore opens the sections on the bulk executor and
 reuses their columns to rebuild exact accumulators and sketch panes.
 
-Evicting a concrete branch resets its retained window rows and aggregate structures before the
+Evicting a branch resets its retained window rows and aggregate structures before the
 branch task's final publication. The published generation is empty, so a later appearance of the
 same branch key cannot inherit the evicted window or its sketch panes. After the final checkpoint,
 the owner releases the evicted branch's in-memory publication. A branch that appears without a
@@ -1256,8 +1280,8 @@ installs none of them until it has every branch built; see [Restoring Processor
 Branches](./shutdown.md#restoring-processor-branches).
 Stopping a branch for an ownership handoff follows the normal finalization path and publishes its
 retained window instead.
-The branch lifecycle and window checkpoint carry the same incarnation, assigned when the concrete
-branch appears. A restore whose incarnations differ begins with empty window state and marks it
+The branch lifecycle and window checkpoint carry the same incarnation, assigned when the branch
+appears. A restore whose incarnations differ begins with empty window state and marks it
 for publication, so a delayed checkpoint from the preceding lifetime cannot restore its panes.
 
 A WASM guest instance likewise belongs to one branch task. At the end of every guest callback the
@@ -1334,21 +1358,22 @@ boundary names, a Kafka offset commit waiting for its replica quorum, and a WASM
 for the branch lifecycle that authorizes its first checkpoint. The reset wait retains its route,
 follows the current replica assignment and rejects loss of identity or primary ownership. A
 checkpoint promised to replicas never confirms with fewer replicas, using the same typed boundary
-as a guest checkpoint. A recheck at one tenth of the local replication cadence (100 milliseconds by default) observes assignment changes even without a replica
-report. A report that lands between the read and the wait therefore wakes the wait instead of
-leaving it to its deadline.
+as a guest checkpoint. `--runtime-replica-confirmation-recheck` (100 milliseconds by default)
+sets how often the guest checkpoint and reset wait observe assignment changes between reports.
+A report that lands between the read and the wait still wakes the waiter immediately.
 
 One announcer at a time offers a placement's revision. An offer raises the revision the running
 announcer offers or, with none running, starts one. The announcer sends the revision to the
-replicas that lag behind it, again at one tenth of the local replication cadence, and ends in the same step that finds
-every replica the committed schedule assigns holding it, so a revision offered while it ends is
+replicas that lag behind it and waits for `--runtime-checkpoint-announcement-retry` (100
+milliseconds by default) before trying again. It ends in the same step that finds every replica
+the committed schedule assigns holding it, so a revision offered while it ends is
 either sent by that step or starts the next announcer. It also ends when this node stops being the
 placement's primary, when the replicated state goes away, and when the runtime stops. An announcer
 whose task ends before it finished hands its announcement back to the next offer.
 
 The runtime's checkpoint announcement task owner cancels both dispatch and retry waits when it
 closes after domain drain. It joins every cancelled task before withdrawing replication routes,
-so shutdown releases the task's exact retained state without waiting for a remote dispatch timeout.
+so shutdown releases the task's exact retained state without waiting for a remote dispatch to end.
 
 The snapshot task of a deduplicator or window branch has the runtime as its owner too, because it
 outlives its branch task: once that task is gone, stopped or ended at its stop grace, the snapshot
@@ -1436,7 +1461,7 @@ that is lost delays a checkpoint by at most one poll interval.
 
 ### Relay branch presence
 
-A relay's owner task owns its concrete branch instances: their activity order, the TTL scan that
+A relay's owner task owns its branches: their activity order, the TTL scan that
 expires them, and the LRU eviction that bounds them. A partitioned relay has one owner task, one
 presence and one LRU bound per partition, each changed only by its own owner; an observer of one key
 reads the presence of the key's partition. It keeps them in an ordinary indexed map beside
@@ -1470,7 +1495,7 @@ reads a membership that holds its branch.
 ### Materialized relay entries
 
 One assigned materialized-relay originator owns updates. The state contains at most one latest
-record for each concrete branch. Its origination capability moves into the branch runtime or the
+record for each branch. Its origination capability moves into the branch runtime or the
 scheduled relay-state task and cannot be cloned. That task owns an ordinary map of mutable branch
 records. An established branch retains its row publication: timestamp comparison uses the owner's
 record, then publishes one immutable Arrow-backed row view. It acquires no shared-map shard and
@@ -1496,7 +1521,7 @@ installed state-replication routes supply the relay's immutable branch index. De
 generator ticks load that retained relay index and the installed row views, rather than looking
 up or iterating node-wide materialized-state, presence or epoch registries. Presence comes from the
 retained relay services; placement identity comes from the shared immutable assignment publication.
-Live state owns absence: an empty concrete branch does not fall back to the relay snapshot, and a
+Live state owns absence: an empty branch does not fall back to the relay snapshot, and a
 missing live row does not fall back to a pre-eviction stored snapshot.
 Cold installation and public observation retain their lifecycle registries.
 
@@ -1616,11 +1641,11 @@ concurrent map, per-record lock, or atomic ordering is introduced by this transf
 An unchanged poll repeats the held revision through the existing replica assignment admission.
 This recovers a lost acknowledgement without encoding another checkpoint, while promotion or
 replacement prevents a retained poll from reporting progress through its former token.
-The runtime passes the native bulk operation's thirty-second budget into the quorum wait for both
-committed and reset Kafka offsets. The offset-state owner supplies the register-before-read wait
-mechanism; it no longer chooses a separate response budget that can expire while an admitted
-native checkpoint is still progressing. A missing replica acknowledgement still fails at this
-bounded deadline.
+The quorum wait for both committed and reset Kafka offsets has no deadline of its own. The
+offset-state owner supplies the register-before-read wait mechanism, and the wait completes on the
+replica report that satisfies the quorum: a replica that is slow while it lives costs the commit
+latency, never failure, and a replica that leaves is replaced by one that catches up and
+reports.
 
 ### Acknowledgement state
 
@@ -1657,12 +1682,15 @@ them when it fails. Holding them needs no lock and no shared registry.
 
 A share a node forwarded to another node with a relay delivery is one row of its delivery's
 correlation at a fixed routing position, kept under that position's short guard with its admission
-phase and its count of sweeps that found no report from the receiver. A report, the admission, a
-terminal outcome and a sweep at the delivery’s captured cadence each lock only that position and check its exact
+phase: before admission, its count of sweeps toward the delivery's admission bound, and after it,
+the process epoch of the receiver run that admitted it. A report, the admission, a terminal outcome
+and a sweep at the delivery's captured cadence each lock only that position and check its exact
 generation. Whichever of the terminal outcome, the delivery's own failure and the sweep takes the
-row out resolves the share, so exactly one of them does; a report that reaches the row first resets
-its silence and keeps it, and a report after the removal finds no row. The sweep takes expired rows
-out under the guard and resolves them after releasing it.
+row out resolves the share, so exactly one of them does. The sweep takes an admitted row out only
+once the transport's live-node set or its bound peer run shows that the receiver run ended; a report
+publishes progress on the row's acknowledgement for the ingestor but decides nothing about the row,
+and a report after the removal finds no row. The sweep takes expired rows out under the
+guard and resolves them after releasing it.
 
 Registrations publish the earliest wake deadline through one inline guard in the registry. A
 registration whose deadline is no earlier does not notify the driver or scan correlation positions;
@@ -1685,10 +1713,9 @@ ordinary primitive and window tests deliver more answers than one budget permits
 every given answer is settled. [Execution Primitives](execution-primitives.md) owns the adapter's
 behavior in each mode, and [Connector Contract](connector-contract.md) owns the publish outcomes.
 
-RabbitMQ's confirmation owner in
-`crates/connectors/rabbitmq/src/publisher/confirmation_window.rs` holds one bounded set of driver
-futures and messages exclusively. A driver confirm can carry another message's return, so the
-owner collects the set before attributing returns and refilling it. An interrupted mandatory
+The shared `ConfirmationWindow` holds one bounded group of RabbitMQ driver futures and messages
+exclusively. A driver confirm can carry another message's return, so the window collects the group
+and the RabbitMQ publisher attributes returns before refilling it. An interrupted mandatory
 window retains positive answers whose return attribution remains unknown, rather than reporting
 delivery; known returns and safe nonmandatory answers are settled once. The lookup borrows payload
 contents and compares each message's complete prepared AMQP properties, including persistence and
@@ -1749,7 +1776,7 @@ consumer attach/detach, prepared-payload publication, assignment, settlement, ti
 cancellation. An attempt has exactly one owner and ACK reference. Revocation returns its worker's
 batch and byte credit and marks that reference stale before the payload can be assigned again.
 Sequential dispatch checks every earlier unresolved delivery of the same source relay and
-concrete branch; parallel dispatch counts assigned attempts against that stream's shared window.
+branch; parallel dispatch counts assigned attempts against that stream's shared window.
 The actor keeps only a bounded queue of completed references for duplicate ACK recognition.
 
 The node's consumer grant and retained-output byte counters are separate atomics. A session's
@@ -2072,7 +2099,7 @@ exclusion for unrelated batches.
 
 ### Per-slot delivery gate
 
-A remote delivery slot is scoped to one destination, relay, payload role, and concrete branch. Its
+A remote delivery slot is scoped to one destination, relay, payload role, and branch. Its
 asynchronous gate permits one encode-and-send operation at a time for that logical channel. The
 gate preserves FIFO order from serialization through admission and ensures the channel sequence is
 allocated in the same order. Other destinations, relays, roles, and branches use different slots
@@ -2118,11 +2145,11 @@ then hands them to the unit's owner on the published route, its own owner buffer
 moved to its node. A producer whose own branch ended meanwhile fails the rows instead. A route
 change that retires a channel before a delivery sent anything on it does the same while the change
 holds the unit's gate; with no change in progress the delivery fails as before. Each further delivery follows another route change, so a producer never loops on a
-retired route. Remote admission that may have reached the former owner uses its existing
-cancellation/reconciliation budget of five seconds per interrupted attempt, rather than retaining a
-permit until the former owner resumes or the entity gate deadline passes. Unconfirmed deliveries
-fail their record ACKs for ingestor retry; already admitted work retains its existing ACK and
-silence contracts. The owner tests
+retired route. Remote admission that may have reached the former owner reconciles by cancellation,
+asked again until the former owner answers, membership removes it, or the delivery's admission
+bound passes, rather than retaining a permit until the former owner resumes or the entity gate
+deadline passes. Unconfirmed deliveries fail their record ACKs for ingestor retry; already admitted
+work keeps its acknowledgement until its receiver run ends. The owner tests
 `a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it`,
 `a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner`,
 `a_batch_held_before_its_grant_follows_the_route_that_replaces_its_departed_owner`,
@@ -2160,9 +2187,26 @@ routes it reads, which the local schedule swap makes. A coordinated hold (an alt
 change or an ownership handoff) waits for the relays to empty before any node changes a route, so it
 holds producers only and the relays empty by delivering. A fan-out that meets the swap's engagement
 waits for it and then reads the routes the swap published; nothing the swap waits for waits for that
-fan-out, so the wait cannot deadlock. The hand-on flag follows the same protocol as the producer
-flag: an engagement stores it before its fence reads the dispatch count with a read-modify-write,
-and a hand-on raises the count with a read-modify-write before it reads the flag.
+fan-out, so the wait cannot deadlock. A producer keeps it so: its batch enters the relay's gates
+only once the owner's buffer has room for it, and inside them it never waits for that room. The
+owner frees room by taking its next batch, which waits while the swap holds its hand-on back, so a
+producer that waited for room under its permit would hold back the swap's fence until the fence's
+deadline ended the swap. The producer waits for room outside the gates, keeping none of it, then
+takes its permits and reserves the room without waiting; when another producer took the room first,
+it gives its permits back and waits again, building the batch's acknowledgement share only once the
+room is its own. The hand-on flag follows the same protocol as the producer flag: an engagement
+stores it before its fence reads the dispatch count with a read-modify-write, and a hand-on raises
+the count with a read-modify-write before it reads the flag.
+
+A local schedule swap engages its holds upstream first, because every part it stops delivers what
+it holds before it ends, with no limit of its own. Before any engagement it stops the generator
+units it replaces and the ingestor units whose rows reach a relay it holds. It then engages one hold
+per reingestor it replaces, in the order rows flow, on that reingestor's input relays, and stops the
+reingestor once that hold is fenced. Its main engagement covers every relay it holds. Each
+engagement stays engaged until the swap publishes or puts the previous execution back; two
+engagements of one gate coexist and release on their own. A stopping part therefore delivers only
+into relays no engagement of its own swap holds yet, and since a domain's graph has no loops, no
+stop waits for a hold its own swap engaged ([Execution Plans](./execution-plans.md)).
 
 A fan-out takes the permits of its partition's gate and of the whole relay's gate together and
 holds neither while it waits, so a fence on one gate never waits for a fan-out waiting at the other.
@@ -2504,9 +2548,9 @@ An unrelated trait module default cannot replace an implementation body's lexica
 An engine that receives validated plans also declares `nervix::input(plans, ...)`; general
 infrastructure is not presumed to execute graph plans.
 
-`nervix::value(model|name|cluster_access, ...)` classifies exact semantic ADTs or traits. The current
-configuration Model union, shared name vocabulary and cluster observation capability carry those
-roles. `nervix::model_in_data_plane` rejects the configuration union in data-plane and plan-consuming
+`nervix::value(model|name|cluster_access|host_handle, ...)` classifies exact semantic ADTs or traits.
+The current configuration Model union, shared name vocabulary, cluster observation capability and
+the two connector host handles carry those roles. `nervix::model_in_data_plane` rejects the configuration union in data-plane and plan-consuming
 interfaces or bodies, including normalized generic containers, aliases, constructors and patterns.
 An ordinary user type called Model has its own meaning. These checks do not treat every vocabulary
 field or schema descriptor as a configuration Model.
@@ -2535,9 +2579,24 @@ contract; opaque external future implementations, arbitrary stored-future relati
 whole-program effects are not inferred. Execution graphs and recurring reachability are conservative
 within the declared local graph; annotations are reviewed architectural assertions.
 
+`nervix::undeclared_host_service` diagnoses a call, a qualified call or a function reference that
+resolves to a method carrying `nervix::host_service(<service>, ...)` when the narrowest
+`nervix::host_services(...)` contract of the calling owner does not list that service, or when no
+such contract covers the owner. The narrowest contracted function, impl, type, module or crate
+decides, and a narrower contract replaces a wider one instead of extending it. An owner whose
+nearest `nervix::layer` contract is `harness` is outside the rule and declares nothing. A method of an
+unrelated type with the same name carries no contract and reaches no host service. A public method
+with a receiver on a type marked `nervix::value(host_handle, ...)` must name its service, which
+`nervix::invalid_contract` enforces at the method. The rule follows resolved definitions through
+aliases, re-exports and crate metadata; it does not follow a service value after its accessor
+returned it, so a connector that passes the resolver it took to a helper has already declared the
+reach where it took it. [Host handles and declared
+services](./connector-contract.md#host-handles-and-declared-services) owns the handles, their
+services and where a connector declares them.
+
 `nervix::node_identity`, `nervix::installed_state` and `nervix::state_contract` implement the exact
 identity and representation contracts in [Typed States](./typed-states.md#source-owned-identity-and-installation-contracts).
-All six architecture diagnostics use the same normal lint levels, exact-operation expectations and
+All seven architecture diagnostics use the same normal lint levels, exact-operation expectations and
 complete current configuration evidence as synchronization and failure rules. No count, product
 owner catalog or source-review hash grants permission.
 
@@ -2558,7 +2617,7 @@ An admitted lifecycle phase is stated at the exact operation that enters it:
 
 ```rust,ignore
 let branch = nervix_primitives::expect_lint!(nervix::lifecycle_call,
-    "the missing concrete branch is installed once under its branch key and incarnation \
+    "the missing branch is installed once under its branch key and incarnation \
      before batch dispatch",
     template.instantiate(runtime_handle, domain, key.clone(), incarnation));
 ```
@@ -3424,13 +3483,13 @@ builder's lock in every `push`, `push_null` and `finish` of an admitted function
 selected, a dropped and an absent value. The TLS rebinding scenario replaces the HTTPS listener's
 TLS configuration on every node as a TLS VHOST is created and rebound, while each connection the
 background HTTPS posts open reads it. The batched inferencer scenario admits interleaved batches of
-two concrete branches through their relays and branch tasks. Each of the three runs on one and
+two branches through their relays and branch tasks. Each of the three runs on one and
 three nodes. On three
 nodes with a replica, the deduplicator, window and guest-save restore scenarios leave the owner's
 lifecycle and branch checkpoint announcements with the replica's lifecycle handle, where the
 replica task takes them under the same lock.
 
-Every inferencer owns its native session exclusively in the concrete branch task, with no lock.
+Every inferencer owns its native session exclusively in the branch task, with no lock.
 Each admitted batch awaits extension-class executor jobs that the session moves into and comes back
 from, even when the model refuses a message; a job that panics loses the session, and the branch
 loads it again for its next batch. The previous tensor generation remains installed until all
@@ -3795,6 +3854,14 @@ attempt's first retry keeps its backoff against a notification it already repres
 control-plane ordering check without a memory-ordering claim. The turn, the watch and the
 notification are asynchronous and outside Deloxide's tracked-lock detection; the owner tests beside
 the turn replay the found order step by step.
+An operator's release commits without the turn. The commits that end or depend on the activation,
+the release, the start of a key rotation and a refreshed decision, take the same owner's
+`activation_commit` order, an async mutex held only around their consensus writes. A holder of the
+turn takes it after the turn and gives it back before asking the service anything, so the order
+never waits for a request and adds no wakeup to the turn's protocol; the checks above still model
+every wait and notification of the turn. The order is outside Deloxide's tracked-lock detection,
+and the owner tests beside the turn show that a release's commit takes it while a refresh holds the
+turn.
 
 Consensus storage admits each Commands or Bulk working set through independent class-specific
 turns before asking its memory class, and a working set returns its bytes before its turn passes.
@@ -3830,22 +3897,25 @@ A family of names means each member runs independently through the recipe.
 | Broker ingestor read interruption (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector_read.rs`, `src/runtime/ingestors/connector.rs`) | `shuttle_an_interrupted_broker_read_hands_the_host_every_message_it_took` lets a stop, or a suspension of intake, meet the broker loop at any point while its ingestor gathers a batch of up to three messages from a transport that delivers two. The host cancels the read and awaits it rather than dropping it: every message the ingestor took reaches the host's intake exactly once, and before the ingestor is suspended or closed, and the ingestor is never asked to read, suspend or close while a read the host dropped is still in flight. The check fails under a loop that drops the read it stops waiting for. |
 | Broker ingestor rate-limit hold (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector_read.rs`, `src/runtime/ingestors/connector.rs`) | `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops` runs the production broker loop while the allowance is spent and a message waits in the transport. The connector services the transport without taking the message. A quiesce change cancels that service, brings the loop back to ask for its budget again and starts fresh maintenance while the allowance remains spent. After the allowance returns, the service ends and the loop reads the waiting message. A stop cancels maintenance and closes the connector before the hold's deadline. The check observes the order of maintenance, read and close across those transitions. |
 | Relay dispatch gate and fan-out (`src/runtime/relay_channel_shuttle_tests.rs`) | `shuttle_dispatch_permits_never_overlap_a_quiescent_lease_and_release_frees_every_waiter`, `shuttle_overlapping_gate_leases_all_release_before_dispatch_resumes`, `shuttle_expired_gate_fence_frees_every_waiter_without_reporting_quiescence`, `shuttle_canceled_dispatch_returns_its_permit_to_the_gate_fence`, and `shuttle_dispatches_parked_behind_a_lease_wake_only_on_its_release` hold the fence, lease, expiry, cancellation, and waiter contract; in-flight dispatches drain before quiescence. `shuttle_capacity_shrink_keeps_buffered_batches_and_wakes_publishers_after_the_drain`, `shuttle_capacity_growth_admits_waiting_publishers_without_a_take`, `shuttle_publishers_wait_for_the_slowest_consumer_and_skip_consumers_that_leave`, and `shuttle_losing_every_consumer_delivers_or_returns_the_waiting_batch` keep queued batches across capacity changes, release waiting publishers, and return or deliver each batch when receivers leave. |
-| Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. |
+| Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. `shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer` races three producers into a relay whose owner buffer holds one batch, its owner handing batches on one at a time, and a swap that holds producers and hand-on: the swap's fence always completes, because a producer waits for room outside the gates, and every batch then reaches the consumer exactly once and is acknowledged. |
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
+| Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
 | Client emitter budget (`src/runtime/client_emitter_shuttle_tests.rs`) | `shuttle_competing_consumer_grants_never_exceed_the_node_budget`, `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` and `shuttle_publish_cancellation_and_ack_race_release_one_reservation` keep grants within the node budget and release each retained delivery and reservation once. `shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns` races a release against a reservation that finds the budget full: the reservation registers for the change before it reads the budget, so the release wakes it and it takes the bytes. |
-| Assignment authority and state updates (`src/runtime/state_store_shuttle_tests.rs`, `materialized_state.rs`, `kafka_offset_state.rs`) | `shuttle_a_rebind_yields_until_the_operation_admitted_under_its_replaced_binding_finishes` and `shuttle_no_operation_admitted_under_a_superseded_binding_outlives_its_superseding_rebind` fence admitted work even when generations reuse an even or odd counter. `shuttle_snapshot_installation_never_overlaps_origination_or_a_capture` keeps exclusive installation apart from originators and captures. `shuttle_an_originator_update_proceeds_while_the_assignment_barrier_is_held` and `shuttle_a_committed_offset_proceeds_while_the_assignment_barrier_is_held` keep ordinary admitted updates independent of a capture's barrier. |
+| Assignment authority and state updates (`src/runtime/state_store_shuttle_tests.rs`, `materialized_state.rs`, `kafka_offset_state.rs`) | `shuttle_a_rebind_yields_until_the_operation_admitted_under_its_replaced_binding_finishes` and `shuttle_no_operation_admitted_under_a_superseded_binding_outlives_its_superseding_rebind` fence admitted work even when generations reuse an even or odd counter. `shuttle_snapshot_installation_never_overlaps_origination_or_a_capture` keeps exclusive installation apart from originators and captures. `shuttle_an_originator_update_proceeds_while_the_assignment_barrier_is_held` and `shuttle_a_committed_offset_proceeds_while_the_assignment_barrier_is_held` keep ordinary admitted updates, and a commit's wait for its replica quorum, independent of a capture's barrier. |
 | ACK tree (`src/runtime_ack.rs`) | The `shuttle_tests` checks `concurrent_attachment_and_final_ack_leave_exact_tracking`, `concurrent_wait_and_active_ack_exempt_the_remaining_root`, `concurrent_wait_release_and_completion_leave_no_tracking`, `attachment_losing_its_reservation_to_completion_resolves_no_share`, `attachment_losing_its_reservation_to_completion_parks_no_share`, `wait_release_racing_the_last_active_ack_holds_domain_and_ingestor_handoff_once`, `attachment_racing_the_last_active_share_into_wait_publishes_one_active_share`, and `parked_remote_progress_survives_a_racing_heartbeat_and_resumes_once` keep pending, active, and handoff counts exact across attachment, `REQUIRED WAIT`, and remote progress. `concurrent_success_and_failure_choose_one_terminal_transition`, `fan_out_across_ingestors_with_a_failing_root_resolves_each_root_once_with_exact_counts`, and `parked_and_fanned_out_roots_hold_exact_counts_at_every_quiescent_point` require one terminal result per root, one observed completion, and zero outstanding counts after resolution. `a_confirmed_root_stays_counted_until_its_owner_confirms_and_releases_once` races a confirmed root's resolution with its owner taking the resolution and dropping its completion: a resolution the owner holds keeps the root counted and counted as confirming, and the counts, the confirming one included, are released exactly once, after both. |
-| Forwarded acknowledgement silence (`src/runtime/remote_dispatch_shuttle_tests.rs`) | `shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once` races the receiver's terminal outcome against the sweep that would fail a forwarded share: exactly one of them removes it, and the root delivers that one's outcome. `shuttle_a_report_racing_the_final_sweep_keeps_the_share_it_reached` races a report against the same sweep: a report that reached the share keeps it pending with its root unresolved, and only a report that found it removed lets the sweep fail it. |
+| Forwarded acknowledgement sweep (`src/runtime/remote_dispatch_shuttle_tests.rs`) | `shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once` races the receiver's terminal outcome against the sweep that gives up a forwarded share whose receiver run ended: exactly one of them removes it, and the root delivers that one's outcome. `shuttle_a_report_racing_the_sweep_of_an_ended_run_never_keeps_its_share` races a report against the same sweep: whether the report reached the share first or found it removed, the sweep fails the share of an ended run once. `shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next` registers and admits a share of an already ended run beside a sweep, which gives it up or leaves it to the next sweep, which does. `shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed` holds an unclaimed position's guard while a sweep and a report complete, and the share of a live run stays pending. `shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_ticks` races a longer installed policy against the sweeps of a delivery that never reports admission, which still ends at the admission bound it captured. |
 | Entity gate and node quiesce (`src/runtime/entity_gate_shuttle_tests.rs`) | `shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released` requires admitted work to drain before quiescence and prevents new admission while closed. `shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain` and `shuttle_every_node_quiesce_gauge_withdraws_exactly_what_it_contributed` keep parked, buffered, and branch work counted without underflow and back to zero. `shuttle_every_engagement_waiter_wakes_and_exactly_one_release_takes_the_hold`, `shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged`, and `shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure` cover release, drop, and failure. `shuttle_releasing_an_ownership_handoff_wakes_every_waiter_frozen_by_it` holds release-before-wake; `shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read` holds register-before-read against that release. A stopping runtime ends a lease through the same exact-instance release and an interrupted engagement through the same failure that these checks cover; `runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop` and `runtime_shutdown_ends_an_engagement_still_waiting_for_its_relays` cover that teardown reaches them, and `a_stopped_runtime_refuses_a_new_entity_gate_engagement` that a stopped runtime engages nothing. |
 | Interconnect slots and membership (`crates/interconnect/src/connection/stream_slots/shuttle_checks.rs`, `request/shuttle_checks.rs`) | `management_drain_stops_leasing_and_waits_for_every_leased_slot`, `replication_drain_stops_leasing_and_waits_for_every_leased_slot`, `bulk_drain_stops_leasing_and_waits_for_every_leased_slot`, and `relay_drain_stops_leasing_and_waits_for_every_leased_slot` keep partition and subquota reservations isolated, forbid leases after drain starts, and wait for every lease to return. `racing_registrations_lose_no_handler_and_publish_each_name_once` prevents a lost handler registration and duplicate name. `a_membership_change_between_a_callers_check_and_its_wait_is_never_lost` prevents a missed discovery wakeup. |
-| Shutdown and signals (`src/application/shutdown.rs`, `termination_signals.rs`) | `shuttle_racing_stop_requests_accept_exactly_one_and_keep_its_deadline` retains the first stop request and its deadline. `shuttle_phases_only_advance_and_every_completion_waiter_observes_the_one_outcome` keeps phase order and one completion. `shuttle_an_expired_deadline_and_a_repeated_signal_let_exactly_one_forced_exit_end_the_process` and `shuttle_a_repeated_signal_before_the_deadline_ends_the_process_with_the_status_of_that_signal` give one forced-exit claimant and the exit status of the cause that won. |
+| Peer runs (`crates/interconnect/src/connection/relay_owner.rs`, `relay_owner_tests.rs`) | `shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds` and `shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer` race a delivery's wait for the end of the receiver run that admitted it against the transport republishing the peer runs twice, as it does: once for another connection to the same run, which wakes the wait without ending it, and once for the run's end, a connection binding the receiver's next run or membership retiring the receiver. The wait registers before it reads the published runs, so the republication that ends its run always wakes it, and it never ends while that run is still bound. |
+| Shutdown (`src/application/shutdown.rs`) | `shuttle_racing_stop_requests_accept_exactly_one` retains the first stop request. `shuttle_phases_only_advance_and_every_completion_waiter_observes_the_one_outcome` keeps the order of the phases and of terminal teardown's steps, and one completion. `shuttle_what_the_runtime_stop_relies_on_ends_only_after_it_and_every_step_wait_ends` moves terminal teardown through its steps beside a task that waits for the signal that ends what the runtime's stop relies on and one that waits for the end of each step: the signal is never observed before the runtime's step has ended, and no wait for a step misses its end. |
 | Brokered emitter confirmation window (`crates/connector/src/confirmation_window_shuttle_tests.rs`) | Each check hands records to the production `ConfirmationWindow` while broker tasks answer them concurrently through channels of their own, each recording when its answer could be read, and the check notes which answers were given before the publish began to end. `shuttle_a_failure_settles_every_answer_its_broker_gave_before_it` ends the publish with the driver's failure: every record whose answer was given before it is delivered or rejected as answered, and a failed answer leaves its record unresolved. `shuttle_answers_racing_a_full_window_settle_each_record_exactly_once` hands five records through a window of two whose answers arrive in any order: the window holds fewer than two answers after each hand-over, and every record is settled exactly once as its answer says. `shuttle_an_expired_oldest_settles_the_answers_given_before_it` lets a check-triggered timeout expire the publish's deadlines at any point among the answers, which a Shuttle timeout does before it polls the answer: a missed deadline still settles every answer given before it, the oldest's own included. `shuttle_a_failed_oldest_answer_settles_the_younger_answers_given_before_it` ends the publish with the oldest's failed answer and still settles a younger answer given before the end. `shuttle_driver_backpressure_settles_below_max_in_flight` hands five records through MAX eight with a driver capacity of two, requests the oldest answer on demand as that capacity fills, and checks exact complete settlement and the driver-capacity bound while broker answers race those waits. `shuttle_a_give_up_settles_every_answer_its_driver_gives` ends the publish with the driver's failure through `fail_once_given_up`, with no deadline passing, while each broker task answers before or after the give-up: every record is settled exactly once as its answer says, and both confirmed records are delivered. `shuttle_an_expired_give_up_settles_the_answers_given_before_it` lets a check-triggered timeout expire the give-up's bound at any point among the answers: every answer given before the give-up began is still settled, and none twice. |
 | Kafka producer retention (`crates/connectors/kafka/src/topic/delivery_shuttle_tests.rs`) | `shuttle_the_count_holds_every_record_until_its_report_is_served` hands three records to a task that serves their delivery reports as librdkafka's polling thread does, counting after each hand-over: no count exceeds the records handed over or misses a record whose report was not yet being served, and the count returns to zero once every report was served. `shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained` serves a confirmed record's report while the publish awaits it: a publish that reads the report never finds the record still counted. |
 | MQTT read cancellation (`crates/connectors/mqtt/src/topic/ingestor_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_publish_the_broker_delivered` lets the host cancel an MQTT read at any point while a broker task delivers two publishes, or three that fill the batch, into the connection through the ingestor's publish seam, which keeps a publish it read for the next read as the connection's read-ahead does. Every publish the broker delivered reaches the host exactly once and in order, from the read or from the connection's next read, and a batch that is not full ends only because the host cancelled it. `shuttle_a_read_whose_batch_timeout_races_the_cancellation_hands_over_every_publish` also lets a clock expire the batch timeout at any point: every publish still reaches the host exactly once. The first check fails under a gathering that ignores the host's cancellation until its batch timeout passes. |
 | MQTT ingestor connection (`crates/connectors/mqtt/src/topic/ingestor/driver_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor/driver.rs`) | Each check drives the production connection and driver over a fake event loop that writes requested acknowledgements ahead of broker deliveries. `shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested` acknowledges three publishes while two more arrive: writes are confirmed and every admitted packet is preserved. `shuttle_an_acknowledgement_stays_writable_during_qos_zero_overflow` holds one QoS 1 acknowledgement while 66 QoS 0 publishes and another QoS 1 publish arrive; the driver reaches the following packet without an ingestor read, retains all 64 admitted QoS 0 publishes and both QoS 1 publishes in order, and writes both acknowledgements. The progress witness cannot make room in the queue. `shuttle_admitted_publishes_keep_order_while_the_first_acknowledgement_is_written` overlaps reads of an admitted prefix with its acknowledgement. `shuttle_an_acknowledgement_whose_connection_ends_fails_with_the_loss` retains the typed connection failure or confirms a write completed before the ending. `shuttle_a_cancelled_discard_preserves_acknowledgement_and_batch_order` races cancellation with an ordinary prefix and an oversized discard, requiring ACKs in receive order, one size outcome and the following publish. Semaphore and channel operations are modeled; the metric library's atomic implementation is outside the model, with exact exported overflow counts checked by the owner tests and public broker scenario. |
 | SQS receive cancellation (`crates/connectors/sqs/src/queue/ingestor_shuttle_tests.rs`; `crates/connectors/sqs/src/queue/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_message_its_receives_took` lets the host cancel an SQS read at any point while a service task answers its receives through the ingestor's receive seam: a receive that brings a message, or one that brings nothing and a second that brings a message. Every message the service took off the queue for a receive reaches the host, and a cancelled read sends at most the one receive it had already decided to send. `shuttle_a_cancelled_read_waits_for_an_unanswered_receive_only_until_its_budget` lets a service take the read's receive and never answer it while the host cancels the read and a clock expires its deadlines at any point: the read ends only after the host cancelled it, with the typed unanswered-receive failure, or interrupted before it sent a receive. The first check fails under a read that abandons the receive it has in flight when the host cancels it. |
+| TLS trust shared by a client's connections (`crates/connector/src/tls/replacement_ca/shuttle_tests.rs`; `crates/connector/src/tls/replacement_ca.rs`) | `shuttle_connections_opening_at_once_never_share_the_trust_of_another_reading` opens two connections at once of one TLS client that reads its host's trust store for each of them, one that read the store before it changed and one after, at any point of their readings' publication. Whichever finding is published pairs a configuration with the anchors it was made from, each connection keeps a configuration of its own reading, and a later connection that reads the store as it is now shares only a configuration of those anchors. The publication is one complete immutable value that a connection compares with its own reading, so a finding that loses the race costs the next connection one more configuration and never another store's trust. Reading the store, rustls and the handshake are outside the claim; the owner tests replace a child process's real trust store between connections. |
 | Redis command pool minimum (`crates/connectors/redis/src/pubsub/pool_minimum/shuttle_tests.rs`; `crates/connectors/redis/src/pubsub/pool_minimum.rs`) | `shuttle_a_connection_closing_while_the_keeper_reads_its_pool_is_restored` closes one of a pool's connections and signals its keeper at any point while the production keeper reads the pool, decides and waits; `shuttle_connections_closing_together_are_all_restored` closes two of three at once, one of them possibly while a restoration is in progress. The keeper registers for the closure signal before it reads the pool, so a closure after its reading wakes the wait that follows, and the pool returns to its minimum after the last closure in every schedule; a closure the keeper slept through leaves the check waiting forever, which fails it. The scripted pool stands in for `bb8`, whose checkouts and accounting are outside the claim; the Redis owner tests run the keeper against a counting Redis stand-in. |
 | Emitter batch payloads (`src/runtime/emitter_record_writes_shuttle_tests.rs`) | `shuttle_a_retried_payload_acknowledges_each_fanned_in_member_once_after_every_emitter` and `shuttle_a_sibling_failure_resolves_each_fanned_in_member_once_despite_a_retry` fan two ingestor messages out to a batching emitter and a sibling: each ingestor acknowledgement completes once, successfully only after both emitters confirmed it, and the retry writes the retained payload's first bytes and hands the connector its envelope unchanged. `shuttle_a_cancelled_attempt_leaves_each_member_to_resolve_once` cuts an attempt short at any point and requires the next one to write only unanswered payloads and deliver each rejected member's message error once. `shuttle_a_drain_never_finds_the_emitter_empty_while_a_member_is_retained` races a drain's reads against a stalled write and the force flush that repeats it. |
 | Client ingestors (`src/runtime/client_ingestor_shuttle_tests.rs`) | `shuttle_racing_reservations_never_exceed_the_node_budget_and_return_every_byte` races opens that each need more than half the node's producer budget: at most one holds it at a time and every reservation returns its bytes. `shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_undispatched` races the admission fence against an engagement and its drain: no batch is dispatched after the drain concluded. `shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched` races it against a domain stop's intake engagement, under a `BUFFER` mode the stop does not consult, and the stop's drain: a batch is either counted, so the drain waits for it, or refused with its root resolved, none is retained, and a stop called off admits batches again. `shuttle_a_closing_producer_answers_every_admitted_batch_once_before_its_release` and `shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last` race a close or an endpoint end against the worker's admission reports and the batches' acknowledgements: every batch is answered exactly once, a close answers each with its real outcome before the release, and an end reports no admitted batch as not admitted and comes last. `shuttle_a_detach_racing_a_clearance_admits_only_a_cleared_batch_and_returns_its_slot` races a forwarded producer's detach against the clearance of its batch while a local producer waits for the window's one slot: the forwarded batch reaches the worker only after its clearance was recorded, and the local batch is admitted whichever comes first, so no slot leaks. `shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it` races an endpoint end against the clearance of two batches while the worker holds the first without reporting it: each batch is answered once, not admitted exactly when the worker never took it, whether it was still being cleared or cleared and waiting for the worker, and of unknown outcome when it did. |
@@ -3856,7 +3926,7 @@ A family of names means each member runs independently through the recipe.
 | Rust client subscription restoration (`crates/client-core/src/subscriptions.rs`) | `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name` races the application's deletion of a subscription against the production owner ending its restoration for good, as the restoration follower does when the server refuses it because its relay is gone or was redefined: whichever lands first, the deletion never asks the server about a subscription nothing opened, the deleted subscription leaves no event for the application, and its name opens again once the deletion completes. |
 | Relay branch presence (`src/runtime/relay_branch_presence_shuttle_tests.rs`) | `shuttle_an_observer_sees_every_owner_step_whole_and_never_an_older_one` races an owner at capacity one through admission, eviction, recreation and release against an observer that registers and reads throughout: every read is a membership the owner published whole and never older than the step the owner had finished. `shuttle_capacity_and_expiry_publish_whole_memberships` keeps every read within the owner's capacity and drops an expired branch from every read after the expiry. `shuttle_a_replaced_owner_never_publishes_over_its_successor` races a predecessor's admissions, expiry and release against its successor's claim: once the claim is visible no read holds a branch only the predecessor admitted, and the successor's branch survives the predecessor's release. |
 | Kafka canonical starts (`src/runtime/kafka_start.rs`, `src/runtime/kafka_offset_state.rs`) | `shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused` exercises startup admission and capture under the same cold mutex and published ownership freeze. `shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates` retains another unit's exact seed while the coordinator commits, an adopter releases its slice and a delayed initializer offers a different cut. These checks cover owner interleavings; the mutex and offer publication are outside ordinary record commits. |
-| Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so it completes without its deadline, which a Shuttle timeout only reaches when a check triggers it. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. |
+| Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so the acknowledgement always wakes it, and the wait has no deadline that could end it instead. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. |
 | Snapshot task and checkpoint writer ownership (`src/runtime/state_replication/tasks_shuttle_tests.rs`) | `shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_written` races a runtime closing the production task owner against three branches: one that stops in time, one ended at its stop grace that drops what it held, and one that never tells its snapshot task anything. The wait returns only once every task has made its last write, and a task that waited for its branch alone would hang it, which Shuttle reports as a deadlock. `shuttle_a_stopping_domain_waits_for_its_own_snapshot_tasks_and_keeps_late_ones` races a domain's stop against one branch of it that stops in time, one ended at its grace, a branch of another domain that keeps running until the stop returns, and a branch of the stopping domain that appears and stops while the stop waits and removes the domain's tracker. The stop returns only once both ended branches have written and never waits for the other domain's task, which would hang it; the late task is waited for by that stop or by the next one, which fails if a stop removes a tracker a starting task joined. `shuttle_a_stopping_domain_waits_for_the_checkpoint_writers_it_tells_and_the_ones_dropped` races a domain's stop, which tells one of its placements' checkpoint writers to write, against a placement dropped without its stop, a placement a reassignment aborts, and another domain's writer that keeps running until the runtime closes. The stop returns only once the told and the dropped writers have made their last write, never waits for the other domain's writer, which would hang it, and the aborted writer never writes although its guard goes away after the abort; the closing runtime then has the other domain's writer write. The task body stands in for the write; the trackers, the token and the map's shard locks are all Shuttle's, so registration, removal and cancellation interleave under the exploration. |
 | Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. ArcSwap internals remain opaque; this check covers owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
 | Replica catch-up announcements (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. |
@@ -4048,10 +4118,15 @@ never reports itself as cancelled. The executor keeps admission, charges and can
 the protocol it runs is the one the models explore.
 
 Connector entity regrouping preserves the existing production owners and synchronization protocols.
-The host composition lives in `runtime::ingestors::<connector>` and
-`runtime::emitter_connectors::<connector>`; concrete engines live below entity modules in their
-connector crates. Kind declarations and startup label derivation add no hot-path shared state,
-lock, concurrent map or memory-ordering protocol. OTEL entities delegate to one private encoder.
+One composition path on each side, `runtime::ingestors::composition` and
+`runtime::emitter_connectors::composition`, opens every connector; the conversion of each entity's
+plan lives in `runtime::ingestors::<connector>` and `runtime::emitter_connectors::<connector>`, and
+concrete engines live below entity modules in their connector crates. Kind declarations, the host
+policy an entity declares and startup label derivation add no hot-path shared state, lock,
+concurrent map or memory-ordering protocol: a unit's host keeps the intake its entity declares as a
+copied value for its whole lifetime. The registered `composition_shuttle_tests` compose units through
+the production path under each read policy and explore a pause that meets the read, the dispatch and
+the replay. OTEL entities delegate to one private encoder.
 The HTTP and WebSockets endpoint wrappers share an intake owner whose drop still ends the exact
 binding lifetime. Their existing host Shuttle checks and lifecycle Deloxide lanes remain the
 concurrency evidence; moving these owners requires current inventory paths, not a new protocol model.
@@ -4115,6 +4190,15 @@ data that fair `select!` polling requires. The separate nondeterminism run repea
 schedules twice for each search. Paused-clock unit tests separately check elapsed transition timing
 and unchanged publication. This check establishes notification liveness for the explored schedules;
 it makes no memory-ordering claim about the governed `ArcSwap` implementation.
+
+Retained waits on runtime availability also end when another set of recorded runs answers this node's
+health probes ([Application Health And
+Availability](./interconnect.md#application-health-and-availability)). The production-owner
+`cluster::run_probes::shuttle_tests::shuttle_a_first_answer_racing_a_retained_wait_is_never_missed`
+check races a run's first answer against wait registration. The member has no observation and so no
+deadline, and a lost wake leaves the check deadlocked. It runs 1,000 random schedules and 1,000 PCT
+schedules at depth three. Paused-clock unit tests separately check that a run whose probes keep
+failing leaves the set by time alone.
 
 The application's `NodeInitialization` uses the primitive once-publication owner to open public
 policy-dependent work after live-policy catch-up and handler registration. Session and configured
@@ -4196,10 +4280,29 @@ memory-ordering or delivery guarantee.
 
 ## Materialized Inspection Capture
 
+[State Inspection](./state-inspection.md) describes the operator read these captures answer; this
+section and the next own how an owner captures state beside the work that changes it.
+
 Operator inspection uses the published unit routing index and the existing materialized assignment
 barrier to capture shared row views. It adds no lock ordering, async synchronization or per-record
-publication work. Metadata allocation is admitted before capture/growth, and selection, hashing and
-native encoding run on the bounded Bulk executor with cancellation checks. A Runtime-owned selected
+publication work. The owner runs the capture, and for a page another node reads its stream too,
+within allowances of the state-read, restore metadata and bulk classes
+(`Executor::within_allowance`): every charge the page requires draws from a share it waited for
+while it held nothing, and a page whose share has no room for one gives everything back and runs
+again within the share it needed, so a full class holds the read back and never refuses it. The
+bulk share starts from the room the class has free, up to the most the page can take. The capture
+counts the unit's records first, then takes everything capturing and selecting them requires: the
+views it copies, its states' identities, the largest state's own capture, the selected views, the
+requested key catalog and, for a page another node reads, the reply's descriptor and stream
+framing; records added after the count grow those charges as required. A capture the whole bulk
+class could never hold is refused at once as too large. A page another node reads also sets aside,
+for every row it selects, what encoding that row into its container adds, by the container
+encoder's own charges: its first row is required, and every later row is optional, taken only
+while the share has room for it now (`Reservation::try_grow_to`), so the page ends with its
+continuation and complete counts where the share's room ends. Its owner encodes the container, the
+digest, the descriptor and its length from that memory, and anything they lack is a charge the
+reply requires. Selection, hashing and native encoding run on the bounded Bulk executor with
+cancellation checks. A Runtime-owned selected
 atomic assigns each constructed state an inspection lifetime; that identity is combined with process
 incarnation and captured source/row metadata to fence continuations across retirement and recreation.
 The owner read deadline includes page encoding, and the frontend bounds the complete operation.
@@ -4215,11 +4318,11 @@ subject to the current task execution policy.
 
 Inferencer inspection walks one immutable state-routing publication on the Bulk executor, with
 cancellation checked for every route and memory admission before retaining each registered native
-generation. It sorts selected concrete keys once, counts the entire selected cut, and builds only
-the requested tensor rows directly into Arrow list builders. Captures charge the retained native
-payload and shape footprint because a generation can outlive the owner's next replacement. The
-handles retain their values through column construction. The published tensors, branch activity, mutation
-owner, acknowledgement path and snapshot cadence are unchanged. A bounded synchronous read of the
+generation. It sorts selected concrete keys once, counts the entire selected cut, and sizes Arrow
+builders for the tensors, offsets, shapes, port text and headers the page will return. It charges
+the native payload and shape footprint of one publication and reuses that charge as each branch's
+handle is released. The run vector has room for the admitted header and tensor runs before the
+first row is copied. A bounded synchronous read of the
 existing checkpoint-replication progress owner supplies header progress; no guard crosses a wait.
 Progress may advance while tensor revisions stay fixed and does not fence a tensor continuation.
 The new public inspection outline and direct native-owner tests check branch separation, exact
@@ -4228,7 +4331,7 @@ memory-ordering claim. The existing replication progress lock is tracked by Delo
 remain subject to the live task execution policy.
 
 Deduplicator and window inspections capture one immutable published generation per selected
-concrete branch. A cold Bulk job scans the installed state registries, releases each map guard
+branch. A cold Bulk job scans the installed state registries, releases each map guard
 after cloning its generation and existing catalog registration identity, then sorts branches by
 their canonical keys. The catalog epoch and registration number distinguish replacement state even
 when keys, ingestion timestamps and publication revisions repeat. Keys are filtered against
@@ -4248,6 +4351,17 @@ budget; transport descriptors keep their existing Bulk bound, and the frontend's
 deadline covers the census and pages together. Reads outside a transition request no catalogs.
 The release, checkpoint fetch, installation and forget protocol is unchanged, and passive snapshots
 use the same retained publications. This adds no publication, lock or recurring-path lookup.
+
+`just bench-state-inspection` measures both inspection paths beside the work they read, on one
+host. A materialized relay owner holds 1,024 branches of 63 KiB rows and keeps applying records.
+A window branch retains 1,024 such inputs and keeps publishing its window, on an executor resolved
+for an 8 GiB node, whose bulk class holds a whole page's column charge. Each runs alone and with a
+concurrent reader building owner-side pages of the whole state, at the default row bound and within
+a tenth of the 64 MiB session transfer bound. The benchmark prints the cost of each application or
+publication, with and without the reader. It requires the reader to complete pages during the
+measurement, and a page it holds to keep its captured generation while the owner publishes past it.
+Its bodies also run in `bench-smoke`, where instrumented timings are coverage, not performance
+evidence.
 Deterministic owner tests cover growing, shrinking and a return to one partition, both unit read
 orders, catalog races and admission refusal. Public one- and three-node cases hold claims before
 installation and before forget and verify exact branch/row/byte counts, retained values and paging.
@@ -4265,16 +4379,18 @@ Window inspection reads input and argument views, sequence and lifetime facts, t
 delayed-removal deadline, and the production state admission charge. Sealed metadata parsing runs
 on the Bulk executor with cancellation; the existing bounded native decoder opens its Arrow
 sections. Decoded columns and metadata remain charged through projection and encoding. Each
-branch's rows, header and accumulator facts come from the same publication. Metadata is bounded
-before retained-row frames, consumes the byte/section budget and never advances a retained-row
-continuation. These reads introduce no branch command, lock or recurring record-path lookup.
+branch's rows, header and accumulator facts come from the same publication. Each page charges the
+selected input and argument column buffers, selection scratch, and the capacity of its row and run
+vectors before gathering. Metadata is bounded before retained-row frames, consumes the byte/section
+budget and never advances a retained-row continuation. These reads introduce no branch command,
+lock or recurring record-path lookup.
 
-Reorderer route buffers and correlator pending sides stay exclusively owned by their concrete
-branch task; nothing publishes them. `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE` and the
+Reorderer route buffers and correlator pending sides stay exclusively owned by their branch task.
+`SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE` and the
 `DESCRIBE` state counts read them through a cold request on that branch task's existing command
 channel, the bounded channel that already carries its checkpoint and stop commands.
 
-The request is scoped by the `NodeUnitRef` of the inspected processor unit and the concrete branch
+The request is scoped by the `NodeUnitRef` of the inspected processor unit and the branch
 key. The unit task answers a `SelectStateBranches` command from its own branch registry by cloning
 the selected live tasks' handles in canonical branch order, without waiting for any branch, so
 input dispatch is never held behind the branches' answers. While the unit task's restore is pending,
@@ -4292,7 +4408,13 @@ the read as `owner_unavailable` rather than waiting. The command channel's capac
 what the request queues, and the inspection read deadline, `StateInspectionReadTimeout`, bounds the
 reader's whole wait, from the unit selection to the last branch's answer; a reply to a reader that
 left is discarded. Gathering the copies into Arrow columns runs on the bounded Bulk executor after
-the branch tasks answered, admitted before any column is built.
+the branch tasks answered. Before any column is built, the page admits the copied rows in order,
+within the allowances its owner runs the read in: the first row takes the bytes of its columns,
+the views and indices that gather them, its run record and, for a page another node reads, the
+bytes of its body. This charge is required, so a share
+without room for it runs the read again within a larger one; every later row takes them only while
+the share has room for them now, and the page ends before the first row it has none for. The page
+keeps that charge until its rows are presented or carried.
 
 Answering takes the branch task time proportional to the batches a reorderer's routes hold and the
 records a correlator's sides hold, plus the copied rows: a reorderer counts the rows of each held
@@ -4397,14 +4519,15 @@ map access or lock, and retains the default 1 MiB read.
 
 A remote delivery retains one coherent committed timing group. Its sender's correlation rows,
 the receiver's watches and admission progress reports all use that captured group. Applying a new
-parameter revision does not mix its report cadence with an earlier delivery's silence bound.
+parameter revision does not mix its report cadence with an earlier delivery's admission bound.
 The registry keeps policy once per delivery in its existing row allocation. The relay budget pays
 for one row-width policy header per live delivery, plus every retained row and its receiver name;
 the header is returned with the final record. Unused correlation positions contain no timing
 state, row width is checked at compile time and the allocation count stays unchanged.
 
 Each delivery schedules its next sweep from the sweep that actually ran. A late sweep increments
-its counters once, so a stalled node cannot manufacture missed reports. The sweeper registers for
+its admission counters once, so a stalled node cannot manufacture a passed admission bound; an
+admitted share counts nothing and follows only its receiver run. The sweeper registers for
 new work before scanning, yields after each scan and waits for the earliest retained deadline or a
 new registration. Admission reports stay multiplexed in the connection's retained future owner;
 a slow cohort cannot hold up a different cohort's report. Terminal delivery does not stay retained
@@ -4412,7 +4535,7 @@ by an outstanding report's weak handle.
 
 [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity) owns the complete timing
 relationships. Focused owner tests and the registered Shuttle policy-cohort check cover retained
-bounds and skipped late ticks alongside the existing report/terminal/sweep races.
+admission bounds and skipped late ticks alongside the report/terminal/sweep races.
 
 ## HTTP Input And Connection Ownership
 

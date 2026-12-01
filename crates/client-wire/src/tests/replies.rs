@@ -79,15 +79,6 @@ fn a_command_outcome_carries_the_inspection_it_read_beside_its_own_binding() {
 }
 
 #[test]
-fn a_wasm_state_read_carries_its_typed_checkpoint_facts_in_the_state_envelope() {
-    let mut outcome = command_outcome(crate::CommandDisposition::Completed {
-        already_existed: false,
-    });
-    outcome.state = Some(Box::new(crate::state_inspection::tests::wasm_inspection()));
-    assert_round_trips(ReplyBody::Command(Box::new(outcome)));
-}
-
-#[test]
 fn every_transaction_state_round_trips() {
     for state in transaction_states() {
         let mut outcome = command_outcome(crate::CommandDisposition::Failed);
@@ -545,9 +536,9 @@ fn subscription_lifecycle_replies_round_trip() {
         message: "created subscription 'live'".to_string(),
         diagnostics: Vec::new(),
     }));
-    let mut unbranched = row_schema();
-    unbranched.branch = None;
-    unbranched.fields.clear();
+    let mut unparametrized = row_schema();
+    unparametrized.branch = None;
+    unparametrized.fields.clear();
     assert_round_trips(ReplyBody::Subscribe(SubscribeOutcome {
         disposition: SubscribeDisposition::Opened(Box::new(SubscriptionOpened {
             subscription: crate::SubscriptionHandle {
@@ -557,7 +548,7 @@ fn subscription_lifecycle_replies_round_trip() {
             domain: name("tenant"),
             relay: name("orders"),
             subscription_type: SubscriptionType::Row,
-            schema: unbranched,
+            schema: unparametrized,
         })),
         message: String::new(),
         diagnostics: Vec::new(),

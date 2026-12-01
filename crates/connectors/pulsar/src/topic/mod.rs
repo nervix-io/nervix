@@ -25,6 +25,14 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        tls_policy,
+        reason = "the Pulsar topic emitter prepares its client's TLS handshakes under its node's \
+                  outward TLS policy"
+    )
+)]
 
 mod connection;
 mod ingestor;
@@ -71,7 +79,8 @@ use nervix_connector::{
     optional_client_config_value,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, PULSAR_OUTBOUND_CAPACITY, PulsarTopicName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ExternalErrorCode, PULSAR_OUTBOUND_CAPACITY, PulsarTopicName,
+    Timestamp,
 };
 use nervix_primitives::{
     sync::{
@@ -127,7 +136,9 @@ fn qualified_topic(config: &[ClientConfigEntry], topic: &PulsarTopicName) -> Str
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "a refused message is a semantic per-record rejection the emitter answers with"
+        reason = "a refused message is a semantic per-record rejection the emitter answers with, \
+                  naming the broker's server error as its external code where the broker refused \
+                  it and none where the client did"
     )
 )]
 enum PulsarRecordError {
@@ -138,8 +149,12 @@ enum PulsarRecordError {
          the broker's maximum message size of {maximum} bytes"
     )]
     MessageTooLarge { message_bytes: usize, maximum: u32 },
-    /// The broker received the message and refused it, such as for a topic's own maximum message
-    /// size.
+    /// The broker received the message and refused it as larger than the topic's own
+    /// `maxMessageSize` policy allows, which only the broker applies.
+    #[error("the Pulsar broker does not allow the message: {reason}")]
+    AboveTopicMaximum { reason: String },
+    /// The broker received the message and refused it for another reason, such as a delivery delay
+    /// beyond what its namespace allows.
     #[error("the Pulsar broker does not allow the message: {reason}")]
     NotAllowed { reason: String },
     /// The record's envelope sets a time its message cannot carry.
@@ -148,15 +163,94 @@ enum PulsarRecordError {
 }
 
 impl PulsarRecordError {
-    fn message(&self) -> String {
-        format!("{PULSAR} rejected record: {self}")
+    /// The name of the protocol's server error the broker refused the message with, as
+    /// `error.external_code` holds it. A message the client or the record's envelope refused never
+    /// reached the broker, so it has none.
+    fn external_code(&self) -> Option<ExternalErrorCode> {
+        match self {
+            Self::AboveTopicMaximum { .. } | Self::NotAllowed { .. } => {
+                server_error_code(PulsarServerError::NotAllowedError)
+            }
+            Self::MessageTooLarge { .. } | Self::MessageTime(_) => None,
+        }
     }
+
+    /// The rejection of record `record` this refusal ends: a message larger than the broker or its
+    /// topic takes is over the destination's limit, a time the message cannot carry is a value
+    /// the destination cannot hold, and every other refusal is the broker's.
+    fn rejected(
+        &self,
+        record: EmitterRecordId,
+        occurred_at: Timestamp,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        let message = self.to_string();
+        match self {
+            Self::MessageTooLarge { .. } | Self::AboveTopicMaximum { .. } => {
+                RejectedEmitterMember::over_destination_limit(
+                    record,
+                    occurred_at,
+                    message,
+                    self.external_code(),
+                )
+            }
+            Self::MessageTime(_) => {
+                RejectedEmitterMember::unrepresentable(record, occurred_at, message)
+            }
+            Self::NotAllowed { .. } => {
+                RejectedEmitterMember::external(record, occurred_at, message, self.external_code())
+            }
+        }
+    }
+
+    /// The broker's verdict on a message it or the client refused for good. A record's times are
+    /// checked before its message exists, so no answer refuses one.
+    fn verdict(&self) -> BrokerVerdict {
+        let message = self.to_string();
+        let external_code = self.external_code();
+        match self {
+            Self::MessageTooLarge { .. } | Self::AboveTopicMaximum { .. } => {
+                BrokerVerdict::OverDestinationLimit {
+                    message,
+                    external_code,
+                }
+            }
+            Self::NotAllowed { .. } | Self::MessageTime(_) => BrokerVerdict::Rejected {
+                message,
+                external_code,
+            },
+        }
+    }
+}
+
+/// What the reason of a Pulsar broker's `NotAllowedError` begins with when the message is larger
+/// than its topic's `maxMessageSize` policy allows; the protocol gives that refusal no code of its
+/// own.
+const TOPIC_SIZE_REFUSAL: &str = "Exceed maximum message size";
+
+/// A server error of the Pulsar protocol as `error.external_code` holds it: the name the protocol
+/// gives its value, such as `NotAllowedError`.
+fn server_error_code(error: PulsarServerError) -> Option<ExternalErrorCode> {
+    ExternalErrorCode::new(error.as_str_name())
+}
+
+/// The server error the broker answered `error` with, as `error.external_code` holds it, where the
+/// broker answered with one.
+fn answered_server_error(error: &PulsarError) -> Option<ExternalErrorCode> {
+    let connection = match error {
+        PulsarError::Connection(connection)
+        | PulsarError::Producer(PulsarProducerError::Connection(connection)) => connection,
+        _ => return None,
+    };
+    let PulsarConnectionError::PulsarError(Some(server_error), _) = connection else {
+        return None;
+    };
+    server_error_code(*server_error)
 }
 
 /// What a failed send, or a failed receipt for a sent message, means for the record it carried.
 #[derive(Debug)]
 enum PulsarSendFailure {
-    /// The message is refused for good, so the record follows the message error policy.
+    /// The message is refused for good, so the record follows the emitter's error arms.
     Rejected(PulsarRecordError),
     /// The client, its connection or the broker failed, so the record's outcome is unknown and the
     /// attempt is retried.
@@ -180,6 +274,14 @@ impl From<PulsarError> for PulsarSendFailure {
             PulsarConnectionError::PulsarError(
                 Some(PulsarServerError::NotAllowedError),
                 Some(reason),
+            ) if reason.starts_with(TOPIC_SIZE_REFUSAL) => {
+                Self::Rejected(PulsarRecordError::AboveTopicMaximum {
+                    reason: reason.clone(),
+                })
+            }
+            PulsarConnectionError::PulsarError(
+                Some(PulsarServerError::NotAllowedError),
+                Some(reason),
             ) => Self::Rejected(PulsarRecordError::NotAllowed {
                 reason: reason.clone(),
             }),
@@ -189,8 +291,10 @@ impl From<PulsarError> for PulsarSendFailure {
 }
 
 /// What one Pulsar emitter publishes through: its client entries, topic and publishing mode.
+///
+/// The outward TLS policy its client's handshakes take reaches the emitter through its host
+/// handle.
 pub struct PulsarTopicEmitterConfig {
-    pub tls_policy: nervix_connector::OutwardTlsPolicy,
     pub config: Vec<ClientConfigEntry>,
     pub topic: PulsarTopicName,
     pub mode: BrokerPublishingMode,
@@ -468,8 +572,11 @@ where
 impl PulsarTopicEmitter {
     async fn prepare(
         config: PulsarTopicEmitterConfig,
-        _host: EmitterHost,
+        host: EmitterHost,
     ) -> EmitterStartResult<Self> {
+        // The node's outward TLS policy is taken first, before anything the configuration says is
+        // read.
+        let tls_policy = host.tls_policy();
         if let BrokerPublishingMode::Ack(settings) = config.mode
             && Instant::now().checked_add(settings.timeout).is_none()
         {
@@ -497,7 +604,7 @@ impl PulsarTopicEmitter {
             BrokerPublishingMode::Ack(settings) => Some(settings.timeout),
         };
         let connection =
-            PulsarClientConnection::new(&config.config, operation_timeout, &config.tls_policy)
+            PulsarClientConnection::new(&config.config, operation_timeout, &tls_policy)
                 .prepare()
                 .map_err(Self::client_error)?;
         let topic_name = qualified_topic(&config.config, &config.topic);
@@ -565,9 +672,7 @@ impl PulsarTopicEmitter {
     fn broker_answer(answer: Result<CommandSendReceipt, PulsarError>) -> BrokerAnswer {
         match answer.map_err(PulsarSendFailure::from) {
             Ok(_receipt) => Ok(BrokerVerdict::Confirmed),
-            Err(PulsarSendFailure::Rejected(rejection)) => Ok(BrokerVerdict::Rejected {
-                message: rejection.message(),
-            }),
+            Err(PulsarSendFailure::Rejected(rejection)) => Ok(rejection.verdict()),
             Err(PulsarSendFailure::Infrastructure(error)) => Err(Self::publish_error(error)),
         }
     }
@@ -596,7 +701,7 @@ impl PulsarTopicEmitter {
         occurred_at: Timestamp,
         rejection: &PulsarRecordError,
     ) -> RejectedEmitterMember<EmitterRecordId> {
-        RejectedEmitterMember::external(record, occurred_at, rejection.message())
+        rejection.rejected(record, occurred_at)
     }
 
     /// A client that did not connect: one its configuration cannot describe is invalid, and any
@@ -632,11 +737,16 @@ impl PulsarTopicEmitter {
     )]
     fn publish_error(error: PulsarError) -> Report<EmitterWriteError> {
         let message = error.to_string();
-        Report::new(error)
-            .change_context(EmitterWriteError::Publish {
-                connector: PULSAR.keyword(),
-            })
-            .attach_printable(message)
+        // The broker's server error stays with the failure, so a record the emitter gives up on
+        // names it as `error.external_code`.
+        let code = answered_server_error(&error);
+        let mut failure = Report::new(error).change_context(EmitterWriteError::Publish {
+            connector: PULSAR.keyword(),
+        });
+        if let Some(code) = code {
+            failure = failure.attach(code);
+        }
+        failure.attach_printable(message)
     }
 }
 
@@ -736,6 +846,8 @@ mod tests {
     use futures_util::SinkExt as _;
     use meticulous::ResultExt as _;
     use nervix_connector::RecordEnvelope;
+    use nervix_connector_fake::FakeEmitterHost;
+    use nervix_models::RejectedErrorClass;
     use nervix_primitives::{
         net::{TcpListener, TcpStream},
         sync::{CancellationToken, mpsc},
@@ -834,18 +946,63 @@ mod tests {
             "Pulsar message of 1200163 bytes, counting its metadata and properties, exceeds the \
              broker's maximum message size of 1048576 bytes"
         );
+        assert_eq!(
+            refused.external_code(),
+            None,
+            "the client refused the message before any broker answered it"
+        );
     }
 
     #[test]
-    fn a_message_the_broker_does_not_allow_is_rejected_with_the_broker_reason() {
+    fn a_message_above_the_topic_maximum_is_over_the_destination_limit_with_the_broker_reason() {
         let refused = rejection(server_error(
             PulsarServerError::NotAllowedError,
             Some("Exceed maximum message size"),
         ));
 
         assert_eq!(
+            refused,
+            PulsarRecordError::AboveTopicMaximum {
+                reason: "Exceed maximum message size".to_string(),
+            }
+        );
+        assert_eq!(
             refused.to_string(),
             "the Pulsar broker does not allow the message: Exceed maximum message size"
+        );
+        assert_eq!(
+            refused.external_code(),
+            ExternalErrorCode::new("NotAllowedError"),
+            "the broker's refusal carries the name of its server error"
+        );
+        assert_eq!(
+            refused.verdict(),
+            BrokerVerdict::OverDestinationLimit {
+                message: refused.to_string(),
+                external_code: ExternalErrorCode::new("NotAllowedError"),
+            }
+        );
+    }
+
+    #[test]
+    fn a_message_the_broker_does_not_allow_for_another_reason_is_refused() {
+        let refused = rejection(server_error(
+            PulsarServerError::NotAllowedError,
+            Some("Exceeds max allowed delivery delay"),
+        ));
+
+        assert_eq!(
+            refused,
+            PulsarRecordError::NotAllowed {
+                reason: "Exceeds max allowed delivery delay".to_string(),
+            }
+        );
+        assert_eq!(
+            refused.verdict(),
+            BrokerVerdict::Rejected {
+                message: refused.to_string(),
+                external_code: ExternalErrorCode::new("NotAllowedError"),
+            }
         );
     }
 
@@ -855,6 +1012,25 @@ mod tests {
             PulsarServerError::ChecksumError,
             Some("Checksum failed on the broker"),
         )));
+    }
+
+    /// A failure the broker answered with a server error keeps its name, which a record the
+    /// emitter gives up on reports as `error.external_code`; a failure no broker answered has none.
+    #[test]
+    fn a_failure_the_broker_answered_keeps_its_server_error() {
+        let answered = PulsarTopicEmitter::publish_error(server_error(
+            PulsarServerError::PersistenceError,
+            Some("the bookies could not store the message"),
+        ));
+        assert_eq!(
+            answered.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("PersistenceError").as_ref()
+        );
+
+        let unanswered = PulsarTopicEmitter::publish_error(PulsarError::Producer(
+            PulsarProducerError::Connection(PulsarConnectionError::Disconnected),
+        ));
+        assert_eq!(unanswered.downcast_ref::<ExternalErrorCode>(), None);
     }
 
     #[test]
@@ -1245,66 +1421,20 @@ mod tests {
         }
     }
 
-    /// A host that ignores what the emitter reports, for tests that only read its publish outcomes.
-    struct SilentHost;
-
-    impl nervix_connector::EmitterReadiness for SilentHost {
-        fn mark_ready(&self) {}
-        fn mark_unready(&self) {}
-    }
-
-    impl nervix_connector::EmitterTransientErrorStatus for SilentHost {
-        fn record_transient_error(&self, _reason: String, _retry_after: Duration) {}
-
-        fn clear_transient_error(&self) {}
-    }
-
-    impl nervix_connector::EmitterEventReporter for SilentHost {
-        fn report_error(&self, _message: String) {}
-    }
-
-    impl nervix_connector::ConnectorEventProvider for SilentHost {}
-
-    impl nervix_connector::EmitterPayloadObserver for SilentHost {
-        fn record_prepared_payload(
-            &self,
-            _measurement: nervix_connector::EmitterPayloadMeasurement,
-        ) {
-        }
-        fn record_payload_subdivisions(&self, _subdivisions: u64) {}
-    }
-
-    impl nervix_connector::EmitterStagingDirectory for SilentHost {
-        fn staging_directory(&self) -> std::path::PathBuf {
-            std::env::temp_dir()
-        }
-    }
-
-    impl nervix_connector::EmitterBoundedExecution for SilentHost {
-        fn executor(&self) -> nervix_execution::Executor {
-            nervix_execution::Executor::default()
-        }
-    }
-
-    impl nervix_connector::EmitterGeneralErrorHandler for SilentHost {
-        fn handle_general_error(
-            &self,
-            _acks: &nervix_connector::EmitterRecordAcknowledgements,
-            _class: nervix_models::MessageErrorClass,
-            _reason: String,
-        ) {
-        }
+    /// The handle of a node whose outward TLS policy is the default one, for tests that only read
+    /// the emitter's publish outcomes. The emitter takes nothing else from its host.
+    fn host() -> EmitterHost {
+        FakeEmitterHost::default().host()
     }
 
     async fn connector(broker: &FakeBroker, mode: BrokerPublishingMode) -> PulsarTopicEmitter {
         let config = PulsarTopicEmitterConfig {
-            tls_policy: Default::default(),
             partition_from_branch: false,
             config: vec![entry("addr", &broker.service_url)],
             topic: PulsarTopicName::parse("limited").expect("the test topic is a valid topic name"),
             mode,
         };
-        let mut emitter = PulsarTopicEmitter::open(config, EmitterHost::new(SilentHost))
+        let mut emitter = PulsarTopicEmitter::open(config, host())
             .await
             .assured("the fake broker configuration is valid");
         emitter
@@ -1338,6 +1468,15 @@ mod tests {
         rejected
             .iter()
             .map(|rejected| (rejected.id, rejected.error.message.clone()))
+            .collect()
+    }
+
+    fn rejected_classes(
+        rejected: &[RejectedEmitterMember<EmitterRecordId>],
+    ) -> Vec<RejectedErrorClass> {
+        rejected
+            .iter()
+            .map(|rejected| rejected.error.class)
             .collect()
     }
 
@@ -1421,7 +1560,6 @@ mod tests {
     async fn a_timeout_past_the_clock_range_is_refused_before_the_driver_uses_it() {
         let broker = FakeBroker::start(None, AnswerOrder::OnArrival).await;
         let config = PulsarTopicEmitterConfig {
-            tls_policy: Default::default(),
             partition_from_branch: false,
             config: vec![entry("addr", &broker.service_url)],
             topic: PulsarTopicName::parse("limited").assured("the fixture topic is a valid name"),
@@ -1430,8 +1568,7 @@ mod tests {
                 timeout: Duration::MAX,
             }),
         };
-        let Err(failure) = PulsarTopicEmitter::open(config, EmitterHost::new(SilentHost)).await
-        else {
+        let Err(failure) = PulsarTopicEmitter::open(config, host()).await else {
             panic!("the driver's timer must not receive a timeout past the clock range");
         };
         assert_eq!(
@@ -1470,10 +1607,12 @@ mod tests {
                 panic!("exactly the oversize record is rejected: {rejected:?}");
             };
             assert_eq!(*rejected, EmitterRecordId::new(0));
-            assert!(
-                message.starts_with("PULSAR rejected record: Pulsar message of 50"),
-                "{message}"
+            assert_eq!(
+                rejected_classes(&outcome.rejected),
+                vec![RejectedErrorClass::DestinationLimit],
+                "{mode:?}"
             );
+            assert!(message.starts_with("Pulsar message of 50"), "{message}");
             assert!(
                 message.ends_with("exceeds the broker's maximum message size of 4096 bytes"),
                 "{message}"
@@ -1509,10 +1648,13 @@ mod tests {
             rejected_messages(&outcome.rejected),
             vec![(
                 EmitterRecordId::new(0),
-                "PULSAR rejected record: the Pulsar broker does not allow the message: Exceed \
-                 maximum message size"
+                "the Pulsar broker does not allow the message: Exceed maximum message size"
                     .to_string()
             )]
+        );
+        assert_eq!(
+            rejected_classes(&outcome.rejected),
+            vec![RejectedErrorClass::DestinationLimit]
         );
         assert!(outcome.infrastructure_error.is_none());
     }
@@ -1622,11 +1764,15 @@ mod tests {
                 rejected_messages(&outcome.rejected),
                 vec![(
                     EmitterRecordId::new(0),
-                    "PULSAR rejected record: message TIMESTAMP 1969-12-31T23:59:59.999999999Z \
-                     precedes 1970-01-01T00:00:00.001Z, the earliest event time a PULSAR message \
-                     carries"
+                    "message TIMESTAMP 1969-12-31T23:59:59.999999999Z precedes \
+                     1970-01-01T00:00:00.001Z, the earliest event time a PULSAR message carries"
                         .to_string()
                 )],
+                "{mode:?}"
+            );
+            assert_eq!(
+                rejected_classes(&outcome.rejected),
+                vec![RejectedErrorClass::Validation],
                 "{mode:?}"
             );
             assert!(outcome.infrastructure_error.is_none(), "{mode:?}");

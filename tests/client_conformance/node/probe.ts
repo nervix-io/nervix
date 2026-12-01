@@ -590,7 +590,7 @@ async function main(): Promise<void> {
     }
     const branchKey = batch.branchKey();
     if ((branchKey === null) !== (keyFields.length === 0)) {
-      throw new Error('a batch carries a branch key exactly when its relay is branched');
+      throw new Error('a batch carries a branch key exactly when its relay is parametrized');
     }
     const key =
       branchKey === null
@@ -823,6 +823,10 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (restore !== null) {
     lines.push(...restoreReportLines(restore));
   }
+  const dropped = outcome.dropReport();
+  if (dropped !== null) lines.push(...dropReportLines(dropped));
+  const stopped = outcome.stopReport();
+  if (stopped !== null) lines.push(...stopReportLines(stopped));
   const state = outcome.state();
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
@@ -868,6 +872,76 @@ function restoreReportLines(report: wire.RestoreReport): string[] {
     lines.push(
       `RESTORE_STEP kind=${wire.RestoreStepKind[kind]} domain=${domain ?? 'none'} outcome=${wire.RestoreStepOutcome[outcome]}`,
     );
+  }
+  return lines;
+}
+
+/** Renders a reference to one entity as its kind and its name. */
+function entityText(entity: wire.NodeRef): string {
+  return `${wire.ModelKind[member(entity.kind())]}/${entity.name()}`;
+}
+
+/** Renders what dropping entities discarded, by entity and kind. */
+function dropReportLines(report: wire.DropReport): string[] {
+  const unreported: string[] = [];
+  for (let index = 0; index < report.unreportedLength(); index += 1) {
+    unreported.push(member(report.unreported(index)));
+  }
+  const lines = [`DROP unreported=${unreported.length === 0 ? 'none' : unreported.join(',')}`];
+  for (let index = 0; index < report.entitiesLength(); index += 1) {
+    const dropped = member(report.entities(index));
+    lines.push(`DROPPED entity=${entityText(member(dropped.entity()))}`);
+    for (let work = 0; work < dropped.discardedLength(); work += 1) {
+      const discarded = member(dropped.discarded(work));
+      lines.push(`DISCARDED kind=${wire.DiscardedWorkKind[member(discarded.kind())]} items=${discarded.items()}`);
+    }
+  }
+  return lines;
+}
+
+/** Renders how a stop ended and the request that enforced it. */
+function stopEndingText(report: wire.StopReport): string {
+  switch (report.endingType()) {
+    case wire.StopEnding.StopCompleted:
+      return 'completed';
+    case wire.StopEnding.StopEnforced: {
+      const enforced = member(report.ending(new wire.StopEnforced()) as wire.StopEnforced | null);
+      switch (enforced.byType()) {
+        case wire.StopRequest.LicensingStopRequest:
+          return 'enforced by=licensing';
+        case wire.StopRequest.OperatorStopRequest: {
+          const operator = member(enforced.by(new wire.OperatorStopRequest()) as wire.OperatorStopRequest | null);
+          return `enforced by=operator:${operator.executionReference()}`;
+        }
+        default:
+          throw new Error(`undeclared stop request ${enforced.byType()}`);
+      }
+    }
+    default:
+      throw new Error(`undeclared stop ending ${report.endingType()}`);
+  }
+}
+
+/** Renders how a stop ended and what each node's teardown cut. */
+function stopReportLines(report: wire.StopReport): string[] {
+  const lines = [`STOP domain=${report.domain()} ending=${stopEndingText(report)}`];
+  for (let index = 0; index < report.nodesLength(); index += 1) {
+    const node = member(report.nodes(index));
+    if (node.cutsType() === wire.NodeStopCuts.UnreportedStopCuts) {
+      lines.push(`STOP_NODE name=${node.node()} cuts=unreported`);
+      continue;
+    }
+    if (node.cutsType() !== wire.NodeStopCuts.ReportedStopCuts) {
+      throw new Error(`undeclared stop cuts ${node.cutsType()}`);
+    }
+    const reported = member(node.cuts(new wire.ReportedStopCuts()) as wire.ReportedStopCuts | null);
+    lines.push(`STOP_NODE name=${node.node()} cuts=${reported.cutsLength()}`);
+    for (let position = 0; position < reported.cutsLength(); position += 1) {
+      const cut = member(reported.cuts(position));
+      lines.push(
+        `STOP_CUT entity=${entityText(member(cut.entity()))} kind=${wire.StopCutKind[member(cut.kind())]} items=${cut.items()}`,
+      );
+    }
   }
   return lines;
 }
@@ -1148,6 +1222,8 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
       switch (reply.bodyType()) {
         case wire.ReplyBody.CommandOutcome:
           return commandLines(`REPLY ${id} COMMAND`, member(reply.body(new wire.CommandOutcome()) as wire.CommandOutcome | null));
+        case wire.ReplyBody.WasmStateRecord:
+          return wasmStateRecordLines(id, member(reply.body(new wire.WasmStateRecord()) as wire.WasmStateRecord | null));
         case wire.ReplyBody.RequestRejected: {
           const rejected = member(reply.body(new wire.RequestRejected()) as wire.RequestRejected | null);
           return [
@@ -1602,7 +1678,71 @@ function wasmFingerprint(fingerprint: wire.Fingerprint | null): string {
   return hex(bytes);
 }
 
-/** One unit's WASM guest-state facts: its counts, its latest reset and every returned branch entry. */
+function statePlacement(unit: wire.StateInspectionUnit | wire.WasmStateBranchRecord): string {
+  let placement = 'single';
+  switch (unit.unitType()) {
+    case wire.PlacementUnit.SingleUnit: break;
+    case wire.PlacementUnit.PartitionUnit: {
+      const value = member(unit.unit(new wire.PartitionUnit()) as wire.PartitionUnit | null);
+      placement = `partition:${value.partition()}`; break;
+    }
+    case wire.PlacementUnit.InstanceUnit: {
+      const value = member(unit.unit(new wire.InstanceUnit()) as wire.InstanceUnit | null);
+      placement = `instance:${value.instance()}`; break;
+    }
+    default: throw new Error('unknown inspection placement');
+  }
+  return placement;
+}
+
+function stateUnitLines(unit: wire.StateInspectionUnit): string[] {
+  const lines = [`STATE_PLACEMENT ${statePlacement(unit)}`];
+  const origin = member(unit.origin());
+  const counts = member(unit.counts());
+  const replicas: string[] = [];
+  for (let r = 0; r < unit.replicasLength(); r += 1) replicas.push(member(unit.replicas(r)));
+  lines.push(`STATE_UNIT owner=${unit.owner()} replicas=${replicas.join(',')} node=${origin.node()} incarnation=${origin.incarnation()} fingerprint=${hex(member(origin.fingerprintArray()))} generation=${origin.generation()} revision=${origin.revision()} stage=${wire.StateInspectionStage[member(origin.stage())]} branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()}`);
+  return lines;
+}
+
+function wasmStateRecordLines(id: bigint, record: wire.WasmStateRecord): string[] {
+  switch (record.bodyType()) {
+    case wire.WasmStateRecordBody.WasmStateReadStarted: {
+      const start = member(record.body(new wire.WasmStateReadStarted()) as wire.WasmStateReadStarted | null);
+      const entity = member(start.entity());
+      const node = member(entity.node());
+      const binding = member(start.binding());
+      return [
+        `REPLY ${id} WASM_STATE_STARTED statement=${start.statement()} format=${wire.WasmInspectionFormat[member(start.format())]} units=${start.unitCount()}`,
+        `STATE domain=${entity.domain()} kind=${wire.ModelKind[member(node.kind())]} name=${node.name()}`,
+        `STATE_WASM_BINDING resource=${binding.resource()} version=${binding.version()} file=${binding.file()}`,
+      ];
+    }
+    case wire.WasmStateRecordBody.WasmStateUnitRecord: {
+      const value = member(record.body(new wire.WasmStateUnitRecord()) as wire.WasmStateUnitRecord | null);
+      return [
+        `REPLY ${id} WASM_STATE_UNIT`,
+        ...stateUnitLines(member(value.unit())),
+        ...wasmUnitLines(member(value.state())),
+      ];
+    }
+    case wire.WasmStateRecordBody.WasmStateBranchRecord: {
+      const branch = member(record.body(new wire.WasmStateBranchRecord()) as wire.WasmStateBranchRecord | null);
+      return [
+        `REPLY ${id} WASM_STATE_BRANCH placement=${statePlacement(branch)} continuation=${branch.continuation()}`,
+        ...wasmBranchLines(member(branch.entry())),
+      ];
+    }
+    case wire.WasmStateRecordBody.WasmStateReadCompleted: {
+      const value = member(record.body(new wire.WasmStateReadCompleted()) as wire.WasmStateReadCompleted | null);
+      const counts = member(value.counts());
+      return [`REPLY ${id} WASM_STATE_COMPLETED branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()} continuation=${value.continuation() ?? 'none'}`];
+    }
+    default: throw new Error(`unknown WASM state record ${record.bodyType()}`);
+  }
+}
+
+/** One unit's WASM guest-state counts and its latest reset. */
 function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
   const checkpoints = member(state.checkpoints());
   const recoveries = member(state.recoveries());
@@ -1611,7 +1751,7 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
   if (reset !== null) {
     let scope: string;
     switch (reset.scopeType()) {
-      case wire.WasmStateScope.WasmUnbranchedScope: scope = 'unbranched'; break;
+      case wire.WasmStateScope.WasmUnparametrizedScope: scope = 'unparametrized'; break;
       case wire.WasmStateScope.WasmBranchScope: {
         const value = member(reset.scope(new wire.WasmBranchScope()) as wire.WasmBranchScope | null);
         scope = `branch:${wasmFingerprint(value.branch())}`; break;
@@ -1621,23 +1761,25 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
     }
     lines.push(`STATE_WASM_RESET request=${reset.request()} scope=${scope} phase=${wire.WasmResetPhase[member(reset.phase())]} reason=${wire.WasmResetReason[member(reset.reason())]} generation=${reset.generation()} readiness=${wire.WasmResetReadiness[member(reset.readiness())]}`);
   }
-  for (let i = 0; i < state.branchesLength(); i += 1) {
-    const entry = member(state.branches(i));
-    const fingerprint = entry.branch();
-    const branch = fingerprint === null ? 'unbranched' : wasmFingerprint(fingerprint);
-    const checkpoint = entry.checkpoint();
-    if (checkpoint !== null) {
-      lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} committed=${optionalNumber(checkpoint.committedRevision())} latest=${optionalNumber(checkpoint.latestRevision())} stage=${wire.WasmCheckpointStage[member(checkpoint.stage())]} required=${optionalNumber(checkpoint.requiredReplicas())} confirmed=${optionalNumber(checkpoint.confirmedReplicas())}`);
-    }
-    const recovery = entry.recovery();
-    if (recovery !== null) {
-      lines.push(`STATE_WASM_RECOVERY branch=${branch} generation=${recovery.generation()} rejection=${wire.WasmSavedStateRejection[member(recovery.rejection())]} request=${recovery.request()} outcome=${wire.WasmRecoveryOutcome[member(recovery.outcome())]}`);
-    }
-    const description = entry.description();
-    if (description !== null) {
-      if (checkpoint === null) throw new Error('a WASM guest-state description has no checkpoint beside it');
-      lines.push(...wasmDescriptionLines(branch, description));
-    }
+  return lines;
+}
+
+function wasmBranchLines(entry: wire.WasmBranchStateFacts): string[] {
+  const lines: string[] = [];
+  const fingerprint = entry.branch();
+  const branch = fingerprint === null ? 'unparametrized' : wasmFingerprint(fingerprint);
+  const checkpoint = entry.checkpoint();
+  if (checkpoint !== null) {
+    lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} committed=${optionalNumber(checkpoint.committedRevision())} latest=${optionalNumber(checkpoint.latestRevision())} stage=${wire.WasmCheckpointStage[member(checkpoint.stage())]} required=${optionalNumber(checkpoint.requiredReplicas())} confirmed=${optionalNumber(checkpoint.confirmedReplicas())}`);
+  }
+  const recovery = entry.recovery();
+  if (recovery !== null) {
+    lines.push(`STATE_WASM_RECOVERY branch=${branch} generation=${recovery.generation()} rejection=${wire.WasmSavedStateRejection[member(recovery.rejection())]} request=${recovery.request()} outcome=${wire.WasmRecoveryOutcome[member(recovery.outcome())]}`);
+  }
+  const description = entry.description();
+  if (description !== null) {
+    if (checkpoint === null) throw new Error('a WASM guest-state description has no checkpoint beside it');
+    lines.push(...wasmDescriptionLines(branch, description));
   }
   return lines;
 }
@@ -1693,31 +1835,9 @@ function stateInspectionLines(state: wire.StateInspection): string[] {
   const page = member(state.result(new wire.StateInspectionPage()) as wire.StateInspectionPage | null);
   const counts = member(page.counts());
   lines.push(`STATE_PAGE branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()} units=${page.unitCount()} continuation=${page.continuation() ?? 'none'}`);
-  const binding = page.wasmBinding();
-  if (binding !== null) lines.push(`STATE_WASM_BINDING resource=${binding.resource()} version=${binding.version()} file=${binding.file()}`);
   for (let i = 0; i < page.unitsLength(); i += 1) {
     const unit = member(page.units(i));
-    let placement = 'single';
-    switch (unit.unitType()) {
-      case wire.PlacementUnit.SingleUnit: break;
-      case wire.PlacementUnit.PartitionUnit: {
-        const value = member(unit.unit(new wire.PartitionUnit()) as wire.PartitionUnit | null);
-        placement = `partition:${value.partition()}`; break;
-      }
-      case wire.PlacementUnit.InstanceUnit: {
-        const value = member(unit.unit(new wire.InstanceUnit()) as wire.InstanceUnit | null);
-        placement = `instance:${value.instance()}`; break;
-      }
-      default: throw new Error('unknown inspection placement');
-    }
-    lines.push(`STATE_PLACEMENT ${placement}`);
-    const origin = member(unit.origin());
-    const counts = member(unit.counts());
-    const replicas: string[] = [];
-    for (let r = 0; r < unit.replicasLength(); r += 1) replicas.push(member(unit.replicas(r)));
-    lines.push(`STATE_UNIT owner=${unit.owner()} replicas=${replicas.join(',')} node=${origin.node()} incarnation=${origin.incarnation()} fingerprint=${hex(member(origin.fingerprintArray()))} generation=${origin.generation()} revision=${origin.revision()} stage=${wire.StateInspectionStage[member(origin.stage())]} branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()}`);
-    const wasm = unit.wasm();
-    if (wasm !== null) lines.push(...wasmUnitLines(wasm));
+    lines.push(...stateUnitLines(unit));
     for (let j = 0; j < unit.sectionsLength(); j += 1) {
       const section = member(unit.sections(j));
       const watermarks = section.watermarks();
@@ -1798,6 +1918,10 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
   for (let index = 0; index < value.nodesLength(); index += 1) {
     const row = member(value.nodes(index));
     lines.push(`NODE name=${row.name()} live=${member(row.live())} voter=${member(row.voter())} cordoned=${member(row.cordoned())} terminating=${member(row.terminating())}`);
+    const lost = row.lost();
+    if (lost !== null) {
+      lines.push(`NODE_LOSS incarnation=${member(lost.incarnation())} since=${member(lost.since())} term=${member(lost.term())}`);
+    }
     const record = row.record();
     if (record === null) {
       lines.push('NODE_RECORD none');

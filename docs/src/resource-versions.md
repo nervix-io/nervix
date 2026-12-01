@@ -306,7 +306,7 @@ clause. Omitting the clause is a parse error.
 | `VHOST ... WITH TLS` | `tls.crt`, `tls.key`, and `ca.crt` at the version root | When a node installs the TLS VHOSTs of a runtime revision into its HTTPS listener: on every live node, for running and stopped domains |
 | Protobuf `CODEC` | The `.proto` sources its configuration selects, or every `.proto` file in the version when it selects none, compiled into descriptors | When a node builds the domain's execution: on every live node, for running and stopped domains |
 | Protobuf `SIGNALING PROTOCOL` | The `.proto` sources it selects the same way, compiled into the descriptors of its send and wait messages | When a node builds the domain's execution: on every live node, for running and stopped domains |
-| `INFERENCER` | The ONNX model file it names | When a branch instance admits its first batch; each branch instance holds its own inference session |
+| `INFERENCER` | The ONNX model file it names | When a branch admits its first batch; each branch holds its own inference session |
 | `WASM PROCESSOR` | The module file it names, compiled into machine code | When a node builds the execution of a running domain or replaces the processor; a node keeps the compiled module only while the schedule assigns the processor to it as owner or replica, and each branch instantiates it when it first needs its guest |
 | `HASH MAP` | The file it names, decoded line by line through its codec into an in-memory index | When a node builds the domain's execution: on every live node, whatever the schedule assigns, for running and stopped domains |
 | `CLIENT ... MOUNT` | The version's content directory, linked into a temporary mount root; the connector reads the files it names from there | Whenever the client is instantiated, such as by an ingestor or emitter when it starts, or once per node for a pooled client; each client instance keeps its mount root for its lifetime |
@@ -465,7 +465,7 @@ highest level among the usages it changes:
 | Protobuf `CODEC`, `SIGNALING PROTOCOL` | `DOMAIN_PAUSE` | The domain pauses and rebuilds with descriptors compiled from the new version. |
 | `HASH MAP` | `DOMAIN_PAUSE` | The domain pauses and every live node builds the index of the new version before the command succeeds. |
 | `CLIENT` mount | `DOMAIN_PAUSE` | The domain pauses and rebuilds; its ingestors and emitters instantiate their clients with a mount of the new version. |
-| `INFERENCER` | `ENTITY_PAUSE` | The inferencer and its downstream pause. The replacement's branch instances load new inference sessions from the new model file. With `STATE`, every branch starts from its declared `INITIAL` tensors under the replacement model fingerprint; applying the running domain's schedule removes snapshots under the replaced fingerprint. |
+| `INFERENCER` | `ENTITY_PAUSE` | The inferencer and its downstream pause. The replacement's branches load new inference sessions from the new model file. With `STATE`, every branch starts from its declared `INITIAL` tensors under the replacement model fingerprint; applying the running domain's schedule removes snapshots under the replaced fingerprint. |
 | `WASM PROCESSOR` | `ENTITY_PAUSE` | The processor and its downstream pause, and each branch is flushed. Every branch starts a new guest-state generation, so the replacement instances, created from the new module, initialize without guest state. The candidate module is compiled before the statement commits. |
 
 [Control Plane](./control-plane.md#alter-lock-and-quiesce-classification) defines what each level
@@ -712,7 +712,9 @@ rebinding completes on its own completion boundary, and a caller never polls a d
 finish one.
 
 Each node captures its configured resource-replication concurrency for maintenance, four fetches
-by default. Archive-open RPCs use the transport Snapshot class, three request budgets and thirty
-seconds by default. Replica publication resolves its RPC deadline as one half of the active
-transport request budget, five seconds by default. These bounds change neither version assignment,
-installation acknowledgement nor binding atomicity.
+by default. An archive fetch and a replica publication each wait for their peer, the archive's
+chunks included, for as long as that peer and the connection to it live, as
+[Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states; a source or leader that
+is slow costs the replication latency, and one that liveness ends fails the attempt, which the next
+maintenance pass makes again. This changes neither version assignment, installation
+acknowledgement nor binding atomicity.

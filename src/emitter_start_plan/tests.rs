@@ -11,7 +11,7 @@ use nervix_models::{
     CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis, CreateClientS3,
     CreateClientSentry, CreateClientSqs, CreateClientSyslog, CreateClientZeroMq,
-    EmitterBatchLegality, ErrorPolicies, FlushPolicy, OtelLogsEmitter, ProcessorInputs,
+    EmitterBatchLegality, FlushPolicy, GeneralErrorPolicy, OtelLogsEmitter, ProcessorInputs,
     RouteConstruction, SentryEventEmitter,
 };
 use nonzero_ext::nonzero;
@@ -106,7 +106,8 @@ fn emitter(connector: EmitterEntity) -> CreateEmitter {
         connector: Box::new(connector),
         batch: None,
         flush_policy: FlushPolicy::Immediate,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -982,13 +983,7 @@ fn carries_the_declared_client_and_the_emitter_parameters() {
     );
     assert_eq!(connector.conflict_action, PostgresConflictAction::None);
     assert_eq!(connector.batch, batch_policy());
-    assert_eq!(
-        connector.pooled_client(),
-        PooledClientPlan {
-            transport: PooledTransport::Postgres,
-            bounds: pool_bounds(),
-        }
-    );
+    assert_eq!(connector.pool, pool_bounds());
 }
 
 #[test]

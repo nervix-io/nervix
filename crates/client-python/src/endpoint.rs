@@ -722,8 +722,8 @@ impl Delivery {
         Ok(self.held(py)?.source_relay())
     }
 
-    /// The fingerprint of the concrete branch the output came from, or `None` when it is
-    /// unbranched.
+    /// The fingerprint of the branch the output came from, or `None` when it is
+    /// unparametrized.
     #[getter]
     fn branch_fingerprint<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let Some(fingerprint) = self.held(py)?.branch_fingerprint() else {
@@ -821,7 +821,7 @@ impl Delivery {
         }
     }
 
-    /// Rejects the delivery for `reason`, which the emitter's message error policy handles.
+    /// Rejects the delivery for `reason`, which the emitter's error arms handle.
     #[pyo3(signature = (reason, *, cancel = None))]
     fn reject(
         slf: &Bound<'_, Self>,

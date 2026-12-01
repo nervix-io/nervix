@@ -114,8 +114,8 @@ async fn snapshot_receive_admission(world: &mut ScenarioWorld, file: String, nod
                 "both interleaved rows survive in each branch"
             );
             assert!(
-                descriptor.branch.is_branched(),
-                "the fixture state is branched"
+                descriptor.branch.is_parametrized(),
+                "the fixture state is parametrized"
             );
             placements.push(StatePlacementEnvelope {
                 domain: descriptor.domain.clone(),
@@ -227,7 +227,7 @@ async fn branch_replica_checkpoints(
         kind: owner_kind,
         identifier: lifecycle.entity,
         unit: lifecycle.unit,
-        branch_key: BranchKeyFields::Unbranched,
+        branch_key: BranchKeyFields::Unparametrized,
     };
     world
         .cluster()

@@ -24,7 +24,7 @@ use crate::{
 pub(crate) fn branch_selection<'src>()
 -> impl Parser<'src, &'src [Token], StateBranchSelection, extra::Err<ParseError<'src>>> + Clone {
     kw(Identifier::For).ignore_then(choice((
-        kw(Identifier::Unbranched).to(StateBranchSelection::Unbranched),
+        kw(Identifier::Unparametrized).to(StateBranchSelection::Unparametrized),
         kw_phrase2(Identifier::All, Identifier::Branches).to(StateBranchSelection::AllBranches),
         kw_phrase2(Identifier::Branch, Identifier::Key)
             .ignore_then(branch_fields())
@@ -117,7 +117,7 @@ mod tests {
             suggestions.sort();
             assert_eq!(
                 suggestions,
-                ["ALL BRANCHES", "BRANCH KEY", "UNBRANCHED"],
+                ["ALL BRANCHES", "BRANCH KEY", "UNPARAMETRIZED"],
                 "{input}"
             );
 

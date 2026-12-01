@@ -856,6 +856,7 @@ tags = [
   "@wasm_reset_publication_failure",
   "@client_wire_pause_leadership",
   "@client_wire_pause_lapsed_publication",
+  "@client_wire_pause_adopted_drain_timeout",
   "@client_wire_orphaned_pause",
   "@client_wire_standalone_preparation",
   "@client_wire_tombstone_retention",
@@ -929,6 +930,7 @@ tags = [
   "@redis_idle_subscription",
   "@rabbitmq_consumer_modes",
   "@rabbitmq_exchange_lifecycle",
+  "@rabbitmq_publisher_recovery",
   "@node_prerequisite_refusal",
   "@node_capability_roll",
   "@node_capability_unfit",
@@ -1533,12 +1535,12 @@ selections = [
 test = "runtime::materialized_read::reuse_tests::diagnostic_replaced_materialized_snapshot_cache"
 
 [[workload]]
-coverage = "Captured timing cohorts retain their own silence bounds, late sweeps skip missed ticks, and the earliest wake deadline coalesces registrations under its tracked guard without retaining that guard during position scans. Runtime teardown cancels already-due scans before the registry resolves retained acknowledgements. Timers, Notify and scheduling are untracked."
-id = "owner.remote-ack-silence-sweeps"
-invariant = "One fresh diagnostic process ends overrunning silence sweeps through runtime teardown after the sweep in progress, lets the registry resolve the acknowledgement that sweep kept, and records no finding."
+coverage = "Captured timing cohorts retain their own admission bounds, late sweeps skip missed ticks, and the earliest wake deadline coalesces registrations under its tracked guard without retaining that guard during position scans. Runtime teardown cancels already-due scans before the registry resolves retained acknowledgements. Timers, Notify and scheduling are untracked."
+id = "owner.remote-ack-sweeps"
+invariant = "One fresh diagnostic process ends overrunning acknowledgement sweeps through runtime teardown after the sweep in progress, lets the registry resolve the acknowledgement that sweep kept, and records no finding."
 invocation = "owner-tests"
 selections = ["deloxide", "deloxide-order", "deloxide-stress"]
-test = "runtime::remote_dispatch::tests::deloxide_remote_ack_silence_sweeps"
+test = "runtime::remote_dispatch::tests::deloxide_remote_ack_sweeps"
 
 [[workload]]
 coverage = "Bulk queue recovery, charged sequential image preparation, cancellation and memory admission through the production metadata owner. Native and filesystem waits remain untracked."
@@ -1701,7 +1703,7 @@ coverage = "One- and three-node client batches stage two fitting Iceberg rows an
 examples = 2
 feature = "tests/features/runtime/iceberg_emission.feature"
 id = "scenario.iceberg-batch-bytes"
-invariant = "The declared Iceberg BATCH byte limit bounds every committed Parquet file, and an oversized single row follows ON MESSAGE ERROR."
+invariant = "The declared Iceberg BATCH byte limit bounds every committed Parquet file, and an oversized single row reaches the error arms."
 invocation = "scenarios"
 scenario = "Iceberg BATCH MAX SIZE rolls Parquet files and rejects an oversized row"
 selections = ["deloxide", "deloxide-order"]
@@ -1847,13 +1849,13 @@ scenario = "A Kafka ingestor keeps committing its domain offsets after their rep
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A lost remote acknowledgement, source redelivery and bounded correlation retirement."
+coverage = "A record acknowledgement whose return fails once in transport, its resend until delivered and the source's single commit."
 examples = 1
 feature = "tests/features/cluster/lost_remote_acknowledgements.feature"
 id = "scenario.remote-ack-loss"
-invariant = "Losing an acknowledgement on the return path redelivers the record instead of stalling its source and leaves no diagnostic lock finding."
+invariant = "A failed return of an acknowledgement is sent again until delivered, commits the record once without a redelivery, and leaves no diagnostic lock finding."
 invocation = "scenarios"
-scenario = "A record acknowledgement lost on its way back to the relay owner is redelivered instead of stalling its source"
+scenario = "A record acknowledgement whose return fails in transport is sent again and commits its source once"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2343,13 +2345,13 @@ scenario = "Rebinding a VHOST to another version of its TLS bundle refreshes eve
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved concrete branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
+coverage = "Relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "scenario.inferencer-branch-batches"
 invariant = "A batched inferencer scores interleaved records of two branches in one batch for each branch and keeps each branch's rows apart, on one and three nodes."
 invocation = "scenarios"
-scenario = "Batched inferencer isolates interleaved concrete branches"
+scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2717,9 +2719,9 @@ coverage = "Under scheduling stress: a lost remote acknowledgement, source redel
 examples = 1
 feature = "tests/features/cluster/lost_remote_acknowledgements.feature"
 id = "stress.remote-ack-loss"
-invariant = "Losing an acknowledgement on the return path redelivers the record instead of stalling its source and leaves no diagnostic lock finding."
+invariant = "A failed return of an acknowledgement is sent again until delivered, commits the record once without a redelivery, and leaves no diagnostic lock finding."
 invocation = "stress-scenarios"
-scenario = "A record acknowledgement lost on its way back to the relay owner is redelivered instead of stalling its source"
+scenario = "A record acknowledgement whose return fails in transport is sent again and commits its source once"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -2883,13 +2885,13 @@ scenario = "Rebinding a VHOST to another version of its TLS bundle refreshes eve
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved concrete branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
+coverage = "Under scheduling stress: relay delivery and branch tasks of a batched inferencer whose model runs once for each collected batch of two interleaved branches. Each branch task owns its ONNX session without a lock, so the model run itself holds no tracked lock."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "stress.inferencer-branch-batches"
 invariant = "A batched inferencer scores interleaved records of two branches in one batch for each branch and keeps each branch's rows apart, on one and three nodes."
 invocation = "stress-scenarios"
-scenario = "Batched inferencer isolates interleaved concrete branches"
+scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -3467,7 +3469,7 @@ coverage = "Under scheduling stress: one- and three-node client batches stage tw
 examples = 2
 feature = "tests/features/runtime/iceberg_emission.feature"
 id = "stress.iceberg-batch-bytes"
-invariant = "The declared Iceberg BATCH byte limit bounds every committed Parquet file, and an oversized single row follows ON MESSAGE ERROR."
+invariant = "The declared Iceberg BATCH byte limit bounds every committed Parquet file, and an oversized single row reaches the error arms."
 invocation = "stress-scenarios"
 scenario = "Iceberg BATCH MAX SIZE rolls Parquet files and rejects an oversized row"
 selections = ["deloxide-stress"]
@@ -4073,6 +4075,26 @@ scenario = "A model command whose publication met a lapsed leader lease releases
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Transaction model application, tracked impact recording, and the adopted domain pause's drain failure and release after the leader refuses the step's publication and pause release and the adopting drain then times out. Async proposal waits and fault refusals remain untracked."
+examples = 2
+feature = "tests/features/runtime/client_wire_pause_recovery.feature"
+id = "scenario.transaction-pause-adoption-drain-timeout"
+invariant = "A model step that adopts an engaged pause whose drain then times out records the failure, releases the pause under its transaction's lease, records one failed outcome for its command and leaves the domain open for the next mutation."
+invocation = "scenarios"
+scenario = "A model command whose adopted pause does not drain in time releases the pause and records one outcome on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: transaction model application, tracked impact recording, and the adopted domain pause's drain failure and release after a refused publication and pause release and a timed out adopting drain."
+examples = 2
+feature = "tests/features/runtime/client_wire_pause_recovery.feature"
+id = "stress.transaction-pause-adoption-drain-timeout"
+invariant = "A model step that adopts an engaged pause whose drain then times out records the failure, releases the pause under its transaction's lease, records one failed outcome for its command and leaves the domain open for the next mutation."
+invocation = "stress-scenarios"
+scenario = "A model command whose adopted pause does not drain in time releases the pause and records one outcome on <cluster_size> nodes"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "A persisted running domain is installed after bounded construction refusals, with no new configuration or lifecycle command."
 examples = 1
 feature = "tests/features/runtime/runtime_installation_retry.feature"
@@ -4580,6 +4602,8 @@ workloads = [
   "stress.standalone-preflight",
   "scenario.transaction-pause-adoption",
   "stress.transaction-pause-adoption",
+  "scenario.transaction-pause-adoption-drain-timeout",
+  "stress.transaction-pause-adoption-drain-timeout",
   "scenario.transaction-pause-release",
   "stress.transaction-pause-release",
   "scenario.diagnostic-nodes",
@@ -5353,9 +5377,7 @@ workloads = [
 [[owner]]
 path = "src/runtime/remote_ack_owner.rs"
 workloads = [
-  "scenario.runtime-settings-lost-ack",
-  "stress.runtime-settings-lost-ack",
-  "owner.remote-ack-silence-sweeps",
+  "owner.remote-ack-sweeps",
   "scenario.remote-ack-branches",
   "scenario.remote-ack-loss",
   "scenario.remote-ack-restart",
@@ -5812,6 +5834,26 @@ id = "stress.rabbitmq-exchange-provisioned"
 invariant = "An exchange emitter whose exchange is missing stays unopened with that exchange as its transient error, then opens and publishes once the exchange is declared, without losing a record admitted meanwhile."
 invocation = "stress-scenarios"
 scenario = "A RabbitMQ exchange emitter opens once its missing exchange is declared"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Queue emitter resume through the Nervix host after an isolated RabbitMQ application restart on one and three nodes. Connection reuse is observed through broker management. The shared window's async waits and Lapin's internal locks are outside the detector."
+examples = 2
+feature = "tests/features/runtime/rabbitmq_emission.feature"
+id = "scenario.rabbitmq-publisher-recovery"
+invariant = "The publisher delivers the record held during the outage and reuses its recovered connection for the next record."
+invocation = "scenarios"
+scenario = "A RabbitMQ publisher resumes after the broker restarts and reuses its connection"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: queue emitter resume after an isolated RabbitMQ application restart. Connection reuse is observed through broker management. The async confirmation and external driver are outside the detector."
+examples = 2
+feature = "tests/features/runtime/rabbitmq_emission.feature"
+id = "stress.rabbitmq-publisher-recovery"
+invariant = "The publisher delivers the record held during the outage and reuses its recovered connection for the next record."
+invocation = "stress-scenarios"
+scenario = "A RabbitMQ publisher resumes after the broker restarts and reuses its connection"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7108,10 +7150,24 @@ selections = [
 ]
 test = "runtime::emitter_lifecycle::tests::diagnostic_cancellation_retains_one_owner"
 
+[[workload]]
+coverage = "The retained emitter owner resumes, checks a scripted topic and records readiness through the fake host. The scripted topic and the readiness observations each acquire their fixture mutex. External connections and lookup waits are untracked."
+id = "owner.emitter-entity-verification"
+invariant = "A waiting transport makes no lookup. A missing topic keeps its instance unready until verification succeeds through that same instance."
+invocation = "emitter-retained-lifecycle"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::emitter_lifecycle::tests::diagnostic_verification_holds_readiness_until_the_entity_exists"
+
 [[owner]]
 gap = "Other fake publish, preparation and staging scripts retain their separate ordinary/Shuttle tests; this workload drives lifecycle observations only."
 path = "crates/connector-fake/src/emitter.rs"
 workloads = [
+  "owner.emitter-entity-verification",
   "owner.emitter-retained-recovery",
   "owner.emitter-retained-cancellation",
 ]
@@ -7125,9 +7181,25 @@ workloads = []
 gap = "Native payload and subdivision observation callbacks have their connector owner tests; this workload exercises readiness publication only."
 path = "crates/connector-fake/src/emitter_host.rs"
 workloads = [
+  "owner.emitter-entity-verification",
   "owner.emitter-retained-recovery",
   "owner.emitter-retained-cancellation",
 ]
+
+[[owner]]
+gap = "The diagnostic owner runs the lookup and reads its attempt counts. The public Cucumber scenarios also drive the scripted write fault and topic state changes."
+path = "crates/connector-fake/src/provisioned_entity.rs"
+workloads = ["owner.emitter-entity-verification"]
+
+[[owner]]
+gap = "No diagnostic workload instantiates the fake ingestor host. The services it scripts behind an ingestor's handle and its observation log are covered by the fake connector's host tests, the ingestor host's loop tests and the registered Shuttle check shuttle_a_connectors_instance_ends_for_it_only_after_its_host_loop_closed_it; no Deloxide claim covers its lock."
+path = "crates/connector-fake/src/ingestor_host.rs"
+workloads = []
+
+[[owner]]
+gap = "No diagnostic workload leases a scripted pool. The wait log its leases publish through is covered by the fake connector's host tests and the pooled-client tests of the shared client registry; no Deloxide claim covers its lock."
+path = "crates/connector-fake/src/pooled_client.rs"
+workloads = []
 
 [[workload]]
 coverage = "Archive capture and streamed restore reach the state store installation barrier and checkpoint publication locks. Tensor execution, immutable pointer publication, async admission and transport waits are outside Deloxide; the cut Shuttle check and descriptor properties cover those boundaries."
@@ -7246,6 +7318,46 @@ scenario = "Materialized metadata above eight MiB captures and restores on <clus
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
+coverage = "The cluster policy commit, committed node capability reads, and teardown reach tracked control-plane and lifecycle locks. Cadence calculation is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "scenario.runtime-settings-independent-cadences"
+invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invocation = "scenarios"
+scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: The policy commit, capability reads, and teardown reach tracked control-plane and lifecycle locks. Cadence calculation is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "stress.runtime-settings-independent-cadences"
+invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invocation = "stress-scenarios"
+scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Node capability publication and teardown reach tracked control-plane and lifecycle locks. CLI duration parsing is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "scenario.runtime-settings-cadence-overrides"
+invariant = "A node commits and describes all three explicit relay and replica cadences."
+invocation = "scenarios"
+scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: Capability publication and teardown reach tracked control-plane and lifecycle locks. CLI duration parsing is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "stress.runtime-settings-cadence-overrides"
+invariant = "A node commits and describes all three explicit relay and replica cadences."
+invocation = "stress-scenarios"
+scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "Parameter commit and runtime teardown reach tracked control-plane and lifecycle locks; duration arithmetic is synchronous and untracked."
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
@@ -7303,26 +7415,6 @@ id = "stress.runtime-settings-drain-budget"
 invariant = "Domain and gate policy cannot exceed any live node drain or shutdown capability."
 invocation = "stress-scenarios"
 scenario = "A domain drain cannot exceed a live node's shutdown budget on <cluster_size> nodes"
-selections = ["deloxide-stress"]
-
-[[workload]]
-coverage = "Remote correlation and root lifecycle use tracked locks; network loss, elapsed timing, Kafka confirmation and async wake ordering are untracked."
-examples = 1
-feature = "tests/features/cluster/runtime_settings.feature"
-id = "scenario.runtime-settings-lost-ack"
-invariant = "A lost terminal ACK expires under the captured short policy and sequential Kafka ingestion resumes within the measured bound."
-invocation = "scenarios"
-scenario = "A committed silence policy expires a lost forwarded acknowledgement sooner"
-selections = ["deloxide", "deloxide-order"]
-
-[[workload]]
-coverage = "Under scheduling stress: Remote correlation and root lifecycle use tracked locks; network loss, elapsed timing, Kafka confirmation and async wake ordering are untracked."
-examples = 1
-feature = "tests/features/cluster/runtime_settings.feature"
-id = "stress.runtime-settings-lost-ack"
-invariant = "A lost terminal ACK expires under the captured short policy and sequential Kafka ingestion resumes within the measured bound."
-invocation = "stress-scenarios"
-scenario = "A committed silence policy expires a lost forwarded acknowledgement sooner"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7543,6 +7635,26 @@ id = "stress.inferencer-inspection"
 invariant = "Stateful inference publishes typed tensor inspection pages with complete branch headers, exact values or whole-value redaction, bounded paging and stale-cut refusal."
 invocation = "stress-scenarios"
 scenario = "Stateful inference publishes typed tensor inspection pages"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Inference inspection pages through held bulk memory on the capture path scenario.inferencer-inspection takes, claiming only the tracked locks that path acquires. Tensor publication, Arrow copying, async memory admission and transport are outside Deloxide."
+examples = 2
+feature = "tests/features/runtime/inferencer_state_inspection.feature"
+id = "scenario.inferencer-inspection-paging"
+invariant = "An inferencer read whose pages the held bulk memory cannot hold whole ends each page before the tensor that no longer fits and returns every tensor across its pages, without a tracked deadlock."
+invocation = "scenarios"
+scenario = "An inferencer read the bulk memory cannot hold in one page pages through every tensor"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: inference inspection pages through held bulk memory on the capture path stress.inferencer-inspection takes. Tensor publication, Arrow copying, async memory admission and transport are outside Deloxide."
+examples = 2
+feature = "tests/features/runtime/inferencer_state_inspection.feature"
+id = "stress.inferencer-inspection-paging"
+invariant = "An inferencer read whose pages the held bulk memory cannot hold whole ends each page before the tensor that no longer fits and returns every tensor across its pages, without a tracked deadlock."
+invocation = "stress-scenarios"
+scenario = "An inferencer read the bulk memory cannot hold in one page pages through every tensor"
 selections = ["deloxide-stress"]
 
 [[owner]]

@@ -528,13 +528,24 @@ impl Drop for ForcedRecoveryPreparations<'_> {
     }
 }
 
+/// Whether a forced recovery's schedule may be published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum ForcedRecoveryReadiness {
+    /// Every move prepared, or recreates what its destination could not recover.
+    Ready,
+    /// A move's budget passed while the nodes its preparation waited for still lived. Publishing
+    /// would reset state a live replica holds, so the schedule waits for the next scheduling pass,
+    /// which prepares the recovery again.
+    BudgetPassed,
+}
+
 impl ForcedOwnershipRecoveryCoordinator<'_> {
     pub(in crate::application) async fn prepare_schedule(
         &self,
         current: &nervix_models::DomainSchedule,
         target: &mut nervix_models::DomainSchedule,
         attempts: &mut ForcedRecoveryPreparations<'_>,
-    ) {
+    ) -> ForcedRecoveryReadiness {
         let base_schedule_fingerprint = match ownership_handoff_schedule_fingerprint(current) {
             Ok(fingerprint) => fingerprint,
             Err(reason) => {
@@ -544,7 +555,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                     error = %format_args!("{reason:#}"),
                     "forced ownership recovery could not fingerprint the committed schedule"
                 );
-                return;
+                return ForcedRecoveryReadiness::Ready;
             }
         };
         let target_schedule_fingerprint = match ownership_handoff_schedule_fingerprint(target) {
@@ -556,7 +567,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                     error = %format_args!("{reason:#}"),
                     "forced ownership recovery could not fingerprint the target schedule"
                 );
-                return;
+                return ForcedRecoveryReadiness::Ready;
             }
         };
         struct PreparedForcedMove {
@@ -616,26 +627,37 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                                     .prepare_forced_ownership_recovery(request, deadline)
                                     .await;
                             }
+                            // The budget is the recovery's own ceiling: a destination that is slow
+                            // while it lives fails this attempt, and the next pass asks again.
                             let response = self
                                 .interconnect
-                                .request_with_timeout(
+                                .request_by(
                                     &moved.destination,
                                     request,
-                                    self.recovery_budget,
+                                    nervix_interconnect::ExchangeDeadline::OperationCeiling(
+                                        deadline,
+                                    ),
                                 )
-                                .await
-                                .map_err(|error| {
-                                    error.change_context(OwnershipHandoffError::Transport(
-                                        "forced-recovery preparation".to_owned(),
-                                    ))
-                                })?;
+                                .await;
+                            let response = match response {
+                                Ok(response) => response,
+                                Err(error) => {
+                                    let failure = match error.current_context() {
+                                        nervix_interconnect::RequestError::DeadlinePassed {
+                                            ..
+                                        } => OwnershipHandoffError::BudgetPassed,
+                                        _ => OwnershipHandoffError::Transport(
+                                            "forced-recovery preparation".to_owned(),
+                                        ),
+                                    };
+                                    return Err(error.change_context(failure));
+                                }
+                            };
                             response.map_err(OwnershipHandoffError::of_remote_rejection)
                         };
                         match nervix_primitives::time::timeout_at(deadline, preparation).await {
                             Ok(result) => result,
-                            Err(_) => Err(OwnershipHandoffError::deadline(
-                                "state preparation exceeded its captured forced-recovery budget",
-                            )),
+                            Err(_) => Err(Report::new(OwnershipHandoffError::BudgetPassed)),
                         }
                     }
                     None => Err(OwnershipHandoffError::participant(format!(
@@ -652,6 +674,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         }
         #[cfg(feature = "testing")]
         let mut confirmed = false;
+        let mut readiness = ForcedRecoveryReadiness::Ready;
         while let Some(preparation) = preparations.next().await {
             nervix_primitives::task::consume_budget().await;
             let moved = preparation.moved;
@@ -685,6 +708,19 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                         "forced ownership recovery prepared destination state"
                     );
                 }
+                Err(reason) if reason.current_context().is_budget_expiry() => {
+                    readiness = ForcedRecoveryReadiness::BudgetPassed;
+                    warn!(
+                        domain = current.domain.as_str(),
+                        kind = moved.entity.kind.as_str(),
+                        name = moved.entity.identifier.as_str(),
+                        source = %moved.former_owner,
+                        destination = %moved.destination,
+                        error = %format_args!("{reason:#}"),
+                        "forced ownership recovery reached its budget before its destination \
+                         prepared; the next scheduling pass prepares it again"
+                    );
+                }
                 Err(reason) => {
                     Self::mark_reset(
                         node,
@@ -711,6 +747,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
             .fault_injection()
             .observe_forced_recovery_preparation(&current.domain, confirmed)
             .await;
+        readiness
     }
 
     fn reset_every_move(
@@ -1032,7 +1069,7 @@ impl SessionServiceImpl {
             )));
         }
         SessionServiceImpl::verify_ownership_handoff_node_incarnation(
-            &self.live_node_incarnations().await,
+            &self.available_node_incarnations().await,
             &request.destination,
             request.destination_incarnation,
             "destination",
@@ -1068,41 +1105,21 @@ impl SessionServiceImpl {
             .await;
     }
 
-    /// Cluster nodes the cluster considers usable: gossip peers that are not marked unavailable.
+    /// The members the cluster still counts on to run their work.
     ///
-    /// Scheduling and failover read liveness this way, so every leader-orchestrated hold must too.
-    /// A node marked unavailable cannot answer a gate request, and contacting it only spends the
-    /// request deadline before the hold fails.
+    /// Scheduling and failover count on exactly these, so every leader-orchestrated hold must too:
+    /// a member left out of a hold while it keeps its work could admit more of it. A member that
+    /// is recorded lost and answers no probe cannot answer a gate request either, and contacting it
+    /// would only wait out the gate's deadline before the hold fails.
     pub(in crate::application) async fn available_node_ids(&self) -> Vec<ClusterNodeName> {
-        self.available_node_incarnations()
-            .await
-            .into_keys()
-            .collect()
+        self.member_runs().await.members().cloned().collect()
     }
 
-    async fn available_node_incarnations(
+    /// The current run of every member the cluster still counts on.
+    pub(in crate::application) async fn available_node_incarnations(
         &self,
     ) -> BTreeMap<ClusterNodeName, ClusterNodeIncarnation> {
-        let gossip = self.inner.cluster.availability_state().await;
-        let nodes = gossip.latest_nodes_by_id();
-        nodes
-            .into_iter()
-            .filter(|(node_id, _)| !gossip.dead_node_ids.contains(node_id))
-            .map(|(node_id, node)| (node_id, node.incarnation))
-            .collect()
-    }
-
-    pub(in crate::application) async fn live_node_incarnations(
-        &self,
-    ) -> BTreeMap<ClusterNodeName, ClusterNodeIncarnation> {
-        self.inner
-            .cluster
-            .gossip_state()
-            .await
-            .latest_nodes_by_id()
-            .into_iter()
-            .map(|(node_id, node)| (node_id, node.incarnation))
-            .collect()
+        self.member_runs().await.incarnations()
     }
 
     pub(in crate::application) fn verify_ownership_handoff_node_incarnation(
@@ -1142,7 +1159,7 @@ impl SessionServiceImpl {
         &self,
         handoff: &PlannedOwnershipHandoff,
     ) -> OwnershipHandoffResult<()> {
-        let current = self.live_node_incarnations().await;
+        let current = self.available_node_incarnations().await;
         for moved in &handoff.moves {
             for (node, role) in moved
                 .source_nodes()
@@ -1636,7 +1653,7 @@ impl SessionServiceImpl {
         }
         self.verify_ownership_handoff_coordinator(&request.coordination)
             .await?;
-        let current_incarnations = self.live_node_incarnations().await;
+        let current_incarnations = self.available_node_incarnations().await;
         Self::verify_ownership_handoff_node_incarnation(
             &current_incarnations,
             &request.source,
@@ -1823,7 +1840,7 @@ impl SessionServiceImpl {
                 ));
             }
             Self::verify_ownership_handoff_node_incarnation(
-                &self.live_node_incarnations().await,
+                &self.available_node_incarnations().await,
                 local_node,
                 *incarnation,
                 "source",
@@ -1885,7 +1902,7 @@ impl SessionServiceImpl {
             // reaches it here, so the destination refuses it once more before the move commits.
             self.refuse_handoff_destination_while_terminating().await?;
             Self::verify_ownership_handoff_node_incarnation(
-                &self.live_node_incarnations().await,
+                &self.available_node_incarnations().await,
                 local_node,
                 request.destination_incarnation,
                 "destination",
@@ -2176,7 +2193,7 @@ impl SessionServiceImpl {
                         service
                             .refuse_handoff_destination_while_terminating()
                             .await?;
-                        let current_incarnations = service.live_node_incarnations().await;
+                        let current_incarnations = service.available_node_incarnations().await;
                         Self::verify_ownership_handoff_node_incarnation(
                             &current_incarnations,
                             &request.source,
@@ -2301,11 +2318,9 @@ impl SessionServiceImpl {
                         .reconcile_local_ownership_handoff_preparations(&request)
                         .await
                 } else {
-                    let response = service
-                        .inner
-                        .interconnect
-                        .request_with_timeout(&node, request, self.coordination_rpc_timeout())
-                        .await;
+                    // A reconciliation pass waits for every live node: one that is slow costs the
+                    // pass latency, and liveness ends the wait for one that is gone.
+                    let response = service.inner.interconnect.request(&node, request).await;
                     match response {
                         Ok(response) => response
                             .map_err(|error| OwnershipHandoffError::participant(error.to_string())),
@@ -2439,7 +2454,7 @@ impl SessionServiceImpl {
                     self.inner.consensus.local_node_id()
                 )));
             }
-            let current_incarnations = self.live_node_incarnations().await;
+            let current_incarnations = self.available_node_incarnations().await;
             Self::verify_ownership_handoff_node_incarnation(
                 &current_incarnations,
                 &request.source,
@@ -2567,9 +2582,17 @@ impl SessionServiceImpl {
                 let response = self
                     .inner
                     .interconnect
-                    .request_with_timeout(&destination, request, remaining)
+                    .request_by(
+                        &destination,
+                        request,
+                        nervix_interconnect::ExchangeDeadline::OperationCeiling(
+                            handoff.activation_deadline,
+                        ),
+                    )
                     .await
-                    .map_err(|error| OwnershipHandoffError::transport(error.to_string()))?;
+                    .change_context(OwnershipHandoffError::Transport(
+                        "ownership handoff activation".to_owned(),
+                    ))?;
                 response.map_err(OwnershipHandoffError::of_remote_rejection)?;
             }
         }

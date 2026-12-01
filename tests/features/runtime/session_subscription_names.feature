@@ -9,7 +9,7 @@ Feature: Named session subscriptions
     When these Plexus commands are executed on the active session
       """
       CREATE SCHEMA event ( value STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       CREATE SUBSCRIPTION primary_events TO events;
       """
@@ -21,7 +21,7 @@ Feature: Named session subscriptions
     And these Plexus commands are executed on the active session
       """
       CREATE SCHEMA event ( value STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       CREATE SUBSCRIPTION secondary_events TO events;
       """
@@ -93,7 +93,7 @@ Feature: Named session subscriptions
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( value STRING );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       """
     When these Plexus commands are executed on the active session

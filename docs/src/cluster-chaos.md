@@ -48,7 +48,7 @@ names it. The contracts its scenarios verify stay with the chapters that own the
   [Cluster Interconnect](./interconnect.md)
 - domain time: [Domain Clock](./domain-clock.md)
 - guest checkpoints: [WASM State And Recovery](./wasm-state.md)
-- scheduling, the voter observation grace and planned handoffs:
+- scheduling, failover of lost runs and planned handoffs:
   [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover)
 - backup cuts, archives and restore installation:
   [Backup And Restore Architecture](./backup-and-restore-architecture.md), and the statements and
@@ -84,7 +84,8 @@ Bolero obligation, and none of those discharges a suite.
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
-| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, clock, mixed, endpoint, lifetimes, graceful-stop, outward TLS, node-settings and diagnostic evidence |
+| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, outward TLS, node-settings and diagnostic evidence |
+| `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
 | `burst-load.sh`, `negative-outcomes.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome counters, the error-event observers that run inside containers of the image, and the expected failure of a red run |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
@@ -219,12 +220,13 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/generate-baseline.jq` | The records: a run-scoped `event_id`, a `sequence`, the branches `alpha`, `beta` and `gamma` in turn, and content derived from the sequence |
 | `fixtures/stateful.plexus`, `fixtures/generate-stateful.jq` | The stateful scenario's graph and its two interleaved branches |
 | `fixtures/stateful-inference.plexus` | The stateful scenario's inferencer, its output relay and its emitter, installed after `fixtures/stateful.plexus` |
+| `fixtures/stateful-inspection.plexus`, `fixtures/generate-inspection.jq` | The [state inspection](#state-inspection-during-failover) graph, a reorderer and a correlator that hold every row of their own input, installed after the inferencer, and its two batches on two branches |
 | `fixtures/onnx/models/running_sum.onnx` | The stateful inferencer's model: it adds its input to the state it carries and scores the sum |
 | `fixtures/binding-endpoints.plexus`, `fixtures/generate-endpoints.jq` | The binding client graph and its typed records |
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
-| `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, branched WASM processor |
+| `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
 | `fixtures/mixed-burst-loss-leader-peer.json` | An explicit one-step mixed-instability plan the soak suite runs |
 
@@ -233,15 +235,16 @@ The baseline graph has three parts:
 - the Kafka ingestor `chaos_ingestor`, which reads `chaos_input` with
   `OFFSET BY CONSUMER GROUP 'chaos_baseline' START AT EARLIEST`, `MODE ACK SEQUENTIAL` and
   `ACK TIMEOUT 30s`
-- the relay `chaos_records`, branched by `chaos_branch` with `TTL 5m MAX INSTANCES 16 EVICT LRU`
+- the relay `chaos_records`, parametrized by `chaos_branch` with `TTL 5m MAX BRANCHES 16 EVICT LRU`
 - the attached Kafka emitter `chaos_emitter`, which writes `chaos_output` with
   `MODE ACK PARALLEL MAX 16`
 
 The packaged server loads the guest's WebAssembly text directly, so a run needs no guest toolchain.
 The run uploads exactly that file with the packaged CLI's `UPLOAD RESOURCE` and records its SHA-256
 and size under `fixtures.wasm`. `just chaos-wasm-fixture` regenerates the module from the current
-guest ABI. The `nervix-wasm` package's `chaos_branch_counter` test, part of `just test`, fails while
-the checked-in module differs from what the generator writes. The same test drives the module
+guest ABI. The `nervix-wasm` package's `chaos_branch_counter` test, part of `just test` and run alone
+by `just test-chaos-wasm-fixture`, fails while the checked-in module differs from what the generator
+writes. The same test drives the module
 through the host to prove its per-branch counts and its restore from saved state.
 
 The inferencer's model is a checked-in ONNX file, written by `scripts/train_simple_onnx.py`. The
@@ -464,7 +467,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-backup-fault` | The option rules of `backup-fault`, `restore-fresh-cluster` and `backup-cycles`. It also checks the [fault backup verdict](#backup-faults) against synthetic reports: a clean refusal; a refusal that left the destination or a `.nervix-backup-` staging file; a failure without a JSON report or without a backup failure reason; an uncertain failure that keeps its execution reference; a success without an archive; leader-crash archives whose cut was engaged before and after the crash; and an archive whose cut released while the acknowledgement gate held |
 | `just test-chaos-restore` | The option rules of `restore-fault` and `restore-volume`; the padded guest generator's bounds and layout; the node sampler's records, the staging verdicts read from them, including a pair of samples across a restart; and the [restore verdict](#restore-faults) against synthetic reports: a completed restore, one without every step applied, an incomplete one with and without its one failed step, a refusal before and after its target exists, an uncertain failure and an end without a JSON report; and the padded guest's checkpoint wait over a typed WASM state page that is confirmed, uncommitted, left entries unread or was refused |
 | `just test-chaos-backup-state` | The [deduplicator and window verdict](#backup-cycles) over an exact set of outputs and one with replayed copies. It also checks the outputs that a restore which lost deduplicator keys, lost or doubled a window's retained rows, changed a record or dropped an output would produce, and malformed and missing inputs |
-| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit blocks included, on the state owner and off a faulted one |
+| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, a quiet window an observer did not follow throughout, and sources that share an event ID; and every outcome of an expected failure |
@@ -960,7 +963,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `parameter-return` | 3 | A graceful stop of a follower while `ALTER CLUSTER SET` commits a change, a start refused for naming the parameter as its own setting, and its return | 1 s | 1,000, 1,800 s |
 | `parameter-live` | 3 | None; two `ALTER CLUSTER SET` changes applied live | 1 s | 1,000, 1,800 s |
 | `prerequisite-refusal` | 3 | A graceful stop of a follower, a start with a Raft heartbeat outside the compatibility bound, and its return | 1 s | 1,000, 1,800 s |
-| `stateful` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash, pause or partition of the state owner, or a cluster restart | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
+| `stateful` | 1 or 3; one node only with no fault or a cluster restart; `--inspect-state` three nodes with an owner crash | None, or a crash, pause or partition of the state owner, or a cluster restart | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
 | `binding-endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, graceful owner stop/restart, owner crash/restart, or cluster restart | 1 s, and typed package submissions at 250 ms | 1,000 baseline records plus 400 binding records, 1,800 s |
 | `lifetimes` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the state owner, or a cluster restart | 1 s, and `life-load` at 500 ms | 1,000, 2,700 s |
@@ -1051,7 +1054,7 @@ just chaos run backup-cycles --image nervix:debian --nodes 1
 
 This scenario alternates eight quiesced backups and restores with continuous acknowledged Kafka
 traffic. Beside the [backup graph](#backup-under-load), it installs `fixtures/backup-state.plexus`: an
-attached deduplicator and a detached window processor on the graph's branched relay, each with its
+attached deduplicator and a detached window processor on the graph's parametrized relay, each with its
 own output topic.
 
 - **The deduplicator** keys each branch's records by their sequence modulo 30. Exactly the records
@@ -1222,7 +1225,7 @@ The domain
 carries the graph of [Backup Cycles](#backup-cycles) and `fixtures/restore-state.plexus`:
 
 - a Kafka ingestor with domain-owned offsets, which reads `chaos_padded_input`
-- the detached WASM processor `chaos_padded`, branched like the baseline relay, whose guest
+- the detached WASM processor `chaos_padded`, parametrized like the baseline relay, whose guest
   `fixtures/wasm/padded-state-wat.sh` writes for the run. The guest saves exactly 2 MiB of
   pseudo-random bytes for every branch and emits nothing
 
@@ -1231,7 +1234,7 @@ The deployment keeps one state replica, so every guest save stages on an owner a
 The run prepares the restore in order:
 
 1. It starts the load, publishes one record for each of the three branches to
-   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSON`
+   `chaos_padded_input`, and waits until `SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL`
    lists, on one page, a committed checkpoint of every branch that its replica confirmed.
 2. It takes a quiesced backup under the load and verifies it offline, as in
    [Backup Under Load](#backup-under-load). The archive must also hold a 2 MiB guest save of every
@@ -1818,12 +1821,11 @@ The run proceeds in order:
 4. Listeners must return within 120 seconds, the cluster must settle within 150 seconds, and output
    must resume within 90 seconds.
 
-Ownership is judged against the [voter observation
-grace](./control-plane.md#planned-ownership-handoffs-and-failover): a leader waits ten seconds from
-its own process start for gossip to observe every voter before it fails over the work of a voter it
-has not heard from. When every node that led after the restart observed every voter live within ten
-seconds of its own Docker start event, each owner must keep its work. Otherwise failover is
-permitted, and the verdict says which case applied.
+Ownership is judged against the [recorded
+verdicts](./control-plane.md#planned-ownership-handoffs-and-failover): failover moves the work of a
+run the leader recorded lost, and of no other. Each owner must keep its work unless a status sample
+reports its node's run lost in `raft.lost_nodes`, and the verdict lists each reported loss with when
+it was first reported.
 
 Each node must report the same committed configuration as before the crash, and the label probe's
 verdict through every node, in `restart/labels.json`. The consumer group must run only on the
@@ -1833,7 +1835,7 @@ ledger shows that every accepted record was delivered from the replayable ingest
 `results/cluster-restart-progress.json` records:
 
 - the Raft, liveness and retention settings read from Docker inspection
-- the ten-second grace and the external bounds
+- the external bounds
 - the start times and the ownership verdict
 
 The stale-follower, former-owner and cluster-restart scenarios share one findings channel. A product
@@ -2007,13 +2009,13 @@ run commits two changes under load through the leader:
 
 ```plexus
 ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 20s, REMOTE_ACK_ALIVE_INTERVAL = 200ms,
-  REMOTE_ACK_SILENCE_TIMEOUT = 20s;
+  REMOTE_RELAY_TOTAL_TIMEOUT = 10m;
 ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 10s, REMOTE_ACK_ALIVE_INTERVAL = 100ms,
-  REMOTE_ACK_SILENCE_TIMEOUT = 15s;
+  REMOTE_RELAY_TOTAL_TIMEOUT = 5m;
 ```
 
-The first raises the budget the liveness of every established connection derives from, and widens
-the reporting window of every remote delivery. The second restores the deployment's values, which
+The first raises the budget the liveness of every established connection derives from, and extends
+the admission bound of every remote delivery. The second restores the deployment's values, which
 the record must hold before the first change.
 
 [Node Settings](./node-settings.md#committed-parameter-changes) applies a committed change live:
@@ -2156,7 +2158,7 @@ the Kafka consumers in place.
    - the stateful consumer group committed through all 100 records, and the profile group through
      its end
    - every stateful output unchanged
-   - `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSON` listing both branch checkpoints on one
+   - `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL` listing both branch checkpoints on one
      page, committed at their latest revision and confirmed by every assigned replica
    - the materialized relay showing version 2 for both branches
 4. The run then holds the drained state for five configured snapshot intervals, read from Docker
@@ -2168,8 +2170,9 @@ rest on this drained and held boundary rather than on an observed publication, a
 so.
 
 The runner places every stateful entity from its `DESCRIBE` answer. For `chaos_running`,
-`DESCRIBE INFERENCER` names each execution unit with its owner and replicas beside the state that
-owner reports, so the inferencer's placement reads back only once every unit's owner runs it.
+`DESCRIBE INFERENCER` reports each execution unit's owner and replicas beside the state that owner
+reports, a partition's under its label, as in `partition 2 owner: node-1`, so the inferencer's
+placement reads back only once every unit's owner runs it.
 
 **The fault.** The load resumes for four more records and holds again, and version 3 is published.
 The runner reads the fault's boundaries while the load holds, which takes several broker round trips.
@@ -2259,6 +2262,84 @@ inferencer count after the fault. `stateful/verdict-*.json`
 keeps each processor's verdict. A failing verdict is a product finding, and the run continues to the
 baseline ledger before it exits nonzero. `results/stateful-progress.json` records the deployment,
 boundaries, milestone, timings and every verdict.
+
+#### State Inspection During Failover
+
+```bash
+just chaos run stateful --image nervix:debian --fault owner-crash --inspect-state
+just chaos run stateful --image nervix:debian --state-partitions 4 --fault owner-crash --inspect-state
+```
+
+`--inspect-state` reads every state inspection statement family through the packaged CLI while the
+state owner is killed and recovers. It applies only to the three-node `owner-crash`.
+
+**The graph.** `fixtures/stateful-inspection.plexus` adds the reorderer `chaos_reorderer` and the
+correlator `chaos_correlator` beside the stateful graph, parametrized by `chaos_state_branch` and placed
+with it. Their own ingestor reads `chaos_inspect_input` in `MODE NO ACK`, so the rows they hold never
+hold back the stateful source. The reorderer orders by sequence and holds its rows for an hour. The
+correlator waits for a right side that never arrives, so every left row stays pending. Before the
+stateful load starts, the run produces the `held` batch: sequences 3, 1, 4 and 2 of `alpha` and of
+`beta`. After recovery it produces the `recovered` batch: sequences 6 and 5 of each.
+
+**The reads.** Every read goes through a node the fault leaves running, with `FORMAT JSON`, every
+branch selected and the serving node's default row bound, which the graph stays far below. Each
+round reads seven statements:
+
+- `SHOW RELAY chaos_profiles MATERIALIZED STATE`
+- `SHOW DEDUPLICATOR chaos_dedup STATE`
+- `SHOW WINDOW PROCESSOR chaos_window STATE`
+- `SHOW REORDERER chaos_reorderer STATE`
+- `SHOW CORRELATOR chaos_correlator STATE`
+- `SHOW WASM PROCESSOR chaos_counter STATE`
+- `SHOW INFERENCER chaos_running STATE`
+
+A typed refusal is an observation, as a page is. Only an answer without the typed envelope is
+unreadable. The run reads in four phases:
+
+1. **The milestone.** With the stateful source drained and held, and once both processors report
+   the `held` batch, the run reads every family. It also reads the `DESCRIBE` placement of every
+   entity, the live incarnations `DESCRIBE CLUSTER` names, and a first page of two deduplicator
+   keys, whose continuation it keeps.
+2. **The outage.** As soon as the kill is proven, one read of every family starts in the
+   background, beside the wait for the survivors to take the state over.
+3. **The failover.** Once `DESCRIBE` names a survivor for every entity, and while the killed node is
+   still down, each family is read until it answers a page: every 2 seconds, within 120 seconds for
+   all of them. The run keeps every refused attempt, then reads the placement and the incarnations.
+4. **The recovery.** After the killed node has restarted and the cluster has settled, the run
+   produces the `recovered` batch and waits for both processors to report it. It then reads every
+   family, the placement and the incarnations again, and resumes the milestone's continuation.
+
+**The verdict.** `verify-inspection-evidence.sh` judges `stateful/inspection/` into
+`stateful/verdict-inspection.json`:
+
+- **Pages.** Every page lists each execution unit once, its counts are the sum of its units', every
+  branch is `alpha` or `beta`, and it leaves nothing it selected unread.
+- **Owners.** Every unit names the owner `DESCRIBE` names at that time, and was served by that node
+  in the incarnation `DESCRIBE CLUSTER` lists for it then. Its owner is never among its replicas.
+  At the milestone the owner is the state owner. During the outage and the failover it is never the
+  killed node.
+- **Stages.** Processor state reads as `live`. A materialized relay reads as `live` or `stored`: a
+  promoted owner whose relay execution has not started yet answers from the copy its own storage
+  holds, and labels the read `stored`. The run cannot force that answer, so the verdict records the
+  stages it saw.
+- **The outage.** An outage read, and each failover attempt before its page, is either refused as
+  `owner_unavailable`, `not_ready` or `deadline`, or is a page a live owner served.
+- **Durable state.** At the milestone the state is known exactly: both branches hold profile
+  version 2, the deduplicator remembers keys and the window retains rows of both branches, the
+  inferencer reports both branches, and the reorderer and the correlator hold exactly the `held`
+  batch. After the fault, the relay still holds profile version 2 or later for both branches, the
+  deduplicator still remembers every key read at the milestone, and the WASM processor lists one
+  guest checkpoint for each branch.
+- **Held rows.** The reorderer's and the correlator's rows are task-owned and not replicated, so the
+  `held` batch may be lost with the killed owner. After the fault, neither holds a row its input
+  never carried. After recovery, both hold the `recovered` batch.
+- **The continuation.** The milestone's continuation, resumed after recovery, is refused as
+  `stale_continuation`.
+
+No read is answered by a replica beside the owner: every read is answered by the unit's current
+owner. A failing verdict is a product finding. `results/stateful-progress.json` records the owners,
+stages, outage refusals and failover refusals the verdict saw, and the answer to the stale
+continuation.
 
 ### Endpoints
 
@@ -2410,7 +2491,7 @@ just chaos run lifetimes --image nervix:debian --nodes 1 --fault cluster-restart
 which keeps its own traffic and exact ledger. A separate kcat container produces records to
 `chaos_life_input`, one every 500 ms. Four branches, red, blue, gold and green, interleave strictly,
 and every record carries its index within its branch. Three parametrizers govern lifetimes:
-one with a ten-minute TTL and a ceiling of 16 instances, which a branched window that computes
+one with a ten-minute TTL and a ceiling of 16 instances, which a parametrized window that computes
 sketches requires and four branches never reach, one that expires after 20 seconds without
 activity, and one bounded to two instances with `EVICT LRU`. The life ingestor's relay feeds four
 paths, each with its own attached Kafka emitter and output topic:
@@ -2990,7 +3071,7 @@ The baseline path keeps its own traffic in its own domain, and its ledger stays 
 
 **The graph.** `fixtures/alteration-handover.plexus` runs in its own domain, `chaos_alter`. A Kafka
 ingestor that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own
-topic into one branched relay. A deduplicator keyed on the event ID, branched by the record's branch
+topic into one parametrized relay. A deduplicator keyed on the event ID, parametrized by the record's branch
 name, feeds a Kafka emitter with an idempotent producer. Its branch has no instance limit, and its
 relays have room to spare.
 
@@ -3499,6 +3580,7 @@ The `smoke` suite runs in seven shards:
 | 5 | `binding-endpoints-1-cluster-restart` | `binding-endpoints --nodes 1 --fault cluster-restart` | 12 |
 | 6 | `ingestor-metrics-owner-crash` | `ingestor-owner-crash --connector-metrics --nodes 3 --records 3` | 10 |
 | 6 | `emitter-metrics-owner-crash` | `emitter-owner-crash --connector-metrics --nodes 3` | 10 |
+| 6 | `inspection-partitions-3-owner-crash` | `stateful --nodes 3 --state-partitions 4 --fault owner-crash --inspect-state` | 30 |
 | 7 | `capability-roll` | `capability-roll` | 10 |
 | 7 | `parameter-return` | `parameter-return` | 9 |
 | 7 | `parameter-live` | `parameter-live` | 7 |
@@ -3540,9 +3622,9 @@ shards:
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
-| 15 | `stateful-partitions-3-owner-crash` 25 |
+| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each |
-| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12 |
+| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `inspection-3-owner-crash` 30 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10 |
 
 A few soak entries need explanation:
@@ -3976,7 +4058,7 @@ and requalified with the scenario that found it:
 | [Cluster Chaos 22](https://app.clickup.com/t/86bc947an) | A resolution addressed to an earlier incarnation of a node could resolve an unrelated pending acknowledgement or admission of its new process. The IDs are now bound to the registering incarnation |
 | [Cluster Chaos 23](https://app.clickup.com/t/86bc947b1) | In consumer-group mode, a rewind could stall on a partition that a rebalance had moved away, which left the ingestor stalled after the rejection that triggered the rewind |
 | [Cluster Chaos 24](https://app.clickup.com/t/86bc947bp) | The leader re-added a restarted voter at its new interconnect address on every one-second pass, instead of recording the address once |
-| [Cluster Chaos 32](https://app.clickup.com/t/86bc95vz6) | A forwarded record acknowledgement lost during burst loss stalled an `ACK SEQUENTIAL` ingestor. A node now fails a forwarded acknowledgement its receiver stops reporting, as [Cluster Interconnect](./interconnect.md#record-acknowledgements-the-receiver-stops-reporting) describes |
+| [Cluster Chaos 32](https://app.clickup.com/t/86bc95vz6) | A forwarded record acknowledgement lost during burst loss stalled an `ACK SEQUENTIAL` ingestor. A receiver now sends a forwarded acknowledgement until it is delivered, and a node fails one only when its receiver leaves the cluster or the receiver run that admitted it ends, as [Cluster Interconnect](./interconnect.md#record-acknowledgements-follow-the-receiver-run) describes |
 | [Cluster Chaos 39](https://app.clickup.com/t/86bcd4hzv) | A restarted voter lost its work when gossip heard of it before observing it live |
 | [Cluster Chaos 40](https://app.clickup.com/t/86bcd8q49) | A stopping follower's drain needed a user password. It now uses the node's own certificate |
 | [Cluster Chaos 43](https://app.clickup.com/t/86bcdg30p) and [58](https://app.clickup.com/t/86bcdknqt) | A restarted window owner discarded its open windows. The restore was then requalified on an official image |

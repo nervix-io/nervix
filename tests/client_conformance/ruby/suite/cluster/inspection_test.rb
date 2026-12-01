@@ -12,6 +12,7 @@ module RubySuite
       assert_instance_of NX::NodeInspection, nodes
       assert_equal ['node-1'], nodes.names
       assert_includes nodes.json, '"architecture":'
+      assert_includes nodes.json, '"lost":null'
       # ANCHOR_END: node_inspection
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end
@@ -19,11 +20,11 @@ module RubySuite
     def test_inspection_metadata_and_verified_frames_survive_their_parents
       relay = unique('inspected')
       ingestor = unique('inspect_in')
-      completed("CREATE RELAY #{relay} SCHEMA suite_row UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
+      completed("CREATE RELAY #{relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} FROM SCHEMA suite_row " \
                 "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s " \
-                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{relay} INHERIT ALL UNBRANCHED " \
-                'FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;')
+                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{relay} INHERIT ALL UNPARAMETRIZED " \
+                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
       writing = producer(session, ingestor)
       begin
         submission = writing.submit(build(writing.schema, 71), cancel: RubySuite.deadline)
@@ -41,7 +42,13 @@ module RubySuite
         assert_equal 'LICENSE', license_inspection.entity_kind
         assert_nil license_inspection.rejection
         assert_equal 2, license_inspection.counts.rows
-        outcome = execute("SHOW RELAY #{relay} MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;", reader)
+        summary, _, transitions = license_inspection.units.fetch(0).sections
+        facts = (summary.schema.fields + transitions.schema.fields).to_h { |field| [field.name, field.type] }
+        assert_equal NX::FieldType::STRING, facts.fetch('policy')
+        assert_equal NX::FieldType::DATETIME, facts.fetch('licensing_time')
+        assert_equal NX::FieldType::U64, facts.fetch('cluster_key_generation')
+        assert_equal NX::FieldType::BOOL, facts.fetch('acknowledged')
+        outcome = execute("SHOW RELAY #{relay} MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", reader)
         assert_instance_of NX::Outcome, outcome
         inspection = outcome.state_inspection
         assert_instance_of NX::Inspection, inspection

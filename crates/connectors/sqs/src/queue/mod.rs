@@ -24,6 +24,13 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        dns,
+        reason = "the SQS queue emitter builds its client over its node's resolver when it opens"
+    )
+)]
 
 mod connection;
 mod ingestor;
@@ -34,7 +41,7 @@ use std::fmt::Debug;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use async_trait::async_trait;
 use aws_sdk_sqs::{
-    error::SdkError,
+    error::{ProvideErrorMetadata, SdkError},
     operation::get_queue_url::GetQueueUrlError,
     types::{MessageAttributeValue, SendMessageBatchRequestEntry},
 };
@@ -53,7 +60,7 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, PropertyType, SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM,
+    ClientConfigEntry, ExternalErrorCode, PropertyType, SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM,
     SQS_MESSAGE_SIZE_MAXIMUM, SqsSend, Timestamp,
 };
 use nervix_primitives::time::Instant;
@@ -89,12 +96,13 @@ fn max_request_bytes() -> usize {
 }
 
 /// What one SQS emitter sends to: its client entries, queue name and request shape.
+///
+/// The node resolver every connection of the client resolves the endpoint host through reaches
+/// the emitter through its host handle.
 pub struct SqsQueueEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
     pub queue: nervix_models::SqsQueueName,
     pub send: SqsSend,
-    /// The node resolver every connection of the client resolves the endpoint host through.
-    pub dns: DnsResolver,
 }
 
 pub struct SqsQueueEmitter {
@@ -154,6 +162,41 @@ enum SqsRecordError {
 }
 
 type SqsRecordResult<T> = Result<T, Report<SqsRecordError>>;
+
+impl SqsRecordError {
+    /// The rejection of record `record`, which `error` refuses before it is sent, so no queue
+    /// answered it with a code: a message larger than SQS accepts, or with more attributes than it
+    /// carries, is over the destination's limit, and every other refusal names a value SQS cannot
+    /// hold.
+    fn rejected(
+        error: &Report<Self>,
+        record: EmitterRecordId,
+        occurred_at: Timestamp,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        let message = format!("{error:#}");
+        match error.current_context() {
+            Self::AttributeCount { .. } | Self::RequestSize { .. } => {
+                RejectedEmitterMember::over_destination_limit(record, occurred_at, message, None)
+            }
+            Self::InvalidBodyEncoding
+            | Self::ForbiddenBodyCharacter
+            | Self::AttributeNameLength
+            | Self::ReservedAttributePrefix { .. }
+            | Self::InvalidAttributeName { .. }
+            | Self::ForbiddenAttributeCharacter { .. }
+            | Self::EmptyAttributeValue { .. }
+            | Self::BuildAttribute { .. }
+            | Self::MessageGroupLength
+            | Self::MessageGroupCharacter
+            | Self::UndeclaredAttributeType { .. }
+            | Self::DeduplicationIdLength
+            | Self::DeduplicationIdCharacter
+            | Self::Delay { .. } => {
+                RejectedEmitterMember::unrepresentable(record, occurred_at, message)
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct PreparedSqsRecord {
@@ -265,21 +308,63 @@ impl PreparedSqsRecord {
         })
     }
 
-    fn rejected(&self, reason: String) -> RejectedEmitterMember<EmitterRecordId> {
-        RejectedEmitterMember::external(self.record, self.occurred_at, reason)
+    /// The rejection of this record the queue refused, with the error code the queue named the
+    /// refusal with, or `None` where its answer named none.
+    fn rejected(
+        &self,
+        reason: String,
+        code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::external(self.record, self.occurred_at, reason, code)
+    }
+
+    /// The rejection of this record the queue refused as longer than it accepts, with the error
+    /// code the queue named the refusal with.
+    fn over_destination_limit(
+        &self,
+        reason: String,
+        code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::over_destination_limit(self.record, self.occurred_at, reason, code)
     }
 }
 
+/// The code SQS fails a batch entry with whose message is longer than the queue accepts.
+const MESSAGE_TOO_LONG: &str = "MessageTooLong";
+
+/// The error code a queue service named a failed request with, as `error.external_code` holds it,
+/// such as `InvalidMessageContents`.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "reads the code the external AWS SDK parsed from the queue \
+                               service's error answer; no internal runtime ownership is inferred")
+)]
+fn service_code(error: &impl ProvideErrorMetadata) -> Option<ExternalErrorCode> {
+    let code = error.code()?;
+    ExternalErrorCode::new(code)
+}
+
+/// The entries of a batch request the queue's answer left unresolved, which fail the request for
+/// the host to retry.
+struct UnresolvedBatch {
+    /// Why each entry is unresolved.
+    reason: String,
+    /// The error code the queue failed the first such entry with, which a batch the emitter gives
+    /// up on names as `error.external_code`.
+    code: Option<ExternalErrorCode>,
+}
+
 impl SqsQueueEmitter {
-    async fn prepare(
-        config: SqsQueueEmitterConfig,
-        _host: EmitterHost,
-    ) -> EmitterStartResult<Self> {
+    async fn prepare(config: SqsQueueEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
+        // A node without its resolver cannot open the emitter at all, so that is reported before
+        // anything its configuration says.
+        let dns = host
+            .dns()
+            .change_context(EmitterOpenError::Initialize { connector: SQS })?;
         let SqsQueueEmitterConfig {
             config,
             queue,
             send,
-            dns,
         } = config;
         let client = Self::client_from_config(&config, dns).await?;
         Ok(Self {
@@ -326,11 +411,11 @@ impl SqsQueueEmitter {
             .as_service_error()
             .is_some_and(GetQueueUrlError::is_queue_does_not_exist);
         if missing {
-            return Report::new(EmitterOpenError::MissingExternalEntity {
-                connector: SQS,
-                kind: "SQS queue",
-                name: queue.to_string(),
-            })
+            return Report::new(EmitterOpenError::missing_external_entity(
+                SQS,
+                "SQS queue",
+                queue.to_string(),
+            ))
             .attach_printable(failure.description());
         }
         failure.report(EmitterOpenError::Initialize { connector: SQS })
@@ -383,14 +468,21 @@ impl SqsQueueEmitter {
                         .as_service_error()
                         .is_some_and(|error| error.is_invalid_message_contents()) =>
                 {
-                    outcome.reject(record.rejected(format!("SQS rejected the record: {error}")));
+                    outcome.reject(record.rejected(
+                        format!("SQS rejected the record: {error}"),
+                        service_code(&error),
+                    ));
                 }
                 Err(error) => {
-                    outcome.fail(
-                        self.client
-                            .failed(SqsRequest::Send, &error)
-                            .report(EmitterWriteError::Publish { connector: SQS }),
-                    );
+                    let code = service_code(&error);
+                    let mut failure = self
+                        .client
+                        .failed(SqsRequest::Send, &error)
+                        .report(EmitterWriteError::Publish { connector: SQS });
+                    if let Some(code) = code {
+                        failure = failure.attach(code);
+                    }
+                    outcome.fail(failure);
                     return;
                 }
             }
@@ -424,16 +516,24 @@ impl SqsQueueEmitter {
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) => {
-                    outcome.fail(
-                        self.client
-                            .failed(SqsRequest::SendBatch, &error)
-                            .report(EmitterWriteError::Publish { connector: SQS }),
-                    );
+                    let code = service_code(&error);
+                    let mut failure = self
+                        .client
+                        .failed(SqsRequest::SendBatch, &error)
+                        .report(EmitterWriteError::Publish { connector: SQS });
+                    if let Some(code) = code {
+                        failure = failure.attach(code);
+                    }
+                    outcome.fail(failure);
                     return;
                 }
             };
-            if let Some(reason) = Self::apply_batch_response(&records, &response, outcome) {
-                outcome.fail(Self::publish_error(reason));
+            if let Some(unresolved) = Self::apply_batch_response(&records, &response, outcome) {
+                let mut failure = Self::publish_error(unresolved.reason);
+                if let Some(code) = unresolved.code {
+                    failure = failure.attach(code);
+                }
+                outcome.fail(failure);
                 return;
             }
         }
@@ -479,9 +579,10 @@ impl SqsQueueEmitter {
         records: &[PreparedSqsRecord],
         response: &aws_sdk_sqs::operation::send_message_batch::SendMessageBatchOutput,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
-    ) -> Option<String> {
+    ) -> Option<UnresolvedBatch> {
         let mut accounted = vec![false; records.len()];
         let mut infrastructure_reasons = Vec::new();
+        let mut infrastructure_code = None;
         for success in response.successful() {
             match Self::batch_entry_index(success.id(), records.len()) {
                 Some(index) if !accounted[index] => {
@@ -503,13 +604,21 @@ impl SqsQueueEmitter {
                 Some(index) if !accounted[index] => {
                     accounted[index] = true;
                     let reason = format!("SQS batch entry failed with {}", failure.code());
+                    let code = ExternalErrorCode::new(failure.code());
                     if Self::is_record_failure(
                         failure.sender_fault(),
                         failure.code(),
                         failure.message(),
                     ) {
-                        outcome.reject(records[index].rejected(reason));
+                        outcome.reject(if failure.code() == MESSAGE_TOO_LONG {
+                            records[index].over_destination_limit(reason, code)
+                        } else {
+                            records[index].rejected(reason, code)
+                        });
                     } else {
+                        if infrastructure_code.is_none() {
+                            infrastructure_code = code;
+                        }
                         infrastructure_reasons.push(reason);
                     }
                 }
@@ -531,7 +640,13 @@ impl SqsQueueEmitter {
                 ));
             }
         }
-        (!infrastructure_reasons.is_empty()).then(|| infrastructure_reasons.join("; "))
+        if infrastructure_reasons.is_empty() {
+            return None;
+        }
+        Some(UnresolvedBatch {
+            reason: infrastructure_reasons.join("; "),
+            code: infrastructure_code,
+        })
     }
 
     fn batch_entry_id(index: usize) -> String {
@@ -661,7 +776,7 @@ impl SqsQueueEmitter {
             return false;
         }
         match code {
-            "InvalidMessageContents" | "MessageTooLong" => true,
+            "InvalidMessageContents" | MESSAGE_TOO_LONG => true,
             "InvalidParameterValue" => {
                 let message = message.unwrap_or_default().to_ascii_lowercase();
                 !message.contains("deduplication")
@@ -809,11 +924,9 @@ impl RecordEmitter for SqsQueueEmitter {
             let occurred_at = record.occurred_at;
             match PreparedSqsRecord::new(record) {
                 Ok(record) => prepared.push(record),
-                Err(error) => outcome.reject(RejectedEmitterMember::external(
-                    record_id,
-                    occurred_at,
-                    error.to_string(),
-                )),
+                Err(error) => {
+                    outcome.reject(SqsRecordError::rejected(&error, record_id, occurred_at))
+                }
             }
         }
         match self.send {
@@ -849,6 +962,7 @@ mod tests {
 
     use aws_sdk_sqs::{error::ConnectorError, types::error::QueueDoesNotExist};
     use nervix_connector::RecordEnvelope;
+    use nervix_models::{MessageErrorOperation, RejectedErrorClass};
 
     use super::*;
     use crate::queue::connection_tests::Fixture;
@@ -882,6 +996,54 @@ mod tests {
             });
         }
         headers
+    }
+
+    /// A message larger than SQS accepts, or with more attributes than it carries, is over the
+    /// destination's limit; a value SQS cannot hold is a `validation` refusal of `publish`. Each is
+    /// found before sending, so none carries a code.
+    #[test]
+    fn a_local_refusal_is_over_the_destination_limit_or_a_value_sqs_cannot_hold() {
+        let ten_attributes = (0..11)
+            .map(|index| (format!("attribute_{index}"), "value".to_string()))
+            .collect::<Vec<_>>();
+        let crowded =
+            record(0, b"body".to_vec()).with_typed_headers(string_headers(ten_attributes));
+        let empty_value = record(1, b"body".to_vec())
+            .with_typed_headers(string_headers(vec![("tenant".to_string(), String::new())]));
+        let oversized = record(2, vec![b'x'; max_request_bytes() + 1]);
+        for (record, class, refusal) in [
+            (
+                crowded,
+                RejectedErrorClass::DestinationLimit,
+                "SQS message has 11 attributes; the service permits at most 10",
+            ),
+            (
+                empty_value,
+                RejectedErrorClass::Validation,
+                "SQS message attribute 'tenant' has an empty value, which SQS does not accept",
+            ),
+            (
+                oversized,
+                RejectedErrorClass::DestinationLimit,
+                "SQS message is",
+            ),
+        ] {
+            let id = record.id;
+            let occurred_at = record.occurred_at;
+            let Err(error) = PreparedSqsRecord::new(record) else {
+                panic!("record {id:?} is refused before it is sent");
+            };
+            let rejection = SqsRecordError::rejected(&error, id, occurred_at);
+            assert_eq!(rejection.id, id);
+            assert_eq!(rejection.error.class, class, "{refusal}");
+            assert_eq!(rejection.error.operation, MessageErrorOperation::Publish);
+            assert_eq!(rejection.error.external_code, None);
+            assert!(
+                rejection.error.message.starts_with(refusal),
+                "{}",
+                rejection.error.message
+            );
+        }
     }
 
     fn prepared(payload_bytes: usize) -> PreparedSqsRecord {
@@ -1082,14 +1244,14 @@ mod tests {
             (),
         );
         let missing = SqsQueueEmitter::queue_lookup_error(&client, "missing-queue", &missing);
-        assert!(matches!(
+        assert_eq!(
             missing.current_context(),
-            EmitterOpenError::MissingExternalEntity {
-                connector: SQS,
-                kind: "SQS queue",
-                name,
-            } if name == "missing-queue"
-        ));
+            &EmitterOpenError::missing_external_entity(
+                SQS,
+                "SQS queue",
+                "missing-queue".to_string()
+            ),
+        );
 
         let refused = SdkError::<GetQueueUrlError, ()>::dispatch_failure(ConnectorError::io(
             "connection refused".into(),
@@ -1667,8 +1829,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![EmitterRecordId::new(1)]
         );
-        assert!(infrastructure.contains("SQS batch entry failed with ServiceUnavailable"));
-        assert!(infrastructure.contains("SQS omitted a result for batch entry m3"));
+        assert_eq!(
+            outcome.rejected[0].error.external_code,
+            ExternalErrorCode::new("InvalidMessageContents"),
+            "the refused entry carries the code the queue failed it with"
+        );
+        assert!(
+            infrastructure
+                .reason
+                .contains("SQS batch entry failed with ServiceUnavailable")
+        );
+        assert!(
+            infrastructure
+                .reason
+                .contains("SQS omitted a result for batch entry m3")
+        );
+        assert_eq!(
+            infrastructure.code,
+            ExternalErrorCode::new("ServiceUnavailable"),
+            "the retried batch keeps the code the queue failed its first entry with"
+        );
     }
 
     #[test]
@@ -1757,5 +1937,71 @@ mod tests {
                 "{value}: unexpected error: {error:?}"
             );
         }
+    }
+
+    fn orders_queue() -> nervix_models::SqsQueueName {
+        nervix_models::SqsQueueName::parse(crate::queue::connection_tests::QUEUE)
+            .expect("a fixed queue name is valid")
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
+        let opened = <SqsQueueEmitter as nervix_connector::EmitterConnector>::open(
+            SqsQueueEmitterConfig {
+                // The entries name no endpoint, which alone is a configuration failure the host
+                // gives up on: the node's missing resolver is reported before it.
+                config: Vec::new(),
+                queue: orders_queue(),
+                send: SqsSend::Single,
+            },
+            nervix_connector_fake::FakeEmitterHost::default().host(),
+        )
+        .await;
+        let error = match opened {
+            Ok(_) => panic!("an emitter that dials its endpoint by name needs its node's resolver"),
+            Err(error) => error,
+        };
+
+        // The failure is the node's, not the configuration's, so the host opens the emitter again.
+        assert_eq!(
+            *error.current_context(),
+            EmitterOpenError::Initialize { connector: SQS }
+        );
+        assert_eq!(
+            error
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
+            Some(&nervix_connector::HostServiceError::DnsNotInstalled)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_builds_its_client_over_the_resolver_of_the_handle_it_is_opened_with() {
+        let fixture = Fixture::start().await;
+        let mut opened = <SqsQueueEmitter as nervix_connector::EmitterConnector>::open(
+            SqsQueueEmitterConfig {
+                config: client_config("275"),
+                queue: orders_queue(),
+                send: SqsSend::Single,
+            },
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(fixture.dns())
+                .host(),
+        )
+        .await
+        .expect("the node provides the resolver the client dials through");
+
+        // Opening built the client alone: the emitter looks its queue up when it resumes.
+        assert!(opened.needs_resume());
+        let timeout = opened
+            .client
+            .sdk()
+            .config()
+            .timeout_config()
+            .expect("SQS client should have a request timeout");
+        assert_eq!(
+            timeout.operation_timeout(),
+            Some(Duration::from_millis(275))
+        );
     }
 }

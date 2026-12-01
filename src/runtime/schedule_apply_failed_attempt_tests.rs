@@ -17,9 +17,10 @@
 use std::collections::BTreeMap;
 
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateRelay,
-    CreateSchema, DeduplicatorName, DomainSchedule, ModelKind, ModelName, NodeRef, NodeUnitRef,
-    ParseAsType, ProcessorInputs, ProcessorOutputs, RelayBranching, SchemaField, SchemaName, Unit,
+    AckMode, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateRelay, CreateSchema,
+    DeduplicatorName, DomainSchedule, ModelKind, ModelName, NodeParametrization, NodeRef,
+    NodeUnitRef, ParseAsType, ProcessorInputs, ProcessorOutputs, RelayParametrization, SchemaField,
+    SchemaName, Unit,
 };
 use nonzero_ext::nonzero;
 
@@ -40,7 +41,7 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> DomainSchedule {
             name: named(name),
             schema: event_schema.clone(),
             buffer: nonzero!(2usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         }))
     };
@@ -63,7 +64,7 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> DomainSchedule {
                         interval: "100ms".to_string(),
                         max_batch_size: "1MiB".to_string(),
                     }),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 deduplicate_on: vec![expression(key)],
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,

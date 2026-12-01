@@ -1,12 +1,12 @@
-//! Pulsar ingestor runtime composition.
+//! Pulsar topic ingestor composition from its typed start plan, and the retirement of its input.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the Pulsar connector plan with the declared acknowledgement policy,
-//!   host-owned intake and the domain-qualified name its consumers register under, and retiring
-//!   an input by removing its owned subscription when the replacement no longer reads it.
-//! - **Depends on.** The connector ingestor contract, the Pulsar connector, and pre-resolved runtime
-//!   execution handles.
+//! - **Owns.** Converting the decided Pulsar topic plan to its connector's plan, under the
+//!   domain-qualified name its consumers register with, and retiring an input by removing its owned
+//!   subscription when the replacement no longer reads it.
+//! - **Depends on.** The composition path, the Pulsar connector, the decided start plan and
+//!   pre-resolved runtime execution handles.
 //! - **Must not know.** The Pulsar driver, consumer lifecycle, Plexus parsing, registry validation,
 //!   or placement computation.
 
@@ -16,16 +16,17 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::IngestorConnector as _;
+use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_pulsar::{
     PulsarAckReceipts, PulsarTopicIngestor, PulsarTopicIngestorPlan, PulsarTopicIngestorSettings,
 };
-use nervix_models::ClientConfigEntry;
+use nervix_models::{ClientConfigEntry, IngestAcknowledgement};
 
 use super::{
     super::*,
     IngestorConnectorStartError, IngestorStartError,
-    connector::{BrokerIngestorStart, IngestorStart},
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition},
+    connector_host::IngestorEntityServices,
 };
 
 const _: () = assert!(matches!(
@@ -33,37 +34,32 @@ const _: () = assert!(matches!(
     nervix_models::IngestorEntityKind::Pulsar(nervix_models::PulsarIngestorEntity::Topic)
 ));
 
-impl PulsarTopicIngestorStartPlan {
-    pub(super) async fn compose(
-        self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let resolved = runtime
-            .resolve_client_config(
-                &ingestor.domain,
-                self.client.mount.as_ref(),
-                &self.client.config,
-            )
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let connector = PulsarTopicIngestorPlan::connect(
-            self.settings(&resolved.entries, ingestor),
-            runtime.outward_tls(),
-        )
-        .await
-        .change_context_lazy(|| ingestor.initialize_failure())?;
-        BrokerIngestorStart {
-            connector,
-            instances: self.instances,
-            acknowledgement: self.mode.acknowledgement(),
-            buffered_intake: false,
-            flush_each_intake: false,
-            client_mounts: resolved.mounts.into_iter().collect(),
-        }
-        .open::<PulsarTopicIngestor>(runtime, ingestor)
-        .await
+impl IngestorComposition for PulsarTopicIngestorStartPlan {
+    type Connector = PulsarTopicIngestor;
+    type Loop = BrokerLoop;
+    type Client = ResolvedClientConfig;
+
+    fn instances(&self) -> NonZeroU64 {
+        self.instances
     }
 
+    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+        self.mode.acknowledgement()
+    }
+
+    async fn connector_plan(
+        self,
+        unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        host: &IngestorHost,
+    ) -> error_stack::Result<PulsarTopicIngestorPlan, IngestorStartError> {
+        PulsarTopicIngestorPlan::connect(self.settings(&client.entries, unit.ingestor), host)
+            .await
+            .change_context_lazy(|| unit.ingestor.initialize_failure())
+    }
+}
+
+impl PulsarTopicIngestorStartPlan {
     /// Removes an owned subscription the replacement does not read, after this input's exact
     /// ingestor tasks stop. The caller reports failures best-effort and still starts the replacement.
     pub(super) async fn retire_before(
@@ -105,7 +101,10 @@ impl PulsarTopicIngestorStartPlan {
                 return Ok(());
             }
         }
-        PulsarTopicIngestorPlan::remove_subscription(settings, runtime.outward_tls())
+        // The removal reaches this node as the retired ingestor's own connector does: through a
+        // handle of that ingestor, which ends with the removal.
+        let host = runtime.ingestor_connector_host(ingestor, IngestorEntityServices::default());
+        PulsarTopicIngestorPlan::remove_subscription(settings, host.handle())
             .await
             .change_context_lazy(context)
     }

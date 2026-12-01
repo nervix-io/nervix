@@ -41,9 +41,10 @@ use crate::{
     ConnectorKind, DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm,
     EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
     EmitterReference, EmitterReferenceKind, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, PositionClass,
+    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
+    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
+    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush, NodeResolverUse,
+    PositionClass,
 };
 
 mod client;
@@ -305,7 +306,14 @@ impl IngestorDeclaration for SyslogListenerIngestor {
         headers: None,
         metadata: SYSLOG_LISTENER_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: true,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::EveryNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // It binds a listener and dials nothing.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::Syslog),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -447,6 +455,7 @@ impl EmitterDeclaration for SyslogCollectorEmitter {
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: None,
         bounds: SYSLOG_COLLECTOR_BOUNDS,
     };
 }

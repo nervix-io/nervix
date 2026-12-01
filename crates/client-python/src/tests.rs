@@ -10,6 +10,8 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
+#[path = "command_report_tests.rs"]
+mod command_reports;
 #[path = "inspection_tests.rs"]
 mod inspection;
 mod server;
@@ -259,7 +261,7 @@ assert 'session' in raised.message
     );
 }
 
-/// A rows event of an unbranched relay with an id, an optional name and a sensitive secret, whose
+/// A rows event of an unparametrized relay with an id, an optional name and a sensitive secret, whose
 /// frame the wire contract encoded: one row with a name and one without.
 fn rows_event() -> host::Event {
     let schema = RowSchema {
@@ -281,7 +283,7 @@ fn rows_event() -> host::Event {
         generation: NonZeroU64::new(7).assured("seven is not zero"),
     };
     let limits = SessionLimits::DEFAULT;
-    let mut rows = SubscriptionRowsEncoder::unbranched(handle, &limits)
+    let mut rows = SubscriptionRowsEncoder::unparametrized(handle, &limits)
         .assured("the subscription fits the limits");
     rows.push_row(|cells| {
         cells.push_u32(7)?;

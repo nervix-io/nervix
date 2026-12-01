@@ -24,6 +24,17 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        executor,
+        metrics,
+        pool,
+        reason = "the MongoDB collection emitter writes through the client its host leased for \
+                  it, which opens through the node's bounded executor, and records the writes it \
+                  prepares"
+    )
+)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map},
@@ -45,20 +56,21 @@ use mongodb::{
     bson::{Binary, Bson, Document, RawDocumentBuf, doc, spec::BinarySubtype},
     error::{
         BulkWriteError, Error as DriverError, ErrorKind, InsertManyError, PartialBulkWriteResult,
-        WriteConcernError,
+        WriteConcernError, WriteFailure,
     },
     options::{UpdateOneModel as MongoDbUpdateOneModel, WriteModel as MongoDbWriteModel},
 };
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError,
     EmitterRecordPosition, EmitterStartResult, EmitterWriteError, EmitterWriteResult,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, PerRecordOutcome,
-    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
+    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, PerRecordOutcome, PooledClient,
+    PooledClientHost, PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest,
+    RowRequestLimits,
 };
 use nervix_execution::{Executor, MemoryClass, StorageClass};
 use nervix_models::{
-    ClientConfigEntry, ClientPoolBounds, EmitterBatchPolicy, FieldPath, MONGODB_MAX_DOCUMENT_BYTES,
-    MongoDbCollectionName, Timestamp,
+    ClientConfigEntry, ClientPoolBounds, ConnectorKind, EmitterBatchPolicy, ExternalErrorCode,
+    FieldPath, MONGODB_MAX_DOCUMENT_BYTES, MongoDbCollectionName, Timestamp,
 };
 use nervix_primitives::{sync::Arc, time::Instant};
 use tempfile::NamedTempFile;
@@ -109,14 +121,30 @@ struct MongoDbClientInner {
     _identity: Option<NamedTempFile>,
 }
 
-/// The node-owned client this emitter writes through while its host holds the lease.
-pub trait MongoDbClientProvider: Send + Sync + 'static {
-    fn client(&self) -> EmitterWriteResult<MongoDbClient>;
+/// The node's shared client is the pooled client of a MongoDB `CLIENT`, which the host opens once
+/// and leases to every local emitter of that client.
+#[async_trait]
+impl PooledClient for MongoDbClient {
+    const CONNECTOR: ConnectorKind = ConnectorKind::MongoDb;
+
+    type OpenError = EmitterOpenError;
+
+    /// The client prepares its TLS identity and constructs its native driver on the node's bounded
+    /// executor, which is all it takes from its node.
+    async fn open(
+        config: &[ClientConfigEntry],
+        bounds: ClientPoolBounds,
+        host: &PooledClientHost,
+    ) -> EmitterStartResult<Self> {
+        Self::open(config, bounds, host.executor()).await
+    }
 }
 
 /// What one MongoDB emitter writes with, from its typed emitter plan.
+///
+/// The node-owned client it writes through reaches the emitter through its host handle, which
+/// carries the lease its host took on the node's instance of the emitter's client.
 pub struct MongoDbCollectionEmitterConfig {
-    pub client: Box<dyn MongoDbClientProvider>,
     pub config: Vec<ClientConfigEntry>,
     pub collection: MongoDbCollectionName,
     pub conflict_action: MongoDbConflictAction,
@@ -136,7 +164,10 @@ pub enum MongoDbConflictAction {
 /// The MongoDB emitter, which encodes each mapped row as one BSON document.
 pub struct MongoDbCollectionEmitter {
     host: EmitterHost,
-    client: Box<dyn MongoDbClientProvider>,
+    /// The lease its host took on the node-owned client this emitter writes through, held for as
+    /// long as the emitter lives. The driver pools its own connections per server in the topology,
+    /// so the shared client is never borrowed per write and no wait for a connection is published.
+    client: PooledClientLease<MongoDbClient>,
     database: String,
     collection: MongoDbCollectionName,
     conflict_action: MongoDbConflictAction,
@@ -214,7 +245,24 @@ impl MongoDbClient {
 
 /// A write code the server reports for a document it will never accept.
 fn is_record_write_error(code: i32) -> bool {
-    matches!(code, 121 | 10334 | 11000)
+    matches!(code, 121 | BSON_OBJECT_TOO_LARGE | 11000)
+}
+
+/// The write code of `BSONObjectTooLarge`, which the server reports for a document larger than its
+/// document limit.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "MongoDB's error code reference assigns BSONObjectTooLarge the code 10334"
+    )
+)]
+const BSON_OBJECT_TOO_LARGE: i32 = 10334;
+
+/// A code the server answered with, as `error.external_code` holds it: the decimal number MongoDB
+/// documents its error codes by, such as `11000`.
+fn server_code(code: i32) -> Option<ExternalErrorCode> {
+    ExternalErrorCode::new(code.to_string())
 }
 
 fn safe_infrastructure_error(operation: &str) -> Report<EmitterWriteError> {
@@ -250,10 +298,26 @@ impl fmt::Debug for MongoRequestFailure {
 
 impl std::error::Error for MongoRequestFailure {}
 
+/// The code the server answered a failed request with, where the driver's error carries one.
+fn driver_code(driver: &DriverError) -> Option<ExternalErrorCode> {
+    match driver.kind.as_ref() {
+        ErrorKind::Command(cause) => server_code(cause.code),
+        ErrorKind::Write(WriteFailure::WriteConcernError(cause)) => server_code(cause.code),
+        ErrorKind::Write(WriteFailure::WriteError(cause)) => server_code(cause.code),
+        _ => None,
+    }
+}
+
+/// The failure of a request the driver failed, which keeps the server's code where the server
+/// answered, so a write the emitter gives up on names it as `error.external_code`.
 fn driver_failure(operation: &'static str, driver: DriverError) -> Report<EmitterWriteError> {
-    Report::new(MongoRequestFailure { operation, driver })
-        .change_context(EmitterWriteError::Publish { connector: MONGODB })
-        .attach_printable(format!("MongoDB {operation} failed"))
+    let code = driver_code(&driver);
+    let mut report = Report::new(MongoRequestFailure { operation, driver })
+        .change_context(EmitterWriteError::Publish { connector: MONGODB });
+    if let Some(code) = code {
+        report = report.attach(code);
+    }
+    report.attach_printable(format!("MongoDB {operation} failed"))
 }
 
 #[cfg_attr(
@@ -282,12 +346,16 @@ impl MongoDbCollectionEmitter {
         host: EmitterHost,
     ) -> EmitterStartResult<Self> {
         let MongoDbCollectionEmitterConfig {
-            client,
             config,
             collection,
             conflict_action,
             batch,
         } = config;
+        // An emitter whose host leased it no client cannot open at all, so that is reported before
+        // anything its configuration says.
+        let client = host
+            .pool::<MongoDbClient>()
+            .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
         let configuration = MongoDbClientConfiguration::parse(&config)
             .change_context(EmitterOpenError::InvalidConfiguration { connector: MONGODB })?;
         collection
@@ -531,11 +599,14 @@ impl MongoDbCollectionEmitter {
             };
             match StorableDocument::new(row, document) {
                 Ok(document) => documents.push(document),
+                // The connector measured the document against the limit MongoDB documents and never
+                // sent it, so no server answered it with a code.
                 Err(error @ UnstorableDocument::AboveDocumentLimit { .. }) => {
-                    outcome.reject(RejectedEmitterMember::external(
+                    outcome.reject(RejectedEmitterMember::over_destination_limit(
                         row.position,
                         row.occurred_at,
                         error.to_string(),
+                        None,
                     ));
                 }
                 Err(error @ UnstorableDocument::InvalidFieldNames) => {
@@ -751,11 +822,22 @@ impl WriteAnswers {
             match self.answer(index) {
                 DocumentAnswer::Delivered => outcome.deliver(row.position),
                 DocumentAnswer::Rejected { code } => {
-                    outcome.reject(RejectedEmitterMember::external(
-                        row.position,
-                        row.occurred_at,
-                        format!("MongoDB rejected document with code {code}"),
-                    ));
+                    let message = format!("MongoDB rejected document with code {code}");
+                    outcome.reject(if code == BSON_OBJECT_TOO_LARGE {
+                        RejectedEmitterMember::over_destination_limit(
+                            row.position,
+                            row.occurred_at,
+                            message,
+                            server_code(code),
+                        )
+                    } else {
+                        RejectedEmitterMember::external(
+                            row.position,
+                            row.occurred_at,
+                            message,
+                            server_code(code),
+                        )
+                    });
                 }
                 DocumentAnswer::Unresolved => leaves_unresolved = true,
             }
@@ -765,8 +847,26 @@ impl WriteAnswers {
             return;
         }
         if leaves_unresolved || self.names_foreign_document(rows.len()) {
-            outcome.fail(self.request.failure());
+            let mut failure = self.request.failure();
+            if let Some(code) = self.retried_code() {
+                failure = failure.attach(code);
+            }
+            outcome.fail(failure);
         }
+    }
+
+    /// The code of the first document the server refused without refusing it for good, which the
+    /// write's failure keeps, so a write the emitter gives up on names it as
+    /// `error.external_code`.
+    fn retried_code(&self) -> Option<ExternalErrorCode> {
+        for refusal in self.refusals.values() {
+            if let Refusal::Code(code) = refusal
+                && !is_record_write_error(*code)
+            {
+                return server_code(*code);
+            }
+        }
+        None
     }
 }
 
@@ -789,7 +889,11 @@ impl UnsatisfiedWriteConcern {
             }
             None => format!("MongoDB {request} write concern failed with code {code}"),
         };
-        Report::new(EmitterWriteError::Publish { connector: MONGODB }).attach_printable(message)
+        let mut report = Report::new(EmitterWriteError::Publish { connector: MONGODB });
+        if let Some(code) = server_code(code) {
+            report = report.attach(code);
+        }
+        report.attach_printable(message)
     }
 }
 
@@ -1044,14 +1148,8 @@ impl RowEmitter for MongoDbCollectionEmitter {
                 }
             }
         }
-        let client = match self.client.client() {
-            Ok(client) => client,
-            Err(error) => {
-                outcome.fail(error);
-                return outcome;
-            }
-        };
-        let database = match self.provisioned_database(&client).await {
+        let client = self.client.client();
+        let database = match self.provisioned_database(client).await {
             Ok(database) => database,
             Err(error) => {
                 outcome.fail(error);
@@ -1069,8 +1167,7 @@ impl RowEmitter for MongoDbCollectionEmitter {
                     .await;
             }
             MongoDbConflictAction::DoNothing { .. } | MongoDbConflictAction::DoUpdate { .. } => {
-                self.upsert_documents(&client, documents, &mut outcome)
-                    .await;
+                self.upsert_documents(client, documents, &mut outcome).await;
             }
         }
         trace!(
@@ -1109,7 +1206,7 @@ impl UnencodableMappedValue {
     ///
     /// The rejection names the field and what MongoDB has no representation for, never the value
     /// itself, so a rejected payload reaches neither an error route nor a log. It is definitive,
-    /// so the record follows `ON MESSAGE ERROR` instead of entering the host's retry loop.
+    /// so the record reaches the emitter's error arms instead of entering the host's retry loop.
     fn rejected(
         &self,
         position: EmitterRecordPosition,
@@ -1473,7 +1570,104 @@ mod tests {
                 row_index: 11,
             }
         );
-        assert!(outcome.infrastructure_error.is_some());
+        assert_eq!(
+            outcome.rejected[0].error.external_code,
+            ExternalErrorCode::new("11000"),
+            "the refused document carries the server's write code"
+        );
+        let failure = outcome
+            .infrastructure_error
+            .expect("the document the server did not refuse for good fails the write");
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("91").as_ref(),
+            "the retried write keeps the code the server refused its other document with"
+        );
+    }
+
+    /// A document the server refused as larger than its document limit is over the destination's
+    /// limit with the server's code; a document it refused for another reason is refused.
+    #[test]
+    fn a_document_the_server_refuses_for_its_size_is_over_the_destination_limit() {
+        let mut outcome = PerRecordOutcome::empty();
+        let rows = [20, 21].map(|row_index| WrittenRow {
+            position: EmitterRecordPosition {
+                batch_index: 7,
+                row_index,
+            },
+            occurred_at: Timestamp::from_unix_nanos(3),
+        });
+        let insert_error: InsertManyError = mongodb::bson::from_document(doc! {
+            "writeErrors": [
+                { "index": 0, "code": 10334, "errmsg": "BSONObjectTooLarge" },
+                { "index": 1, "code": 11000, "errmsg": "E11000 duplicate key error" },
+            ],
+        })
+        .expect("a server's insert reply deserializes");
+
+        MongoDbCollectionEmitter::apply_insert_many_error(
+            &rows,
+            DriverError::from(ErrorKind::InsertMany(insert_error)),
+            &mut outcome,
+        );
+
+        let outcome = outcome.into_parts();
+        let rejected = outcome
+            .rejected
+            .iter()
+            .map(|rejected| {
+                (
+                    rejected.id.row_index,
+                    rejected.error.class,
+                    rejected.error.external_code.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rejected,
+            vec![
+                (
+                    20,
+                    RejectedErrorClass::DestinationLimit,
+                    ExternalErrorCode::new("10334")
+                ),
+                (
+                    21,
+                    RejectedErrorClass::Refused,
+                    ExternalErrorCode::new("11000")
+                ),
+            ]
+        );
+    }
+
+    /// A request the server failed with a command error keeps the server's code, which a write
+    /// the emitter gives up on reports as `error.external_code`; a failure no server answered has
+    /// none.
+    #[test]
+    fn a_failed_request_keeps_the_code_its_server_answered_with() {
+        let command: mongodb::error::CommandError = mongodb::bson::from_document(doc! {
+            "code": 50,
+            "codeName": "MaxTimeMSExpired",
+            "errmsg": "operation exceeded time limit",
+        })
+        .expect("a server's command error deserializes");
+        let answered = driver_failure(
+            "insert_many",
+            DriverError::from(ErrorKind::Command(command)),
+        );
+        assert_eq!(
+            answered.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("50").as_ref()
+        );
+
+        let unanswered = driver_failure(
+            "insert_many",
+            DriverError::from(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+        );
+        assert_eq!(unanswered.downcast_ref::<ExternalErrorCode>(), None);
     }
 
     #[test]
@@ -1732,6 +1926,10 @@ mod tests {
                 "MongoDB insert_many write concern failed with code 100 \
                  (UnsatisfiableWriteConcern)"
             )
+        );
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("100").as_ref()
         );
     }
 
@@ -2151,5 +2349,126 @@ mod tests {
             rejected,
             UnencodableMappedValue::UnsignedIntegerRange { ref field } if field == "counts"
         ));
+    }
+
+    /// The configuration of an emitter whose client names a port that refuses every connection,
+    /// so a request through it ends once the driver's server selection runs out of its deadline.
+    fn collection_config() -> MongoDbCollectionEmitterConfig {
+        MongoDbCollectionEmitterConfig {
+            config: vec![ClientConfigEntry {
+                key: "addr".to_string(),
+                value: "mongodb://127.0.0.1:1/events?serverSelectionTimeoutMS=200".to_string(),
+            }],
+            collection: MongoDbCollectionName::parse("events")
+                .expect("the test collection name is valid"),
+            conflict_action: MongoDbConflictAction::None,
+            batch: EmitterBatchPolicy {
+                max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)
+                    .expect("three is a valid message limit"),
+                max_size: "1KiB".parse().expect("1KiB is a valid size"),
+            },
+        }
+    }
+
+    /// The client `config` declares, constructed without a connection as the driver does until its
+    /// first request.
+    async fn unconnected_client(config: &[ClientConfigEntry]) -> MongoDbClient {
+        let executor = Executor::new(nervix_execution::ExecutionConfig::default())
+            .expect("the default execution configuration is valid");
+        let prepared = MongoDbClientConfiguration::parse(config)
+            .expect("the address is a valid MongoDB connection string")
+            .into_options()
+            .prepare(&executor)
+            .await
+            .expect("a client without TLS files needs no identity preparation");
+        MongoDbClient::from_prepared(prepared, &executor)
+            .await
+            .expect("the driver constructs a client without connecting")
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_whose_host_leased_no_client_fails_to_open_and_names_the_lease() {
+        let opened = <MongoDbCollectionEmitter as nervix_connector::EmitterConnector>::open(
+            collection_config(),
+            nervix_connector_fake::FakeEmitterHost::default().host(),
+        )
+        .await;
+        let error = match opened {
+            Ok(_) => panic!("a pooled emitter writes only through the client its host leased"),
+            Err(error) => error,
+        };
+
+        // The failure is the host's, not the configuration's, so the host opens the emitter again.
+        assert_eq!(
+            *error.current_context(),
+            EmitterOpenError::Initialize { connector: MONGODB }
+        );
+        assert_eq!(
+            error
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
+            Some(&nervix_connector::HostServiceError::PooledClientNotLeased)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn an_emitter_writes_through_the_client_its_host_leased_and_publishes_no_wait() {
+        let config = collection_config();
+        let waits = nervix_connector_fake::FakePooledClientWaits::default();
+        let lease = PooledClientLease::new(
+            Arc::new(unconnected_client(&config.config).await),
+            waits.clone(),
+            (),
+        );
+        let mut connector = <MongoDbCollectionEmitter as nervix_connector::EmitterConnector>::open(
+            config,
+            nervix_connector_fake::FakeEmitterHost::default().leasing(lease),
+        )
+        .await
+        .expect("the host leased this connector's client");
+        let batch = RecordBatch::try_new(
+            StdArc::new(Schema::new(vec![Field::new("seq", DataType::Int64, false)])),
+            vec![StdArc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("the test batch matches its schema");
+        let target_columns = ["seq".to_string()];
+        let selected_rows = [0];
+
+        let outcome = connector
+            .publish(MappedEmitterRows {
+                target_columns: &target_columns,
+                carriers: vec![nervix_connector::MappedEmitterCarrier {
+                    batch_index: 0,
+                    batch: &batch,
+                    selected_rows: &selected_rows,
+                    occurred_at: Timestamp::from_unix_nanos(5),
+                    acknowledgements: None,
+                }],
+            })
+            .await
+            .into_parts();
+
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let failure = outcome
+            .infrastructure_error
+            .expect("a write no server answers fails as a whole");
+        let cause = failure
+            .downcast_ref::<MongoRequestFailure>()
+            .expect("the leased client's driver failure stays beneath the publish");
+        assert_eq!(cause.operation, "collection lookup request");
+        assert!(
+            matches!(
+                cause.driver.kind.as_ref(),
+                ErrorKind::ServerSelection { .. }
+            ),
+            "{:?}",
+            cause.driver.kind
+        );
+        // The driver pools its own connections per server, so the emitter borrows none per write
+        // and has no wait for one to publish.
+        let published = waits.observations();
+        assert_eq!((published.begun, published.ended), (0, 0));
+        assert_eq!(published.waiting_since, None);
     }
 }

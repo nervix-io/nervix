@@ -9,7 +9,7 @@ use std::{fmt::Debug, str::FromStr};
 
 use meticulous::ResultExt as _;
 use nervix_client_core::wire::{
-    RowBranch, RowSchema, SessionLimits, StateInspection, StateInspectionCounts,
+    RowParametrization, RowSchema, SessionLimits, StateInspection, StateInspectionCounts,
     StateInspectionOrigin, StateInspectionPage, StateInspectionRejection, StateInspectionResult,
     StateInspectionSection, StateInspectionStage, StateInspectionUnit, StateRowsEncoder,
     StateWatermarkColumns,
@@ -50,14 +50,14 @@ pub fn page(unit: Unit, stage: StateInspectionStage, value: u64) -> StateInspect
             field("text", ParseAsType::String, false, false),
         ],
         branch: Some(
-            RowBranch::new(
+            RowParametrization::new(
                 name("by_tenant"),
                 vec![field("tenant", ParseAsType::String, true, false)],
             )
             .assured("the fixture declares one branch key field"),
         ),
     };
-    let mut rows = StateRowsEncoder::branched(&limits, |cells| cells.push_redacted())
+    let mut rows = StateRowsEncoder::parametrized(&limits, |cells| cells.push_redacted())
         .assured("the fixture branch key fits the Row limit");
     rows.push_row(|cells| {
         cells.push_u64(value)?;

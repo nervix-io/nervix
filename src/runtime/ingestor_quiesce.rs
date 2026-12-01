@@ -1182,11 +1182,29 @@ pub(super) struct RuntimeReconnectStatus {
     pub(super) retry_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct IngestorRetryStatus {
+    pub(super) reconnect: RuntimeReconnectStatus,
+    pub(super) outcome: nervix_models::ConnectorOutcome,
+}
+
+impl IngestorRetryStatus {
+    pub(super) fn new(backoff: Duration, outcome: nervix_models::ConnectorOutcome) -> Self {
+        Self {
+            reconnect: RuntimeReconnectStatus {
+                backoff,
+                retry_at: Instant::now() + backoff,
+            },
+            outcome,
+        }
+    }
+}
+
 /// What the concrete instances of one ingestor publish about it on this node, for its `DESCRIBE INGESTOR`.
 #[derive(Debug, Default)]
 pub(super) struct IngestorStatus {
     /// The connector's failure and the retry that follows it, while it has one.
-    pub(super) connection: task_status::TaskStatus<RuntimeReconnectStatus>,
+    pub(super) connection: task_status::TaskStatus<IngestorRetryStatus>,
     /// The latest decode rejection of a payload the ingestor's codec refused on this node.
     last_decode_rejection: ArcSwapOption<DecodeRejection>,
 }
@@ -1204,16 +1222,25 @@ impl IngestorStatus {
 }
 
 impl Runtime {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit's loop host and its connector's handle each resolve the unit's \
+                      status once and publish through the one they kept"
+        )
+    )]
     pub(super) fn ingestor_status(&self, key: &DomainNodeUnitRef) -> Arc<IngestorStatus> {
         if let Some(status) = self.inner.ingestor_statuses.get(key) {
             return status.clone();
         }
-        // Execution preparation serializes this entity's first registration before instances start.
-        let status = Arc::new(IngestorStatus::default());
+        // A unit's loop host and its connector's handle both publish through this status, and
+        // either may be the first to ask, so the entry decides which one status they share.
         self.inner
             .ingestor_statuses
-            .insert(key.clone(), status.clone());
-        status
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(IngestorStatus::default()))
+            .clone()
     }
 
     pub(in crate::runtime) fn record_ingestor_transient_error(
@@ -1509,7 +1536,7 @@ impl Runtime {
     )]
     pub(in crate::runtime) async fn wait_if_ingestor_faulted(
         &self,
-        status: &task_status::TaskStatus<RuntimeReconnectStatus>,
+        status: &task_status::TaskStatus<IngestorRetryStatus>,
         ingestor: &IngestorName,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> bool {
@@ -1518,10 +1545,10 @@ impl Runtime {
         };
         status.fail(
             "ingestor fault injector failed intake".into(),
-            Some(RuntimeReconnectStatus {
-                backoff: recheck,
-                retry_at: Instant::now() + recheck,
-            }),
+            Some(IngestorRetryStatus::new(
+                recheck,
+                nervix_models::ConnectorOutcome::Transient,
+            )),
         );
         nervix_primitives::select! {
             changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
@@ -2280,7 +2307,7 @@ mod tests {
             key.clone(),
             IngestorRuntime {
                 shutdown: shutdown_tx,
-                branched: Vec::new(),
+                parametrized: Vec::new(),
                 tasks: vec![task],
                 domain_offsets: None,
             },

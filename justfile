@@ -768,6 +768,14 @@ test-node-prerequisites *args: build-deps build-plexus-format build-test-cli bui
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input "$(pwd)/tests/features/cluster/node_prerequisites.feature" {{ quote(args) }}
 
+# Membership limit scenarios: a node that would exceed the largest membership is refused as it
+# joins, on native nodes and the session client.
+test-membership-limit *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input "$(pwd)/tests/features/cluster/membership_limit.feature" {{ quote(args) }}
+
 # Verify infrastructure capacities and derived liveness through native nodes and public clients.
 test-infrastructure-settings *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
@@ -845,7 +853,7 @@ test-inferencer-admission *args: build-deps build-plexus-format build-test-cli b
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/inferencer_admission*.feature") }} {{ quote(args) }}
 
 # Run the inferencer owner tests: the session and its model runs, tensor columns, carried state and
-# its publication, and admission through one concrete branch.
+# its publication, and admission through one branch.
 test-inferencer-owners filter="runtime::inferencer" *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1372,6 +1380,13 @@ bench-materialized-state: build-web-console wasm-processor-guests download-onnxr
 bench-materialized-state-bodies:
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-server --features testing --lib materialized_owner_cost -- --ignored --nocapture
 
+# Measure the owner's record application and the window's publication while state inspection
+# reads them near the session reply bound, with and without the concurrent pages.
+bench-state-inspection: build-web-console wasm-processor-guests download-onnxruntime bench-state-inspection-bodies
+
+bench-state-inspection-bodies:
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-server --features testing --lib state_inspection_cost -- --ignored --nocapture
+
 # Measure the endpoint's actual request routing and per-thread allocations on the same host.
 bench-endpoint-routing: build-web-console download-onnxruntime
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-server --features testing,benchmarks --lib endpoint_routing_cost -- --ignored --nocapture
@@ -1549,7 +1564,7 @@ coverage-partitioning output *args: download-onnxruntime
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo llvm-cov --no-clean --package nervix-server --package nervix-models --package nervix-interconnect --package nervix-backup --package nervix-branch-instances --features nervix-server/testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ quote(args) }}
+    cargo llvm-cov --no-clean --package nervix-server --package nervix-models --package nervix-interconnect --package nervix-backup --package nervix-branches --features nervix-server/testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ quote(args) }}
 
 # Measure the WASM guest-state description owners through the configured compiler cache: the guest
 # protocol, SDK and host, the vocabulary, the page operation and the session wire with their unit
@@ -2256,6 +2271,11 @@ test-list-shapes *args: build-deps build-plexus-format build-test-cli build-dead
 coverage-vm-list-shapes output=(cargo_target_dir / "vm-list-shapes.lcov"):
     cargo llvm-cov --package nervix-vm --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- list_shape
 
+# Measure the expression VM's unit tests and kernel properties, for a patch to the VM, through the
+# configured compiler cache.
+coverage-vm output=(cargo_target_dir / "vm.lcov") *args:
+    cargo llvm-cov --no-clean --package nervix-vm --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ args }}
+
 # Run the WASM host, guest SDK and ABI protocol unit tests, which live in their own crates rather
 # than the server lib. The host tests drive the bundled Rust and Go reference guests.
 test-wasm *args: wasm-processor-guests
@@ -2334,7 +2354,7 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
 test-interconnect *args:
     cargo test --package nervix-interconnect --lib -- {{ args }}
 
-# Verify the current stream-deadline API and its compile-time Duration contract.
+# Run the interconnect's API examples, optionally matching one API.
 test-interconnect-docs filter="":
     cargo test --package nervix-interconnect --doc {{ quote(filter) }}
 
@@ -2439,6 +2459,10 @@ test-client-ruby-run *args:
 # Collect the binding itself, executed by embedded Ruby, in the ordinary coverage toolchain.
 coverage-client-ruby output=(cargo_target_dir / "client-ruby.lcov"):
     BOLERO_RANDOM_SEED="${BOLERO_RANDOM_SEED:-2026110803}" cargo llvm-cov --package nervix-client-ruby --features ruby-tests --lib --test columns --test fields --lcov --output-path {{ quote(output) }}
+
+# Run the shared host runtime's unit tests: cancellation and deadlines, failures, batches and views.
+test-client-host *args:
+    cargo test --package nervix-client-host --lib -- {{ args }}
 
 # Run the C ABI's unit tests, which read every accessor as a host does through the header's types.
 test-client-ffi *args:
@@ -3974,7 +3998,7 @@ coverage-model-runner:
 bench *args: build-web-console
     cargo bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
-    cargo bench --package nervix-branch-instances --bench owned_branches -- {{ args }}
+    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
     cargo bench --package nervix-server --bench subscription_row_encoding --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench wasm_checkpoint --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
@@ -3993,7 +4017,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
-    cargo bench --profile dev --package nervix-branch-instances --bench owned_branches -- --test
+    cargo bench --profile dev --package nervix-branches --bench owned_branches -- --test
     cargo bench --profile dev --package nervix-server --bench subscription_row_encoding --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
@@ -4010,9 +4034,10 @@ bench-smoke-bodies:
     just bench-retained-channels-bodies
     just bench-remote-owners-bodies
     just bench-materialized-state-bodies
+    just bench-state-inspection-bodies
 
 # Measure the data-plane work a node admits through its bounded executor, as the runtime submits it:
-# one branched input prepared into its branch batches, and an emitter batch encoded through a JAQ
+# one parametrized input prepared into its branch batches, and an emitter batch encoded through a JAQ
 # transformation. Extra arguments are forwarded to Criterion.
 bench-admitted-work *args: build-web-console
     cargo bench --package nervix-server --bench admitted_work --features benchmarks -- {{ args }}
@@ -4086,8 +4111,8 @@ bench-relay-interaction *args: build-web-console
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.
-bench-branch-instances *args:
-    cargo bench --package nervix-branch-instances --bench owned_branches -- {{ args }}
+bench-branches *args:
+    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can
@@ -4379,12 +4404,12 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
     "nervix-backup",
-    "nervix-branch-instances",
+    "nervix-branches",
     "nervix-checkpoint-replication",
     "nervix-client-wire",
     "nervix-columnar-json",
@@ -5589,6 +5614,11 @@ verify-chaos-clock *args:
 test-chaos-stateful-verifiers:
     exec bash scripts/chaos/tests/stateful-self-test.sh
 
+# Run the stateful scenario's state inspection option checks, observation reader and verifier
+# controls without the other external harness checks.
+test-chaos-inspection-verifiers:
+    exec bash scripts/chaos/tests/state-inspection-self-test.sh
+
 # Validate suite selection, budgets and the controller against its deterministic stand-ins.
 test-chaos-suites:
     exec bash scripts/chaos/tests/suite-self-test.sh
@@ -5694,6 +5724,11 @@ coverage-chaos-rate-probe:
 # the checked-in module still equals what this writes.
 chaos-wasm-fixture:
     cargo test --package nervix-wasm --test chaos_branch_counter -- --ignored write_the_branch_counter_module
+
+# Check that the checked-in chaos guest equals what `chaos-wasm-fixture` writes, and drive it through
+# the host for its per-branch counts and its restore from saved state, as `just test` does.
+test-chaos-wasm-fixture:
+    cargo test --package nervix-wasm --test chaos_branch_counter
 
 server *args: build-deps generate-dev-tls
     NERVIX_NODE_ID="${NERVIX_NODE_ID:-node-1}" \
@@ -5900,8 +5935,8 @@ generate-dev-tls:
     set -euo pipefail
     bash scripts/generate_dev_tls.sh
 
-generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx":
-    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }}
+generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx":
+    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }}
 
 # Install a CPU or CUDA 13 runtime. The `host` platform selects the current machine.
 download-onnxruntime flavor="cpu" platform="host":

@@ -14,14 +14,14 @@ Feature: A moving processor key has one inspection partition
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <before>;
-      CREATE RELAY incoming SCHEMA event BRANCHED BY by_tenant;
-      CREATE RELAY outgoing SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge inspect-move-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       <definition>
       START;
       """
@@ -60,12 +60,12 @@ Feature: A moving processor key has one inspection partition
     And the last processor state preserves both tenants' input values
 
     Examples:
-      | cluster_size | kind         | before | after | holder | claimant | definition                                                                                                                                                                                                                         |
-      | 1            | deduplicator | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h BRANCHED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;                                                              |
-      | 3            | deduplicator | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h BRANCHED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;                                                              |
-      | 1            | window       | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB BRANCHED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq) ON MESSAGE ERROR LOG; |
-      | 3            | window       | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB BRANCHED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq) ON MESSAGE ERROR LOG; |
-      | 1            | deduplicator | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h BRANCHED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;                                                              |
-      | 3            | deduplicator | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h BRANCHED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;                                                              |
-      | 1            | window       | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB BRANCHED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq) ON MESSAGE ERROR LOG; |
-      | 3            | window       | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB BRANCHED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq) ON MESSAGE ERROR LOG; |
+      | cluster_size | kind         | before | after | holder | claimant | definition                                                                                                                                                                                                        |
+      | 1            | deduplicator | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 3            | deduplicator | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | window       | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
+      | 3            | window       | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
+      | 1            | deduplicator | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 3            | deduplicator | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | window       | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
+      | 3            | window       | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |

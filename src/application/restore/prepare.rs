@@ -51,7 +51,7 @@ use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
 use self::branch_keys::ArchivedKeyPlace;
-pub(in crate::application) use self::branch_keys::RestoredBranchDeclarations;
+pub(in crate::application) use self::branch_keys::RestoredParametrizations;
 use super::{
     archives::{
         RestoreStaging, RestoreStagingWriter, RestoreStreamPart, StagingFailure, StagingOutcome,
@@ -110,7 +110,7 @@ pub(in crate::application) enum RestoreRefusal {
         entity: nervix_models::ModelName,
     },
     #[error(
-        "{place} in archive section '{section}' does not belong to the branching of {} '{entity}' \
+        "{place} in archive section '{section}' does not belong to the parametrization of {} '{entity}' \
          in domain '{domain}'",
         .kind.as_str()
     )]
@@ -122,11 +122,11 @@ pub(in crate::application) enum RestoreRefusal {
         place: ArchivedKeyPlace,
     },
     #[error(
-        "the restored {} '{entity}' of domain '{domain}' declares no branching its archived branch \
+        "the restored {} '{entity}' of domain '{domain}' declares no parametrization its archived branch \
          keys could belong to",
         .kind.as_str()
     )]
-    UndeclaredBranching {
+    UndeclaredParametrization {
         domain: DomainName,
         kind: ModelKind,
         entity: ModelName,
@@ -611,7 +611,7 @@ impl SessionServiceImpl {
                         domain: domain.source.clone(),
                         entity: descriptor.entity.clone(),
                     };
-                    let declarations = RestoredBranchDeclarations::of(schedule, &reference)
+                    let declarations = RestoredParametrizations::of(schedule, &reference)
                         .change_context_lazy(refusal)?;
                     // Validate the same bounded conversion used by installation before admission.
                     // Its temporary file drops here; no checkpoint namespace is published.
@@ -662,8 +662,7 @@ impl SessionServiceImpl {
                 continue;
             };
             let declarations = Arc::new(
-                RestoredBranchDeclarations::of(schedule, &reference)
-                    .change_context_lazy(refusal)?,
+                RestoredParametrizations::of(schedule, &reference).change_context_lazy(refusal)?,
             );
             for unit in node.units.keys() {
                 nervix_primitives::task::consume_budget().await;
@@ -919,7 +918,7 @@ mod tests {
     #[test]
     fn every_create_statement_of_a_domain_is_one_model() {
         let text = "CREATE SCHEMA order_event ( id I64 );\nCREATE RELAY orders SCHEMA order_event \
-                    UNBRANCHED;\n";
+                    UNPARAMETRIZED;\n";
         let models = parse_models(&domain(), text).assured("the test models parse");
         assert_eq!(models.len(), 2);
     }

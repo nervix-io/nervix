@@ -132,7 +132,7 @@ impl From<PerRecordOutcome<EmitterRecordPosition>> for RowAnswers {
 
 impl RowAnswers {
     /// Applies these answers to the rows they name: `acknowledgements` says who acknowledges a
-    /// delivered row, and a rejected row follows the emitter's message error policy. The write's
+    /// delivered row, and a rejected row follows the emitter's error arms. The write's
     /// failure, when it has one, is returned once both are applied.
     pub(super) async fn apply(
         self,
@@ -1091,6 +1091,7 @@ mod tests {
             EmitterRecordId::new(0),
             Timestamp::from_unix_nanos(1),
             "refused".to_string(),
+            None,
         ));
 
         let answers = prepared
@@ -1219,6 +1220,7 @@ mod tests {
             EmitterRecordId::new(0),
             Timestamp::from_unix_nanos(1),
             "refused".to_string(),
+            None,
         ));
         let error = prepared
             .answers(&mut batches, prepared.next_write().payloads, twice)
@@ -2025,6 +2027,7 @@ mod tests {
                             EmitterRecordId::new(index),
                             Timestamp::from_unix_nanos(1),
                             format!("refused {index}"),
+                            None,
                         ));
                         rejected.push(*first_member);
                     }

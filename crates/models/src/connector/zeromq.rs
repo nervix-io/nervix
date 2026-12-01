@@ -29,9 +29,10 @@ use crate::{
     AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorMetadataDeclaration, IngestorReference,
-    IngestorReferenceKind, PositionClass,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataDeclaration, IngestorReference, IngestorReferenceKind, IntakeFlush,
+    NodeResolverUse, PositionClass,
 };
 
 configured_client!(ZeroMq: unpooled, config CLIENT_CONFIG, CreateClientZeroMq => ZeroMqConfigEntry);
@@ -119,7 +120,14 @@ impl IngestorDeclaration for ZeroMqPullIngestor {
         headers: None,
         metadata: IngestorMetadataDeclaration::NONE,
         payload: crate::IngestorPayloadDeclaration::BYTES,
-        executes_on_every_cluster_node: false,
+        host: IngestorHostPolicy {
+            execution: IngestorExecution::ScheduledNode,
+            drive: IngestorDrive::Reads {
+                flush: IntakeFlush::WithIngestGroup,
+            },
+            // The driver resolves the endpoint it connects to.
+            resolver: NodeResolverUse::Unused,
+        },
         reference: IngestorReferenceKind::Client(ConnectorKind::ZeroMq),
         position_class: PositionClass::None,
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
@@ -251,6 +259,7 @@ impl EmitterDeclaration for ZeroMqPushEmitter {
         options: &[],
         envelope: &[],
         properties: &[],
+        external_code: None,
         bounds: ZEROMQ_EMITTER_BOUNDS,
     };
 }

@@ -50,6 +50,7 @@ use crate::apply_consensus_command;
 use crate::{
     AppliedConsensusCommand, AppliedEntryContext, ConsensusCommand, ConsensusResponse, LogIdOf,
     SnapshotOf, StateMachineChanges, StateMachineData, StoredMembershipOf, TypeConfig, VoteOf,
+    application_hold::ApplicationHold,
     apply_consensus_command_at,
     durable_batch::{DurableBatch, StorageFailure},
     raft_record::{EntryRecord, LogIdRecord, StoredMembershipRecord, VoteRecord},
@@ -108,7 +109,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "232bb63881d08871", "_", $role)
+        concat!("raft_", "99ff267ebd234a37", "_", $role)
     };
 }
 
@@ -284,7 +285,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 60,
+    ClusterState = 69,
 }
 
 #[derive(Debug)]
@@ -461,6 +462,7 @@ impl StateMachineData {
             cordoned_node_ids: Records::load(b'n', sm)?,
             node_admission_fences: Records::load(b'f', sm)?,
             node_records: Records::load(b'C', sm)?,
+            node_losses: Records::load(b'g', sm)?,
             domain_mutations: Records::load(b'x', sm)?,
             domain_restore_installations: Records::load(b'I', sm)?,
             transactions: Records::load(b't', sm)?,
@@ -475,25 +477,8 @@ impl StateMachineData {
         };
         state.resources.check_recovered()?;
         state.check_recovered_entity_labels()?;
-        if let Some(parameters) = state.parameters {
-            let required =
-                nervix_models::PasswordCost::try_from(parameters.values.password_iterations())
-                    .map_err(|error| io::Error::other(error.into_error()))?;
-            if state
-                .password_work
-                .is_none_or(|work| work.get() < required.get())
-            {
-                return Err(io::Error::other(StorageFailure::InvalidState));
-            }
-        }
-        for (_, user) in state.users.iter() {
-            if state
-                .password_work
-                .is_none_or(|work| work.get() < user.password_credential.cost().get())
-            {
-                return Err(io::Error::other(StorageFailure::InvalidState));
-            }
-        }
+        state.check_recovered_node_losses()?;
+        state.check_recovered_password_work()?;
         // Every family above read only the keys under its own tag, so a record under any other
         // key would otherwise be left in place unread. The metadata record is the one other key.
         let stored = sm.len().map_err(io::Error::other)?;
@@ -525,6 +510,45 @@ impl StateMachineData {
         Ok(())
     }
 
+    /// Checks that every recovered verdict is about the run its node's recovered record names.
+    fn check_recovered_node_losses(&self) -> io::Result<()> {
+        for (node, loss) in self.node_losses.iter() {
+            let recorded = self
+                .node_records
+                .get(node)
+                .map(|committed| committed.record.identity().incarnation());
+            if recorded != Some(loss.incarnation) {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that the recovered password work covers what the recovered cluster parameters require
+    /// and what every recovered user's credential took.
+    fn check_recovered_password_work(&self) -> io::Result<()> {
+        if let Some(parameters) = self.parameters {
+            let required =
+                nervix_models::PasswordCost::try_from(parameters.values.password_iterations())
+                    .map_err(|error| io::Error::other(error.into_error()))?;
+            if self
+                .password_work
+                .is_none_or(|work| work.get() < required.get())
+            {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        for (_, user) in self.users.iter() {
+            if self
+                .password_work
+                .is_none_or(|work| work.get() < user.password_credential.cost().get())
+            {
+                return Err(io::Error::other(StorageFailure::InvalidState));
+            }
+        }
+        Ok(())
+    }
+
     /// How many keyed records this revision stores, besides its metadata.
     fn stored_records(&self) -> Option<usize> {
         let families = [
@@ -538,6 +562,7 @@ impl StateMachineData {
             self.cordoned_node_ids.len(),
             self.node_admission_fences.len(),
             self.node_records.len(),
+            self.node_losses.len(),
             self.domain_mutations.len(),
             self.domain_restore_installations.len(),
             self.transactions.len(),
@@ -658,6 +683,8 @@ impl StateMachineData {
             .write_changes(&preceding.domain_mutations, b'x', batch, sm)?;
         self.node_records
             .write_changes(&preceding.node_records, b'C', batch, sm)?;
+        self.node_losses
+            .write_changes(&preceding.node_losses, b'g', batch, sm)?;
         self.domain_restore_installations.write_changes(
             &preceding.domain_restore_installations,
             b'I',
@@ -802,6 +829,8 @@ pub(super) struct StoreState {
     pub(super) licensing_environment: Arc<crate::LicensingEnvironment>,
     admission: WorkingSetAdmission,
     pub(super) faults: StorageFault,
+    /// A test harness's hold on the application of one committed entry; inert outside test builds.
+    application_hold: ApplicationHold,
     failed: AtomicBool,
     logs: Keyspace,
     meta: Keyspace,
@@ -933,6 +962,11 @@ impl GenerationSeal {
 impl StoreInner {
     pub(super) fn state(&self) -> StateMachineData {
         self.state_machine.read().clone()
+    }
+
+    /// The newest entry the published state was applied through.
+    pub(super) fn last_applied(&self) -> Option<LogIdOf> {
+        self.state_machine.read().last_applied_log_id.clone()
     }
 
     pub(super) fn with_restore_state_reclamation<T>(
@@ -1537,25 +1571,34 @@ impl FjallStore {
         operations: crate::RaftOperationSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
-        Self::from_database_with_fault(db, executor, StorageFault::default(), operations, licensing)
-            .await
+        Self::open(
+            db,
+            executor,
+            StorageFault::default(),
+            ApplicationHold::default(),
+            operations,
+            licensing,
+        )
+        .await
     }
 
-    #[cfg(feature = "testing")]
-    pub(super) async fn from_database_with_storage_fault(
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) async fn from_database_with_test_hooks(
         db: Database,
         executor: Executor,
         fault: StorageFault,
+        application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
-        Self::from_database_with_fault(db, executor, fault, operations, licensing).await
+        Self::open(db, executor, fault, application_hold, operations, licensing).await
     }
 
-    async fn from_database_with_fault(
+    async fn open(
         db: Database,
         executor: Executor,
         fault: StorageFault,
+        application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
@@ -1638,6 +1681,7 @@ impl FjallStore {
                                     licensing_environment,
                                     admission,
                                     faults: fault,
+                                    application_hold,
                                     failed: AtomicBool::new(false),
                                     logs,
                                     meta,
@@ -2068,9 +2112,10 @@ impl RaftLogStorage<TypeConfig> for FjallStore {
     /// Where this node's log ends and what it has purged.
     ///
     /// The last log id comes from the last stored entry, which the read holds whole and decodes,
-    /// so the read is charged as Commands work, like every other read of stored log entries. Raft
-    /// asks for it only while it starts, between its other storage operations and never while it
-    /// holds a log chunk, so the read never waits behind a turn its caller holds.
+    /// so the read is charged as Commands work, like every other read of stored log entries. A node
+    /// asks for it before it starts Raft, and Raft asks for it only while it starts, between its
+    /// other storage operations and never while it holds a log chunk, so the read never waits
+    /// behind a turn its caller holds.
     async fn get_log_state(&mut self) -> io::Result<LogState<TypeConfig>> {
         self.inner
             .run(StorageCharge::Commands, |inner, _| {
@@ -2216,7 +2261,7 @@ impl RaftStateMachine<TypeConfig> for FjallStore {
             + openraft::OptionalSend,
     {
         // Gathering ready entries may already have reached the end of the stream.
-        let mut entries = entries.fuse();
+        let mut entries = self.inner.application_hold.entries_to_apply(entries).fuse();
         while let Some(item) = entries.next().await {
             nervix_primitives::task::consume_budget().await;
             let mut ready = vec![item?];

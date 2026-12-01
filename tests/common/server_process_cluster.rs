@@ -80,7 +80,38 @@ impl ServerProcessCluster {
         let certificate_directory = root.path().join("empty-certificates");
         std::fs::write(&certificate_file, b"")?;
         std::fs::create_dir(&certificate_directory)?;
-        let options = [
+        let options = Self::trust_store(&certificate_file, &certificate_directory);
+        Self::start_in(root, node_count, &options).await
+    }
+
+    /// Starts isolated node processes whose native certificate paths hold the PEM `authority` and,
+    /// beside it, a file no certificate can be read from. The paths live with the cluster; the
+    /// scenario runner's environment stays unchanged.
+    pub(crate) async fn start_with_partly_unreadable_trust_store(
+        node_count: usize,
+        authority: &[u8],
+    ) -> io::Result<Self> {
+        let root = tempfile::Builder::new()
+            .prefix("nervix-partial-trust-process-cluster-")
+            .tempdir()?;
+        let certificate_file = root.path().join("authority.pem");
+        let certificate_directory = root.path().join("certificates");
+        std::fs::write(&certificate_file, authority)?;
+        std::fs::create_dir(&certificate_directory)?;
+        std::fs::write(
+            certificate_directory.join("unreadable.pem"),
+            b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+        )?;
+        let options = Self::trust_store(&certificate_file, &certificate_directory);
+        Self::start_in(root, node_count, &options).await
+    }
+
+    /// The environment of a member that takes its native certificates from exactly these paths.
+    fn trust_store(
+        certificate_file: &std::path::Path,
+        certificate_directory: &std::path::Path,
+    ) -> [ServerProcessOption; 2] {
+        [
             ServerProcessOption::Environment {
                 variable: "SSL_CERT_FILE".to_string(),
                 value: certificate_file.display().to_string(),
@@ -89,8 +120,7 @@ impl ServerProcessCluster {
                 variable: "SSL_CERT_DIR".to_string(),
                 value: certificate_directory.display().to_string(),
             },
-        ];
-        Self::start_in(root, node_count, &options).await
+        ]
     }
 
     /// Starts a one- or three-node cluster of diagnostic nodes, which a scenario binary built for

@@ -1,7 +1,7 @@
 //! Arrow output preparation for native client emitters.
 //!
 //! Layer: data plane.
-//! - **Owns.** Packing one source relay and concrete branch at a time into exact-schema Arrow IPC,
+//! - **Owns.** Packing one source relay and branch at a time into exact-schema Arrow IPC,
 //!   retaining prepared bytes and source members, and applying application ACKs or rejections.
 //! - **Depends on.** The emitter host's prepared-payload contract and client delivery owner.
 //! - **Must not know.** Session transport, cluster routing, Plexus text, or an external connector.
@@ -165,7 +165,7 @@ impl ClientConsumerConnector {
     }
 
     /// Packs each carrier without crossing its source relay or branch boundary. A candidate that
-    /// exceeds the IPC byte bound is halved; one oversized row follows the message-error policy.
+    /// exceeds the IPC byte bound is halved; one oversized row follows the error arms.
     fn prepare(
         &self,
         context: &EmitterConnectorContext,
@@ -343,7 +343,13 @@ impl EmitterConnector for ClientConsumerConnector {
             match result {
                 Ok(ClientEmitterResult::Acknowledged) => outcome.deliver(id),
                 Ok(ClientEmitterResult::Rejected(reason)) => {
-                    outcome.reject(RejectedEmitterMember::external(id, occurred_at, reason));
+                    // A consumer refuses a delivery with a reason of its own text and no code.
+                    outcome.reject(RejectedEmitterMember::external(
+                        id,
+                        occurred_at,
+                        reason,
+                        None,
+                    ));
                 }
                 // The delivery owner retries a delivery by itself and measured the emitter's
                 // GIVE UP AFTER from its first failed attempt, so the emitter gives the payload's

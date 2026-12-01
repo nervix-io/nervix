@@ -675,7 +675,7 @@ func run() error {
 				return err
 			}
 		} else if len(keyFields) > 0 {
-			return errors.New("a batch of a branched relay has no branch key")
+			return errors.New("a batch of a parametrized relay has no branch key")
 		}
 		for index := 0; index < batch.RowsLength(); index++ {
 			row := new(session.Row)

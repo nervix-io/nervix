@@ -2062,8 +2062,7 @@ dependencies = [
 [[package]]
 name = "chitchat"
 version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e25c92757b21f67dbef0518f9359b6c9af187ffbbbbcb9ea73a45034d135100d"
+source = "git+https://github.com/nervix-io/chitchat.git?rev=381e6888e128d6d9b4279e2e2daaaba1c1f66c01#381e6888e128d6d9b4279e2e2daaaba1c1f66c01"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6856,7 +6855,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nervix-branch-instances"
+name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
@@ -7012,6 +7011,7 @@ dependencies = [
  "bytes",
  "jni",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-client-core",
  "nervix-client-host",
  "nervix-models",
@@ -7028,6 +7028,7 @@ dependencies = [
  "bolero",
  "bytes",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-client-core",
  "nervix-client-host",
  "nervix-models",
@@ -7101,6 +7102,7 @@ dependencies = [
  "error-stack",
  "itoa",
  "meticulous",
+ "nervix-duration-interchange",
  "nervix-primitives",
  "nervix-simd-kernels",
  "ryu",
@@ -7121,6 +7123,7 @@ dependencies = [
  "error-stack",
  "h2",
  "http",
+ "httpdate",
  "humantime",
  "meticulous",
  "nervix-crypto",
@@ -7167,6 +7170,7 @@ dependencies = [
  "meticulous",
  "nervix-columnar-json",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7186,9 +7190,12 @@ dependencies = [
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-dns",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7202,11 +7209,11 @@ dependencies = [
  "error-stack",
  "http",
  "http-body-util",
- "httpdate",
  "hyper",
  "hyper-util",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-models",
@@ -7282,6 +7289,7 @@ dependencies = [
  "humantime",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-execution",
  "nervix-model-harness",
  "nervix-models",
@@ -7307,6 +7315,7 @@ dependencies = [
  "meticulous",
  "mongodb",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7330,8 +7339,8 @@ dependencies = [
  "humantime",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
- "nervix-execution",
  "nervix-model-harness",
  "nervix-models",
  "nervix-primitives",
@@ -7388,6 +7397,7 @@ dependencies = [
  "meticulous",
  "nervix-arbitrary",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-execution",
  "nervix-models",
@@ -7410,7 +7420,6 @@ dependencies = [
  "arrow-schema",
  "async-trait",
  "bolero",
- "chrono",
  "error-stack",
  "faster-hex",
  "flate2",
@@ -7418,8 +7427,8 @@ dependencies = [
  "meticulous",
  "nervix-approx-into",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
- "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-test-environment",
@@ -7469,6 +7478,7 @@ dependencies = [
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7492,6 +7502,7 @@ dependencies = [
  "futures-util",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7518,6 +7529,7 @@ dependencies = [
  "lapin",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-execution",
@@ -7552,12 +7564,15 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-crypto-policy",
  "nervix-dns",
+ "nervix-execution",
  "nervix-model-harness",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "nervix-test-environment",
+ "rcgen",
  "redis",
  "rustls",
  "rustls-pki-types",
@@ -7566,6 +7581,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "url",
 ]
 
 [[package]]
@@ -7574,10 +7590,10 @@ version = "0.1.0-dev"
 dependencies = [
  "async-trait",
  "bolero",
- "chrono",
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7603,6 +7619,7 @@ dependencies = [
  "error-stack",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-model-harness",
@@ -7633,6 +7650,7 @@ dependencies = [
  "memchr",
  "meticulous",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
  "nervix-model-harness",
@@ -7664,6 +7682,7 @@ dependencies = [
  "meticulous",
  "nervix-arbitrary",
  "nervix-connector",
+ "nervix-connector-fake",
  "nervix-dns",
  "nervix-jaq",
  "nervix-model-harness",
@@ -7840,6 +7859,17 @@ dependencies = [
  "tower-service",
  "tracing",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "nervix-duration-interchange"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "error-stack",
+ "jiff",
+ "meticulous",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8211,10 +8241,12 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "blake3",
+ "bolero",
  "error-stack",
  "fastrand",
  "meticulous",
  "nervix-approx-into",
+ "nervix-arbitrary",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -8275,6 +8307,7 @@ dependencies = [
  "nervix-client-ffi",
  "nervix-client-host",
  "nervix-client-wire",
+ "nervix-connector-fake",
  "nervix-connector-kafka",
  "nervix-consensus",
  "nervix-crypto",
@@ -8319,6 +8352,8 @@ dependencies = [
  "tokio-util",
  "toml 0.8.2",
  "tonic 0.13.1",
+ "tonic 0.14.9",
+ "tonic-types",
  "tower-service",
  "tracing",
  "ubyte",
@@ -8384,7 +8419,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-backup",
  "nervix-bounded-write",
- "nervix-branch-instances",
+ "nervix-branches",
  "nervix-checkpoint-replication",
  "nervix-client-core",
  "nervix-client-wire",
@@ -8416,6 +8451,7 @@ dependencies = [
  "nervix-dataflow-graph",
  "nervix-deadlock",
  "nervix-dns",
+ "nervix-duration-interchange",
  "nervix-execution",
  "nervix-expiry-map",
  "nervix-interconnect",
@@ -10727,7 +10763,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop#4698fcb05eb5c334b1d6d36dab288ed2af17a5e3"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1409f140c6409b9868c70d903ddfe58d6461e2f9"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10744,7 +10780,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop#4698fcb05eb5c334b1d6d36dab288ed2af17a5e3"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1409f140c6409b9868c70d903ddfe58d6461e2f9"
 dependencies = [
  "aws-lc-sys",
  "cmake",

@@ -18,6 +18,8 @@ use nervix_primitives::{
     time::Instant,
 };
 
+use crate::ProvisionedTopic;
+
 /// The answer to one member, in the order the host handed members over.
 #[derive(Clone, Debug)]
 pub enum MemberAnswer {
@@ -31,6 +33,7 @@ pub enum MemberAnswer {
 pub enum PublishAnswer {
     ConfirmAll,
     Fail,
+    Misconfigured,
     DeliverFirstThenFail,
     RejectFirst,
     Members(Vec<MemberAnswer>),
@@ -77,12 +80,22 @@ impl PublishScript {
             PublishAnswer::Fail => outcome.fail(Report::new(EmitterWriteError::Publish {
                 connector: "scripted",
             })),
-            PublishAnswer::RetryAfter(delay) => outcome.fail(
-                Report::new(EmitterWriteError::Publish {
+            PublishAnswer::Misconfigured => {
+                outcome.fail(Report::new(EmitterWriteError::Misconfigured {
                     connector: "scripted",
-                })
-                .attach(EmitterRetryDelay(delay)),
-            ),
+                }));
+            }
+            PublishAnswer::RetryAfter(delay) => {
+                let failure = Report::new(EmitterWriteError::Publish {
+                    connector: "scripted",
+                });
+                outcome.fail(
+                    match BackoffHint::new(delay, BackoffHintSource::RetryAfter) {
+                        Some(hint) => failure.attach(hint),
+                        None => failure,
+                    },
+                );
+            }
             PublishAnswer::DeliverFirstThenFail => {
                 let (id, _) = members
                     .first()
@@ -99,6 +112,7 @@ impl PublishScript {
                             *id,
                             *at,
                             "refused".to_string(),
+                            None,
                         ));
                     } else {
                         outcome.deliver(*id);
@@ -115,7 +129,7 @@ impl PublishScript {
                     match answer {
                         MemberAnswer::Deliver => outcome.deliver(*id),
                         MemberAnswer::Reject(reason) => {
-                            outcome.reject(RejectedEmitterMember::external(*id, *at, reason))
+                            outcome.reject(RejectedEmitterMember::external(*id, *at, reason, None))
                         }
                         MemberAnswer::Unanswered => {}
                     }
@@ -356,7 +370,12 @@ pub struct FakeEmitter<F: EmitterFamily> {
     pub resume_results: VecDeque<EmitterLifecycleResult<EmitterResume>>,
     pub resume_started: Option<Arc<nervix_primitives::sync::Notify>>,
     pub resume_gate: Option<Arc<nervix_primitives::sync::Notify>>,
+    /// The refusal its open answers with, instead of opening.
+    pub open_refusal: Option<Report<EmitterOpenError>>,
+    topic: Option<ProvisionedTopic>,
     staging: Option<Staging>,
+    /// The handle the emitter was opened with, which it keeps for as long as it lives.
+    host: Option<EmitterHost>,
     family: PhantomData<F>,
 }
 
@@ -372,12 +391,27 @@ impl<F: EmitterFamily> FakeEmitter<F> {
             resume_results: VecDeque::new(),
             resume_started: None,
             resume_gate: None,
+            open_refusal: None,
+            topic: None,
+            host: None,
             family: PhantomData,
         }
     }
 
+    pub fn with_provisioned_topic(mut self, topic: ProvisionedTopic) -> Self {
+        self.topic = Some(topic);
+        self
+    }
+
     pub fn observations(&self) -> Arc<Mutex<EmitterObservations<F::Write>>> {
         self.observations.clone()
+    }
+
+    /// The handle this emitter was opened with.
+    pub fn host(&self) -> &EmitterHost {
+        self.host
+            .as_ref()
+            .assured("an emitter keeps the handle its host opened it with")
     }
 
     pub fn staging(mut self, cadence: Duration, size_boundary: u64) -> Self {
@@ -422,12 +456,17 @@ impl<F: EmitterFamily> EmitterConnector for FakeEmitter<F> {
     const KIND: EmitterEntityKind = F::KIND;
     type Plan = Self;
 
-    async fn open(plan: Self::Plan, _host: EmitterHost) -> EmitterStartResult<Self> {
+    async fn open(plan: Self::Plan, host: EmitterHost) -> EmitterStartResult<Self> {
         plan.observations
             .lock()
             .lifecycle
             .push(EmitterLifecycleOperation::Open);
-        Ok(plan)
+        let mut emitter = plan;
+        if let Some(refusal) = emitter.open_refusal.take() {
+            return Err(refusal);
+        }
+        emitter.host = Some(host);
+        Ok(emitter)
     }
 }
 
@@ -482,6 +521,11 @@ impl<F: EmitterFamily> EmitterLifecycle for FakeEmitter<F> {
                 None => Ok(EmitterResume::Ready),
             }
         })
+    }
+
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        let topic = self.topic.as_ref()?;
+        Some(Box::pin(async move { topic.verify() }))
     }
 
     #[cfg_attr(
@@ -640,6 +684,17 @@ impl RecordEmitter for FakeEmitter<Records> {
         )
     )]
     async fn publish(&mut self, records: Vec<EmitterRecord>) -> PerRecordOutcome<EmitterRecordId> {
+        if let Some(topic) = &self.topic
+            && topic.write_reports_missing()
+        {
+            let mut outcome = PerRecordOutcome::with_capacity(records.len());
+            outcome.fail(Report::new(topic.missing_entity()).change_context(
+                EmitterWriteError::Misconfigured {
+                    connector: Self::KIND.connector().keyword(),
+                },
+            ));
+            return outcome;
+        }
         let members: Vec<_> = records
             .iter()
             .map(|record| (record.id, record.occurred_at))

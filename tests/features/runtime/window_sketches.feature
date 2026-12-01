@@ -21,9 +21,9 @@ Feature: Bounded window sketches
       );
       CREATE WIRE JSON CODEC sketch_codec FROM WIRE SCHEMA sketch_wire TO SCHEMA sketch_input;
       CREATE SCHEMA sketch_branch_schema (tenant STRING);
-      CREATE PARAMETRIZER sketch_branch SCHEMA sketch_branch_schema TTL 5m MAX INSTANCES 4 EVICT LRU;
-      CREATE RELAY sketch_inputs SCHEMA sketch_input BRANCHED BY sketch_branch;
-      CREATE RELAY sketch_outputs SCHEMA sketch_output BRANCHED BY sketch_branch;
+      CREATE PARAMETRIZER sketch_branch SCHEMA sketch_branch_schema TTL 5m MAX BRANCHES 4 EVICT LRU;
+      CREATE RELAY sketch_inputs SCHEMA sketch_input PARAMETRIZED BY sketch_branch;
+      CREATE RELAY sketch_outputs SCHEMA sketch_output PARAMETRIZED BY sketch_branch;
       CREATE VHOST edge sketches-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/sketches';
       CREATE HTTP ENDPOINT INGESTOR sketch_ingestor
@@ -31,22 +31,20 @@ Feature: Bounded window sketches
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sketch_codec
         TO sketch_inputs
         INHERIT ALL
-        BRANCHED BY sketch_branch
+        PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 10s DURATION
         STEP 5s DURATION
         MAX STATE SIZE 1MiB
-        BRANCHED BY sketch_branch
+        PARAMETRIZED BY sketch_branch
         TO sketch_outputs
           SET tenant = FIRST(input.tenant),
               distinct_values = APPROX_COUNT_DISTINCT(input.value, 10),
               median_value = APPROX_QUANTILE(input.value, 50, 128),
-              frequent_values = APPROX_TOP_K(input.value, 2, 16)
-          ON MESSAGE ERROR LOG;
+              frequent_values = APPROX_TOP_K(input.value, 2, 16);
       CREATE SUBSCRIPTION sketch_subscription TO sketch_outputs;
       START;
       """
@@ -77,7 +75,7 @@ Feature: Bounded window sketches
       | 1            | 0             | VEC<I64>       |
       | 3            | 1             | VEC<I64>       |
 
-  Scenario Outline: A recreated concrete branch starts with empty sketch panes
+  Scenario Outline: A recreated branch starts with empty sketch panes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -91,25 +89,24 @@ Feature: Bounded window sketches
       CREATE WIRE JSON SCHEMA sketch_wire MODE STRICT (tenant string, value integer);
       CREATE WIRE JSON CODEC sketch_codec FROM WIRE SCHEMA sketch_wire TO SCHEMA sketch_input;
       CREATE SCHEMA sketch_branch_schema (tenant STRING);
-      CREATE PARAMETRIZER sketch_branch SCHEMA sketch_branch_schema TTL 5m MAX INSTANCES 1 EVICT LRU;
-      CREATE RELAY sketch_inputs SCHEMA sketch_input BRANCHED BY sketch_branch;
-      CREATE RELAY sketch_outputs SCHEMA sketch_output BRANCHED BY sketch_branch;
+      CREATE PARAMETRIZER sketch_branch SCHEMA sketch_branch_schema TTL 5m MAX BRANCHES 1 EVICT LRU;
+      CREATE RELAY sketch_inputs SCHEMA sketch_input PARAMETRIZED BY sketch_branch;
+      CREATE RELAY sketch_outputs SCHEMA sketch_output PARAMETRIZED BY sketch_branch;
       CREATE VHOST edge sketches-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/sketches';
       CREATE HTTP ENDPOINT INGESTOR sketch_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sketch_codec
-        TO sketch_inputs INHERIT ALL BRANCHED BY sketch_branch
+        TO sketch_inputs INHERIT ALL PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 2s DURATION STEP 2s DURATION MAX STATE SIZE 1MiB
-        BRANCHED BY sketch_branch
+        PARAMETRIZED BY sketch_branch
         TO sketch_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
-              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-          ON MESSAGE ERROR LOG;
+              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
       CREATE SUBSCRIPTION sketch_subscription TO sketch_outputs;
       START;
       """
@@ -168,25 +165,24 @@ Feature: Bounded window sketches
       CREATE WIRE JSON SCHEMA sketch_wire MODE STRICT (tenant string, value integer);
       CREATE WIRE JSON CODEC sketch_codec FROM WIRE SCHEMA sketch_wire TO SCHEMA sketch_input;
       CREATE SCHEMA sketch_branch_schema (tenant STRING);
-      CREATE PARAMETRIZER sketch_branch SCHEMA sketch_branch_schema TTL 5m MAX INSTANCES 1 EVICT LRU;
-      CREATE RELAY sketch_inputs SCHEMA sketch_input BRANCHED BY sketch_branch;
-      CREATE RELAY sketch_outputs SCHEMA sketch_output BRANCHED BY sketch_branch;
+      CREATE PARAMETRIZER sketch_branch SCHEMA sketch_branch_schema TTL 5m MAX BRANCHES 1 EVICT LRU;
+      CREATE RELAY sketch_inputs SCHEMA sketch_input PARAMETRIZED BY sketch_branch;
+      CREATE RELAY sketch_outputs SCHEMA sketch_output PARAMETRIZED BY sketch_branch;
       CREATE VHOST edge sketch-failover-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/sketches';
       CREATE HTTP ENDPOINT INGESTOR sketch_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sketch_codec
-        TO sketch_inputs INHERIT ALL BRANCHED BY sketch_branch
+        TO sketch_inputs INHERIT ALL PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 2s DURATION STEP 2s DURATION MAX STATE SIZE 1MiB
-        BRANCHED BY sketch_branch
+        PARAMETRIZED BY sketch_branch
         TO sketch_outputs
           SET tenant = FIRST(input.tenant),
               first_value = FIRST(input.value),
-              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10)
-          ON MESSAGE ERROR LOG;
+              distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
       START;
       SHOW CLUSTER STATUS;
       """

@@ -11,7 +11,7 @@ Feature: Altering relays
       """
       CREATE SCHEMA event_v1 ( seq I64 );
       CREATE SCHEMA event_v2 ( seq I64, note STRING OPTIONAL );
-      CREATE RELAY events SCHEMA event_v1 UNBRANCHED;
+      CREATE RELAY events SCHEMA event_v1 UNPARAMETRIZED;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -28,7 +28,7 @@ Feature: Altering relays
       """
     Then the last command output contains
       """
-      CREATE RELAY events SCHEMA event_v2 UNBRANCHED CAPACITY 1;
+      CREATE RELAY events SCHEMA event_v2 UNPARAMETRIZED CAPACITY 1;
       """
 
     Examples:
@@ -50,17 +50,17 @@ Feature: Altering relays
       CREATE SCHEMA event_v2 ( tenant STRING, seq I64 );
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m;
-      CREATE RELAY events SCHEMA event_v1 UNBRANCHED;
+      CREATE RELAY events SCHEMA event_v1 UNPARAMETRIZED;
       ALTER RELAY events
         SET CAPACITY 8,
         SET SCHEMA event_v2,
-        SET BRANCHED BY by_tenant,
+        SET PARAMETRIZED BY by_tenant,
         SET MATERIALIZED STATE LAST BY TIMESTAMP;
       SHOW CREATE RELAY events;
       """
     Then the last command output contains
       """
-      CREATE RELAY events SCHEMA event_v2 BRANCHED BY by_tenant CAPACITY 8 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event_v2 PARAMETRIZED BY by_tenant CAPACITY 8 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       """
 
     Examples:

@@ -10,21 +10,21 @@ Feature: Altering junctions
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY incoming_a SCHEMA event UNBRANCHED;
-      CREATE RELAY incoming_b SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
-      CREATE RELAY audit SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming_a SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY incoming_b SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY audit SCHEMA event UNPARAMETRIZED;
       CREATE JUNCTION route_events
         FROM incoming_a
-        UNBRANCHED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
 
       ALTER JUNCTION route_events
         ADD FROM incoming_b,
         SET COLLECT FOR 10ms MAX BATCH SIZE 1MiB,
         SET FILTER WHERE input.seq > 0,
         SET DETACHED,
-        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE JUNCTION route_events;
       """
     Then the last command output contains
@@ -33,15 +33,13 @@ Feature: Altering junctions
         FROM incoming_a, incoming_b COLLECT FOR 10ms MAX BATCH SIZE 1MiB
         DETACHED
         FILTER WHERE input.seq > 0
-        UNBRANCHED
+        UNPARAMETRIZED
         TO outgoing
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO audit
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -62,21 +60,20 @@ Feature: Altering junctions
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-junction-filter.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming
-        UNBRANCHED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -128,21 +125,20 @@ Feature: Altering junctions
       CREATE SCHEMA event ( seq I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY incoming SCHEMA event UNBRANCHED;
-      CREATE RELAY outgoing SCHEMA event UNBRANCHED;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-alter-junction-structural.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO incoming INHERIT ALL UNBRANCHED
+        TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION route_events
         FROM incoming
-        UNBRANCHED
-        TO outgoing INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED
+        TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """

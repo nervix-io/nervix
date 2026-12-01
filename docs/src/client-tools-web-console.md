@@ -249,8 +249,8 @@ canonical renderer, just as they do for the earlier forms.
 
 A parametrizer form selects an internal key schema from a server-backed, searchable, paged list,
 then requires a TTL. Its partition count starts at 1 and accepts a whole number from 1 through 65535; the
-preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. It may set a positive maximum instance
-count with LRU eviction. The schema list
+preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The form accepts a positive maximum
+branch count with LRU eviction. The schema list
 uses the draft's captured domain and the session's attached transaction prefix, so a schema staged
 earlier in the same transaction is selectable. Changing the captured domain keeps a previous
 selection visible but marks it invalid until it is selected again. An invalid branch key schema,
@@ -259,9 +259,9 @@ branch and field named. These domain-owned drafts keep their captured scope when
 current domain** changes it explicitly.
 
 A relay form selects the relay's internal schema from the same kind of list, then states its
-branching explicitly: **UNBRANCHED**, or **BRANCHED BY** with a branch chosen from a searchable,
+parametrization explicitly: **UNPARAMETRIZED**, or **PARAMETRIZED BY** with a branch chosen from a searchable,
 paged list of the captured domain's branches. A new draft has chosen neither, and it cannot be
-submitted until one is chosen, so a relay is never unbranched by omission. Capacity starts from the
+submitted until one is chosen, so a relay is never unparametrized by omission. Capacity starts from the
 default relay buffer and must be a positive count. Materialized state is **NONE** or `LAST BY
 TIMESTAMP`. Both lists read the attached transaction prefix, so a schema or branch staged earlier in
 the transaction is selectable, and a relay created while a transaction is attached is queued in it
@@ -378,31 +378,32 @@ typed, case and spaces included, and the form refuses a name its entity's rule r
 support decoding. Timestamp behavior must be chosen explicitly: source timestamp, `NOW`, or `AT` a
 typed field from the codec's output schema.
 
-Each ingestor route explicitly chooses an unbranched or named branch and a relay with that exact
-branch declaration. Routes can be added, removed, and moved in order. They edit inheritance,
+Each ingestor route explicitly chooses an unparametrized or named branch and a relay with that exact
+parametrization. Routes can be added, removed, and moved in order. They edit inheritance,
 ordered output assignments and function invocations, an optional `WHERE` expression, branch key
-assignments, an explicit flush policy, and a route-local message error policy. An ingestor error
-route selects an unbranched relay and its own field assignments. The node-wide general error
-policy is also required. The draft retains incomplete values and shows the canonical Plexus preview
-only when every required choice and expression is valid. It submits through the usual durable
-command path, including attached transactions and reconnect recovery.
+assignments, an explicit flush policy, and the route's error arms, each with its class, an optional
+`WHERE` expression, ordered actions and `RETHROW`. An arm's `SEND TO` selects an unparametrized
+relay and its own field assignments. The node-wide general error policy is also required. The draft
+retains incomplete values and shows the canonical Plexus preview only when every required choice and
+expression is valid. It submits through the usual durable command path, including attached
+transactions and reconnect recovery.
 
-A junction form chooses its exact unbranched or named branch before its input relays. A reingestor
+A junction form chooses its exact unparametrized or named branch before its input relays. A reingestor
 chooses inputs first and gives each output route an independent branch action: preserve the input
-branch, become unbranched, or construct a named branch from ordered key assignments. Additional
+branch, become unparametrized, or construct a named branch from ordered key assignments. Additional
 inputs are offered only when their declared schema and branch match the first input exactly.
 Both forms keep input predicates, optional collection bounds, materialized dependencies, and
 output routes in visible order. A materialized dependency resolves against the incoming branch and
 requires `REQUIRED SKIP`, `REQUIRED WAIT`, or `DEFAULT` with ordered assignments. Each transforming
 route has ordered inheritance, output assignments, and invocations, an optional predicate, an
-explicit flush policy, and a route-local message error policy. Server-backed choices restrict
+explicit flush policy, and the route's error arms. Server-backed choices restrict
 output and error relays to the required branch and offer only materialized relays for state. A
 changed domain or dependent reference keeps the draft visible and requires the affected choice to
 be selected again. The preview and durable submission use the completed semantic Model; registry
 validation reports any remaining schema, branch, sensitivity, or graph error inline.
 
 A deduplicator or reorderer form follows the junction form's contracts: it chooses its exact
-unbranched or named branch before its input relays, offers additional inputs and its output, error
+unparametrized or named branch before its input relays, offers additional inputs and its output, error
 and state relays under the same schema and branch rules, and keeps input predicates, collection
 bounds, materialized dependencies, and routes in visible order. It also edits its ordered
 `DEDUPLICATE ON` or `BY` expressions and its `MAX TIME` duration. Expressions can be added, removed,
@@ -425,7 +426,7 @@ sizes as typed until it builds; the registry reports a step that does not fit it
 aggregate, scope, or function a route cannot read, a nested aggregate, or an unassigned required
 output field inline while the draft stays editable.
 
-A correlator form chooses its exact unbranched or named branch before its `LEFT FROM` and
+A correlator form chooses its exact unparametrized or named branch before its `LEFT FROM` and
 `RIGHT FROM` relays. The first right relay may use another schema than the left side; each side
 offers additional relays with its own first relay's schema and branch, and keeps its own input
 predicates and collection bounds. The correlation section inserts the left and right relays'
@@ -439,7 +440,7 @@ editable. [Window processor](processors.md#window-processor) and [Correlator](pr
 describe the aggregate, cadence, matching, and timeout semantics.
 
 A generator form reads no input relays, so it has no input list, acknowledgement mode, node filter,
-or materialized dependencies. It chooses its exact unbranched or named branch, then its
+or materialized dependencies. It chooses its exact unparametrized or named branch, then its
 materialized relay: the session offers only relays with materialized state on exactly that branch,
 through the generator-materialized-relay choice, and a changed branch or domain requires the relay
 again. `EACH` is a domain-clock period such as `100ms`, read as the language reads it; the first
@@ -495,12 +496,12 @@ cadence. External names retain their spelling, and configured client keys remain
 Payload controls choose a compatible encoding codec, direct ordered `VALUES` mappings, native
 client output, or HTTP `WITHOUT BODY`, as the entity permits. HTTP method and path expressions
 and supported header invocations remain editable independently of the body. Ordered construction,
-materialized dependencies, flush and error policies use the same semantic Models as the REPL.
-Materialized-state and error-relay choices must fit every input's branch declaration. Changing a
-domain or prerequisite selection invalidates dependent references while retaining the draft.
-The canonical preview and submission use the existing command path, including transaction
-prefixes, final registry validation and reconnect recovery. See [Emitters](emitters.md) for the
-entity-specific types, sensitivity rules, external provisioning and delivery guarantees.
+materialized dependencies, flush, error arms and the general error policy use the same semantic
+Models as the REPL. Materialized-state and error-relay choices must fit every input's
+parametrization. Changing a domain or prerequisite selection invalidates dependent references while
+retaining the draft. The canonical preview and submission use the existing command path, including
+transaction prefixes, final registry validation and reconnect recovery. See [Emitters](emitters.md)
+for the entity-specific types, sensitivity rules, external provisioning and delivery guarantees.
 
 ### Creation Coverage
 
@@ -519,7 +520,7 @@ as its form; where a contract is source text, the form embeds an editor for exac
 | `CREATE SCHEMA` | Schema | every internal scalar type with vector and array layers | — |
 | `CREATE WIRE JSON`, `CBOR`, `AVRO SCHEMA` | Wire schema, one per format | each format's wire types, `STRICT` and `LOOSE` | — |
 | `CREATE PARAMETRIZER` | Parametrizer | key schema, TTL, partitions, LRU eviction | — |
-| `CREATE RELAY` | Relay | `UNBRANCHED`, `BRANCHED BY`, materialized state | — |
+| `CREATE RELAY` | Relay | `UNPARAMETRIZED`, `PARAMETRIZED BY`, materialized state | — |
 | `CREATE ... CODEC` | Codec | declared wire schemas, `SYSLOG`, every JAQ-native format, Protobuf | jaq programs |
 | `CREATE SIGNALING PROTOCOL` | Signaling protocol | JSON, YAML, TOML, XML, CBOR, RAW, Protobuf | jaq programs |
 | `CREATE ... CLIENT` | Client | every connector with a client declaration | `CONFIG` values, passed through |
@@ -549,7 +550,7 @@ Records always travel from left to right. Items sit in columns ordered by how fa
 travelled, and every item appears to the right of everything that feeds it. Relays get columns of
 their own between the processing columns, drawn as labelled capsules with a bar per buffer quantile
 and the p50/p90/p99 depths on hover, so a relay reads as the port its producers converge on and its
-consumers fan out from. A pipeline with no branching or fan-out is drawn as a single straight line.
+consumers fan out from. A pipeline with no parametrization or fan-out is drawn as a single straight line.
 
 Edges run horizontally and vertically with rounded corners, through gutters kept clear of the
 items, so no edge ever passes under a node, a capsule, or a label. Each edge leaves and arrives at
@@ -559,7 +560,7 @@ relay's records and looks up its materialized state draws one edge of each style
 Edge style carries meaning:
 
 - **solid** — records flowing
-- **dashed, error tint** — a route's `ON MESSAGE ERROR` destination
+- **dashed, error tint** — a destination of a route's error arms
 - **dashed, warning tint** — a correlator's `ON TIMEOUT` destination; a correlator's two inputs are
   labelled `LEFT` and `RIGHT`
 - **dotted, hollow arrow** — a materialized-state dependency, including the relay a generator reads
@@ -577,9 +578,9 @@ the same relay they are drawn as one edge, and hovering reports how many routes 
 Branch groups are drawn as a tinted region with a stacked outline around the part of the graph that
 runs per branch, containing exactly the items that run per branch and nothing else. Regions of
 different branches never touch, even where they share a column. The region is
-headed with the branch name, its key fields, and how many branch instances are currently live; the
+headed with the branch name, its key fields, and how many branches are currently live; the
 outline thickens with that count. The count comes from the per-branch statistics of the graph
-snapshot, which name each concrete branch by the lowercase hexadecimal fingerprint of its key, so a
+snapshot, which name each branch by the lowercase hexadecimal fingerprint of its key, so a
 snapshot never carries key values a branch schema may declare `SENSITIVE`. The ingestors and
 reingestors that construct the branch, and the emitters and reingestors that collapse it, sit on
 the region's border rather than inside it. Clicking the header opens the branch's key schema and

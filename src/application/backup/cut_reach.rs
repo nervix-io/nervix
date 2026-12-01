@@ -153,7 +153,7 @@ mod tests {
         ClusterNodeName, CreateIngestor, CreateRelay, DomainName, DomainSchedule,
         EndpointIngestMode, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
         IngestQuiesceMode, IngestorEntity, IngestorInput, MaterializedRelayState, Model, ModelKind,
-        NodeRef, ProcessorOutputs, RelayBranching, ScheduledNode, SchemaFingerprint,
+        NodeRef, ProcessorOutputs, RelayParametrization, ScheduledNode, SchemaFingerprint,
         TransportIngestorInput, Unit,
     };
     use nonzero_ext::nonzero;
@@ -177,7 +177,7 @@ mod tests {
                 name: named(raw),
                 schema: named("payment"),
                 buffer: nonzero!(16usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state,
             }),
             SchemaFingerprint::from_digest([2; 32]),

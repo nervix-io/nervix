@@ -20,7 +20,7 @@ Feature: Ingestor metrics
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_ingestor_metrics_source;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ingestor_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingestor_metrics_ingress ON edge PATH '/ingestor-metrics';
         CREATE HTTP ENDPOINT INGESTOR ingestor_metrics_ingestor
@@ -28,10 +28,9 @@ Feature: Ingestor metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_ingestor_metrics_source
+        PARAMETRIZED BY by_ingestor_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -166,7 +165,7 @@ Feature: Ingestor metrics
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge payload-size-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT payload_size_ingress ON edge PATH '/payload-size';
       CREATE HTTP ENDPOINT INGESTOR payload_size_ingestor
@@ -174,9 +173,8 @@ Feature: Ingestor metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 3s MAX BATCH SIZE 64B
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -222,7 +220,7 @@ Feature: Ingestor metrics
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification <relay_branching>;
+        CREATE RELAY notifications SCHEMA notification <relay_parametrization>;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -241,9 +239,8 @@ Feature: Ingestor metrics
         DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        <output_branching>
+        <output_parametrization>
         FLUSH EACH 1h MAX BATCH SIZE 80B
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -289,11 +286,11 @@ Feature: Ingestor metrics
       """
 
     Examples:
-      | cluster_size | branch_strategy | relay_branching                        | output_branching                                                     | entity_kind | source_head  | source_clause                                                               | input                     | metric_labels                   | metric_scope                    |
-      | 1            | branched        | BRANCHED BY by_ingestor_metrics_source | BRANCHED BY by_ingestor_metrics_source SET user_id = message.user_id | REDIS       | REDIS PUBSUB | redis_main CHANNEL 'notifications_{{test_id}}' MODE NO ACK                  | notifications_{{test_id}} | physical_node=node-1            | on any physical node            |
-      | 1            | unbranched      | UNBRANCHED                             | UNBRANCHED                                                           | REDIS       | REDIS PUBSUB | redis_main CHANNEL 'notifications_{{test_id}}' MODE NO ACK                  | notifications_{{test_id}} | physical_node=node-1            | on any physical node            |
-      | 1            | branched        | BRANCHED BY by_ingestor_metrics_source | BRANCHED BY by_ingestor_metrics_source SET user_id = message.user_id | MQTT        | MQTT TOPIC   | mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK | notifications_{{test_id}} | instance=0 physical_node=node-1 | instance 0 on any physical node |
-      | 1            | unbranched      | UNBRANCHED                             | UNBRANCHED                                                           | MQTT        | MQTT TOPIC   | mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK | notifications_{{test_id}} | instance=0 physical_node=node-1 | instance 0 on any physical node |
+      | cluster_size | branch_strategy | relay_parametrization                      | output_parametrization                                                   | entity_kind | source_head  | source_clause                                                               | input                     | metric_labels                   | metric_scope                    |
+      | 1            | parametrized    | PARAMETRIZED BY by_ingestor_metrics_source | PARAMETRIZED BY by_ingestor_metrics_source SET user_id = message.user_id | REDIS       | REDIS PUBSUB | redis_main CHANNEL 'notifications_{{test_id}}' MODE NO ACK                  | notifications_{{test_id}} | physical_node=node-1            | on any physical node            |
+      | 1            | unparametrized  | UNPARAMETRIZED                             | UNPARAMETRIZED                                                           | REDIS       | REDIS PUBSUB | redis_main CHANNEL 'notifications_{{test_id}}' MODE NO ACK                  | notifications_{{test_id}} | physical_node=node-1            | on any physical node            |
+      | 1            | parametrized    | PARAMETRIZED BY by_ingestor_metrics_source | PARAMETRIZED BY by_ingestor_metrics_source SET user_id = message.user_id | MQTT        | MQTT TOPIC   | mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK | notifications_{{test_id}} | instance=0 physical_node=node-1 | instance 0 on any physical node |
+      | 1            | unparametrized  | UNPARAMETRIZED                             | UNPARAMETRIZED                                                           | MQTT        | MQTT TOPIC   | mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK | notifications_{{test_id}} | instance=0 physical_node=node-1 | instance 0 on any physical node |
 
   Scenario Outline: FLUSH IMMEDIATE preserves batching during a rapid input burst
     Given MQTT is running
@@ -316,7 +313,7 @@ Feature: Ingestor metrics
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_immediate_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_immediate_source;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_immediate_source;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -327,10 +324,9 @@ Feature: Ingestor metrics
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_immediate_source
+        PARAMETRIZED BY by_immediate_source
         SET user_id = message.user_id
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -368,7 +364,7 @@ Feature: Ingestor metrics
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_ingestor_metrics_source;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ingestor_metrics_source;
         CREATE VHOST edge http-{{test_id}}-ingestor-restart.example.com;
         CREATE HTTP ENDPOINT ingestor_metrics_restart_ingress ON edge PATH '/ingestor-metrics-restart';
         CREATE HTTP ENDPOINT INGESTOR ingestor_metrics_ingestor
@@ -376,10 +372,9 @@ Feature: Ingestor metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_ingestor_metrics_source
+        PARAMETRIZED BY by_ingestor_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -438,7 +433,7 @@ Feature: Ingestor metrics
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_remote_owner_metrics_source SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_remote_owner_metrics_source;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_remote_owner_metrics_source;
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -451,10 +446,9 @@ Feature: Ingestor metrics
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_remote_owner_metrics_source
+        PARAMETRIZED BY by_remote_owner_metrics_source
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
         DRAIN NODE node-1;
@@ -483,7 +477,7 @@ Feature: Ingestor metrics
       CREATE JAQ JSON CODEC notification_batch_codec
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT unfolded_metrics_ingress ON edge PATH '/unfolded-metrics';
       CREATE HTTP ENDPOINT INGESTOR unfolded_metrics_ingestor
@@ -491,9 +485,8 @@ Feature: Ingestor metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_batch_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;

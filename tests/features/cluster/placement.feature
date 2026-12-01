@@ -8,16 +8,16 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT domain_policy DOMAIN WIDE PREFER COLOCATION;
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage_one SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage_two SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage_one INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_middle FROM placement_stage_one UNBRANCHED
-        TO placement_stage_two INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage_two UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage_one SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage_two SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage_one INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_middle FROM placement_stage_one UNPARAMETRIZED
+        TO placement_stage_two INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage_two UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT corridor_policy
         FROM corridor_source
         TO corridor_emitter
@@ -108,16 +108,16 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT domain_policy DOMAIN WIDE SUGGEST SEPARATION;
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage_one SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage_two SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage_one INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_middle FROM placement_stage_one UNBRANCHED
-        TO placement_stage_two INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage_two UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage_one SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage_two SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage_one INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_middle FROM placement_stage_one UNPARAMETRIZED
+        TO placement_stage_two INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage_two UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_corridor_local
         FROM corridor_source
         TO corridor_emitter
@@ -152,16 +152,16 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT domain_policy DOMAIN WIDE SUGGEST SEPARATION;
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY state_writer_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY state_cache SCHEMA placement_event UNBRANCHED
+      CREATE RELAY state_writer_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY state_cache SCHEMA placement_event UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY state_reader_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY state_reader_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION state_writer FROM state_writer_input UNBRANCHED
-        TO state_cache INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION state_reader FROM state_reader_input UNBRANCHED
+      CREATE RELAY state_reader_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY state_reader_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION state_writer FROM state_writer_input UNPARAMETRIZED
+        TO state_cache INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION state_reader FROM state_reader_input UNPARAMETRIZED
         USING MATERIALIZED STATE state_cache REQUIRED SKIP
-        TO state_reader_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO state_reader_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT state_dependency_local
         FROM state_cache
         TO state_reader
@@ -198,20 +198,20 @@ Feature: Placement policies
       CREATE PLACEMENT domain_policy DOMAIN WIDE SUGGEST SEPARATION;
       BEGIN;
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY control_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY control_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY control_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION control_source FROM control_input UNBRANCHED
-        TO control_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION control_sink FROM control_stage UNBRANCHED
-        TO control_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY control_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY control_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY control_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION control_source FROM control_input UNPARAMETRIZED
+        TO control_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION control_sink FROM control_stage UNPARAMETRIZED
+        TO control_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT prefer_local
         FROM corridor_source
         TO corridor_emitter
@@ -237,13 +237,13 @@ Feature: Placement policies
       CREATE PLACEMENT domain_policy DOMAIN WIDE PREFER COLOCATION;
       BEGIN;
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT spread_corridor
         FROM corridor_source
         TO corridor_emitter
@@ -265,13 +265,13 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       BEGIN;
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT existing_soft_policy
         FROM corridor_source
         TO corridor_emitter
@@ -303,13 +303,13 @@ Feature: Placement policies
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_local
         FROM corridor_source
         TO corridor_emitter
@@ -371,14 +371,14 @@ Feature: Placement policies
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY left_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY left_output SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY right_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY right_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION disconnected_source FROM left_input UNBRANCHED
-        TO left_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION disconnected_sink FROM right_input UNBRANCHED
-        TO right_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY left_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY left_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY right_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY right_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION disconnected_source FROM left_input UNPARAMETRIZED
+        TO left_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION disconnected_sink FROM right_input UNPARAMETRIZED
+        TO right_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT disconnected_corridor
         FROM disconnected_source
         TO disconnected_sink
@@ -418,14 +418,14 @@ Feature: Placement policies
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY left_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY left_output SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY right_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY right_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION disconnected_source FROM left_input UNBRANCHED
-        TO left_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION disconnected_sink FROM right_input UNBRANCHED
-        TO right_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY left_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY left_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY right_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY right_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION disconnected_source FROM left_input UNPARAMETRIZED
+        TO left_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION disconnected_sink FROM right_input UNPARAMETRIZED
+        TO right_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT changing_corridor
         FROM disconnected_source
         TO disconnected_sink
@@ -444,8 +444,8 @@ Feature: Placement policies
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE JUNCTION corridor_bridge FROM left_output UNBRANCHED
-        TO right_input INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION corridor_bridge FROM left_output UNPARAMETRIZED
+        TO right_input INHERIT ALL FLUSH IMMEDIATE;
       DESCRIBE PLACEMENT changing_corridor;
       """
     Then the last command output contains
@@ -481,13 +481,13 @@ Feature: Placement policies
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT managed_corridor
         FROM corridor_source
         TO corridor_emitter
@@ -543,20 +543,20 @@ Feature: Placement policies
       CREATE WIRE JSON CODEC placement_event_codec
         FROM WIRE SCHEMA placement_event_wire
         TO SCHEMA placement_event;
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
       CREATE VHOST edge placement-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT placement_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR endpoint_ingestor
         FROM placement_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING placement_event_codec
-        TO placement_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO placement_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
@@ -611,13 +611,13 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT domain_policy DOMAIN WIDE SUGGEST SEPARATION;
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -650,13 +650,13 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT domain_policy DOMAIN WIDE SUGGEST SEPARATION;
       CREATE SCHEMA detached_event ( id I64 );
-      CREATE RELAY detached_input SCHEMA detached_event UNBRANCHED;
-      CREATE RELAY detached_stage SCHEMA detached_event UNBRANCHED;
-      CREATE RELAY detached_output SCHEMA detached_event UNBRANCHED;
-      CREATE JUNCTION detached_source FROM detached_input UNBRANCHED
-        TO detached_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION detached_sink FROM detached_stage UNBRANCHED
-        TO detached_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY detached_input SCHEMA detached_event UNPARAMETRIZED;
+      CREATE RELAY detached_stage SCHEMA detached_event UNPARAMETRIZED;
+      CREATE RELAY detached_output SCHEMA detached_event UNPARAMETRIZED;
+      CREATE JUNCTION detached_source FROM detached_input UNPARAMETRIZED
+        TO detached_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION detached_sink FROM detached_stage UNPARAMETRIZED
+        TO detached_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given the entity gate for domain "{{domain}}" pauses after engagement
@@ -694,13 +694,13 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT domain_policy DOMAIN WIDE SUGGEST SEPARATION;
       CREATE SCHEMA deadline_event ( id I64 );
-      CREATE RELAY deadline_input SCHEMA deadline_event UNBRANCHED;
-      CREATE RELAY deadline_stage SCHEMA deadline_event UNBRANCHED;
-      CREATE RELAY deadline_output SCHEMA deadline_event UNBRANCHED;
-      CREATE JUNCTION deadline_source FROM deadline_input UNBRANCHED
-        TO deadline_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION deadline_sink FROM deadline_stage UNBRANCHED
-        TO deadline_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY deadline_input SCHEMA deadline_event UNPARAMETRIZED;
+      CREATE RELAY deadline_stage SCHEMA deadline_event UNPARAMETRIZED;
+      CREATE RELAY deadline_output SCHEMA deadline_event UNPARAMETRIZED;
+      CREATE JUNCTION deadline_source FROM deadline_input UNPARAMETRIZED
+        TO deadline_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION deadline_sink FROM deadline_stage UNPARAMETRIZED
+        TO deadline_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Given the entity gate for domain "{{domain}}" pauses after engagement
@@ -737,13 +737,13 @@ Feature: Placement policies
       CREATE UNPACED DOMAIN {{domain}};
       CREATE PLACEMENT domain_policy DOMAIN WIDE SUGGEST SEPARATION;
       CREATE SCHEMA transaction_placement_event ( id I64 );
-      CREATE RELAY transaction_placement_input SCHEMA transaction_placement_event UNBRANCHED;
-      CREATE RELAY transaction_placement_stage SCHEMA transaction_placement_event UNBRANCHED;
-      CREATE RELAY transaction_placement_output SCHEMA transaction_placement_event UNBRANCHED;
-      CREATE JUNCTION transaction_corridor_source FROM transaction_placement_input UNBRANCHED
-        TO transaction_placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION transaction_corridor_sink FROM transaction_placement_stage UNBRANCHED
-        TO transaction_placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY transaction_placement_input SCHEMA transaction_placement_event UNPARAMETRIZED;
+      CREATE RELAY transaction_placement_stage SCHEMA transaction_placement_event UNPARAMETRIZED;
+      CREATE RELAY transaction_placement_output SCHEMA transaction_placement_event UNPARAMETRIZED;
+      CREATE JUNCTION transaction_corridor_source FROM transaction_placement_input UNPARAMETRIZED
+        TO transaction_placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION transaction_corridor_sink FROM transaction_placement_stage UNPARAMETRIZED
+        TO transaction_placement_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -798,17 +798,17 @@ Feature: Placement policies
       CREATE WIRE JSON CODEC placement_timeout_codec
         FROM WIRE SCHEMA placement_timeout_wire
         TO SCHEMA placement_timeout_event;
-      CREATE RELAY placement_timeout_input SCHEMA placement_timeout_event UNBRANCHED;
-      CREATE RELAY placement_timeout_output SCHEMA placement_timeout_event UNBRANCHED CAPACITY 1;
+      CREATE RELAY placement_timeout_input SCHEMA placement_timeout_event UNPARAMETRIZED;
+      CREATE RELAY placement_timeout_output SCHEMA placement_timeout_event UNPARAMETRIZED CAPACITY 1;
       CREATE VHOST edge placement-timeout-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT placement_timeout_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR placement_timeout_ingestor
         FROM placement_timeout_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING placement_timeout_codec
-        TO placement_timeout_input INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION placement_timeout_junction FROM placement_timeout_input UNBRANCHED
-        TO placement_timeout_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        TO placement_timeout_input INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION placement_timeout_junction FROM placement_timeout_input UNPARAMETRIZED
+        TO placement_timeout_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT placement_timeout_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false'
@@ -816,7 +816,7 @@ Feature: Placement policies
       CREATE ZEROMQ PUSH EMITTER placement_timeout_emitter FROM placement_timeout_output
         TO placement_timeout_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING placement_timeout_codec
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -880,13 +880,13 @@ Feature: Placement policies
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_corridor_local
         FROM corridor_source TO corridor_emitter REQUIRE COLOCATION RANK 1;
       START;
@@ -910,13 +910,13 @@ Feature: Placement policies
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA placement_event ( id I64 );
-      CREATE RELAY placement_input SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_stage SCHEMA placement_event UNBRANCHED;
-      CREATE RELAY placement_output SCHEMA placement_event UNBRANCHED;
-      CREATE JUNCTION corridor_source FROM placement_input UNBRANCHED
-        TO placement_stage INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION corridor_emitter FROM placement_stage UNBRANCHED
-        TO placement_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY placement_input SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_stage SCHEMA placement_event UNPARAMETRIZED;
+      CREATE RELAY placement_output SCHEMA placement_event UNPARAMETRIZED;
+      CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
+        TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
+        TO placement_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_corridor_local
         FROM corridor_source TO corridor_emitter REQUIRE COLOCATION RANK 1;
       START;

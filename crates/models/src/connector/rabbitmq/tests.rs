@@ -168,7 +168,7 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
         declaration.acknowledgement_confirmation,
         AcknowledgementConfirmation::Written
     );
-    assert!(!declaration.executes_on_every_cluster_node);
+    assert!(!declaration.host.execution.is_every_node());
     assert_eq!(declaration.options, &[OptionDeclaration::INSTANCES]);
     let mut metadata = Vec::new();
     for field in declaration.metadata.fields() {
@@ -398,6 +398,7 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
             RuntimeCapability::Property { name: "type" },
             RuntimeCapability::Property { name: "app_id" },
             RuntimeCapability::Property { name: "user_id" },
+            RuntimeCapability::ExternalCode,
             RuntimeCapability::StalledPeer(DeadlineKey::Timeout),
             RuntimeCapability::StalledPeer(DeadlineKey::ConnectTimeout),
         ]

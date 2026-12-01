@@ -41,8 +41,8 @@ Feature: Calendar, time zone and formatted datetime functions
         TO SCHEMA event
         ENCODE occurred_at AS RFC3339,
                origin AS RFC3339;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY local_events SCHEMA local_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY local_events SCHEMA local_event UNPARAMETRIZED;
       CREATE VHOST edge calendar-functions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -51,13 +51,12 @@ Feature: Calendar, time zone and formatted datetime functions
         TIMESTAMP NOW
         TO events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION localize_events
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO local_events
           SET id = input.id,
               local_hour = date_part('hour', input.occurred_at, 'America/New_York'),
@@ -73,8 +72,7 @@ Feature: Calendar, time zone and formatted datetime functions
               offset_text = format_datetime('%FT%T%:z', input.occurred_at, '+05:30'),
               execution_date = format_datetime('%F %Z', now(), 'Asia/Tokyo'),
               execution_month = date_trunc('month', now(), 'Pacific/Auckland')
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION local_events_subscription TO local_events;
       START AT '2000-02-29T12:00:00Z' TIME RATE <time_rate>;
       """
@@ -156,11 +154,11 @@ Feature: Calendar, time zone and formatted datetime functions
       CREATE JAQ JSON CODEC reading_batch_codec
         TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY strict_readings SCHEMA strict_reading UNBRANCHED;
-      CREATE RELAY later_readings SCHEMA later_reading UNBRANCHED;
-      CREATE RELAY logged_readings SCHEMA logged_reading UNBRANCHED;
-      CREATE RELAY parse_errors SCHEMA parse_error UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY strict_readings SCHEMA strict_reading UNPARAMETRIZED;
+      CREATE RELAY later_readings SCHEMA later_reading UNPARAMETRIZED;
+      CREATE RELAY logged_readings SCHEMA logged_reading UNPARAMETRIZED;
+      CREATE RELAY parse_errors SCHEMA parse_error UNPARAMETRIZED;
       CREATE VHOST edge datetime-parsing-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -168,40 +166,39 @@ Feature: Calendar, time zone and formatted datetime functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TO readings
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION parse_strict_local_times
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO strict_readings
           SET id = input.id,
               local_time = parse_datetime('%Y-%m-%d %H:%M:%S', input.local_text, 'America/New_York')
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO parse_errors
+          ON ANY ERROR SEND TO parse_errors
           SET input_id = input.id,
               route = 'strict',
               error_message = error.message;
       CREATE JUNCTION parse_later_local_times
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO later_readings
           SET id = input.id,
               later_time = parse_datetime('%Y-%m-%d %H:%M:%S', input.local_text, 'America/New_York', 'later')
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO parse_errors
+          ON ANY ERROR SEND TO parse_errors
           SET input_id = input.id,
               route = 'later',
               error_message = error.message;
       CREATE JUNCTION parse_logged_times
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO logged_readings
           SET id = input.id,
               logged_at = parse_datetime('%d/%b/%Y:%H:%M:%S %z', input.log_text)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO parse_errors
+          ON ANY ERROR SEND TO parse_errors
           SET input_id = input.id,
               route = 'logged',
               error_message = error.message;
@@ -259,118 +256,108 @@ Feature: Calendar, time zone and formatted datetime functions
         value DATETIME,
         label STRING
       );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY summaries SCHEMA summary UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY summaries SCHEMA summary UNPARAMETRIZED;
       """
     When these Plexus commands fail with "function 'date_trunc' does not accept time zone 'Mars/Olympus_Mons'"
       """
       CREATE JUNCTION truncate_on_mars
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_trunc('day', input.occurred_at, 'Mars/Olympus_Mons'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_trunc' requires its time zone to be a STRING literal"
       """
       CREATE JUNCTION truncate_in_field_zone
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_trunc('day', input.occurred_at, input.zone),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'date_bin' does not accept time unit 'month'"
       """
       CREATE JUNCTION bin_by_month
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = date_bin('month', 1, input.occurred_at, input.occurred_at),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'format_datetime' does not accept format '%Y-%q': unknown directive '%q' at byte 3"
       """
       CREATE JUNCTION format_quarter
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = input.occurred_at,
               label = format_datetime('%Y-%q', input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "values can be up to 270 bytes long, longer than the 256-byte limit"
       """
       CREATE JUNCTION format_month_names
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = input.occurred_at,
               label = format_datetime('%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B', input.occurred_at)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' does not accept format '%H:%M': it does not read a complete date"
       """
       CREATE JUNCTION parse_clock_time
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = parse_datetime('%H:%M', input.text, 'UTC'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' does not accept format '%d.%m.%y': unknown directive '%y' at byte 6"
       """
       CREATE JUNCTION parse_two_digit_year
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = parse_datetime('%d.%m.%y', input.text, 'UTC'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' format '%FT%T%:z' reads its UTC offset from the input, so it takes no time zone"
       """
       CREATE JUNCTION parse_offset_in_zone
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = parse_datetime('%FT%T%:z', input.text, 'UTC'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' format '%F %T' reads no UTC offset or Unix time from the input, so it requires a time zone"
       """
       CREATE JUNCTION parse_without_zone
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = parse_datetime('%F %T', input.text),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "function 'parse_datetime' does not accept disambiguation 'first'; expected one of compatible, earlier, later, reject"
       """
       CREATE JUNCTION parse_first_occurrence
         FROM events
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries
           SET value = parse_datetime('%F %T', input.text, 'America/New_York', 'first'),
               label = input.text
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

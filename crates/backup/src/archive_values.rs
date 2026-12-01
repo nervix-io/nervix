@@ -389,7 +389,7 @@ impl<'a> Values<'a> {
             let (fields, origin) = descriptor
                 .branch
                 .into_parts()
-                .assured("a branched descriptor has fields");
+                .assured("a parametrized descriptor has fields");
             let mut fields = fields.into_vec();
             fields.push(crate::StateField {
                 name: "zz_identity".into(),
@@ -398,7 +398,7 @@ impl<'a> Values<'a> {
                 ),
             });
             branches.push(BranchLifecycleEntry {
-                key: nervix_models::BranchKeyFields::branched(fields.into(), origin),
+                key: nervix_models::BranchKeyFields::parametrized(fields.into(), origin),
                 last_ingestion: self.timestamp(),
                 incarnation: self.0.positive_u64().get(),
             });
@@ -470,7 +470,7 @@ impl<'a> Values<'a> {
             };
             let models = if self.0.entropy().flag() {
                 "CREATE SCHEMA synthetic ( first U64, second STRING OPTIONAL SENSITIVE );\nCREATE \
-                 RELAY synthetic_relay SCHEMA synthetic UNBRANCHED;\n"
+                 RELAY synthetic_relay SCHEMA synthetic UNPARAMETRIZED;\n"
                     .into()
             } else {
                 String::new()
@@ -525,9 +525,9 @@ impl<'a> Values<'a> {
                     let mut descriptor = Descriptors(self.0.clone()).descriptor(branch != 0);
                     descriptor.domain = domain.clone();
                     descriptor.entity = ModelName::parse(if branch == 0 {
-                        "unbranched_worker"
+                        "unparametrized_worker"
                     } else {
-                        "branched_worker"
+                        "parametrized_worker"
                     })
                     .assured("the worker names are valid");
                     if branch != 0 {
@@ -536,14 +536,14 @@ impl<'a> Values<'a> {
                         let (fields, origin) = descriptor
                             .branch
                             .into_parts()
-                            .assured("a branched descriptor has fields");
+                            .assured("a parametrized descriptor has fields");
                         let mut fields = fields.into_vec();
                         fields.push(crate::StateField {
                             name: "zz_identity".into(),
                             value: crate::StateValue::U8(branch),
                         });
                         descriptor.branch =
-                            nervix_models::BranchKeyFields::branched(fields.into(), origin);
+                            nervix_models::BranchKeyFields::parametrized(fields.into(), origin);
                     }
                     state.push(State::Wasm {
                         descriptor,

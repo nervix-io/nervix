@@ -25,6 +25,14 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        executor,
+        reason = "the Kafka topic emitter admits its producer's partition lookups and destruction \
+                  through its node's bounded executor"
+    )
+)]
 
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -48,9 +56,7 @@ use async_trait::async_trait;
 use delivery::{HandedOverRecord, KafkaDeliveryReport, KafkaProducerContext};
 use error_stack::{Report, ResultExt as _};
 pub use ingestor::{
-    KafkaDomainOffsetError, KafkaDomainOffsetHost, KafkaDomainOffsetInitialization,
-    KafkaDomainOffsetResult, KafkaDomainOffsetServices, KafkaDomainOffsetStart, KafkaGroupCommit,
-    KafkaGroupPartitionRead, KafkaOffsetPosition, KafkaTopicIngestor, KafkaTopicIngestorError,
+    KafkaGroupCommit, KafkaGroupPartitionRead, KafkaTopicIngestor, KafkaTopicIngestorError,
     KafkaTopicIngestorMessage, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
     TopicPartitionInspector,
 };
@@ -65,7 +71,9 @@ use nervix_connector::{
     EmitterWriteResult, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
 };
 use nervix_execution::{Executor, MemoryClass, StorageClass};
-use nervix_models::{ClientConfigEntry, ConnectorKind, KafkaTopicName, Timestamp};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, ExternalErrorCode, KafkaTopicName, Timestamp,
+};
 use nervix_primitives::{
     sync::oneshot,
     time::{Instant, sleep, timeout_at},
@@ -207,8 +215,6 @@ enum KafkaPartitionMetadataError {
     Admission,
     #[error("{connector} partition metadata execution failed", connector = ConnectorKind::Kafka)]
     Execution,
-    #[error("{connector} partition metadata exceeded socket.timeout.ms", connector = ConnectorKind::Kafka)]
-    Timeout,
     #[error("{connector} partition metadata was cancelled", connector = ConnectorKind::Kafka)]
     Cancelled,
     #[error("{connector} topic '{topic}' has no usable destination partitions", connector = ConnectorKind::Kafka)]
@@ -240,9 +246,7 @@ impl KafkaPartitionMetadata {
         let failure = || EmitterWriteError::Publish {
             connector: ConnectorKind::Kafka.keyword(),
         };
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .assured("the validated native timeout fits the monotonic clock");
+        let timeout = self.timeout;
         let producer = producer.clone();
         let topic = topic.to_owned().into_boxed_str();
         let topic_bytes = topic.len();
@@ -252,12 +256,11 @@ impl KafkaPartitionMetadata {
                 if cancellation.is_cancelled() {
                     return Err(Report::new(KafkaPartitionMetadataError::Cancelled));
                 }
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .ok_or_else(|| Report::new(KafkaPartitionMetadataError::Timeout))?;
+                // The broker's own `socket.timeout.ms` bounds the metadata call from when it
+                // starts; the wait for a storage worker before it is this node's backpressure.
                 let metadata = producer
                     .client()
-                    .fetch_metadata(Some(&topic), remaining)
+                    .fetch_metadata(Some(&topic), timeout)
                     .change_context(KafkaPartitionMetadataError::Partitions {
                         topic: topic.clone(),
                     })?;
@@ -289,22 +292,18 @@ impl KafkaPartitionMetadata {
         let charge_bytes = std::mem::size_of_val(&operation)
             .checked_add(topic_bytes)
             .assured("the charged job is held in memory");
-        // A full commands class holds the lookup back like a full queue, within the same deadline.
-        let running = async {
-            let charge = self
-                .executor
-                .reserve(MemoryClass::Commands, charge_bytes.arch_into())
-                .await
-                .change_context(KafkaPartitionMetadataError::Admission)?;
-            self.executor
-                .run_storage(StorageClass::Connector, charge, operation)
-                .await
-                .change_context(KafkaPartitionMetadataError::Execution)
-        };
-        timeout_at(deadline, running)
+        // A full commands class holds the lookup back like a full queue: this node's own
+        // backpressure, which the broker's timeout does not count.
+        let charge = self
+            .executor
+            .reserve(MemoryClass::Commands, charge_bytes.arch_into())
             .await
-            .map_err(|_| Report::new(KafkaPartitionMetadataError::Timeout))
-            .change_context_lazy(failure)?
+            .change_context(KafkaPartitionMetadataError::Admission)
+            .change_context_lazy(failure)?;
+        self.executor
+            .run_storage(StorageClass::Connector, charge, operation)
+            .await
+            .change_context(KafkaPartitionMetadataError::Execution)
             .change_context_lazy(failure)?
             .change_context_lazy(failure)
     }
@@ -565,11 +564,16 @@ impl KafkaTopicEmitter {
         if bytes <= self.queue_capacity_bytes.get() {
             return None;
         }
-        Some(record.rejected(format!(
-            "{KAFKA} record payload is {bytes} bytes, exceeding {QUEUE_CAPACITY_PROPERTY} \
-             capacity {} bytes",
-            self.queue_capacity_bytes,
-        )))
+        // The connector measured the payload itself and never handed it over, so no broker
+        // answered it with a code.
+        Some(record.over_destination_limit(
+            format!(
+                "{KAFKA} record payload is {bytes} bytes, exceeding {QUEUE_CAPACITY_PROPERTY} \
+                 capacity {} bytes",
+                self.queue_capacity_bytes,
+            ),
+            None,
+        ))
     }
 
     /// The configuration of a producer that publishes in `mode` through a client whose entries are
@@ -654,14 +658,16 @@ impl KafkaTopicEmitter {
             let create_time = match KafkaCreateTime::of(&record) {
                 Ok(create_time) => create_time,
                 Err(refusal) => {
-                    outcome.reject(record.rejected(refusal.to_string()));
+                    outcome.reject(record.unrepresentable(refusal.to_string()));
                     continue;
                 }
             };
             match self.hand_over(producer, &record, create_time, None, partitions) {
                 Ok(()) => outcome.deliver(record.id),
+                // librdkafka refused the record itself as it was handed over, before any broker
+                // saw it, so no broker answered it with a code.
                 Err(error) if Self::is_record_rejection(&error) => {
-                    outcome.reject(record.rejected(format!("kafka rejected record: {error}")));
+                    outcome.reject(Self::handed_over_rejection(&record, &error));
                 }
                 Err(error) => {
                     outcome.fail(Self::refused_hand_over(error));
@@ -698,7 +704,7 @@ impl KafkaTopicEmitter {
             let create_time = match KafkaCreateTime::of(&record) {
                 Ok(create_time) => create_time,
                 Err(refusal) => {
-                    window.reject(record.rejected(refusal.to_string()));
+                    window.reject(record.unrepresentable(refusal.to_string()));
                     continue;
                 }
             };
@@ -715,10 +721,12 @@ impl KafkaTopicEmitter {
             {
                 Ok(answer) => answer,
                 Err(failure) => {
+                    // librdkafka refused the record itself as it was handed over, before any
+                    // broker saw it, so no broker answered it with a code.
                     if let Some(error) = failure.downcast_ref::<KafkaError>()
                         && Self::is_record_rejection(error)
                     {
-                        window.reject(record.rejected(format!("{KAFKA} rejected record: {error}")));
+                        window.reject(Self::handed_over_rejection(&record, error));
                         continue;
                     }
                     return Self::give_up(producer, window, failure).await;
@@ -886,15 +894,29 @@ impl KafkaTopicEmitter {
         match report {
             Ok(KafkaDeliveryReport::Delivered) => Ok(BrokerVerdict::Confirmed),
             Ok(KafkaDeliveryReport::Failed(error)) if Self::is_record_rejection(&error) => {
-                Ok(BrokerVerdict::Rejected {
-                    message: format!("kafka rejected record: {error}"),
+                let message = format!("{error:#}");
+                let external_code = Self::broker_code(&error);
+                Ok(if Self::is_size_rejection(&error) {
+                    BrokerVerdict::OverDestinationLimit {
+                        message,
+                        external_code,
+                    }
+                } else {
+                    BrokerVerdict::Rejected {
+                        message,
+                        external_code,
+                    }
                 })
             }
             Ok(KafkaDeliveryReport::Failed(error)) => {
                 let description = format!("kafka delivery failed: {error}");
-                Err(Report::new(error)
-                    .change_context(EmitterWriteError::Publish { connector: KAFKA })
-                    .attach_printable(description))
+                let code = Self::broker_code(&error);
+                let mut failure = Report::new(error)
+                    .change_context(EmitterWriteError::Publish { connector: KAFKA });
+                if let Some(code) = code {
+                    failure = failure.attach(code);
+                }
+                Err(failure.attach_printable(description))
             }
             Err(dropped) => Err(Report::new(dropped)
                 .change_context(EmitterWriteError::Publish { connector: KAFKA })
@@ -951,6 +973,41 @@ impl KafkaTopicEmitter {
             KafkaProducerState::Ready { producer, .. } => producer.context().retained_records(),
             KafkaProducerState::Prepared(_) => 0,
         }
+    }
+
+    /// librdkafka's name for the code a broker answered `error` with, as `error.external_code`
+    /// holds it, such as `MSG_SIZE_TOO_LARGE`. An error librdkafka raised itself names no broker
+    /// answer, so it has none.
+    fn broker_code(error: &KafkaError) -> Option<ExternalErrorCode> {
+        let code = error.rdkafka_error_code()?;
+        if !code.is_broker_error() {
+            return None;
+        }
+        ExternalErrorCode::new(code.name()?)
+    }
+
+    /// The rejection of `record`, which librdkafka refused with `error` as it was handed over,
+    /// before any broker saw it, so no broker answered it with a code: one larger than the
+    /// producer sends is over the destination's limit, and every other one is refused.
+    fn handed_over_rejection(
+        record: &EmitterRecord,
+        error: &KafkaError,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        let message = format!("{error:#}");
+        if Self::is_size_rejection(error) {
+            record.over_destination_limit(message, None)
+        } else {
+            record.rejected(message, None)
+        }
+    }
+
+    /// Whether `error` refuses a record as larger than the topic or the producer takes:
+    /// `message.max.bytes`, which librdkafka checks before it sends and a broker checks again.
+    fn is_size_rejection(error: &KafkaError) -> bool {
+        matches!(
+            error,
+            KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge)
+        )
     }
 
     fn is_record_rejection(error: &KafkaError) -> bool {
@@ -1119,7 +1176,7 @@ mod tests {
     use nervix_connector::{
         AckConfirmation, BrokerPublishingMode, BrokerVerdict, EmitterOpenError, EmitterWriteError,
     };
-    use nervix_models::ClientConfigEntry;
+    use nervix_models::{ClientConfigEntry, ExternalErrorCode};
     use nervix_primitives::sync::oneshot;
     use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 
@@ -1174,8 +1231,30 @@ mod tests {
         };
         assert_eq!(
             verdict,
+            BrokerVerdict::OverDestinationLimit {
+                message: format!("{error:#}"),
+                external_code: ExternalErrorCode::new("MSG_SIZE_TOO_LARGE"),
+            },
+            "a record larger than the topic takes is over its limit, with librdkafka's name for \
+             the broker's code"
+        );
+    }
+
+    #[test]
+    fn a_delivery_error_about_the_record_other_than_its_size_is_refused() {
+        let error = KafkaError::MessageProduction(RDKafkaErrorCode::InvalidTimestamp);
+
+        let answer =
+            KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error.clone())));
+
+        let Ok(verdict) = answer else {
+            panic!("a refused record has an answer, got {answer:?}");
+        };
+        assert_eq!(
+            verdict,
             BrokerVerdict::Rejected {
-                message: format!("kafka rejected record: {error}"),
+                message: format!("{error:#}"),
+                external_code: ExternalErrorCode::new("INVALID_TIMESTAMP"),
             }
         );
     }
@@ -1198,6 +1277,28 @@ mod tests {
         assert_eq!(
             description(&failure),
             Some(format!("kafka delivery failed: {error}"))
+        );
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            None,
+            "an error librdkafka raised itself names no broker answer"
+        );
+    }
+
+    /// A delivery the broker failed with a code of its own keeps librdkafka's name for it, which a
+    /// record the emitter gives up on reports as `error.external_code`.
+    #[test]
+    fn a_delivery_the_broker_failed_keeps_its_code() {
+        let error = KafkaError::MessageProduction(RDKafkaErrorCode::NotEnoughReplicas);
+
+        let answer = KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error)));
+
+        let Err(failure) = answer else {
+            panic!("a record the broker could not replicate has no answer, got {answer:?}");
+        };
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("NOT_ENOUGH_REPLICAS").as_ref()
         );
     }
 

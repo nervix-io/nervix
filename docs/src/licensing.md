@@ -48,6 +48,10 @@ ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-ABCDEFG2-your-secret';
 ACTIVATE LICENSE EPHEMERAL WITH KEY 'NVXK-ABCDEFG2-your-secret';
 ```
 
+If you lose an activation's reply, retrying that command with the same execution reference reports
+whether the original activation succeeded. If you released the license in the meantime, the retry
+leaves it released. A new activation uses a new execution reference.
+
 ## Staying Licensed
 
 A licensed cluster's leader talks to the licensing service at `https://licensing.nervix.io`, the
@@ -75,10 +79,14 @@ node, a domain or data.
 | `ACTIVATE LICENSE PERSISTENT WITH KEY '…'` | Activates a license persistently. |
 | `ACTIVATE LICENSE EPHEMERAL WITH KEY '…'` | Activates a license for a fixed lifetime. |
 | `REFRESH LICENSE` | Asks the licensing service for a current decision now. |
-| `RELEASE LICENSE` | Gives the activation back and returns the cluster to the free policy. |
+| `RELEASE LICENSE` | Gives the activation back and returns the cluster to the free policy. It returns once the cluster has recorded the release and tells the service afterwards, so an outage of the service does not hold it up, unless a key rotation is still in progress. |
 | `ROTATE LICENSE CLUSTER KEY` | Replaces the key that identifies the cluster to the service. |
 | `DESCRIBE LICENSE` | Shows the mode, the policy, the decision and every capability. |
 
-Every statement runs without a selected domain. [Cluster Licensing](node-settings.md#cluster-licensing)
-describes each in detail, [Licensing Metrics](metrics-and-observability.md#licensing-metrics) the
-metrics, and [Shared Licensing Protocol](licensing-protocol.md) the signed documents.
+Every statement runs without a selected domain. If the cluster's leader changes while a statement
+runs, or cannot confirm that it still leads, the statement does not fail: the client repeats it and
+it completes once. A new leader first catches up with everything its predecessor stored, so a
+repeated statement finds what it already changed.
+[Cluster Licensing](node-settings.md#cluster-licensing) describes each in detail, [Licensing
+Metrics](metrics-and-observability.md#licensing-metrics) the metrics, and
+[Shared Licensing Protocol](licensing-protocol.md) the signed documents.

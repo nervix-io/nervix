@@ -1,8 +1,9 @@
-//! Otel emitter composition from its typed start plan.
+//! OpenTelemetry logs, traces and metrics emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the Otel connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided OpenTelemetry export plans to their connectors' plans, over
+//!   the schema their mapped columns have.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,9 +11,15 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use nervix_connector_otel::{
+    OtelExportConfig, OtelLogsEmitter, OtelLogsEmitterConfig, OtelMetricsEmitter,
+    OtelMetricsEmitterConfig, OtelTracesEmitter, OtelTracesEmitterConfig,
+};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, MappedEmitter, MappedRowRequests},
+};
 
 const _: () = assert!(matches!(
     OtelMetricsEmitter::KIND,
@@ -29,45 +36,81 @@ const _: () = assert!(matches!(
     nervix_models::EmitterEntityKind::Otel(nervix_models::OtelEmitterEntity::Logs)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn otel(
-        connector: &OtelEmitterPlan,
-        context: &EmitterConnectorContext,
-        input_schema: &CompiledSchema,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        macro_rules! open {
-            ($entity:ident, $config:ident, $plan:expr $(, $metric:expr)?) => {{
-                let connector = &$plan.export;
-                let projection = Self::projection(MappedValuesProjectionInit {
-                vm_settings: context.runtime.inner.vm_settings,
-                    label: $entity::KIND.connector().keyword(),
-                    namespace: "otel",
-                    emitter: &context.emitter,
-                    mapping: &connector.mapping,
-                    input_schema: input_schema.arrow_schema(),
-                    udfs: context.udfs.as_ref(),
-                })?;
-                let export = OtelExportConfig {
-                    tls_policy: context.runtime.outward_tls().clone(),
-                    config: connector.client.config.entries.clone(), dns: context.dns()?,
-                    batch: connector.batch, values: connector.values.clone(), attributes: connector.attributes.clone(),
-                    resource: connector.resource.clone(), scope: connector.scope.clone(), mapped_schema: projection.mapped_schema().clone(),
-                };
-                Self::row_request(projection, $entity::open($config { export $(, metric: $metric.clone())? }, context.emitter_host()).await)?
-            }};
+impl OtelExportPlan {
+    /// The export every signal shares, over the columns `input` maps.
+    fn export_config(&self, input: &MappedRowRequests) -> OtelExportConfig {
+        OtelExportConfig {
+            config: self.client.config.entries.clone(),
+            batch: self.batch,
+            values: self.values.clone(),
+            attributes: self.attributes.clone(),
+            resource: self.resource.clone(),
+            scope: self.scope.clone(),
+            mapped_schema: input.projection.mapped_schema().clone(),
         }
-        let opened = match connector {
-            OtelEmitterPlan::Logs(plan) => open!(OtelLogsEmitter, OtelLogsEmitterConfig, plan),
-            OtelEmitterPlan::Traces(plan) => {
-                open!(OtelTracesEmitter, OtelTracesEmitterConfig, plan)
-            }
-            OtelEmitterPlan::Metrics(plan) => open!(
-                OtelMetricsEmitter,
-                OtelMetricsEmitterConfig,
-                plan,
-                plan.metric
-            ),
-        };
-        Ok(opened)
+    }
+}
+
+impl MappedEmitter for OtelLogsEmitterPlan {
+    fn mapping(&self) -> &MappedValuesPlan {
+        &self.export.mapping
+    }
+}
+
+impl EmitterComposition for OtelLogsEmitterPlan {
+    type Connector = OtelLogsEmitter;
+    type Input = MappedRowRequests;
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        input: &MappedRowRequests,
+    ) -> OtelLogsEmitterConfig {
+        OtelLogsEmitterConfig {
+            export: self.export.export_config(input),
+        }
+    }
+}
+
+impl MappedEmitter for OtelTracesEmitterPlan {
+    fn mapping(&self) -> &MappedValuesPlan {
+        &self.export.mapping
+    }
+}
+
+impl EmitterComposition for OtelTracesEmitterPlan {
+    type Connector = OtelTracesEmitter;
+    type Input = MappedRowRequests;
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        input: &MappedRowRequests,
+    ) -> OtelTracesEmitterConfig {
+        OtelTracesEmitterConfig {
+            export: self.export.export_config(input),
+        }
+    }
+}
+
+impl MappedEmitter for OtelMetricsEmitterPlan {
+    fn mapping(&self) -> &MappedValuesPlan {
+        &self.export.mapping
+    }
+}
+
+impl EmitterComposition for OtelMetricsEmitterPlan {
+    type Connector = OtelMetricsEmitter;
+    type Input = MappedRowRequests;
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        input: &MappedRowRequests,
+    ) -> OtelMetricsEmitterConfig {
+        OtelMetricsEmitterConfig {
+            export: self.export.export_config(input),
+            metric: self.metric.clone(),
+        }
     }
 }

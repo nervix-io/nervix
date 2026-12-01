@@ -28,7 +28,8 @@ async fn opening_consumes_only_the_selected_instance() {
             })),
         ),
     ]));
-    let mut opened = FakeIngestor::open(&plan, 0)
+    let host = FakeIngestorHost::default().host();
+    let mut opened = FakeIngestor::open(&plan, &host, 0)
         .await
         .assured("instance zero is configured");
     opened
@@ -36,10 +37,10 @@ async fn opening_consumes_only_the_selected_instance() {
         .await
         .assured("the configured instance closes");
     assert!(
-        FakeIngestor::open(&plan, 0).await.is_err(),
+        FakeIngestor::open(&plan, &host, 0).await.is_err(),
         "an instance opens once"
     );
-    let error = match FakeIngestor::open(&plan, 1).await {
+    let error = match FakeIngestor::open(&plan, &host, 1).await {
         Err(error) => error,
         Ok(_) => panic!("instance one's refusal must survive opening instance zero"),
     };
@@ -129,13 +130,11 @@ async fn scripts_distinguish_rejection_unanswered_members_and_retry_hints() {
         .into_parts()
         .infrastructure_error
         .assured("the script requests a retry");
-    assert_eq!(
-        retry
-            .downcast_ref::<EmitterRetryDelay>()
-            .assured("the typed delay survives the boundary")
-            .0,
-        Duration::from_secs(3)
-    );
+    let hint = retry
+        .downcast_ref::<BackoffHint>()
+        .assured("the typed hint survives the boundary");
+    assert_eq!(hint.delay(), Duration::from_secs(3));
+    assert_eq!(hint.source(), BackoffHintSource::RetryAfter);
 }
 
 #[nervix_primitives::test]
@@ -225,9 +224,11 @@ async fn queued_messages_keep_headers_metadata_positions_and_the_batch_bound() {
         .extend([message, FakeMessage::new(6, vec![1])]);
     let cancellation = IngestorReadCancellation::new();
     cancellation.cancel();
+    let host = FakeIngestorHost::default().host();
     // Input already ready is retained even when the host cancels the read.
     let batch = connector
         .next_batch(
+            &host,
             IngestorBatchRequest {
                 max_messages: NonZeroUsize::MIN,
                 batch_timeout: None,
@@ -286,8 +287,10 @@ async fn a_cancelled_channel_read_returns_and_allows_close() {
     let mut connector = FakeIngestor::new(receiver);
     let cancellation = IngestorReadCancellation::new();
     cancellation.cancel();
+    let host = FakeIngestorHost::default().host();
     let batch = connector
         .next_batch(
+            &host,
             IngestorBatchRequest {
                 max_messages: NonZeroUsize::MIN,
                 batch_timeout: None,
@@ -309,7 +312,9 @@ async fn a_cancelled_channel_read_returns_and_allows_close() {
 #[nervix_primitives::test]
 async fn scripted_payload_and_finish_failures_preserve_their_complete_outcomes() {
     let mut connector = FakeEmitter::<Records>::new([]);
-    let refused = record().rejected("scripted refusal".to_string()).error;
+    let refused = record()
+        .rejected("scripted refusal".to_string(), None)
+        .error;
     connector.preparation = PayloadPreparation::Refuse(refused.clone());
     let result = connector.prepare_payload(vec![0, 255], Timestamp::from_unix_nanos(42));
     let Err(actual) = result else {

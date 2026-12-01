@@ -295,7 +295,7 @@ A window processor route's `SET` value also offers the collection aggregates its
 by the rule the window applies when it is created: `COLLECT_ARRAY` after `WIDTH <n> MESSAGES` with
 no duration, and `COLLECT_VEC` after a message `WIDTH` or a `MAX STATE SIZE`. They are offered
 beside the ordinary functions, so typing `COLLECT_` in
-`CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNBRANCHED TO histories SET cpu_values = `
+`CREATE WINDOW PROCESSOR history FROM readings WIDTH 3 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED TO histories SET cpu_values = `
 offers both, and the route can still wrap one in a list function. Inside an aggregate's argument,
 in the route's `WHERE` and in every other processor's routes, expression positions keep the
 ordinary functions alone.
@@ -304,11 +304,11 @@ Codec and relay names follow what the statement can accept, by the same rules th
 forms apply to their choices. After `DECODE USING` only codecs that decode are offered, and after
 `ENCODE USING` only codecs that encode. A relay is offered where it agrees with the relays the
 statement has already named: after `CREATE JUNCTION copy FROM readings,` only relays with the
-schema and branch of `readings` are suggested, and a junction's `TO` and `ON MESSAGE ERROR SEND TO`
-offer only relays on that branch. A correlator's first `RIGHT FROM` relay keeps the branch of its
-`LEFT FROM` relays, and `CREATE GENERATOR synth USING MATERIALIZED STATE` offers only relays with
-materialized state. The first relay of a statement's first `FROM` list offers every relay, since
-the clauses that would narrow it come after it.
+schema and branch of `readings` are suggested, and a junction's `TO` and the `SEND TO` of its error
+arms offer only relays on that branch. A correlator's first `RIGHT FROM` relay keeps the branch of
+its `LEFT FROM` relays, and `CREATE GENERATOR synth USING MATERIALIZED STATE` offers only relays
+with materialized state. The first relay of a statement's first `FROM` list offers every relay,
+since the clauses that would narrow it come after it.
 
 Scripts can request the same candidates with `--suggest 'DROP SCHEMA ord' --cursor 15`.
 The cursor is a UTF-8 byte offset; omitting it selects the end of the input. The CLI prints JSON
@@ -378,8 +378,8 @@ event readers never wait for the terminal. An overflow is reported when output n
 including when no later event arrives.
 
 Ordinary `--command` runs do not print asynchronous subscription, clock or server-notice lines.
-The single transaction-inspection JSON mode sends unrelated events to stderr, keeping stdout for
-the report. Use `subscribe` or `domain-clock` for a stream that remains open after its initial
+The standalone JSON inspection mode sends unrelated events to stderr, keeping stdout for the
+report. Use `subscribe` or `domain-clock` for a stream that remains open after its initial
 request.
 
 Output keeps printing across reconnects. When the session is lost, the next statement you run opens
@@ -491,10 +491,15 @@ processor state inspections are bounded and carry an opaque continuation. See
 counts, row limits and stale-token handling,
 [Inspect Held Rows](./processors.md#inspect-held-rows) for reorderer and correlator rows, and
 [Inspect Carried Inference State](./processors.md#inspect-carried-inference-state) for tensor sections, and
-[WASM State And Recovery](./wasm-state.md#observability) for WASM checkpoint facts. Standalone JSON
+[WASM State And Recovery](./wasm-state.md#observability) for WASM checkpoint facts;
+[State Inspection](./state-inspection.md) describes how every state read is answered. Standalone JSON
 mode accepts `DESCRIBE TRANSACTION`, `SHOW NODES`, `SHOW RELAY ... MATERIALIZED STATE`,
 `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE`, `SHOW DEDUPLICATOR ... STATE`,
-`SHOW WINDOW PROCESSOR ... STATE`, `SHOW INFERENCER ... STATE` and `SHOW WASM PROCESSOR ... STATE` with `FORMAT JSON`.
+`SHOW WINDOW PROCESSOR ... STATE` and `SHOW INFERENCER ... STATE` with `FORMAT JSON`.
+
+`SHOW WASM PROCESSOR ... STATE FORMAT JSONL` writes each record as a complete line to stdout.
+If the read reaches its deadline, the command exits unsuccessfully and reports the refusal on
+stderr after any records already written. The last completed branch record has a continuation.
 
 Use one `SHOW NODES` command to read the matching node records as a JSON document. See
 [Selecting Nodes](placement.md#selecting-nodes) for the selector and the meaning of the results.

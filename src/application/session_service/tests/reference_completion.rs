@@ -51,15 +51,15 @@ async fn queue_configuration(
         "CREATE SCHEMA label ( id I64, name STRING );",
         "CREATE SCHEMA reading_key ( id I64 );",
         "CREATE PARAMETRIZER by_reading SCHEMA reading_key TTL 1h;",
-        "CREATE RELAY readings SCHEMA reading UNBRANCHED;",
-        "CREATE RELAY more_readings SCHEMA reading UNBRANCHED;",
-        "CREATE RELAY labels SCHEMA label UNBRANCHED;",
-        "CREATE RELAY reading_ids SCHEMA reading_key UNBRANCHED;",
-        "CREATE RELAY branched_readings SCHEMA reading BRANCHED BY by_reading;",
-        "CREATE RELAY state_readings SCHEMA reading UNBRANCHED WITH MATERIALIZED STATE LAST BY \
-         TIMESTAMP;",
-        "CREATE RELAY branched_state SCHEMA reading BRANCHED BY by_reading WITH MATERIALIZED \
-         STATE LAST BY TIMESTAMP;",
+        "CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;",
+        "CREATE RELAY more_readings SCHEMA reading UNPARAMETRIZED;",
+        "CREATE RELAY labels SCHEMA label UNPARAMETRIZED;",
+        "CREATE RELAY reading_ids SCHEMA reading_key UNPARAMETRIZED;",
+        "CREATE RELAY parametrized_readings SCHEMA reading PARAMETRIZED BY by_reading;",
+        "CREATE RELAY state_readings SCHEMA reading UNPARAMETRIZED WITH MATERIALIZED STATE LAST \
+         BY TIMESTAMP;",
+        "CREATE RELAY parametrized_state SCHEMA reading PARAMETRIZED BY by_reading WITH \
+         MATERIALIZED STATE LAST BY TIMESTAMP;",
         "CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( id integer, value string );",
         "CREATE WIRE JSON CODEC both_ways FROM WIRE SCHEMA reading_wire TO SCHEMA reading;",
         "CREATE JAQ JSON CODEC decode_only TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON \
@@ -118,7 +118,7 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
     let mut subscriptions = SessionSubscriptions::new();
     queue_configuration(&service, &mut subscriptions).await;
 
-    let unbranched = vec![
+    let unparametrized = vec![
         "labels",
         "more_readings",
         "reading_ids",
@@ -147,10 +147,10 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
         (
             "CREATE JUNCTION copy FROM ".to_string(),
             vec![
-                "branched_readings",
-                "branched_state",
                 "labels",
                 "more_readings",
+                "parametrized_readings",
+                "parametrized_state",
                 "reading_ids",
                 "readings",
                 "state_readings",
@@ -165,24 +165,26 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
             vec!["more_readings"],
         ),
         (
-            "CREATE JUNCTION copy FROM readings UNBRANCHED USING MATERIALIZED STATE ".to_string(),
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED USING MATERIALIZED STATE "
+                .to_string(),
             vec!["state_readings"],
         ),
         (
-            "CREATE JUNCTION copy FROM readings UNBRANCHED TO ".to_string(),
-            unbranched.clone(),
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO ".to_string(),
+            unparametrized.clone(),
         ),
         (
-            "CREATE JUNCTION copy FROM branched_readings BRANCHED BY by_reading TO ".to_string(),
-            vec!["branched_readings", "branched_state"],
+            "CREATE JUNCTION copy FROM parametrized_readings PARAMETRIZED BY by_reading TO "
+                .to_string(),
+            vec!["parametrized_readings", "parametrized_state"],
         ),
         (
             "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM ".to_string(),
-            unbranched.clone(),
+            unparametrized.clone(),
         ),
         (
-            "CREATE CORRELATOR pairs LEFT FROM branched_readings RIGHT FROM ".to_string(),
-            vec!["branched_readings", "branched_state"],
+            "CREATE CORRELATOR pairs LEFT FROM parametrized_readings RIGHT FROM ".to_string(),
+            vec!["parametrized_readings", "parametrized_state"],
         ),
         (
             "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM la".to_string(),
@@ -195,38 +197,41 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
         // A timeout relay keeps the correlator's branch, and validation accepts any schema that
         // provides the side's fields, such as `reading_ids` for `readings`, so completion leaves
         // the schema to validation.
-        (format!("{CORRELATOR} SEND TO "), unbranched.clone()),
-        (format!("{CORRELATOR} DROP, SEND TO "), unbranched.clone()),
+        (format!("{CORRELATOR} SEND TO "), unparametrized.clone()),
         (
-            "CREATE GENERATOR synth USING MATERIALIZED STATE ".to_string(),
-            vec!["branched_state", "state_readings"],
+            format!("{CORRELATOR} DROP, SEND TO "),
+            unparametrized.clone(),
         ),
         (
-            "CREATE GENERATOR synth USING MATERIALIZED STATE br".to_string(),
-            vec!["branched_state"],
+            "CREATE GENERATOR synth USING MATERIALIZED STATE ".to_string(),
+            vec!["parametrized_state", "state_readings"],
+        ),
+        (
+            "CREATE GENERATOR synth USING MATERIALIZED STATE pa".to_string(),
+            vec!["parametrized_state"],
         ),
         (
             "CREATE KAFKA TOPIC EMITTER sink FROM readings, ".to_string(),
             vec![
-                "branched_readings",
-                "branched_state",
                 "more_readings",
+                "parametrized_readings",
+                "parametrized_state",
                 "readings",
                 "state_readings",
             ],
         ),
         (
-            "CREATE KAFKA TOPIC EMITTER sink FROM readings, branched_readings USING MATERIALIZED \
-             STATE "
+            "CREATE KAFKA TOPIC EMITTER sink FROM readings, parametrized_readings USING \
+             MATERIALIZED STATE "
                 .to_string(),
             Vec::new(),
         ),
         (
             format!(
-                "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE \
-                 ON MESSAGE ERROR SEND TO "
+                "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNPARAMETRIZED FLUSH \
+                 IMMEDIATE ON ANY ERROR SEND TO "
             ),
-            unbranched,
+            unparametrized,
         ),
         (
             "CREATE JUNCTION copy FROM missing, ".to_string(),
@@ -273,15 +278,15 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
             )],
         ),
         (
-            "CREATE JUNCTION copy FROM readings UNBRANCHED TO ".to_string(),
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO ".to_string(),
             vec![(
                 ChoiceTarget::ProcessorInputBranchRelay,
                 vec![domain(), relay("readings")],
             )],
         ),
         (
-            "CREATE JUNCTION copy FROM readings UNBRANCHED TO more_readings INHERIT ALL FLUSH \
-             IMMEDIATE ON MESSAGE ERROR SEND TO "
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO more_readings INHERIT ALL FLUSH \
+             IMMEDIATE ON ANY ERROR SEND TO "
                 .to_string(),
             vec![(
                 ChoiceTarget::ProcessorInputBranchRelay,
@@ -289,7 +294,8 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
             )],
         ),
         (
-            "CREATE JUNCTION copy FROM readings UNBRANCHED USING MATERIALIZED STATE ".to_string(),
+            "CREATE JUNCTION copy FROM readings UNPARAMETRIZED USING MATERIALIZED STATE "
+                .to_string(),
             vec![(
                 ChoiceTarget::ProcessorMaterializedRelay,
                 vec![domain(), relay("readings")],
@@ -297,12 +303,12 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         ),
         (
             "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM ".to_string(),
-            vec![(ChoiceTarget::IngestUnbranchedRelay, vec![domain()])],
+            vec![(ChoiceTarget::IngestUnparametrizedRelay, vec![domain()])],
         ),
         (
-            "CREATE CORRELATOR pairs LEFT FROM branched_readings RIGHT FROM ".to_string(),
+            "CREATE CORRELATOR pairs LEFT FROM parametrized_readings RIGHT FROM ".to_string(),
             vec![(
-                ChoiceTarget::IngestBranchedRelay,
+                ChoiceTarget::IngestParametrizedRelay,
                 vec![domain(), branch("by_reading")],
             )],
         ),
@@ -332,8 +338,8 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         ),
         (
             format!(
-                "{EMITTER} ENCODE USING both_ways INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR \
-                 SEND TO "
+                "{EMITTER} ENCODE USING both_ways INHERIT ALL FLUSH IMMEDIATE ON ANY ERROR SEND \
+                 TO "
             ),
             vec![(
                 ChoiceTarget::EmitterErrorRelay,
@@ -342,10 +348,10 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         ),
         (
             format!(
-                "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNBRANCHED FLUSH IMMEDIATE \
-                 ON MESSAGE ERROR SEND TO "
+                "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNPARAMETRIZED FLUSH \
+                 IMMEDIATE ON ANY ERROR SEND TO "
             ),
-            vec![(ChoiceTarget::IngestUnbranchedRelay, vec![domain()])],
+            vec![(ChoiceTarget::IngestUnparametrizedRelay, vec![domain()])],
         ),
     ];
     for (input, questions) in cases {

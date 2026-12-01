@@ -57,6 +57,11 @@ the finished transaction recorded: the same transaction for its opening, each ap
 admission, and the transaction's terminal outcome for its commit or revert. The result it finalizes
 therefore describes the effects the interrupted attempt applied, and none of them applies again.
 
+`ACTIVATE LICENSE` records the command's successful effect in the same Raft entry that installs
+the activation. If leadership changes before the command's final reply is recorded, reconciliation
+and client retries use that recorded success to finish the command. A release that ran in the
+meantime stays in effect, including any confirmation still owed to the licensing service.
+
 A WASM state reset follows this rule in both its first application and recovery. A typed loss of
 Raft leadership during generation publication leaves the transaction step applying. The same
 reset request resumes against the committed schedule and completes only at `Ready`, without
@@ -427,17 +432,21 @@ remote ingestor and listener teardown, including when it stops the cluster's las
 for the last state write of every deduplicator and window branch it ends, for the last checkpoint
 of every materialized relay and Kafka domain offset, written once the tasks that change it have
 ended, and for every node's report of what its teardown cut. Its answer says how the stop ended
-and what it cut; the durable command record keeps that answer, so a retry under the same execution
-reference recovers it. A `STOP` whose `ENFORCE AFTER` acts ends the tasks at once; one whose
-`CANCEL AFTER` acts fails with the cancelled answer. See [Stopping A
+and what it cut, as text and as a typed stop report; the durable command record keeps both, so a
+retry under the same execution reference recovers them. A `STOP` whose `ENFORCE AFTER` acts ends the
+tasks at once; one whose `CANCEL AFTER` acts fails with the cancelled answer. See [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain).
 A `DROP` of an entity that runs on nodes, alone or in a committed transaction, waits for the
 revision that drops it to be applied on the live nodes, then collects what each live node
-discarded as it destroyed the entity; a node that does not report before the domain drain timeout
-passes, has left or restarted since is named as not reporting. The answer, for each such entity,
-says what was discarded and that its state was removed. A committed transaction's record does not
-keep that report, so a later `COMMIT` of the finished transaction answers from its record without
-it.
+discarded as it destroyed the entity. The answer names a node as not reporting if it missed the
+domain drain deadline, left or restarted, or replaced the earlier collected report during a later
+drop. For each dropped entity, the text and typed drop report say what was discarded and that its
+state was removed. The durable command record keeps both. A step that drops an entity and creates
+it again waits for no report of it. Each completed drop step retains the revision that dropped its
+entities and their names in statement order. When leadership changes before the command outcome is
+recorded, the successor collects the same report using those revisions, even if the transaction
+already finished. Nodes may include the drop in a later installation. The collection ends at the
+transaction's completion revision so a later command's discards cannot enter this report.
 Paced-domain clock authority is part of the same revision. TLS-changing model effects wait for
 every affected listener to install the configuration. Each node installs the TLS VHOSTs of a
 runtime revision before it reports that revision prepared, and the command then confirms the

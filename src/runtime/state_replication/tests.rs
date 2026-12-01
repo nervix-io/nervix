@@ -19,8 +19,8 @@ use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
     CreateSchema, DomainNodeRef, DomainSchedule, DomainStatus, MaterializedRelayState, ModelKind,
     ModelName, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayBranching, RelayName,
-    ResolvedBranching, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName,
+    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
+    ResolvedParametrization, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName,
     SettingDefinition as _, Timestamp,
 };
 use nervix_primitives::{
@@ -83,12 +83,12 @@ impl EmptyRelayHandoffFixture {
                 name: RelayName::from(&identifier),
                 schema,
                 buffer: nonzero!(4usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([1; 32]),
         )
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
         .placed_on(Some(source.clone()), vec![source.clone()]);
         let base_schedule = DomainSchedule::new(
             domain.clone(),
@@ -495,16 +495,16 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
                     name: named(name),
                     schema: named("counted_event"),
                     buffer: nonzero!(4usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 }),
                 unchanged_schema_fingerprint(),
             )
-            .with_resolved_branching(Some(ResolvedBranching::unbranched())),
+            .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized())),
         );
     }
     let processor = wasm_processor_node()
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
         .placed_on(
             Some(source.clone()),
             vec![source.clone(), destination.clone()],
@@ -518,7 +518,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         .rebuild_domain_from_schedule(&destination, &domain, Some(schedule), false)
         .await
         .expect("a stopped WASM domain should install its passive revision");
-    let entries = [BranchInstanceSnapshotEntry {
+    let entries = [BranchSnapshotEntry {
         key: None,
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
@@ -666,12 +666,12 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
             name: RelayName::from(&identifier),
             schema,
             buffer: nonzero!(4usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: Some(MaterializedRelayState::LastByTimestamp),
         }),
         SchemaFingerprint::from_digest([7; 32]),
     )
-    .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
     .placed_on(Some(destination.clone()), vec![destination.clone()]);
     scheduled.single_unit_mut().ownership_transition = Some(OwnershipTransition {
         id: operation_id.to_string(),
@@ -875,12 +875,12 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
             name: RelayName::from(&identifier),
             schema: SchemaName::from(&identifier),
             buffer: nonzero!(4usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: Some(MaterializedRelayState::LastByTimestamp),
         }),
         SchemaFingerprint::from_digest([7; 32]),
     )
-    .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+    .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
     .placed_on(Some(destination.clone()), vec![destination.clone()]);
     scheduled.single_unit_mut().ownership_transition = Some(OwnershipTransition {
         id: "forced-reset".to_string(),
@@ -971,7 +971,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
     let (_, kafka_payload) = kafka_originator
         .apply_start(
             1,
-            vec![KafkaOffsetPosition {
+            vec![DomainOffsetPosition {
                 topic: "orders".to_string(),
                 partition: 3,
                 offset: 42,
@@ -1501,7 +1501,7 @@ async fn kafka_offset_snapshot_task_owns_persistence() {
     runtime
         .commit_domain_kafka_offset(
             &originator,
-            KafkaOffsetPosition {
+            DomainOffsetPosition {
                 topic: "orders".to_string(),
                 partition: 3,
                 offset: 43,
@@ -1858,12 +1858,12 @@ fn kafka_offset_state_roundtrips_partition_schedule_through_fjall() {
         .apply_start(
             1,
             vec![
-                KafkaOffsetPosition {
+                DomainOffsetPosition {
                     topic: "notifications".to_string(),
                     partition: 0,
                     offset: 12,
                 },
-                KafkaOffsetPosition {
+                DomainOffsetPosition {
                     topic: "notifications".to_string(),
                     partition: 1,
                     offset: 18,
@@ -2362,14 +2362,14 @@ fn reinstalling_schema_fingerprints_never_exposes_a_node_without_one() {
                     name: nervix_models::RelayName::from(&identifier.clone()),
                     schema: nervix_models::SchemaName::from(&identifier.clone()),
                     buffer: nonzero!(4usize),
-                    branching: nervix_models::RelayBranching::unbranched(),
+                    parametrization: nervix_models::RelayParametrization::unparametrized(),
                     materialized_state: Some(
                         nervix_models::MaterializedRelayState::LastByTimestamp,
                     ),
                 }),
                 SchemaFingerprint::from_digest([1; 32]),
             )
-            .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+            .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
             .placed_on(
                 Some(ClusterNodeName::parse("node-1").expect("valid name")),
                 vec![ClusterNodeName::parse("node-1").expect("valid name")],
@@ -2510,7 +2510,7 @@ fn graph_and_schedule_key_materialized_relay_state_alike() {
             name: relay.clone(),
             schema,
             buffer: nonzero!(4usize),
-            branching: RelayBranching::unbranched(),
+            parametrization: RelayParametrization::unparametrized(),
             materialized_state: Some(MaterializedRelayState::LastByTimestamp),
         }),
     ];
@@ -2543,6 +2543,84 @@ fn graph_and_schedule_key_materialized_relay_state_alike() {
     let from_schedule = placement();
 
     assert_eq!(from_graph, from_schedule);
+}
+
+/// A swap that stops a part before it installs every identity publishes that part's identity
+/// alone first, so the part's last state lands where its replacement reads it, and every other
+/// node keeps the identity it had until the swap installs them all.
+#[test]
+fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let schema = named::<SchemaName>("event");
+    let scheduled = |fingerprint: u8| {
+        let mut nodes = vec![ScheduledNode::new(
+            nervix_models::Model::Schema(CreateSchema {
+                labels: Default::default(),
+                name: schema.clone(),
+                fields: vec![SchemaField {
+                    name: named("seq"),
+                    ty: ParseAsType::I64,
+                    optional: false,
+                    sensitive: false,
+                }],
+            }),
+            SchemaFingerprint::from_digest([fingerprint; 32]),
+        )];
+        for relay in ["replaced", "kept"] {
+            let mut node = ScheduledNode::new(
+                nervix_models::Model::Relay(CreateRelay {
+                    labels: Default::default(),
+                    name: named(relay),
+                    schema: schema.clone(),
+                    buffer: nonzero!(4usize),
+                    parametrization: RelayParametrization::unparametrized(),
+                    materialized_state: None,
+                }),
+                SchemaFingerprint::from_digest([fingerprint; 32]),
+            );
+            node.resolved_parametrization = Some(ResolvedParametrization::unparametrized());
+            nodes.push(node);
+        }
+        nodes
+    };
+    runtime.install_schedule_state_identities(&DomainSchedule::new(
+        domain.clone(),
+        scheduled(1),
+        Vec::new(),
+    ));
+    let desired = crate::runtime::test_fixtures::test_execution_revision(&domain, scheduled(2));
+    let lifecycle_schema = |relay: &str| {
+        let placement = runtime
+            .state_placement(
+                &domain,
+                RuntimeStateKind::BranchLru,
+                ModelKind::Relay,
+                named::<RelayName>(relay),
+                None,
+            )
+            .expect("every relay of the schedule has a published identity");
+        match placement.state {
+            RuntimeState::BranchLru { schema } => schema,
+            other => panic!("a branch lifecycle is placed as one, got {other:?}"),
+        }
+    };
+
+    runtime.install_state_identities_of(
+        &desired,
+        &NodeRef::new(ModelKind::Relay, named::<ModelName>("replaced")),
+    );
+
+    assert_eq!(
+        lifecycle_schema("replaced"),
+        SchemaFingerprint::from_digest([2; 32]),
+        "the stopping part takes the identity the swap gives it"
+    );
+    assert_eq!(
+        lifecycle_schema("kept"),
+        SchemaFingerprint::from_digest([1; 32]),
+        "every other node keeps its installed identity"
+    );
 }
 
 /// Branch-aggregated metrics and Kafka offsets depend on no schema, so they are placed without any
@@ -2664,7 +2742,7 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
             name: nervix_models::DeduplicatorName::from(identifier),
             from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),
-            branched_by: nervix_models::BranchSelection::unbranched(),
+            parametrized_by: nervix_models::NodeParametrization::unparametrized(),
             deduplicate_on: Vec::new(),
             max_time: "1m".to_string(),
             mode: nervix_models::AckMode::Attached,
@@ -2691,7 +2769,7 @@ fn wasm_processor_node() -> ScheduledNode {
             name: named("counting_guest"),
             from: nervix_models::ProcessorInputs::single(named("counted_input")),
             output_routes: nervix_models::ProcessorOutputs::single(named("counted_output")),
-            branched_by: nervix_models::BranchSelection::unbranched(),
+            parametrized_by: nervix_models::NodeParametrization::unparametrized(),
             resource: named("counting_bundle"),
             resource_version: 1,
             file: "processors/counting.wasm".to_string(),
@@ -2726,7 +2804,7 @@ fn guest_state_placement(
         .expect("the installed schedule publishes the processor's generations")
 }
 
-/// Only the generation the committed schedule names for a branch is current. A concrete-branch
+/// Only the generation the committed schedule names for a branch is current. A branch
 /// transition leaves every other branch in its lifetime, a transition of every branch replaces all
 /// of them at once, and installing the same committed schedule again changes nothing.
 #[test]

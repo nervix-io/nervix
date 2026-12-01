@@ -102,6 +102,28 @@ and topology records. An applied command therefore reserves 16 MiB from the Comm
 and moving batch descriptors. The reservation is released after synchronization. This keeps a
 multi-mebibyte report atomic without making storage memory proportional to retained history.
 
+### A Leader's Catch-Up
+
+A node leads from the moment it is elected, and it may not have applied yet what its predecessors
+wrote. It commits their last entries together with the first entry of its own tenure and applies
+them after that. A leader that decides a proposal from its applied state in that moment may
+contradict a change its log already holds, and the state machine refuses the proposal. Such a leader
+first waits for its caught-up tenure, the `Proposer` operation the licensing operations and the
+[judgement of lost runs](./interconnect.md#judging-a-run-lost) use.
+
+A leader has caught up once the newest entry it applied is one its own tenure wrote. A new leader's
+first entry follows everything its predecessors left in its log, and entries apply in log order. The
+leader's node is part of an entry's leader identity, so two leaders of one term are told apart. A
+process that restarts before anyone replaced it resumes the tenure it led and writes no first entry
+again; it has caught up once it also applied the end of the log it found when it opened its store.
+
+A leader that caught up is answered at once, from what its node knows about itself: it asks no other
+node, and a cluster that cannot reach a quorum changes nothing for it. The wait has no limit of its
+own. It ends once the node caught up, when its caller gives up, and, as a loss of leadership, with
+the tenure and with the node's consensus. A leader cut off before its first entry commits therefore
+waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
+they return what their node applied, and wait for nothing.
+
 ### Storage Working Sets
 
 Every storage operation charged to the Commands class reserves the same 16 MiB working set: an
@@ -161,6 +183,11 @@ later leader may discard it. In either case, the client had not yet received an 
 A crash or lost connection after durable application but before delivery of the response can leave
 the client uncertain even though the command took effect; persistent administrative requests use
 their stable execution reference to join or retrieve that result.
+
+An activation log entry carries its admitted command reference. The state machine reads the
+signed decision and binding from that execution and stores the activation and the completed
+effect together. Consensus recovery and snapshot installation preserve that effect even when
+the license is later released and the activation's final reply is still being recorded.
 
 Transaction tombstone removal evaluates age and the current applying command records together in
 the state machine. An applying transaction request retains its finished target, and an applying
@@ -249,7 +276,7 @@ The first data request remains charged during prefix verification and stream set
 prefix matches, its complete original vote, entries, previous-log identity and commit position
 join the remaining requests exactly once on the ordered stream. Subsequent empty commit updates
 stay on that stream alongside data batches. A data request's prefix check and stream admission
-share its one five-second setup deadline. The caller's leading empty probes retain their
+share its one setup deadline, `--raft-append-idle-bound`. The caller's leading empty probes retain their
 heartbeat-derived deadline; their soft TTL does not constrain a data request's prefix check.
 Waiting for the caller's next request belongs to the caller's lifecycle, rather than to connection
 setup. Prefix confirmation is local to one input; it is not cached across stream generations.
@@ -295,9 +322,10 @@ memory budget separately bounds the aggregate encoded and decoded copies across 
 
 ### Progress-Based Liveness
 
-Opening an append stream has a five-second deadline. Once open, the stream has no age limit. With a
-batch outstanding, it is considered stalled only after five continuous seconds in which both of
-these are true:
+Opening an append stream has the `--raft-append-idle-bound` deadline, five seconds by default, a
+Raft replication timer rather than a transport deadline. Once open, the stream has no age limit.
+With a batch outstanding, it is considered stalled only after that same bound passes continuously
+while both of these are true:
 
 - no answer arrived;
 - the follower accepted none of the leader's bytes.
@@ -305,9 +333,10 @@ these are true:
 An answer or transport flow-control progress restarts the idle window. A stream with no outstanding
 batch can remain idle indefinitely. The time required for a follower to synchronize one batch is
 therefore not treated as a failure while the transfer is still moving.
-The interconnect frame writer uses the same progress contract: every nonzero flow-control grant
-restarts its write idle bound, including grants within one large append frame. Catch-up at a
-limited byte rate can therefore preserve its append stream across many five-second intervals.
+The interconnect frame writer records every nonzero flow-control grant as the follower accepting
+bytes, including grants within one large append frame, and the append stream's idle window
+restarts on it; the transport itself applies no read or write deadline to the stream. Catch-up at a
+limited byte rate can therefore preserve its append stream across many idle-bound intervals.
 The native writer checks both a moving and a stalled receiver. The public rate-limited follower
 scenario sends opaque TLS bytes through a bounded test proxy at 32768 bytes per second and checks
 the applied domain backlog within its assertion bound and the bytes carried by the paced path.
@@ -327,8 +356,8 @@ the leader lease, the maximum election timeout (twelve heartbeat intervals, thre
 default 250 ms heartbeat). An acknowledgement received inside that bound renews the lease by the
 request's sending time. An answer that exceeds that request's lease-sized deadline is discarded;
 the lease check still uses the acknowledged request's sending time. Initial empty replication
-probes retain the shorter soft request deadline, capped at five seconds; they do not maintain the
-heartbeat worker's lease. Replication answers also prove leader contact, so sustained writes
+probes retain the shorter soft request deadline, capped at `--raft-append-idle-bound`, five seconds
+by default; they do not maintain the heartbeat worker's lease. Replication answers also prove leader contact, so sustained writes
 suppress redundant heartbeats for an automatically derived window. The window is no longer than the
 heartbeat interval or half the gap between that interval and the minimum election timeout, which,
 with the election timeouts derived at six heartbeats, is one heartbeat interval. This keeps the
@@ -343,7 +372,7 @@ and macro support crates.
 
 The independent paths matter when a follower has slow storage: its append answer may take much
 longer than a heartbeat deadline, while management traffic still prevents an election. Changing the
-heartbeat interval does not change the append stream's five-second progress bound.
+heartbeat interval does not change the append stream's progress bound, `--raft-append-idle-bound`.
 
 ### A Quorum Over A Lossy Link
 
@@ -352,7 +381,7 @@ commit needs all of them and the leader's link to each. When such a link loses p
 TCP recovers them by retransmission under the host kernel's retransmission timeout, which grows
 exponentially while the losses continue; Nervix does not tune it. An exchange whose deadline passes
 before its retransmission arrives fails and is retried: a heartbeat at the leader lease, and an
-append stream at its five-second setup or progress bound. Commits can therefore stall, leadership
+append stream at its `--raft-append-idle-bound` setup or progress bound, five seconds by default. Commits can therefore stall, leadership
 can move between the reachable voters, and a control command, which needs several commits in
 sequence, can time out.
 
@@ -565,23 +594,33 @@ recorded its start applies nothing, so a resumed execution never starts the doma
 planning-input conflict is a typed refusal the execution answers by placing and proposing again.
 Transaction commit plans and step effects hold no lifecycle step.
 
+Two commands record and withdraw the verdict that a member's recorded run is lost, which the leader
+[judges from its own probes](./interconnect.md#judging-a-run-lost). Each names the run and the
+tenure that judged it, and one applied revision checks both: an entry the tenure's term did not
+write, a node that is not a member, and a run the node's committed record does not name are typed
+refusals that change nothing. Recording a verdict that stands keeps its time and term, and
+withdrawing one that does not stand changes nothing. A verdict ends in the same applied revision
+that replaces its run's record with a new run's, or that removes the record when the node's
+admission is fenced.
+
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_232bb63881d08871_logs`, `raft_232bb63881d08871_meta`, `raft_232bb63881d08871_state` and
-`raft_232bb63881d08871_snapshots`, named by the stored-shape marker `232bb63881d08871` ([Keyspace
+`raft_99ff267ebd234a37_logs`, `raft_99ff267ebd234a37_meta`, `raft_99ff267ebd234a37_state` and
+`raft_99ff267ebd234a37_snapshots`, named by the stored-shape marker `99ff267ebd234a37` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
 validates their complete pair before returning the record. The parameters also carry the coherent remote acknowledgement
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
-capabilities carry runtime capacities, the UDF watchdog among the engine capabilities, local shutdown
-budgets, listener bounds and the size of the volume that holds the node's database directory.
+capabilities carry runtime capacities and the local relay and replica cadences. They also carry
+the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
 `DESCRIBE INFERENCER`, `SHOW WASM PROCESSOR ... STATE`, `SHOW INFERENCER ... STATE`,
 a `DESCRIBE WASM PROCESSOR` that names only its processor, and the separate JSON
-and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec encoding, a Pulsar
+and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec encoding and each codec's duration rules with their rounding words, a Pulsar
 subscription's required type, an owned Pulsar subscription's required start position, a Kafka
 consumer group's required start position, the serialized Sentry platform field, an ingestor's
 `TIMESTAMP AT metadata.<field>` source, the separate `NATS STREAM` ingestor and emitter entities, an SQS QUEUE emitter's `SEND` request shape, the receive
@@ -589,24 +628,29 @@ count an SQS QUEUE ingestor's `ACK PARALLEL MAX` declares, the session and quali
 MQTT TOPIC ingestor writes beside its delivery mode, the quality of service an MQTT TOPIC emitter
 writes beside its publishing mode, its retained-publication flag and MQTT 5 property mappings, a
 `REDIS PUBSUB` ingestor's `CHANNEL` or `PATTERN` subscription, the ordered `RATE LIMIT` clauses
-an ingestor body writes, an emitter's `INSTANCES` declaration, the `DURATION` type with the
-duration literals expressions, subscription bindings and branch selections hold,
+an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms each route and emitter
+writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
+selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the branch partition count every
-resolved branch declaration of the committed schedule carries, and the partition epoch the
+resolved parametrization of the committed schedule carries, and the partition epoch the
 committed schedule records for every branch whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
-changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, or one part of a
-construction where it stands, including the typed `payload` expression scope and a
+changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, one part of a
+construction where it stands, or a list of error arms, including the typed `payload` expression scope and a
 `RESET WASM PROCESSOR ... STATE` that names its processor and scope and takes its domain from
 the transaction, as the step effect and commit plan step keep it too. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
-announcement keeps unrelated command variants within the inline payload-size bound. Its state metadata
-requires the current `ClusterState` encoding, 60. The state carries the endpoint pause response
+announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
+`g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
+and the leader term that recorded it. Its state metadata
+requires the current `ClusterState` encoding, 69. The state carries the runtime publication
+revision and effective targets of a completed drop step, the drop report and the stop report a
+command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
 parameters, the durable restore installation gate and the unit-keyed committed
 schedule in which a relay of a partitioned branch is scheduled as one unit per partition.
@@ -642,7 +686,8 @@ canonical encoding of its key, so a key spelled another way, or one with bytes a
 is refused instead of being read as a neighbouring record. A record whose value names its own
 identity must name the key it is stored under: a domain, a schedule's domain and each of its nodes,
 a user, a resource version, node status or upload, a transaction, its commit plan header or impact
-report header, and a command execution. The state keyspace holds those records and the metadata and
+report header, and a command execution. A verdict that a run is lost names the run its node's record
+names, and a node without a record has none. The state keyspace holds those records and the metadata and
 nothing else, so a record no family owns is refused as well. Recovered resource records hold at
 most one upload for each resource version, and an expired command execution's reference carries
 the issue time its expiry is ordered by. A transaction is in a state its transitions reach: an
@@ -761,7 +806,8 @@ boundary, first and last entry, and entry count at `debug`. A generation also lo
 follower conflict or a transport or liveness failure ended it. Compare those boundaries with the
 follower's applied log and the public catch-up samples to distinguish repeated conflict search
 from a stream that stalled. Invalid or foreign batches appear at `debug`; a stalled generation
-reports that the stream neither answered nor accepted bytes for five seconds. Snapshot requests
+reports that the stream neither answered nor accepted bytes for its idle bound, five seconds by
+default. Snapshot requests
 caused by the byte threshold appear at `info`, and byte-retention purge requests appear at `debug`.
 
 ## Tuning
@@ -802,7 +848,7 @@ validation and derivations, and the rest are fixed by the encoded operation and 
 | Applied command storage | 8 MiB normalized payload in a 16 MiB working reservation | fixed |
 | Vote or metadata storage | 272 KiB working reservation from the Management class | fixed: four 68 KiB management events, which `--execution-management-memory-bytes` must hold |
 | Storage working sets held at once | 1 per class, as many as each Commands or Bulk budget holds with room beside them | fixed |
-| Append stream setup / progress idle bound | 5 seconds / 5 seconds | half of `--interconnect-request-timeout` / `--raft-append-idle-bound` |
+| Append stream setup / progress idle bound | 5 seconds / 5 seconds | `--raft-append-idle-bound` for both |
 | Snapshot section / transport chunk | 8 MiB / 64 KiB | fixed |
 | Complete snapshot transfer | 30 seconds | `--raft-snapshot-transfer-timeout` |
 

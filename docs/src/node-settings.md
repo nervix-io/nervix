@@ -274,8 +274,6 @@ without adding a prerequisite or changing graph acceptance.
 | `--interconnect-stream-receive-window` | 64 KiB | Advertised HTTP/2 receive credit per non-bulk stream |
 | `--interconnect-connection-receive-window` | 256 KiB | Advertised HTTP/2 receive credit per non-bulk connection, at least 65,535 bytes |
 | `--interconnect-connection-setup-timeout` | 5s | One DNS, TCP, TLS and binding budget |
-| `--interconnect-request-timeout` | 10s | Transport request budget and the base of typed RPC deadlines |
-| `--interconnect-progress-timeout` | 5s | Time without transfer progress |
 | `--interconnect-reconnect-backoff` | 200ms | First reconnect delay |
 | `--interconnect-max-reconnect-backoff` | 5s | Reconnect ceiling, at least the first delay |
 | `--interconnect-reconnect-jitter-permille` | 0 | Downward jitter in thousandths, from 0 through 1,000 |
@@ -336,10 +334,13 @@ reserves a second slot for its replacement. Health checks, cancellations and ter
 slots of their own, so ordinary traffic cannot take their streams. Requests without a reserved kind
 also share `interconnect-incoming-queue-capacity`, and a refusal there is a typed capacity outcome.
 
-Typed RPCs derive their deadlines from the request budget: control one tenth, coordination one
-fifth, setup one half, ordinary requests one, snapshot operations three, checkpoint transfers six,
-and recovery twelve. A caller's remaining operation deadline still governs explicitly bounded
-work. The application-health probe instead follows the running cluster liveness policy below.
+The transport has no request or progress timeout. A typed request, a stream and a relay delivery
+wait for their peer for as long as the liveness below keeps the peer and its connection, and end
+earlier only at a deadline their caller names: the ceiling of the whole operation they belong to,
+such as `ENTITY_GATE_DEADLINE` or `REMOTE_RELAY_TOTAL_TIMEOUT`, the deadline of a caller waiting for
+the answer, such as `--inspection-read-timeout`, or a protocol's own timer, such as Raft's.
+[Liveness And Deadlines](interconnect.md#liveness-and-deadlines) owns the rule. The
+application-health probe follows the running cluster liveness policy below.
 
 Transport ping and application-health budgets follow the installed, Raft-committed
 `NODE_UNAVAILABILITY_TIMEOUT`: ping interval one half, ping timeout one quarter and probe timeout
@@ -465,9 +466,10 @@ Forced-recovery budgets, handoff reconciliation polling, entity-gate polling, do
 polling and readiness propagation are committed cluster parameters. Their defaults are 5s,
 250ms, 25ms, 50ms and 30s respectively. First-bootstrap flags seed them; later changes use
 `ALTER CLUSTER SET`. New operations capture the current committed values at their owning
-admission boundary. RPC deadlines derive from the transport request timeout, and the initial
-membership, scheduling, health and resource pass delays derive from the gossip round. Derived
-values have no independent flag.
+admission boundary. An expired forced-recovery budget fails that recovery attempt: the schedule is
+not published, every replica keeps its state, and the next scheduling pass prepares the recovery
+again. The initial membership, scheduling, health and resource pass delays derive from the gossip
+round. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
 backup retries and restore conversion admission have their own `--control-plane-*` capabilities.
@@ -476,12 +478,11 @@ for clock progress, 50ms for backups, and a 30s restore conversion wait retried 
 `--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
 capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
 may tune that retry without changing the cluster's consensus prerequisite.
-Startup voter observation lasts twenty gossip rounds. Completion probes use one Raft heartbeat,
-authority reassignment retries four fifths of a heartbeat, cordon release keeps four heartbeats,
-and shutdown leader observation uses one tenth of a heartbeat. `--task-grace-period` controls
-cooperative listener and background-task stop grace, two seconds by default. `--shutdown-timeout`
-bounds only the moves of a stopping node's work to other nodes, ten minutes by default, counted
-from the end of its save, which has no limit of its own; [Shutdown And
+Completion probes use one Raft heartbeat, authority reassignment retries four fifths of a heartbeat,
+cordon release keeps four heartbeats, and shutdown leader observation uses one tenth of a heartbeat.
+`--task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
+default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
+minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
 Recovery](shutdown.md#the-shutdown-timeout) describes both.
 
 The complete parameter record stays allocation-free and `Copy`. Its validated parameter projection stores
@@ -665,10 +666,11 @@ The key value is its RFC 7638 SHA-256 thumbprint in canonical base64url. Every n
 UUID, key and creation instant after it applies the record. Restart, leadership transfer and
 membership changes preserve them. The private key is never included in this description.
 
-`--cluster-id` remains the operator's display name and interconnect/gossip prerequisite. The
-indented `cluster identity` prerequisite names that configured value; the unindented `cluster uid`
-names the permanent generated identity. [Backup And Restore](backup-and-restore.md#what-a-restore-recreates)
-explains why a fresh cluster restored from an archive keeps its own UUID and key.
+`--cluster-id` remains the operator's display name and interconnect/gossip prerequisite, and has 1
+to 128 bytes; a node given another one does not start. The indented `cluster identity` prerequisite
+names that configured value; the unindented `cluster uid` names the permanent generated identity.
+[Backup And Restore](backup-and-restore.md#what-a-restore-recreates) explains why a fresh cluster
+restored from an archive keeps its own UUID and key.
 
 ## Cluster Licensing
 
@@ -693,7 +695,25 @@ records the command, clients can recover under the same execution reference. Ner
 applying the saved decision or returns the recorded outcome. If the service already processed
 creation, Nervix adopts the matching activation through an authenticated refresh.
 `REFRESH LICENSE` runs immediately on the leader, outside domain transactions, and completes when
-the newer signed decision commits or the service or cluster returns a typed refusal.
+the newer signed decision commits or the service or cluster returns a typed refusal. The leader
+sends one licensing request at a time, so a refresh waits for a request in flight, an automatic
+refresh that retries an unreachable service included. A release that commits while the refresh
+waits ends it with `the cluster no longer holds the activation this refresh was for`. When
+leadership moves, or the leader cannot confirm its authority to write, before the decision or its
+trust documents commit, the refresh decided nothing and is not failed: the node answers that it
+cannot act as the leader, and the client repeats the statement there or on the new leader. The
+repeat asks the licensing service again. The service may have issued a decision the cluster never
+stored; the repeat reports the decision the cluster holds, and the next one the service issues
+supersedes both.
+
+A node that has just become the leader may not have applied yet what its predecessors committed.
+Before a licensing operation reads the state it decides from, the leader applies all of it. A
+statement its client repeats there, or a pending one the leader resumes, therefore finds what it
+already changed and completes once, and an automatic refresh asks for nothing its predecessor
+already stored. The wait is normally a few milliseconds and has no limit of its own. It ends once
+the leader caught up, once it no longer leads, and when the node stops. A leader that stops leading
+first answers that it cannot act as the leader. A client that cancels the statement or disconnects
+does not end the wait, as it does not end a request to the licensing service.
 
 ```plexus
 ROTATE LICENSE CLUSTER KEY;
@@ -706,15 +726,25 @@ the current key authorizes the request and the pending key proves possession. On
 rotation completion installs both the next generation and its decision. A lost response replays
 the retained request identity and bytes, including across leadership changes, and a definitive
 service refusal abandons the pending key. Free and released clusters rotate locally without
-service access or service-issued trust documents.
+service access or service-issued trust documents. If leadership moves or the leader cannot confirm
+its authority while it writes a step of the rotation, the command stays pending under its execution
+reference and the rotation resumes from the step it committed, with the same request identity and
+one outcome.
 
 `RELEASE LICENSE` commits the free target policy before contacting the service. It returns after
-that local commit; `DESCRIBE LICENSE` reports `mode: released`, `policy: releasing` and
-`release: awaiting service confirmation` while the leader retries notification. Existing grants
-retain their deadlines, reported as the typed `grants_until` timestamp. Confirmation does not
-restart or extend them. Once confirmation arrives and no grant remains, the mode becomes free.
-An expired ephemeral activation refuses release with `Expired`. Activation in released mode
-first finishes any outstanding notification, then creates a new activation with a new lifetime.
+that local commit and waits for no other licensing request, not even an automatic refresh that
+retries an unreachable service; `DESCRIBE LICENSE` reports `mode: released`, `policy: releasing`
+and `release: awaiting_confirmation` while the leader retries notification. A refresh of
+the released activation ends when the release commits, and its answer, should one arrive after
+the commit, applies nothing. Only a key rotation still pending is finished with the service first,
+so a release waits for that rotation. If leadership moves or the leader cannot confirm its authority
+before the release commits, the command stays pending under its execution reference and commits
+once; a confirmation the leader could not record is asked for again under the same request
+identity. Existing grants retain their deadlines, reported as the typed `grants_until` timestamp.
+Confirmation does not restart or extend them. Once confirmation arrives and no grant remains, the
+mode becomes free. An expired ephemeral activation refuses release with `Expired`. Activation in
+released mode first finishes any outstanding notification, then creates a new activation with a new
+lifetime.
 Local rotations remain available during a service outage; the pending release keeps its original
 signing capability until confirmation, even after several rotations and restart.
 
@@ -754,8 +784,9 @@ unacceptable new decision. A supplied root succession authorizes later epochs; a
 that chain is refused without replacing the committed decision.
 
 Licensing time is committed and monotone. The leader proposes physical observations at deadline
-crossings independently of its refresh attempt. The derived refresh state is `licensed fresh`,
-`licensed due`, or `licensed overdue`; a bounded `valid_until` crossing becomes `lapsed freeze`.
+crossings independently of its refresh attempt. The derived refresh state, which
+`DESCRIBE LICENSE` reports as its `policy`, is `licensed_fresh`, `licensed_due` or
+`licensed_overdue`; a bounded `valid_until` crossing becomes `lapsed`, a freeze.
 An outage moves no signed deadline, and restart resets none. Freeze keeps existing work running and
 keeps each capability permitted only for its existing uses; it limits no base feature, so it
 refuses no domain or member. No current capability tracks its uses, so today a freeze refuses
@@ -793,8 +824,9 @@ edited or unverifiable document cannot lift it. A persistent activation never cl
 
 While the gate is closed:
 
-- `DESCRIBE LICENSE` reports `policy: stopped` and
-  `processing: stopped by licensing: ephemeral activation expired at <instant>`.
+- `DESCRIBE LICENSE` reports `policy: stopped`, `processing: stopped` and
+  `processing stop reason: ephemeral_expired`; the instant is the activation's
+  `ephemeral_expires_at`.
 - The cluster never falls back to the free policy. Licensing refuses no domain creation, restore or
   node join; a domain created while the gate is closed stays stopped.
 - The leader stops every running domain through the ordinary graceful stop, which preserves its
@@ -822,7 +854,53 @@ stay stopped until an operator starts them.
 
 Every node answers `DESCRIBE LICENSE` without selecting a domain or redirecting to the leader.
 It reports the mode, policy, public identity, committed time, processing state and capabilities. An activation adds its binding, public credential identifier, decision and conditions
-revisions, verification, signed deadlines, license facts and refresh state.
+revisions, verification, signed deadlines, license facts and the service's connectivity.
+
+Each fact is one typed column of the `summary` section's one row: identifiers as strings, versions,
+revisions and counts as unsigned integers, times as datetimes, flags as booleans and every state
+under its declared name. No cell packs several facts or holds JSON; the text and JSON renderings
+are projections of these columns. A fact the cluster's mode or state does not have is a column the
+row leaves out, and a fact that can lack a value is a column whose cell is null, which the text
+renders as `none`.
+
+| Column | Type | Reported |
+| --- | --- | --- |
+| `mode` | string | Always: `free`, `activated` or `released` |
+| `transitions_active` | u64 | Always: committed transitions whose grant is still active |
+| `policy` | string | Always: `free`, `licensed_fresh`, `licensed_due`, `licensed_overdue`, `lapsed`, `stopped`, `degraded` or `releasing`, the names the licensing metrics use |
+| `cluster_uid`, `cluster_key` | string | Always: the permanent identity and the current key's identifier |
+| `cluster_key_generation` | u64 | Always |
+| `licensing_time` | datetime | Always: committed licensing time |
+| `processing` | string | Always: `running` or `stopped` |
+| `processing_stop_reason` | string | While processing is stopped: `ephemeral_expired` |
+| `conditions_not_understood` | u64 | Always |
+| `release` | string | Released: `awaiting_confirmation` or `confirmed` |
+| `released_at` | datetime | Released |
+| `grants_until` | datetime | Released, while a grant remains |
+| `service` | string | With an activation: the licensing service's URL |
+| `activation_id` | string | With an activation |
+| `activation_kind` | string | With an activation: `persistent` or `ephemeral` |
+| `activation_created_at` | datetime | With an activation |
+| `ephemeral_expires_at` | datetime | With an ephemeral activation |
+| `license_key` | string | With an activation: the public credential identifier |
+| `verification` | string | With an activation: `verified` or `unverifiable` |
+| `signing_key_revoked` | bool | With a verified decision |
+| `status` | string | With a verified decision: the decision's status, such as `active` or `expired` |
+| `license_id`, `organization_id`, `plan_code` | string | With a verified decision |
+| `plan_version` | u64 | With a verified decision |
+| `term_starts_at`, `term_ends_at` | datetime | With a verified decision: the license term |
+| `refresh_after`, `overdue_at` | datetime | With a verified decision |
+| `valid_until` | datetime, null when unbounded | With a verified decision |
+| `warning` | string | With an unverifiable decision: `decision_unverifiable` |
+| `rejection` | string | With a rejected decision: the rejection's rendered cause chain, the one free-text cell |
+| `decision_revision`, `conditions_revision` | u64 | With an activation |
+| `issued_at`, `received_at` | datetime | With an activation: the decision's independent issue and receipt times |
+| `connectivity` | string | With an activation: `unknown`, `reachable`, `unreachable` or `refusing` |
+| `connectivity_since` | datetime | While unreachable or refusing |
+| `connectivity_failure` | string | While unreachable: `transport` or `timeout` |
+| `connectivity_refusal` | string | While refusing: the service's problem code |
+| `last_success_at`, `last_failure_at` | datetime, null when none was observed | With an activation |
+| `connectivity_reported_by` | string | On a follower: the leader whose observation it shows |
 
 A capability is a feature a license switches on. The typed `capabilities` section lists every
 catalog capability with its `state`, `enabled` or `disabled`, and the text form prints one line
@@ -837,7 +915,7 @@ reached the cluster. A follower marks the leader's
 incarnation- and tenure-bound connectivity observation as reported. Connectivity distinguishes
 reachable service, transport outage and non-retryable service refusal, retaining each outage or
 refusal's start and typed cause. Connectivity grants nothing; a failed request renews no deadline.
-A degraded inspection also renders its typed decision-verification rejection.
+A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
@@ -850,8 +928,11 @@ leader transfer preserve the transition's identity, start and deadline. The next
 the committed transition, and a service-signed acknowledgement replaces its copy. Only that
 acknowledgement or a signed administrator extension can move a deadline later. Before acknowledgement,
 the signed offline deadline also bounds the temporary permission.
-The typed `transitions` section exposes each identity, condition, original and target values,
-usage at start, start time, signed deadline, effective deadline and acknowledgement. `issued_at`
+The typed `transitions` section has one row per condition a committed transition affects: its
+`transition_id` and `condition`, its `started_at`, signed `deadline` and `effective_until`, the
+quota before and after as `previous_kind` and `target_kind` (`bounded` or `unlimited`) with
+`previous_value` and `target_value` (null for an unlimited quota), its `usage_at_start`, and
+`acknowledged`, a boolean. `issued_at`
 and `received_at` are independent typed decision timestamps; `transitions_active` counts committed
 grants that remain active.
 
@@ -872,7 +953,7 @@ them all, and each has one source:
 
 | Prerequisite | Source | Default | Two nodes run together when the values are |
 | --- | --- | --- | --- |
-| Cluster identity | `--cluster-id`, which the node's certificate must also name | `default` | equal |
+| Cluster identity | `--cluster-id`, 1 to 128 bytes, which the node's certificate must also name | `default` | equal |
 | Trust root | Detected: a SHA-256 fingerprint over the SHA-256 digests of the trust anchors in `--interconnect-tls-ca`, sorted and without repeats, so the order of the file does not change it | none | equal |
 | Wire contract | Fixed by the build: the fingerprint of the one node-to-node contract it speaks | none | equal |
 | Largest command, largest management event | Detected: the executor's operation limits | 1 MiB, 68 KiB | equal |
@@ -889,12 +970,14 @@ Raft timings rely on it. A node does not configure its election timeouts: a foll
 election after a randomized timeout between six and twelve of its own heartbeat intervals, 1.5 to 3
 seconds by default. A compatible leader's heartbeat is shorter than twice the follower's, so the
 slowest heartbeat a compatible leader sends stays within a third of the follower's minimum
-election timeout. Gossip derives its failure detector the same way: it assumes ten gossip
-intervals between a peer's heartbeats until it has observed some, and takes no gap longer than
-twenty gossip intervals as a sample, 5 and 10 seconds by default. A stopping node keeps gossiping
-until two gossip intervals, 1 second by default, have passed since it advertised that it is
-terminating, so its peers hear the advertisement before it leaves
-([Terminal Teardown](shutdown.md#terminal-teardown)).
+election timeout. Gossip derives its failure detector the same way: beside the intervals it measured
+between a peer's heartbeats it counts five assumed ones of ten gossip intervals, and it takes no gap
+longer than twenty gossip intervals as one, 5 and 10 seconds by default. The detector's other values
+are fixed ([How Gossip Judges A Peer](interconnect.md#how-gossip-judges-a-peer)): how many of its
+usual intervals a peer may be silent, how many intervals its usual one is learned from, and how long
+a dead run stays. A stopping node keeps gossiping until two gossip intervals, 1 second by default,
+have passed since it advertised that it is terminating, so its peers hear the advertisement before
+it leaves ([Terminal Teardown](shutdown.md#terminal-teardown)).
 
 The maximum Raft election timeout also bounds the leader lease and a heartbeat's response wait.
 The interval still schedules heartbeats; an answer later than one interval but inside the lease
@@ -915,19 +998,20 @@ policy from the policy each node has installed.
 | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | 30s | Budget for draining a domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
-| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work |
-| `REMOTE_ACK_DISPATCH_TIMEOUT` | 5s | Inactivity budget of a remote admission attempt |
-| `REMOTE_ACK_SILENCE_TIMEOUT` | 15s | Reporting silence allowed after admission |
-| `REMOTE_ACK_SWEEP_INTERVAL` | 1s | Cadence for counting silence and admission sweeps |
-| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget |
-| `REMOTE_RELAY_INSTANTIATION_WAIT` | 5s | Budget for routing to become available |
+| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces retries |
+| `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
+| `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
 | `PAYLOAD_UNFOLD_LIMIT` | 65,536 | Maximum records one codec unfolds from one ingested payload |
 
-Every duration is positive and no longer than `u32::MAX` seconds. Silence must be strictly greater
-than twice the sum of dispatch timeout and alive interval. The sweep divides both silence and
-total admission budgets exactly, including their nanoseconds. Dispatch and instantiation budgets
-must each fit the total admission budget. Change related values in one statement; an invalid
-combination publishes nothing. The unfold limit is a positive 32-bit record count, independent
+Every duration is positive and no longer than `u32::MAX` seconds. The sweep divides the total
+admission budget exactly, including its nanoseconds; an assignment that breaks that is refused with
+`remote-ack-sweep-interval must divide remote-relay-total-timeout exactly`. Change related values in
+one statement; an invalid combination publishes nothing. None of the three is a liveness timer: a
+remote delivery and an acknowledgement wait for their receiver for as long as membership and the
+transport keep its run, as [Liveness And Deadlines](interconnect.md#liveness-and-deadlines)
+states. A delivery's retries are paced from the alive interval, starting at a quarter of it and
+doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
+derivations without flags of their own. The unfold limit is a positive 32-bit record count, independent
 of the maximum declared emitter batch size.
 
 Both domain drain and gate budgets must independently fit every admitted node's shutdown timeout. Parameter transitions capture those capacity claims in their commit fence;
@@ -938,7 +1022,7 @@ removing its membership first.
 
 Each remote delivery captures the complete timing group once. Its receiver reports and its sender
 sweeps with that group for the delivery's lifetime. Live changes govern new deliveries; they do
-not shorten an earlier delivery's reporting window. A late sweep counts once and skips missed
+not shorten an earlier delivery's admission bound. A late sweep counts once and skips missed
 ticks. Each retained relay attempt and correlation keeps twice the admission budget of its delivery,
 and a channel watermark twice the longest budget among the deliveries it recorded; a sender rotates
 its channel before that channel's watermark can expire.
@@ -968,14 +1052,14 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-reconnect-max` | 30s | Maximum reconnect delay for host-owned retry |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
 | `--runtime-replication-poll` | 1s | Cadence of state replication polls |
+| `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
+| `--runtime-checkpoint-announcement-retry` | 100ms | Delay before a checkpoint owner repeats an offer to lagging replicas |
+| `--runtime-replica-confirmation-recheck` | 100ms | Delay before a WASM checkpoint or reset checks its replica assignment again |
 | `--runtime-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--runtime-catch-up-pages` | 64 | Catalog pages visited in one catch-up round |
 | `--runtime-retained-removals` | 1024 | Catalog removals retained for incremental replication |
 | `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
 | `--runtime-snapshot-bytes` | smaller of 64GiB, staging quota and temporary volume capacity | Largest snapshot staged by one transfer |
-| `--runtime-snapshot-describe-timeout` | 30s | Deadline of describing a sealed state snapshot |
-| `--runtime-snapshot-fetch-timeout` | 30s | Deadline of fetching a sealed state snapshot |
-| `--runtime-wasm-checkpoint-timeout` | 90s | Deadline until every guest checkpoint replica confirms |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
 | `--runtime-wasm-recovery-capacity` | 32 | Guest-state recovery requests awaiting a decision |
 | `--runtime-immediate-flush-minimum` | 100us | Minimum timer interval for immediate branch flushes |
@@ -985,7 +1069,13 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-wasm-guest-buffer-bytes` | 64MiB | Maximum guest invocation buffer |
 | `--runtime-wasm-optimize` | true | Enable WASM compilation optimisation |
 
-Counts are positive and fit the unsigned 32-bit collection bound; byte capacities are positive
+Each recheck and retry delay is positive and at most `u32::MAX` seconds. The relay hold checks at
+the earlier of its next recheck and the delivery's admission deadline. An active checkpoint offer
+uses its own retry delay. A replica report wakes a waiting WASM checkpoint or reset, and the
+confirmation recheck follows assignment changes between reports. The replication poll schedules
+idle replica catch-up rounds.
+
+Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum, and a single
 snapshot cannot exceed the concurrent staging quota. Snapshot quotas must fit the volume holding
 the temporary directory, independently of the restore-staging quota on the database volume.
@@ -1211,29 +1301,32 @@ the node joining, and the node joins through another recorded member or its boot
 certificate that names the recorded member in another cluster is a cluster-identity refusal, and so
 is a certificate of another cluster at a bootstrap host.
 
-The member a joining node happens to reach first does not decide whether the cluster can run
-beside it: timing compatibility is not transitive, so a node can run beside the member it joined
-through and not beside another voter. The leader decides, on every membership reconciliation. It
-judges the runs of the live voters that published a record it reads in the order the runs started:
-a run is accepted when it can run beside every run accepted before it, and refused naming the first
-of those, in name order, that it cannot. The run that started last is the one that changed,
-so a member that returns with a record an older voter cannot run beside is refused, and the voters
-that kept running are not. Refusing a voter's run changes no membership. The leader judges a live
-node outside the membership against the accepted voters' records: it admits one that can run beside
-every one of them, refuses one that cannot, naming the first such voter, and leaves one that has
-published no record it can read outside the membership. The leader keeps its verdict on a refused
-run outside the membership, without judging that run again, until the run is no longer an admission
-candidate: the run stops once it reads the verdict, yet the failure detector keeps it live in gossip
-for several of its heartbeat intervals, about half a minute for a run that lived a second or two,
-and a member admitted after its run stopped would never run. Once the voter it named stops, is
-dropped or returns with a record the node could run beside, the leader therefore admits the node's
-next run, not the refused one.
+The member a joining node happens to reach first does not decide whether the cluster can run beside
+it: timing compatibility is not transitive, so a node can run beside the member it joined through
+and not beside another voter. The leader decides, on every membership reconciliation. It judges the
+runs of the live voters that published a record it reads in the order the runs started: a run is
+accepted when it can run beside every run accepted before it, and refused naming the first of those,
+in name order, that it cannot. The run that started last is the one that changed, so a member that
+returns with a record an older voter cannot run beside is refused, and the voters that kept running
+are not. Refusing a voter's run changes no membership. The leader judges a live node outside the
+membership against the accepted voters' records: it admits one that can run beside every one of
+them, refuses one that cannot, naming the first such voter, and leaves one that has published no
+record it can read outside the membership. It also refuses a node outside the membership once the
+membership has its [largest size](interconnect.md#the-largest-membership), 316 members, naming that
+size, and never refuses a member for it. The leader keeps its verdict on a refused run outside the
+membership, without judging that run again, until the run is no longer an admission candidate: the
+run stops once it reads the verdict, yet the failure detector keeps it live in gossip for several of
+its heartbeat intervals, about half a minute for a run that lived a second or two, and a member
+admitted after its run stopped would never run. Once the voter it named stops, is dropped or returns
+with a record the node could run beside, the leader therefore admits the node's next run, not the
+refused one.
 
 The leader publishes its verdicts in its gossip state under the key `admission_verdicts`, with the
 Raft term it leads. A node that finds another node leading withdraws the verdicts it published, and
 a reader that sees the verdicts of two leaders follows the newer term. A joining node reads the
 verdict on its own run, its name and incarnation, and stops on a refusal, which names the voter and
-the prerequisite with both values seen from the joining node. A member its stored membership names
+the prerequisite with both values seen from the joining node, or the membership's largest size. A
+member its stored membership names
 returns without changing the voters or the quorum, so its join ends once the leader has accepted
 its run and a peer's clock has answered within tolerance. Any other node's join ends once the
 membership it has applied admits it, because from then on the cluster may count it among its
@@ -1253,12 +1346,13 @@ newcomer is logged at `warn`, and the node stays.
 
 A refused node logs `this node was refused at join and stops` at `error`, requests its own stop,
 runs the ordinary shutdown phases, and exits with status `1`. Its report, beneath
-`this node was refused at join`, names the peer, the prerequisite and both values, or the clock it
-judged:
+`this node was refused at join`, names the peer, the prerequisite and both values, the clock it
+judged, or the largest membership the cluster already has:
 
 ```text
 node 'node-1' cannot run beside this node: raft-heartbeat-interval is 1s on this node and 250ms on the peer, not within a factor of 2
 the physical clock of node 'node-1' is beyond this node's clock-skew-tolerance of 500ms: the peer is at least 1.2s ahead
+the cluster already has its largest membership of 316 members
 ```
 
 The trust root follows the credentials a node holds. A credential reload that changes the trust
@@ -1280,7 +1374,8 @@ handshake and its wire forms.
 
 ## Entity Label Limits
 
-Domain Models share four committed metadata limits: `ENTITY_LABELS_MAX_COUNT` (64),
+Every label owner, a domain Model, a domain, a logical resource or a cluster user, shares four
+committed metadata limits: `ENTITY_LABELS_MAX_COUNT` (64),
 `ENTITY_LABELS_MAX_KEY_BYTES` (128 B), `ENTITY_LABELS_MAX_VALUE_BYTES` (1024 B), and
 `ENTITY_LABELS_MAX_BYTES` (16384 B). Their declarations also supply the first-bootstrap options
 `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, and
@@ -1715,10 +1810,12 @@ not node settings. The current resolution is documented in
 
 The per-session bounds of the [client session protocol](client-session-protocol.md) (requests in
 flight, producers, consumers and batch credit), the chunk bounds both peers of a stream check, the
-process exit statuses and the forced-exit report bound of [Shutdown](shutdown.md#exit-status), and
-the absence markers of packed atomic encodings are fixed the same way, each at its owner. A memory
-charge that mirrors a buffer sized by `--execution-bulk-chunk-bytes` derives from the resolved bulk
-chunk rather than repeating its default.
+process exit statuses and the forced-exit report bound of [Shutdown](shutdown.md#exit-status), the
+[phi threshold and sampling window of the gossip failure
+detector](interconnect.md#how-gossip-judges-a-peer), and the absence markers of packed atomic
+encodings are fixed the same way, each at its owner. A memory charge that mirrors a buffer sized by
+`--execution-bulk-chunk-bytes` derives from the resolved bulk chunk rather than repeating its
+default.
 
 The shared session codec in `nervix-client-wire` fixes the WebSocket close codes RFC 6455
 assigns, the frame header and the table and traversal budgets of rule F-3 of the
@@ -1726,6 +1823,20 @@ assigns, the frame header and the table and traversal budgets of rule F-3 of the
 table depths the session schema's frame layouts fix, and the 64 KiB below which its gRPC decoder
 copies a frame out of the read buffer (rule F-9). It takes each session limit's default and bounds
 from that limit's own setting definition rather than restating them.
+
+Fixed values that must agree have one definition, and the others derive from it or are checked
+against it when the code compiles. Every wait, cadence, grace and deadline a derivation divides
+from a positive budget floors at the shortest positive duration, one nanosecond, which
+`nervix-models` defines once for the vocabulary, the interconnect and the runtime. The longest
+wait a client takes, one day, bounds the Rust client's deadlines and backoffs, a host library's
+cancellation token and every web console wait, and the token also takes the Rust client's
+shortest deadline, one millisecond. The largest restore chunk, 256 KiB, is one value as well:
+`nervix-client-wire` applies its rule, the smaller of it and half the session frame, for the Rust
+client and the console alike, and the console's restore frame capacity is counted in it. MQTT's
+largest packet derives from its largest Remaining Length and its largest fixed header. A job whose
+memory its caller cannot charge up front, such as a compilation whose library keeps the code it
+generates, takes the executor's admission token, one byte of its memory class: the least charge
+that still waits in the class's order, where a charge of nothing never waits.
 
 The `nervix::hidden_tunable` compiler diagnostic enforces this section. It refuses a numeric
 constant of a governed type, such as `Duration`, an unsigned or signed integer, `f64`, `NonZero`
@@ -1818,7 +1929,7 @@ three-node cluster with such a setting, through the harness step that names a se
 node, before restarting it with a valid one. Converting and validating the options takes no lock
 and adds no lifecycle path, so the deadlock detector has nothing of it to observe.
 
-The relay-capability scenarios preserve both concrete branches, exactly-once output and confirmed
+The relay-capability scenarios preserve both branches, exactly-once output and confirmed
 acknowledgements across raised and lowered receive bounds. The oversized-row case observes both
 branch refusals before submitting its fitting batch. A producer's first negative acknowledgement
 does not establish that every branch buffer has flushed. Controlled examples stagger the branch
@@ -1860,7 +1971,8 @@ admitted, preserving equal work for known and unknown names across changes, rest
 
 ## State Inspection Capabilities
 
-The runtime declares three local `NodeCapabilities` through `SettingDefinition`:
+The runtime declares three local `NodeCapabilities` through `SettingDefinition`, which bound every
+[state inspection](state-inspection.md#bounds-and-memory):
 
 | Setting / CLI flag | Environment | Default | Validation |
 | --- | --- | --- | --- |

@@ -14,14 +14,13 @@ Feature: Typed bytes and native encoding functions
       CREATE WIRE <wire_format> SCHEMA binary_event_wire MODE STRICT (id string, payload string);
       CREATE WIRE <wire_format> CODEC binary_event_codec FROM WIRE SCHEMA binary_event_wire TO SCHEMA binary_event
         ENCODE payload AS BASE64;
-      CREATE RELAY binary_events SCHEMA binary_event UNBRANCHED;
+      CREATE RELAY binary_events SCHEMA binary_event UNPARAMETRIZED;
       CREATE VHOST edge bytes-base64-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/bytes';
       CREATE HTTP ENDPOINT INGESTOR binary_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING binary_event_codec
-        TO binary_events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO binary_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT binary_api CONFIG {
         'endpoint' = '{{http_receiver.binary_api}}', 'timeout_ms' = 5000
       };
@@ -30,8 +29,7 @@ Feature: Typed bytes and native encoding functions
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING binary_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -89,8 +87,8 @@ Feature: Typed bytes and native encoding functions
       CREATE WIRE JSON CODEC text_input_codec
         FROM WIRE SCHEMA text_input_wire
         TO SCHEMA text_input;
-      CREATE RELAY text_inputs SCHEMA text_input UNBRANCHED;
-      CREATE RELAY binary_outputs SCHEMA binary_output UNBRANCHED;
+      CREATE RELAY text_inputs SCHEMA text_input UNPARAMETRIZED;
+      CREATE RELAY binary_outputs SCHEMA binary_output UNPARAMETRIZED;
       CREATE VHOST edge bytes-functions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/bytes';
       CREATE HTTP ENDPOINT INGESTOR text_ingestor
@@ -98,13 +96,12 @@ Feature: Typed bytes and native encoding functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING text_input_codec
         TO text_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM text_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO binary_outputs
           INHERIT ALL
           SET binary = hex_decode('00ff'),
@@ -113,8 +110,7 @@ Feature: Typed bytes and native encoding functions
               restored = bytes_to_utf8(base64_decode(base64_encode(bytes_from_utf8(input.raw)))),
               sha_hex = hex_encode(sha256(output.binary)),
               fast_hash = xxh3_64(output.binary)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION binary_outputs_subscription TO binary_outputs;
       START;
       """
@@ -146,9 +142,9 @@ Feature: Typed bytes and native encoding functions
       CREATE SCHEMA binary_error (id STRING, error_code STRING, operation STRING, captured_prefix BYTES OPTIONAL);
       CREATE WIRE JSON SCHEMA encoded_wire MODE STRICT (id string, encoded string);
       CREATE WIRE JSON CODEC encoded_codec FROM WIRE SCHEMA encoded_wire TO SCHEMA encoded_input;
-      CREATE RELAY encoded_inputs SCHEMA encoded_input UNBRANCHED;
-      CREATE RELAY binary_outputs SCHEMA binary_output UNBRANCHED;
-      CREATE RELAY binary_errors SCHEMA binary_error UNBRANCHED;
+      CREATE RELAY encoded_inputs SCHEMA encoded_input UNPARAMETRIZED;
+      CREATE RELAY binary_outputs SCHEMA binary_output UNPARAMETRIZED;
+      CREATE RELAY binary_errors SCHEMA binary_error UNPARAMETRIZED;
       CREATE VHOST edge bytes-error-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/bytes';
       CREATE HTTP ENDPOINT INGESTOR encoded_ingestor
@@ -156,19 +152,18 @@ Feature: Typed bytes and native encoding functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING encoded_codec
         TO encoded_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM encoded_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO binary_outputs
           SET id = input.id,
               prefix = hex_decode('00ff'),
               payload = hex_decode(input.encoded)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO binary_errors
+          ON ANY ERROR SEND TO binary_errors
             SET id = input.id,
                 error_code = error.class,
                 operation = error.operation,
@@ -203,8 +198,8 @@ Feature: Typed bytes and native encoding functions
       CREATE SCHEMA binary_text (id STRING, hexadecimal STRING);
       CREATE WIRE JSON SCHEMA binary_wire MODE STRICT (id STRING, payload string);
       CREATE WIRE JSON CODEC binary_codec FROM WIRE SCHEMA binary_wire TO SCHEMA binary_input ENCODE payload AS BASE64;
-      CREATE RELAY binary_inputs SCHEMA binary_input UNBRANCHED;
-      CREATE RELAY binary_texts SCHEMA binary_text UNBRANCHED;
+      CREATE RELAY binary_inputs SCHEMA binary_input UNPARAMETRIZED;
+      CREATE RELAY binary_texts SCHEMA binary_text UNPARAMETRIZED;
       CREATE VHOST edge bytes-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/bytes';
       CREATE HTTP ENDPOINT INGESTOR binary_ingestor
@@ -212,18 +207,16 @@ Feature: Typed bytes and native encoding functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING binary_codec
         TO binary_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM binary_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO binary_texts
           INHERIT id
           SET hexadecimal = hex_encode(input.payload)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION binary_texts_subscription TO binary_texts;
       START;
       """
@@ -254,8 +247,8 @@ Feature: Typed bytes and native encoding functions
       CREATE SCHEMA binary_output (id STRING, encoded STRING SENSITIVE, digest BYTES SENSITIVE, fast_hash U64 SENSITIVE);
       CREATE WIRE JSON SCHEMA binary_wire MODE STRICT (id STRING, secret string);
       CREATE WIRE JSON CODEC binary_codec FROM WIRE SCHEMA binary_wire TO SCHEMA binary_input ENCODE secret AS BASE64;
-      CREATE RELAY binary_inputs SCHEMA binary_input UNBRANCHED;
-      CREATE RELAY binary_outputs SCHEMA binary_output UNBRANCHED;
+      CREATE RELAY binary_inputs SCHEMA binary_input UNPARAMETRIZED;
+      CREATE RELAY binary_outputs SCHEMA binary_output UNPARAMETRIZED;
       CREATE VHOST edge bytes-sensitive-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/bytes';
       CREATE HTTP ENDPOINT INGESTOR binary_ingestor
@@ -263,20 +256,18 @@ Feature: Typed bytes and native encoding functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING binary_codec
         TO binary_inputs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION binary_transform
         FROM binary_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO binary_outputs
           INHERIT id
           SET encoded = base64_encode(input.secret),
               digest = sha256(input.secret),
               fast_hash = xxh3_64(input.secret)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION binary_outputs_subscription TO binary_outputs;
       START;
       """

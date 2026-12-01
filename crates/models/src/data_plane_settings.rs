@@ -187,6 +187,15 @@ macro_rules! setting_name {
     (replication_poll) => {
         "runtime-replication-poll"
     };
+    (relay_memory_recheck) => {
+        "runtime-relay-memory-recheck"
+    };
+    (checkpoint_announcement_retry) => {
+        "runtime-checkpoint-announcement-retry"
+    };
+    (replica_confirmation_recheck) => {
+        "runtime-replica-confirmation-recheck"
+    };
     (catch_up_concurrency) => {
         "runtime-catch-up-concurrency"
     };
@@ -201,15 +210,6 @@ macro_rules! setting_name {
     };
     (snapshot_bytes) => {
         "runtime-snapshot-bytes"
-    };
-    (snapshot_describe_timeout) => {
-        "runtime-snapshot-describe-timeout"
-    };
-    (snapshot_fetch_timeout) => {
-        "runtime-snapshot-fetch-timeout"
-    };
-    (wasm_checkpoint_timeout) => {
-        "runtime-wasm-checkpoint-timeout"
     };
     (event_capacity) => {
         "runtime-event-capacity"
@@ -256,6 +256,12 @@ runtime_capabilities! {
     branch_expiration_scan: RuntimeBranchExpirationScan(Duration) = Duration::from_secs(30) => duration,
     /// Cadence of state replication polls.
     replication_poll: RuntimeReplicationPoll(Duration) = Duration::from_secs(1) => duration,
+    /// Delay before a held relay delivery checks for room again.
+    relay_memory_recheck: RuntimeRelayMemoryRecheck(Duration) = Duration::from_millis(10) => duration,
+    /// Delay before a checkpoint owner repeats an offer to lagging replicas.
+    checkpoint_announcement_retry: RuntimeCheckpointAnnouncementRetry(Duration) = Duration::from_millis(100) => duration,
+    /// Delay before a WASM checkpoint or reset checks its replica assignment again.
+    replica_confirmation_recheck: RuntimeReplicaConfirmationRecheck(Duration) = Duration::from_millis(100) => duration,
     /// Checkpoint fetches admitted in one catch-up round.
     catch_up_concurrency: RuntimeCatchUpConcurrency(u64) = 16 => count,
     /// Catalog pages visited in one catch-up round.
@@ -266,12 +272,6 @@ runtime_capabilities! {
     snapshot_staging_bytes: RuntimeSnapshotStagingBytes(u64) = 128 * 1024 * 1024 * 1024 => bytes,
     /// Largest snapshot staged by one transfer.
     snapshot_bytes: RuntimeSnapshotBytes(u64) = 64 * 1024 * 1024 * 1024 => bytes,
-    /// Deadline of describing a sealed state snapshot.
-    snapshot_describe_timeout: RuntimeSnapshotDescribeTimeout(Duration) = Duration::from_secs(30) => duration,
-    /// Deadline of fetching a sealed state snapshot.
-    snapshot_fetch_timeout: RuntimeSnapshotFetchTimeout(Duration) = Duration::from_secs(30) => duration,
-    /// Deadline until every guest checkpoint replica confirms.
-    wasm_checkpoint_timeout: RuntimeWasmCheckpointTimeout(Duration) = Duration::from_secs(90) => duration,
     /// Runtime events retained for a lagging observer.
     event_capacity: RuntimeEventCapacity(u64) = 256 => count,
     /// Guest-state recovery requests awaiting a decision.
@@ -352,6 +352,42 @@ impl DataPlaneSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_cadences_refuse_zero_and_out_of_range_durations() {
+        for value in [Duration::ZERO, Duration::from_secs(u64::from(u32::MAX) + 1)] {
+            for (overrides, name) in [
+                (
+                    DataPlaneSettingOverrides {
+                        relay_memory_recheck: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeRelayMemoryRecheck::NAME,
+                ),
+                (
+                    DataPlaneSettingOverrides {
+                        checkpoint_announcement_retry: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeCheckpointAnnouncementRetry::NAME,
+                ),
+                (
+                    DataPlaneSettingOverrides {
+                        replica_confirmation_recheck: Some(value),
+                        ..Default::default()
+                    },
+                    RuntimeReplicaConfirmationRecheck::NAME,
+                ),
+            ] {
+                let refusal = DataPlaneSettings::resolve(overrides)
+                    .expect_err("each cadence has the runtime duration bound");
+                assert_eq!(
+                    refusal.current_context(),
+                    &DataPlaneSettingsError::Duration { setting: name }
+                );
+            }
+        }
+    }
 
     #[test]
     fn related_local_capacities_refuse_an_incoherent_group() {

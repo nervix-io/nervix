@@ -64,7 +64,7 @@ Feature: Endpoint kinds select their Plexus heads and bodies
       CREATE SCHEMA event (value I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge kinded-{{test_id}}.example.com;
       CREATE <endpoint_kind> ENDPOINT intake ON edge PATH '/events';
       """
@@ -73,8 +73,7 @@ Feature: Endpoint kinds select their Plexus heads and bodies
       CREATE <ingestor_kind> ENDPOINT INGESTOR rejected
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s
         DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """

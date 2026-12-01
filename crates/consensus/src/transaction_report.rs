@@ -1057,7 +1057,7 @@ fn test_report_with_completeness(
                         ModelName::parse("retained_report_relay")
                             .assured("the test relay is an identifier-shaped literal"),
                     ),
-                    ConcreteBranchCoverage::Unbranched,
+                    ConcreteBranchCoverage::Unparametrized,
                 ),
                 attribution: ImpactAttribution::single(number),
             }]),

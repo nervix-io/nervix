@@ -25,7 +25,7 @@ use nervix_models::{
     MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef,
     NodeSelectorField, PlacementPolicy, PrometheusIngestorEntity, PulsarIngestorEntity,
     RabbitMqIngestorEntity, RebindResource, RebindResourceMembers, RebindResourceSelection,
-    RedisIngestorEntity, RelayBranching, RelayName, Relocation, RelocationMember,
+    RedisIngestorEntity, RelayName, RelayParametrization, Relocation, RelocationMember,
     RelocationPreferenceOverride, RelocationPreferenceStrategy, RelocationSelection,
     ResetWasmState, Restore, RestoreLifecycle, RestoreMode, RestoreScope, RestoreState,
     ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes, ShowPlacements,
@@ -33,8 +33,8 @@ use nervix_models::{
     ShowWasmProcessorState, SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
     StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
     SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
-    TransactionOperationNumber, UncordonNode, UploadResource, WebsocketsIngestorEntity,
-    ZeroMqIngestorEntity,
+    TransactionOperationNumber, UncordonNode, UploadResource, WasmStateInspectionFormat,
+    WebsocketsIngestorEntity, ZeroMqIngestorEntity,
 };
 use strum::IntoEnumIterator as _;
 
@@ -290,6 +290,7 @@ enum EmitterOperationForm {
     SetBatch,
     DropBatch,
     SetFlush,
+    ErrorArms,
     SetGeneralError,
     Envelope,
     SetInstances,
@@ -314,11 +315,8 @@ impl Arbitrary<'_> {
                 self.entropy.boundary_biased(1..=u64::from(u32::MAX)),
             ),
             nervix_models::ClusterParameterChange::RemoteAckAliveInterval(ack_unit),
-            nervix_models::ClusterParameterChange::RemoteAckDispatchTimeout(ack_unit),
-            nervix_models::ClusterParameterChange::RemoteAckSilenceTimeout(ack_unit * 10),
             nervix_models::ClusterParameterChange::RemoteAckSweepInterval(ack_unit),
             nervix_models::ClusterParameterChange::RemoteRelayTotalTimeout(ack_unit * 50),
-            nervix_models::ClusterParameterChange::RemoteRelayInstantiationWait(ack_unit * 5),
             nervix_models::ClusterParameterChange::PasswordIterations(
                 self.entropy
                     .boundary_biased(1..=nervix_models::PasswordIterations::MAXIMUM),
@@ -851,7 +849,10 @@ impl Arbitrary<'_> {
                     processor,
                     selection: clauses.selection,
                     page: clauses.page,
-                    format: clauses.format,
+                    format: match clauses.format {
+                        InspectionFormat::Text => WasmStateInspectionFormat::Text,
+                        InspectionFormat::Json => WasmStateInspectionFormat::Jsonl,
+                    },
                 })
             }
             StatementVariant::ShowClusterStatus => Statement::ShowClusterStatus(ShowClusterStatus),
@@ -995,7 +996,7 @@ impl Arbitrary<'_> {
 
     fn state_branch_selection(&mut self) -> StateBranchSelection {
         match self.entropy.byte() % 3 {
-            0 => StateBranchSelection::Unbranched,
+            0 => StateBranchSelection::Unparametrized,
             1 => StateBranchSelection::AllBranches,
             _ => {
                 let names = self.distinct_names::<FieldName>(1, ITEMS);
@@ -1281,13 +1282,13 @@ impl Arbitrary<'_> {
             1 => AlterRelayOperation::SetSchema {
                 schema: relay.schema,
             },
-            2 => AlterRelayOperation::SetBranching {
-                branching: if self.entropy.flag() {
-                    RelayBranching::BranchedBy {
+            2 => AlterRelayOperation::SetParametrization {
+                parametrization: if self.entropy.flag() {
+                    RelayParametrization::ParametrizedBy {
                         parametrizer: self.name(),
                     }
                 } else {
-                    RelayBranching::Unbranched
+                    RelayParametrization::Unparametrized
                 },
             },
             3 => AlterRelayOperation::SetMaterializedState,
@@ -1295,19 +1296,19 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// An operation every processor `ALTER` shares. `branching` says whether the processor
-    /// declares its branch node-wide, which a reingestor, branching per route, does not.
+    /// An operation every processor `ALTER` shares. `parametrization` says whether the processor
+    /// declares its branch node-wide, which a reingestor, parametrization per route, does not.
     fn alter_processor_operation(
         &mut self,
         shape: RouteShape,
-        branching: bool,
+        parametrization: bool,
     ) -> AlterProcessorOperation {
-        let route_branch = if branching {
+        let route_branch = if parametrization {
             RouteBranch::NodeWide
         } else {
             RouteBranch::PerRoute
         };
-        let choices = if branching { 16 } else { 15 };
+        let choices = if parametrization { 17 } else { 16 };
         match self.entropy.byte() % choices {
             0 => AlterProcessorOperation::AddFrom {
                 relay: self.name(),
@@ -1352,8 +1353,12 @@ impl Arbitrary<'_> {
             14 => AlterProcessorOperation::ReplaceRoute {
                 route: self.single_route(shape, RouteFlush::Required, route_branch),
             },
-            _ => AlterProcessorOperation::SetBranching {
-                branching: self.branch_selection(),
+            15 => AlterProcessorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
+            _ => AlterProcessorOperation::SetParametrization {
+                parametrization: self.branch_selection(),
             },
         }
     }
@@ -1386,6 +1391,7 @@ impl Arbitrary<'_> {
             EmitterOperationForm::DropCollect,
             EmitterOperationForm::SetAttachment,
             EmitterOperationForm::SetFlush,
+            EmitterOperationForm::ErrorArms,
             EmitterOperationForm::SetGeneralError,
         ];
         let capabilities = kind.capabilities();
@@ -1475,6 +1481,9 @@ impl Arbitrary<'_> {
             EmitterOperationForm::DropBatch => AlterEmitterOperation::DropBatch,
             EmitterOperationForm::SetFlush => AlterEmitterOperation::SetFlush {
                 flush_policy: self.flush_policy(),
+            },
+            EmitterOperationForm::ErrorArms => AlterEmitterOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
             },
             EmitterOperationForm::SetGeneralError => AlterEmitterOperation::SetGeneralError {
                 policy: self.general_error_policy(),
@@ -1650,7 +1659,7 @@ impl Arbitrary<'_> {
             IngestorReferenceKind::Client(_)
         );
         let holds_its_source_back = Source::KIND.capabilities().rate_limit.holds_in_some_mode();
-        match self.entropy.byte() % 15 {
+        match self.entropy.byte() % 16 {
             0 => AlterIngestorOperation::SetSource {
                 source: source(self),
             },
@@ -1704,6 +1713,10 @@ impl Arbitrary<'_> {
             13 if holds_its_source_back || self.domain != Domain::Plexus => {
                 AlterIngestorOperation::DropRateLimit
             }
+            14 => AlterIngestorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterIngestorOperation::SetGeneralError {
                 policy: self.general_error_policy(),
             },
@@ -1711,13 +1724,13 @@ impl Arbitrary<'_> {
     }
 
     fn alter_generator_operation(&mut self) -> AlterGeneratorOperation {
-        match self.entropy.byte() % 6 {
+        match self.entropy.byte() % 7 {
             0 => AlterGeneratorOperation::SetMaterializedState { relay: self.name() },
             1 => AlterGeneratorOperation::SetEach {
                 each: self.clock_period(),
             },
-            2 => AlterGeneratorOperation::SetBranching {
-                branching: self.branch_selection(),
+            2 => AlterGeneratorOperation::SetParametrization {
+                parametrization: self.branch_selection(),
             },
             3 => AlterGeneratorOperation::AddRoute {
                 route: self.single_route(
@@ -1727,6 +1740,10 @@ impl Arbitrary<'_> {
                 ),
             },
             4 => AlterGeneratorOperation::DropRoute { relay: self.name() },
+            5 => AlterGeneratorOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterGeneratorOperation::ReplaceRoute {
                 route: self.single_route(
                     RouteShape::SetOnly,

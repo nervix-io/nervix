@@ -42,7 +42,7 @@ referenced client's `timeout_ms` bounds each attempt.
 
 The ordinary emitter clauses surround this emitter: source relays and their predicates, optional
 `COLLECT FOR` and materialized dependencies, route construction where a codec is used, optional
-route `WHERE`, optional `INVOKE`, required `FLUSH`, and message and general error policies.
+route `WHERE`, optional `INVOKE`, required `FLUSH`, optional error arms, and a general error policy.
 The optional `ATTACHED | DETACHED` input acknowledgement clause follows the complete `FROM`
 inputs and any `COLLECT FOR`, before materialized dependencies and `TO`. Its default is `ATTACHED`.
 
@@ -74,7 +74,7 @@ CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (
 CREATE WIRE JSON CODEC event_body_codec
   FROM WIRE SCHEMA event_body_wire
   TO SCHEMA event_body;
-CREATE RELAY outgoing SCHEMA outbound_event UNBRANCHED;
+CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
 
 CREATE HTTP CLIENT api CONFIG {
   'endpoint' = 'https://api.example.com',
@@ -94,7 +94,6 @@ CREATE HTTP REQUEST EMITTER deliver_event
          write_header('X-Tenant', input.tenant),
          write_header('Idempotency-Key', input.event_id)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -116,7 +115,6 @@ CREATE HTTP REQUEST EMITTER delete_event
     WITHOUT BODY
   INVOKE write_header('Idempotency-Key', input.event_id)
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -261,7 +259,8 @@ later invocation would replace the value. `Authorization`, `Content-Type`, `Cont
 
 After replacement, a request may have at most 128 application headers, totalling at most 32 KiB
 of UTF-8 name and value bytes. Each individual invocation is also subject to the 32 KiB bound.
-These limits exclude transport-generated framing fields. A violation follows `ON MESSAGE ERROR`.
+These limits exclude transport-generated framing fields. A violation follows the emitter's error
+arms.
 
 Sensitive data in the body, method, path, header name, or header value requires explicit leakage.
 Ingestion headers do not propagate automatically. Diagnostics never include evaluated targets,
@@ -274,7 +273,7 @@ This limit covers all source relays and branches served by that execution. It pr
 records released for publication in their existing order. `FLUSH` and `COLLECT FOR` retain their
 ordinary batching and branch isolation semantics; they do not combine several records into one
 HTTP body.
-There is no total ordering guarantee across independent source relays, concrete branches, or
+There is no total ordering guarantee across independent source relays, branches, or
 different emitters. A request can continue executing at the destination after Nervix loses its
 connection or changes owners, so sequential sending cannot order those ambiguous remote effects.
 
@@ -298,8 +297,8 @@ The following classification is fixed:
 | Final `200`–`299` | Mark the record delivered and acknowledge its attached upstream work. |
 | `408`, `425`, `429`, or `500`–`599` | Retain and retry the request with backpressure. |
 | `401`, `403`, or `407` | Report an authentication or authorization infrastructure failure; retain and retry until corrected. |
-| Other final `300`–`499` | Reject this record through `ON MESSAGE ERROR`; do not retry it locally. |
-| `101` | Reject this record through `ON MESSAGE ERROR`; an emitter cannot upgrade the connection. |
+| Other final `300`–`499` | Reject this record through the emitter's error arms; do not retry it locally. |
+| `101` | Reject this record through the emitter's error arms; an emitter cannot upgrade the connection. |
 | DNS, connection, TLS, timeout, malformed response, excessive response headers, connection loss before complete final headers, or a declared proxy that cannot be reached or refuses its tunnel | Report an infrastructure failure; retain and retry the request. |
 
 Without `follow_redirects`, no redirect is followed, including a redirect to the same origin. With
@@ -310,7 +309,7 @@ the record. `304` is not delivery success.
 outside the valid final HTTP status range is a malformed response. Missing routes may therefore
 reject records with `404`; unavailable services may hold them with `503`.
 
-A definitive rejection affects only its record. Once that record's error policy has completed,
+A definitive rejection affects only its record. Once its error arms resolved that record,
 later eligible records may proceed. A transient failure holds the current request and all later
 work on this emitter. Records already delivered or definitively rejected are excluded from local
 retries, including when a flush contained several records.

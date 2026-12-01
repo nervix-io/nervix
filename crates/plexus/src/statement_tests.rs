@@ -55,8 +55,8 @@ fn numeric_slots_offer_a_named_placeholder_rather_than_nothing() {
             "mqtt_qos",
         ),
         (
-            "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX INSTANCES ",
-            "max_instances",
+            "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX BRANCHES ",
+            "max_branches",
         ),
         (
             "CREATE PARAMETRIZER b SCHEMA s TTL 1s PARTITIONS ",
@@ -64,7 +64,7 @@ fn numeric_slots_offer_a_named_placeholder_rather_than_nothing() {
         ),
         ("ALTER PARAMETRIZER b SET PARTITIONS ", "partition_count"),
         (
-            "CREATE RELAY r SCHEMA s UNBRANCHED CAPACITY ",
+            "CREATE RELAY r SCHEMA s UNPARAMETRIZED CAPACITY ",
             "relay_capacity",
         ),
         (
@@ -113,7 +113,7 @@ fn a_window_bound_offers_each_kind_at_most_once() {
 /// The clause head is offered first, then the body it introduces — not the body in its place.
 #[test]
 fn route_construction_offers_its_head_then_names_the_body() {
-    let input = "CREATE JUNCTION j FROM r UNBRANCHED TO o ";
+    let input = "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o ";
     let suggestions = suggest_statement(input, input.len());
     for head in ["INHERIT", "SET", "WHERE", "INVOKE"] {
         assert!(
@@ -123,7 +123,7 @@ fn route_construction_offers_its_head_then_names_the_body() {
     }
     assert!(!suggestions.contains(&"set_assignments".to_string()));
 
-    let input = "CREATE JUNCTION j FROM r UNBRANCHED TO o SET ";
+    let input = "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET ";
     assert_eq!(
         suggest_statement(input, input.len()),
         vec!["set_assignments".to_string()]
@@ -134,7 +134,7 @@ fn route_construction_offers_its_head_then_names_the_body() {
 #[test]
 fn set_only_route_contexts_offer_only_set() {
     let input = "CREATE HTTP ENDPOINT INGESTOR i FROM e MODE NO ACK ON QUIESCE BUFFER MAX SIZE \
-                 1MiB RESPOND IMMEDIATE DECODE USING c TO s BRANCHED BY b ";
+                 1MiB RESPOND IMMEDIATE DECODE USING c TO s PARAMETRIZED BY b ";
     let suggestions = suggest_statement(input, input.len());
     assert!(suggestions.contains(&"SET".to_string()));
     for rejected in ["INHERIT", "INVOKE", "WHERE"] {
@@ -153,7 +153,7 @@ fn set_only_route_contexts_offer_only_set() {
 /// custom error that carries no expectations at all.
 #[test]
 fn typing_a_prefix_after_an_expression_region_keeps_the_suggestion() {
-    let base = "CREATE JUNCTION j FROM r UNBRANCHED TO o SET x = 1";
+    let base = "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET x = 1";
     let offered = suggest_statement(&format!("{base} "), base.len() + 1);
     assert!(offered.contains(&"FLUSH EACH".to_string()));
 
@@ -217,8 +217,8 @@ fn constrained_slots_do_not_hide_behind_a_generic_literal_label() {
 #[test]
 fn a_bare_keyword_is_not_accepted_as_a_duration() {
     let error = parse_statement(
-        "CREATE JUNCTION j FROM r UNBRANCHED TO o SET x = 1 FLUSH EACH UNBRANCHED MAX BATCH SIZE \
-         1MiB ON MESSAGE ERROR LOG",
+        "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET x = 1 FLUSH EACH UNPARAMETRIZED MAX \
+         BATCH SIZE 1MiB",
     )
     .expect_err("a keyword is not a duration");
     assert!(
@@ -227,8 +227,8 @@ fn a_bare_keyword_is_not_accepted_as_a_duration() {
     );
 
     parse_statement(
-        "CREATE JUNCTION j FROM r UNBRANCHED TO o SET x = 1 FLUSH EACH oops MAX BATCH SIZE 1MiB \
-         ON MESSAGE ERROR LOG",
+        "CREATE JUNCTION j FROM r UNPARAMETRIZED TO o SET x = 1 FLUSH EACH oops MAX BATCH SIZE \
+         1MiB",
     )
     .expect("an identifier parses and is validated where it is consumed");
 }
@@ -243,7 +243,7 @@ fn a_bare_keyword_is_not_accepted_as_a_duration() {
 fn a_cross_clause_constraint_is_reported_where_it_was_broken() {
     let error = parse_statement(
         "CREATE KAFKA TOPIC EMITTER e FROM r TO c TOPIC 't' MODE NO ACK RETRY POLICY BACKOFF \
-         250ms MAX 30s FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG",
+         250ms MAX 30s FLUSH IMMEDIATE ON GENERAL ERROR LOG",
     )
     .expect_err("an encoded emitter needs a codec");
     let rendered = format!("{error:?}");
@@ -279,8 +279,8 @@ fn ingestor_branch_context_suggests_only_branch_selection_keywords() {
     let input = "CREATE HTTP ENDPOINT INGESTOR i FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE \
                  1MiB RESPOND IMMEDIATE DECODE USING sch TO s ";
     let suggestions = suggest_statement(input, input.len());
-    assert!(suggestions.contains(&"UNBRANCHED".to_string()));
-    assert!(suggestions.contains(&"BRANCHED BY".to_string()));
+    assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
+    assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
     assert!(!suggestions.contains(&"BY".to_string()));
 }
 
@@ -288,7 +288,7 @@ fn ingestor_branch_context_suggests_only_branch_selection_keywords() {
 fn ingestor_bare_by_is_rejected() {
     let input = "CREATE HTTP ENDPOINT INGESTOR i FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE \
                  1MiB RESPOND IMMEDIATE DECODE USING sch TO s BY u_branch FLUSH EACH 100ms MAX \
-                 BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                 BATCH SIZE 1MiB ON GENERAL ERROR LOG;";
 
     let error = parse_statement(input).expect_err("bare BY is not a branch selection mode");
     assert!(!error.current_context().diagnostics().is_empty());
@@ -417,7 +417,7 @@ fn calls_and_scopes_named_like_clause_keywords_keep_the_following_clauses_offere
         (
             "CREATE JUNCTION peaks FROM sensors FILTER WHERE input.total > 10 ",
             "CREATE JUNCTION peaks FROM sensors FILTER WHERE max(input.readings) > output.total ",
-            "UNBRANCHED",
+            "UNPARAMETRIZED",
         ),
         (
             "CREATE JUNCTION peaks FROM sensors WHERE input.total > 10 ",
@@ -464,17 +464,17 @@ fn calls_and_scopes_named_like_clause_keywords_keep_the_following_clauses_offere
 fn junction_context_suggestions_do_not_leak_schema_keywords() {
     let input = "CREATE JUNCTION merge FROM orders_a, orders_b ";
     let suggestions = suggest_statement(input, input.len());
-    assert!(suggestions.contains(&"BRANCHED BY".to_string()));
-    assert!(suggestions.contains(&"UNBRANCHED".to_string()));
+    assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
+    assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
     assert!(!suggestions.contains(&"JSON".to_string()));
     assert!(!suggestions.contains(&"AVRO".to_string()));
 }
 
 #[test]
 fn conditional_expression_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = 1 ";
-    let conditional = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = CASE \
-                       WHEN input.active THEN 1 ELSE 0 END ";
+    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
+    let conditional = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = \
+                       CASE WHEN input.active THEN 1 ELSE 0 END ";
 
     assert_eq!(
         suggest_statement(literal, literal.len()),
@@ -484,7 +484,7 @@ fn conditional_expression_body_does_not_change_route_completion_context() {
 
 #[test]
 fn collection_expression_body_preserves_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = 1 ";
+    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
     for expression in [
         "[input.first, input.second]",
         "array(input.first, input.second)",
@@ -492,7 +492,7 @@ fn collection_expression_body_preserves_route_completion_context() {
         "slice(input.items, 0, 2)",
     ] {
         let input = format!(
-            "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = {expression} "
+            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {expression} "
         );
         assert_eq!(
             suggest_statement(literal, literal.len()),
@@ -504,15 +504,15 @@ fn collection_expression_body_preserves_route_completion_context() {
 
 #[test]
 fn tolerant_conversion_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = 1 ";
-    let converted = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = \
+    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
+    let converted = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = \
                      TRY_CAST(input.raw AS I64) ";
     assert_eq!(
         suggest_statement(literal, literal.len()),
         suggest_statement(converted, converted.len())
     );
 
-    let unfinished_conversion = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET \
+    let unfinished_conversion = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET \
                                  result = TRY_CAST(input.raw AS ";
     assert_eq!(
         suggest_statement(unfinished_conversion, unfinished_conversion.len()),
@@ -523,7 +523,7 @@ fn tolerant_conversion_body_does_not_change_route_completion_context() {
 
 #[test]
 fn list_conversion_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = 1 ";
+    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
     for expression in [
         "input.readings AS VEC<F32>",
         "input.matrix AS ARRAY<F64, 64, 2>",
@@ -531,7 +531,7 @@ fn list_conversion_body_does_not_change_route_completion_context() {
         "TRY_CAST(input.raw AS VEC<I64> AS ARRAY<STRING, 3>)",
     ] {
         let input = format!(
-            "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = {expression} "
+            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {expression} "
         );
         assert_eq!(
             suggest_statement(literal, literal.len()),
@@ -547,7 +547,7 @@ fn list_conversion_body_does_not_change_route_completion_context() {
         "TRY_CAST(input.raw AS ARRAY<VEC<",
     ] {
         let input = format!(
-            "CREATE JUNCTION merge FROM orders UNBRANCHED TO routed SET result = {unfinished}"
+            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {unfinished}"
         );
         assert_eq!(
             suggest_statement(&input, input.len()),
@@ -559,11 +559,10 @@ fn list_conversion_body_does_not_change_route_completion_context() {
 
 #[test]
 fn reingestor_output_context_suggestions_do_not_leak_schema_keywords() {
-    let input = "CREATE REINGESTOR log_splitter FROM incoming_logs TO errors_ss FLUSH IMMEDIATE \
-                 ON MESSAGE ERROR LOG ";
+    let input = "CREATE REINGESTOR log_splitter FROM incoming_logs TO errors_ss FLUSH IMMEDIATE ";
     let suggestions = suggest_statement(input, input.len());
-    assert!(suggestions.contains(&"UNBRANCHED".to_string()));
-    assert!(suggestions.contains(&"BRANCHED BY".to_string()));
+    assert!(suggestions.contains(&"UNPARAMETRIZED".to_string()));
+    assert!(suggestions.contains(&"PARAMETRIZED BY".to_string()));
     assert!(!suggestions.contains(&"BY".to_string()));
     assert!(!suggestions.contains(&"JSON".to_string()));
     assert!(!suggestions.contains(&"AVRO".to_string()));
@@ -635,7 +634,10 @@ fn create_parametrizer_tail_suggestions_offer_partitions_before_eviction_only() 
         suggestions.contains(&"PARTITIONS".to_string()),
         "{suggestions:?}"
     );
-    assert!(suggestions.contains(&"MAX".to_string()), "{suggestions:?}");
+    assert!(
+        suggestions.contains(&"MAX BRANCHES".to_string()),
+        "{suggestions:?}"
+    );
     assert!(!suggestions.contains(&"SET".to_string()), "{suggestions:?}");
     assert!(
         !suggestions.contains(&"CAPACITY".to_string()),
@@ -644,13 +646,16 @@ fn create_parametrizer_tail_suggestions_offer_partitions_before_eviction_only() 
 
     let input = "CREATE PARAMETRIZER b SCHEMA s TTL 1s PARTITIONS 4 ";
     let suggestions = suggest_statement(input, input.len());
-    assert!(suggestions.contains(&"MAX".to_string()), "{suggestions:?}");
+    assert!(
+        suggestions.contains(&"MAX BRANCHES".to_string()),
+        "{suggestions:?}"
+    );
     assert!(
         !suggestions.contains(&"PARTITIONS".to_string()),
         "{suggestions:?}"
     );
 
-    let input = "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX INSTANCES 3 EVICT LRU ";
+    let input = "CREATE PARAMETRIZER b SCHEMA s TTL 1s MAX BRANCHES 3 EVICT LRU ";
     let suggestions = suggest_statement(input, input.len());
     assert!(
         !suggestions.contains(&"PARTITIONS".to_string()),
@@ -1103,9 +1108,8 @@ fn rejects_client_only_upload_resource_statement() {
 #[test]
 fn parses_junction_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
-        "CREATE JUNCTION join_streams FROM notifications_a, notifications_b BRANCHED BY tenant TO \
-         merged_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR \
-         LOG;",
+        "CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY \
+         tenant TO merged_notifications INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1123,8 +1127,7 @@ fn parses_junction_statement_with_implicit_attached_mode() {
 fn parses_deduplicator_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
         "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-         BRANCHED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE \
-         ERROR LOG;",
+         PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1141,7 +1144,7 @@ fn parses_deduplicator_statement_with_implicit_attached_mode() {
 #[test]
 fn parses_inferencer_statement() {
     let parsed = parse_statement(
-            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;"#,
+            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;"#,
         )
         .expect("parse should succeed");
 
@@ -1176,9 +1179,8 @@ fn parses_inferencer_statement() {
 #[test]
 fn parses_reingestor_statement_with_flush_each() {
     let parsed = parse_statement(
-        "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications BRANCHED BY \
-         tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-         MESSAGE ERROR LOG;",
+        "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications PARAMETRIZED BY \
+         tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1203,7 +1205,7 @@ fn parses_reingestor_statement_with_flush_each() {
 #[test]
 fn parses_reingestor_statement_with_multiple_output_routes() {
     let parsed = parse_statement(
-            r#"CREATE REINGESTOR log_splitter FROM incoming_logs FILTER WHERE input.active TO errors_ss SET severity = lower(input.level) WHERE output.severity = "error" BRANCHED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG TO warnings_ss WHERE input.level = "warn" BRANCHED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG TO info_ss INHERIT ALL BRANCHED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;"#,
+            r#"CREATE REINGESTOR log_splitter FROM incoming_logs FILTER WHERE input.active TO errors_ss SET severity = lower(input.level) WHERE output.severity = "error" PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO warnings_ss WHERE input.level = "warn" PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB TO info_ss INHERIT ALL PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"#,
         )
         .expect("parse should succeed");
 
@@ -1243,8 +1245,8 @@ fn parses_reingestor_statement_with_multiple_output_routes() {
 fn parses_single_reingestor_output_route_with_filter_map() {
     let parsed = parse_statement(
         "CREATE REINGESTOR fw1 FROM ss1 TO ss3 SET normalized = lower(input.raw) WHERE \
-         output.normalized != '' BRANCHED BY tenant_branch SET tenant = message.tenant FLUSH EACH \
-         100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+         output.normalized != '' PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH \
+         EACH 100ms MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1282,8 +1284,7 @@ fn parses_emitter_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
         "CREATE KAFKA TOPIC EMITTER emit FROM notifications TO kafka_main TOPIC \
          'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
-         notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG ON GENERAL \
-         ERROR LOG;",
+         notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
     )
     .expect("parse should succeed");
 
@@ -1297,36 +1298,29 @@ fn parses_emitter_statement_with_implicit_attached_mode() {
 }
 
 #[test]
-fn runtime_nodes_require_supported_error_policy_blocks() {
+fn runtime_nodes_take_a_general_error_policy_only_where_they_declare_one() {
     let external_cases = [
         (
             "ingestor",
             "CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint \
              MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING \
-             notification_codec TO notifications BRANCHED BY user_id_branch SET user_id = \
-             message.user_id FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG",
+             notification_codec TO notifications PARAMETRIZED BY user_id_branch SET user_id = \
+             message.user_id FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
             " ON GENERAL ERROR LOG;",
         ),
         (
             "emitter",
             "CREATE KAFKA TOPIC EMITTER kafka_emit FROM notifications TO kafka_main TOPIC \
              'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
-             notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG",
+             notification_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
             " ON GENERAL ERROR LOG;",
         ),
     ];
 
     for (node, prefix, suffix) in external_cases {
         let full = format!("{prefix}{suffix}");
-        parse_statement(&full).unwrap_or_else(|error| {
-            panic!("{node} should parse with message and general error policies: {error:?}")
-        });
-
-        let missing_both = format!("{};", prefix.replace(" ON MESSAGE ERROR LOG", ""));
-        assert!(
-            parse_statement(&missing_both).is_err(),
-            "{node} should reject missing error policies"
-        );
+        parse_statement(&full)
+            .unwrap_or_else(|error| panic!("{node} should parse without error arms: {error:?}"));
 
         let missing_general = format!("{prefix};");
         assert!(
@@ -1338,51 +1332,43 @@ fn runtime_nodes_require_supported_error_policy_blocks() {
     let processor_cases = [
         (
             "reingestor",
-            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications BRANCHED BY \
-             tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-             MESSAGE ERROR LOG",
+            "CREATE REINGESTOR repartition FROM notifications TO tenant_notifications \
+             PARAMETRIZED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB",
         ),
         (
             "junction",
-            "CREATE JUNCTION join_streams FROM notifications_a, notifications_b BRANCHED BY \
-             tenant_branch TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB \
-             ON MESSAGE ERROR LOG",
+            "CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY \
+             tenant_branch TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
             "deduplicator",
             "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX \
-             TIME 10m BRANCHED BY tenant_branch TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR LOG",
+             TIME 10m PARAMETRIZED BY tenant_branch TO deduped INHERIT ALL FLUSH EACH 100ms MAX \
+             BATCH SIZE 1MiB",
         ),
         (
             "window processor",
             "CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 10s DURATION STEP 5s \
-             DURATION BRANCHED BY tenant_branch TO metric_summaries SET total_latency = \
-             SUM(input.latency) ON MESSAGE ERROR LOG",
+             DURATION PARAMETRIZED BY tenant_branch TO metric_summaries SET total_latency = \
+             SUM(input.latency)",
         ),
         (
             "generator",
-            "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms BRANCHED BY \
-             tenant_branch TO alerts SET user_id = relay_state.notifications.user_id FLUSH EACH \
-             100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG",
+            "CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms \
+             PARAMETRIZED BY tenant_branch TO alerts SET user_id = \
+             relay_state.notifications.user_id FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
             "inferencer",
-            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG"#,
+            r#"CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 3 FILE 'models/fraud.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE"#,
         ),
     ];
 
     for (node, prefix) in processor_cases {
         let full = format!("{prefix};");
-        parse_statement(&full).unwrap_or_else(|error| {
-            panic!("{node} should parse with message error policy: {error:?}")
-        });
-
-        let missing_both = format!("{};", prefix.replace(" ON MESSAGE ERROR LOG", ""));
-        assert!(
-            parse_statement(&missing_both).is_err(),
-            "{node} should reject missing error policies"
-        );
+        parse_statement(&full)
+            .unwrap_or_else(|error| panic!("{node} should parse without error arms: {error:?}"));
 
         let with_general =
             format!("{prefix} ON GENERAL ERROR LOG FLUSH EACH 100ms MAX BATCH SIZE 1MiB;");
@@ -1394,69 +1380,54 @@ fn runtime_nodes_require_supported_error_policy_blocks() {
 }
 
 #[test]
-fn message_error_policy_accepts_send_to_and_rejects_legacy_dlq() {
-    let parsed = parse_statement(
-        "CREATE REINGESTOR pass_through FROM notifications TO forwarded_notifications BRANCHED BY \
-         tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON \
-         MESSAGE ERROR SEND TO error_stream SET error_message = error.message;",
-    )
-    .expect("message error SEND TO policy should parse");
-    let Statement::Create(parsed) = parsed else {
-        panic!("expected create statement");
-    };
-    let canonical = parsed.to_canonical_plexus().expect("policy should render");
-    assert!(
-        canonical
-            .contains("ON MESSAGE ERROR SEND TO error_stream SET error_message = error.message")
-    );
-    assert!(!canonical.contains("ON MESSAGE ERROR DLQ"));
-
-    assert!(
-        parse_statement(
-            "CREATE REINGESTOR pass_through FROM notifications TO forwarded_notifications \
-             BRANCHED BY tenant_branch SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH \
-             SIZE 1MiB ON MESSAGE ERROR DLQ error_stream SET error_message = error.message;",
-        )
-        .is_err(),
-        "legacy DLQ syntax must be rejected"
-    );
-}
-
-#[test]
-fn message_error_policy_completion_suggests_send_to_without_branch_leakage() {
-    let input = "CREATE REINGESTOR pass_through FROM notifications TO forwarded_notifications \
-                 UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR ";
-    let suggestions = suggest_statement(input, input.len());
-
-    assert!(suggestions.contains(&"SEND TO".to_string()));
-    assert!(!suggestions.contains(&"DLQ".to_string()));
-    assert!(!suggestions.contains(&"BRANCHED BY".to_string()));
-    assert!(!suggestions.contains(&"UNBRANCHED".to_string()));
-}
-
-#[test]
-fn branch_preserving_processors_accept_unbranched() {
+fn parametrization_clauses_parse_and_complete_across_runtime_definitions() {
     for statement in [
-        "CREATE RELAY raw SCHEMA metric UNBRANCHED;",
-        "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON input.value MAX TIME 10m UNBRANCHED TO \
-         projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
-        "CREATE REORDERER reorder FROM raw BY input.value MAX TIME 10s UNBRANCHED TO projected \
-         INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
-        "CREATE JUNCTION join_streams FROM left, right UNBRANCHED TO joined INHERIT ALL FLUSH \
-         EACH 100ms MAX BATCH SIZE 1MiB ON MESSAGE ERROR LOG;",
+        "CREATE RELAY raw SCHEMA metric UNPARAMETRIZED;",
+        "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON input.value MAX TIME 10m \
+         UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE REORDERER reorder FROM raw BY input.value MAX TIME 10s UNPARAMETRIZED TO \
+         projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE JUNCTION join_streams FROM left, right UNPARAMETRIZED TO joined INHERIT ALL FLUSH \
+         EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE WINDOW PROCESSOR window_metrics FROM raw WIDTH 2 MESSAGES STEP 2 MESSAGES \
-         UNBRANCHED TO projected SET value = COUNT(input.value) ON MESSAGE ERROR LOG;",
+         UNPARAMETRIZED TO projected SET value = COUNT(input.value);",
         "CREATE INFERENCER score FROM features USING RESOURCE fraud_model VERSION 1 FILE \
          'models/simple_score.onnx' WORKING MEMORY RELEASED INPUTS { \"features\" DENSE \
          TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { \"score\" DENSE TENSOR<F32>[1] } \
-         UNBRANCHED TO scored SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;",
         "CREATE WASM PROCESSOR filter_even FROM raw USING RESOURCE wasm_filter VERSION 1 FILE \
          'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS \
-         4096 UNBRANCHED TO projected ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;",
+         4096 UNPARAMETRIZED TO projected ON GLOBAL ERROR LOG;",
+        "CREATE CORRELATOR joined LEFT FROM incoming RIGHT FROM settlements CORRELATE WHERE \
+         left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
+         UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
+        "CREATE GENERATOR sample USING MATERIALIZED STATE readings EACH 100ms UNPARAMETRIZED TO \
+         samples SET value = relay_state.readings.value FLUSH IMMEDIATE;",
+        "ALTER RELAY raw SET UNPARAMETRIZED;",
+        "ALTER JUNCTION join_streams SET UNPARAMETRIZED;",
+        "ALTER GENERATOR sample SET UNPARAMETRIZED;",
     ] {
-        parse_statement(statement).unwrap_or_else(|error| {
-            panic!("statement should parse: {statement}\n{error:?}");
-        });
+        let (head, tail) = statement
+            .split_once("UNPARAMETRIZED")
+            .expect("each fixture declares its parametrization");
+        for clause in ["UNPARAMETRIZED", "PaRaMeTrIzEd bY by_tenant"] {
+            let input = format!("{head}{clause}{tail}");
+            parse_statement(&input).unwrap_or_else(|error| {
+                panic!("statement should parse: {input}\n{error:?}");
+            });
+        }
+        for clause in ["PARAMETRIZED by_tenant", "UNPARAMETRIZED BY by_tenant"] {
+            let input = format!("{head}{clause}{tail}");
+            assert!(
+                parse_statement(&input).is_err(),
+                "{input} should be refused"
+            );
+        }
+        for (prefix, expected) in [("pAr", "PARAMETRIZED BY"), ("UnPa", "UNPARAMETRIZED")] {
+            let input = format!("{head}{prefix}");
+            let suggestions = suggest_statement(&input, input.len());
+            assert_eq!(suggestions, [expected], "completion for {input}");
+        }
     }
 }
 
@@ -1545,7 +1516,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         &[]
     )]
 #[case::alter_relay(
-        "ALTER RELAY notifications SET CAPACITY 8, SET SCHEMA event_v2, SET BRANCHED BY \
+        "ALTER RELAY notifications SET CAPACITY 8, SET SCHEMA event_v2, SET PARAMETRIZED BY \
              by_tenant, SET MATERIALIZED STATE LAST BY TIMESTAMP;",
         None,
         &[]
@@ -1554,21 +1525,21 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         "ALTER JUNCTION route_events ADD FROM incoming_b WHERE input.kind = 'event', SET \
              COLLECT FOR 10ms MAX BATCH SIZE 1MiB, SET FILTER WHERE input.kind != '', ADD \
              MATERIALIZED STATE profiles REQUIRED WAIT, ADD ROUTE TO projected INHERIT ALL FLUSH \
-             IMMEDIATE ON MESSAGE ERROR SEND TO errors SET class = error.class, SET DETACHED;",
+             IMMEDIATE ON ANY ERROR SEND TO errors SET class = error.class, SET DETACHED;",
         None,
         &[]
     )]
 #[case::alter_deduplicator(
         "ALTER DEDUPLICATOR dedup_events ADD FROM incoming_b WHERE input.active, SET \
              DEDUPLICATE ON concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO \
-             audit INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG, SET DETACHED;",
+             audit INHERIT ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
     )]
 #[case::alter_reorderer(
         "ALTER REORDERER order_events ADD FROM incoming_b WHERE input.active, SET BY \
              concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO audit INHERIT \
-             ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG, SET DETACHED;",
+             ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
     )]
@@ -1583,7 +1554,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         "ALTER HTTP ENDPOINT INGESTOR event_source SET FROM ingress_b MODE NO ACK ON \
              QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE, SET DECODE USING event_codec_v2, SET TIMESTAMP AT \
              occurred_at, SET FILTER WHERE input.active, REPLACE ROUTE TO events INHERIT ALL \
-             UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG, SET GENERAL ERROR IGNORE;",
+             UNPARAMETRIZED FLUSH IMMEDIATE, SET GENERAL ERROR IGNORE;",
         None,
         &[]
     )]
@@ -1596,14 +1567,14 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
 #[case::alter_reingestor(
         "ALTER REINGESTOR repartition ADD FROM incoming_b WHERE input.active, SET FILTER \
              WHERE concat(input.tenant, ',') != '', SET DETACHED, REPLACE ROUTE TO outgoing \
-             INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG;",
+             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;",
         None,
         &[]
     )]
 #[case::alter_generator(
         "ALTER GENERATOR synth SET MATERIALIZED STATE state_v2, SET EACH 250ms, SET \
-             UNBRANCHED, REPLACE ROUTE TO outgoing SET value = relay_state.state_v2.value FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG;",
+             UNPARAMETRIZED, REPLACE ROUTE TO outgoing SET value = relay_state.state_v2.value FLUSH \
+             IMMEDIATE;",
         None,
         &[]
     )]
@@ -1732,9 +1703,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 TIMESTAMP NOW
                 TO events
                     INHERIT ALL
-                    BRANCHED BY by_customer SET customer_id = message.customer_id
+                    PARAMETRIZED BY by_customer SET customer_id = message.customer_id
                     FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1750,10 +1720,9 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                     MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 500ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
                 ON QUIESCE SUSPEND DECODE USING notification_kafka_message
                 TO notifications
-                    BRANCHED BY user_id_kind_branch
+                    PARAMETRIZED BY user_id_kind_branch
                     SET user_id = message.user_id, kind = message.kind
                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1767,9 +1736,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 MAX BODY SIZE 4MiB
                 EVERY 15s
                 MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
-                TO samples UNBRANCHED
+                TO samples UNPARAMETRIZED
                     FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1783,9 +1751,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 EVERY 15s
                 MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
                 TO samples
-                    BRANCHED BY source_branch SET source = message.source
+                    PARAMETRIZED BY source_branch SET source = message.source
                     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                    ON MESSAGE ERROR LOG
                 ON GENERAL ERROR LOG;
         "#,
         None,
@@ -1793,7 +1760,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
     )]
 #[case::stream(
         r#"
-            CREATE RELAY p99_latency SCHEMA notification_schema UNBRANCHED;
+            CREATE RELAY p99_latency SCHEMA notification_schema UNPARAMETRIZED;
         "#,
         None,
         &[]
@@ -1807,8 +1774,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 MAX FUEL 1000000
                 MAX MEMORY 64MiB
                 MAX TABLE ELEMENTS 4096
-                UNBRANCHED
-                TO normalized_events ON MESSAGE ERROR LOG
+                UNPARAMETRIZED
+                TO normalized_events
                 ON GLOBAL ERROR LOG;
         "#,
         None,
@@ -1819,9 +1786,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
             CREATE JUNCTION join_streams
                 FROM ss1, ss2, ss3
                 COLLECT FOR 25ms MAX BATCH SIZE 2MiB
-                BRANCHED BY tenant
-                TO ss10 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                PARAMETRIZED BY tenant
+                TO ss10 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
         None,
         &[]
@@ -1831,15 +1797,14 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
             CREATE JUNCTION route_parcels
                 FROM parcels WHERE input.status NOT IN ('void', 'test'),
                     archive WHERE input.id IN () OR lower(input.id) IN ('a', 'b')
-                UNBRANCHED
+                UNPARAMETRIZED
                 TO routed
                     SET within = input.weight BETWEEN 1.0 AND 50.0,
                         moved = input.carrier IS DISTINCT FROM input.preferred,
                         capped = clamp(greatest(input.weight, 0.0), 1.0, least(input.limit, 50.0))
                     WHERE input.weight NOT BETWEEN 60.0 AND 70.0
                         AND input.carrier IS NOT DISTINCT FROM 'dhl'
-                    FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG;
+                    FLUSH IMMEDIATE;
         "#,
         None,
         &[
@@ -1862,11 +1827,10 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 MATCH EARLIEST
                 MAX TIME 5s
                 ON CORRELATION TIMEOUT DROP, DROP
-                UNBRANCHED
+                UNPARAMETRIZED
                 TO matched
                     SET id = left.id
-                    FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG;
+                    FLUSH IMMEDIATE;
         "#,
         None,
         &[]
@@ -1875,7 +1839,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE JUNCTION conditional
                 FROM source
-                UNBRANCHED
+                UNPARAMETRIZED
                 TO projected
                     INHERIT ALL
                     SET if_result = IF input.active THEN 1 ELSE 0 END,
@@ -1887,8 +1851,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                         searched_result = CASE
                             WHEN input.active THEN 1
                         END
-                    FLUSH IMMEDIATE
-                    ON MESSAGE ERROR LOG;
+                    FLUSH IMMEDIATE;
         "#,
         None,
         &[
@@ -1903,9 +1866,8 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM ss1
                 DEDUPLICATE ON input.transaction_id
                 MAX TIME 10m
-                BRANCHED BY tenant
-                TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                PARAMETRIZED BY tenant
+                TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
         None,
         &[]
@@ -1916,10 +1878,9 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM ss1
                 DEDUPLICATE ON input.transaction_id
                 MAX TIME 10m
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE note = $s$line\nbreak$s$
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         ",
         None,
         &[]
@@ -1942,10 +1903,9 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM ss1
                 DEDUPLICATE ON input.transaction_id
                 MAX TIME 10m
-                BRANCHED BY tenant
+                PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE battery_pct < 15.0 AND score >= 80.0
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
         None,
         &[]
@@ -1956,8 +1916,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM p99
                 COLLECT FOR 50ms
                 TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]
@@ -1968,8 +1927,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM p99
                 TO pulsar_main TOPIC 'topic' MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s
                 RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]
@@ -1980,8 +1938,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 FROM p99
                 TO broker1 QUEUE 'outbox' MODE ACK SEQUENTIAL ACK TIMEOUT 30s
                 RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]
@@ -1991,8 +1948,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
             CREATE REDIS PUBSUB EMITTER emit
                 FROM p99
                 TO broker1 CHANNEL 'outbox' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+                ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
         None,
         &[]

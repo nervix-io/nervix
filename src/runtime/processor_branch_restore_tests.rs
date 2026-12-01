@@ -6,8 +6,8 @@ use std::{collections::VecDeque, time::Duration};
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use nervix_models::{
-    CommandExecutionReference, ErrorPolicies, MessageErrorPolicy, ModelKind, ModelName,
-    ParametrizerName, ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, GeneralErrorPolicy, ModelKind, ModelName, ParametrizerName,
+    ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -44,14 +44,14 @@ struct OpenBranch {
     latency: i64,
 }
 
-/// A window processor over `events`, branched by tenant, whose three-message windows count each
+/// A window processor over `events`, parametrized by tenant, whose three-message windows count each
 /// branch's latencies into `summaries`.
 struct OpenWindowFixture {
     processor: ModelName,
     input_relay: RelayName,
     input_schema: Arc<CompiledSchema>,
     plan: WindowAccumulatorPlan,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
 }
 
 /// A processor task the fixture started, with the channels that drive it.
@@ -87,7 +87,7 @@ impl OpenWindowFixture {
             processor: processor.clone(),
             input_relays: vec![input_relay.clone()],
             input_collect_policies: HashMap::default(),
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -99,7 +99,6 @@ impl OpenWindowFixture {
                         output_relay: output_relay.clone(),
                         construction: nervix_models::RouteConstruction::default(),
                         flush_policy: None,
-                        message_error_policy: MessageErrorPolicy::Log,
                         compiled_program: None,
                     }],
                 },
@@ -113,7 +112,7 @@ impl OpenWindowFixture {
                 compiled_aggregates: vec![compiled],
             },
         };
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(ModelKind::WindowProcessor, RelayName::from(&processor)),
@@ -122,8 +121,8 @@ impl OpenWindowFixture {
             root_relay: input_relay.clone(),
             parametrizer: Some(named::<ParametrizerName>("by_tenant")),
             branch_ttl: None,
-            branch_max_instances: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            branch_max_branches: None,
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 output_relay,
                 RelayProcessorRelayTemplate {
@@ -204,7 +203,7 @@ impl OpenWindowFixture {
             .expect("the runtime has a state store");
         let mut lifetimes = Vec::with_capacity(branches.len());
         for branch in branches {
-            lifetimes.push(BranchInstanceSnapshotEntry {
+            lifetimes.push(BranchSnapshotEntry {
                 key: branch.key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
@@ -491,7 +490,7 @@ impl RunningProcessor {
 async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     last_persisted_lru_lsm: &mut u64,
 ) -> error_stack::Result<(), ProcessorBranchTaskError> {
@@ -1675,7 +1674,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
 
     for selection in [
         Selection::All,
-        Selection::Unbranched,
+        Selection::Unparametrized,
         Selection::Branch(beta_fingerprint),
     ] {
         let refusal = processor
@@ -1713,11 +1712,11 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     );
     assert_eq!(
         processor
-            .inspected_branches(Selection::Unbranched)
+            .inspected_branches(Selection::Unparametrized)
             .await
-            .expect("a restored processor answers a read of its unbranched state"),
+            .expect("a restored processor answers a read of its unparametrized state"),
         Vec::<Option<BranchKey>>::new(),
-        "a branched processor holds no unbranched state"
+        "a parametrized processor holds no unparametrized state"
     );
     processor.stop().await;
 }

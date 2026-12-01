@@ -13,7 +13,7 @@ Feature: Backup and restore of DURATION values
       CREATE WIRE JSON CODEC policy_codec FROM WIRE SCHEMA policy_wire TO SCHEMA policy_update;
       CREATE SCHEMA policy_key ( tenant STRING, timeout DURATION );
       CREATE PARAMETRIZER by_policy SCHEMA policy_key TTL 30m;
-      CREATE RELAY state SCHEMA policy BRANCHED BY by_policy WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY state SCHEMA policy PARAMETRIZED BY by_policy WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge backup-duration-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
@@ -22,10 +22,10 @@ Feature: Backup and restore of DURATION values
           SET tenant = input.tenant,
               timeout = IF input.level > 1 THEN 1m 30s ELSE 10s END,
               retries = vec(100ms, 1s)
-          BRANCHED BY by_policy
+          PARAMETRIZED BY by_policy
           SET tenant = message.tenant,
               timeout = message.timeout
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """

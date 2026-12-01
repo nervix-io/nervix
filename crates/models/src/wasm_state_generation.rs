@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The generation that names one lifetime of a WASM processor branch's guest state, and
 //!   the rule by which the generations of one processor advance.
-//! - **Depends on.** The non-sensitive concrete branch identity the impact vocabulary defines.
+//! - **Depends on.** The non-sensitive branch identity the impact vocabulary defines.
 //! - **Must not know.** Where a snapshot is stored, how replicas synchronize it, or which operation
 //!   publishes a transition.
 
@@ -24,8 +24,8 @@ use crate::{BranchKeyFingerprint, CommandExecutionReference};
 
 /// The branch-local guest state one coordinated reset replaces.
 ///
-/// A branched processor names either one concrete branch or every branch. An unbranched processor
-/// uses the explicit `Unbranched` variant so absence never doubles as an all-branches request.
+/// A parametrized processor names either one branch or every branch. An unparametrized processor
+/// uses the explicit `Unparametrized` variant so absence never doubles as an all-branches request.
 #[derive(
     Debug,
     Clone,
@@ -43,25 +43,27 @@ use crate::{BranchKeyFingerprint, CommandExecutionReference};
 )]
 #[rkyv(derive(PartialEq, Eq, PartialOrd, Ord))]
 pub enum WasmStateResetScope {
-    Unbranched,
+    Unparametrized,
     Branch(BranchKeyFingerprint),
     AllBranches,
 }
 
 impl WasmStateResetScope {
-    /// Whether this scope selects an execution unit under the processor's resolved branching.
+    /// Whether this scope selects an execution unit under the processor's resolved parametrization.
     pub fn selects_unit(
         &self,
         unit: crate::Unit,
-        branching: Option<&crate::ResolvedBranching>,
+        parametrization: Option<&crate::ResolvedParametrization>,
     ) -> bool {
         let selected = match self {
             Self::AllBranches => return true,
-            Self::Unbranched => crate::Unit::SINGLE,
-            Self::Branch(branch) => match branching.and_then(|branching| branching.partitions()) {
-                Some(partitions) => partitions.unit_of(branch.partition_seed()),
-                None => crate::Unit::SINGLE,
-            },
+            Self::Unparametrized => crate::Unit::SINGLE,
+            Self::Branch(branch) => {
+                match parametrization.and_then(|parametrization| parametrization.partitions()) {
+                    Some(partitions) => partitions.unit_of(branch.partition_seed()),
+                    None => crate::Unit::SINGLE,
+                }
+            }
         };
         unit == selected
     }
@@ -69,17 +71,17 @@ impl WasmStateResetScope {
     /// A bounded diagnostic label that does not include a branch value or fingerprint.
     pub const fn kind(&self) -> &'static str {
         match self {
-            Self::Unbranched => "unbranched",
+            Self::Unparametrized => "unparametrized",
             Self::Branch(_) => "branch",
             Self::AllBranches => "all branches",
         }
     }
 
-    /// Whether this scope selects the supplied concrete-branch fingerprint. `None` is the explicit
-    /// unbranched execution.
+    /// Whether this scope selects the supplied branch fingerprint. `None` is the explicit
+    /// unparametrized execution.
     pub fn contains(&self, branch: Option<&BranchKeyFingerprint>) -> bool {
         match (self, branch) {
-            (Self::Unbranched, None) => true,
+            (Self::Unparametrized, None) => true,
             (Self::Branch(selected), Some(branch)) => selected == branch,
             (Self::AllBranches, Some(_)) => true,
             _ => false,
@@ -94,7 +96,7 @@ impl WasmStateResetScope {
     pub fn recovery_request(&self, generation: WasmStateGeneration) -> CommandExecutionReference {
         let mut selector = String::new();
         match self {
-            Self::Unbranched => selector.push_str("unbranched"),
+            Self::Unparametrized => selector.push_str("unparametrized"),
             Self::AllBranches => selector.push_str("all-branches"),
             Self::Branch(branch) => {
                 for byte in branch.fingerprint() {
@@ -572,14 +574,14 @@ impl fmt::Display for WasmStateGeneration {
 /// Every generation this value has ever handed out is below the one it hands out next, so a
 /// branch's generation only moves forward. Starting a new lifetime for every branch replaces all of
 /// them at one publication point, including branches that exist only as persisted snapshots, while
-/// starting a new lifetime for one concrete branch leaves every other branch in the lifetime it had.
+/// starting a new lifetime for one branch leaves every other branch in the lifetime it had.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct WasmStateGenerations {
     /// The generation of every branch that has not started a lifetime of its own since.
     every_branch: WasmStateGeneration,
-    /// The concrete branches that started a lifetime of their own after `every_branch` was
+    /// The branches that started a lifetime of their own after `every_branch` was
     /// published. Each generation here is later than `every_branch`.
     #[serde(with = "branch_generations")]
     #[cfg_attr(
@@ -642,7 +644,7 @@ mod branch_generations {
         for entry in entries {
             if branches.insert(entry.branch, entry.generation).is_some() {
                 return Err(D::Error::custom(
-                    "WASM state generations contain a duplicate concrete branch",
+                    "WASM state generations contain a duplicate branch",
                 ));
             }
         }
@@ -661,7 +663,7 @@ impl WasmStateGenerations {
     }
 
     /// The generation the guest state of `branch` belongs to. `None` names the processor's
-    /// unbranched execution.
+    /// unparametrized execution.
     pub fn of_branch(&self, branch: Option<&BranchKeyFingerprint>) -> WasmStateGeneration {
         let Some(branch) = branch else {
             return self.every_branch;
@@ -680,7 +682,9 @@ impl WasmStateGenerations {
     /// The generation named by a coordinated reset's exact scope.
     pub fn of_reset_scope(&self, scope: &WasmStateResetScope) -> WasmStateGeneration {
         match scope {
-            WasmStateResetScope::Unbranched | WasmStateResetScope::AllBranches => self.every_branch,
+            WasmStateResetScope::Unparametrized | WasmStateResetScope::AllBranches => {
+                self.every_branch
+            }
             WasmStateResetScope::Branch(branch) => self.of_branch(Some(branch)),
         }
     }
@@ -693,7 +697,7 @@ impl WasmStateGenerations {
         generation
     }
 
-    /// Start a new lifetime for one concrete branch and return its generation. Every other branch
+    /// Start a new lifetime for one branch and return its generation. Every other branch
     /// keeps the generation it had.
     pub fn begin_branch(&mut self, branch: BranchKeyFingerprint) -> WasmStateGeneration {
         let generation = self.latest().successor();
@@ -704,7 +708,7 @@ impl WasmStateGenerations {
     /// Start the lifetime selected by one coordinated reset.
     pub fn begin_reset(&mut self, scope: &WasmStateResetScope) -> WasmStateGeneration {
         match scope {
-            WasmStateResetScope::Unbranched | WasmStateResetScope::AllBranches => {
+            WasmStateResetScope::Unparametrized | WasmStateResetScope::AllBranches => {
                 self.begin_every_branch()
             }
             WasmStateResetScope::Branch(branch) => self.begin_branch(*branch),
@@ -731,7 +735,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        AckMode, BranchSelection, CreateRelay, CreateWasmProcessor, GeneralErrorPolicy, Model,
+        AckMode, CreateRelay, CreateWasmProcessor, GeneralErrorPolicy, Model, NodeParametrization,
         ProcessorInputs, ProcessorOutputs, ScheduledNode, SchemaFingerprint,
         StateInspectionBranchSelection, WasmBranchStateInspection, WasmCheckpointCounts,
         WasmCheckpointInspection, WasmCheckpointStage, WasmCheckpointState, WasmProcessorLimits,
@@ -752,7 +756,7 @@ mod tests {
                 output_routes: ProcessorOutputs::single(
                     "output".try_into().expect("valid relay name"),
                 ),
-                branched_by: BranchSelection::unbranched(),
+                parametrized_by: NodeParametrization::unparametrized(),
                 resource: "guest_bundle".try_into().expect("valid resource name"),
                 resource_version,
                 file: "processors/guest.wasm".to_string(),
@@ -782,7 +786,7 @@ mod tests {
         };
         let branch =
             crate::ParametrizerName::try_from("tenants").assured("tenants is a valid name");
-        processor.branched_by = BranchSelection::branched_by(branch.clone());
+        processor.parametrized_by = NodeParametrization::parametrized_by(branch.clone());
         let schema = crate::CreateSchema {
             labels: Default::default(),
             name: "tenant_key"
@@ -796,9 +800,9 @@ mod tests {
             }],
         };
         let partitions = crate::ResolvedParametrizerPartitions::Direct(nonzero!(2u16));
-        let node = node.with_resolved_branching(Some(crate::ResolvedBranching::branched(
-            branch, schema, partitions,
-        )));
+        let node = node.with_resolved_parametrization(Some(
+            crate::ResolvedParametrization::parametrized(branch, schema, partitions),
+        ));
         assert!(node.units_match_declaration(&[]));
         node
     }
@@ -1423,19 +1427,19 @@ mod tests {
             Some(WasmStateRecoveryOutcome::Attempted)
         );
 
-        let unbranched = single_unit_selection(
+        let unparametrized = single_unit_selection(
             &processor,
             checkpoints,
-            StateInspectionBranchSelection::Unbranched,
+            StateInspectionBranchSelection::Unparametrized,
         )
         .page(None, 8);
-        assert_eq!(unbranched.state.entries, 0);
+        assert_eq!(unparametrized.state.entries, 0);
         assert_eq!(
-            unbranched.state.checkpoints,
+            unparametrized.state.checkpoints,
             WasmCheckpointCounts::default()
         );
-        assert!(unbranched.state.recoveries.is_empty());
-        assert!(!unbranched.more);
+        assert!(unparametrized.state.recoveries.is_empty());
+        assert!(!unparametrized.more);
     }
 
     #[test]
@@ -1446,12 +1450,12 @@ mod tests {
                 name: "plain".try_into().assured("plain is a valid relay name"),
                 schema: "event".try_into().assured("event is a valid schema name"),
                 buffer: nonzero!(1usize),
-                branching: crate::RelayBranching::unbranched(),
+                parametrization: crate::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([2; 32]),
         )
-        .with_resolved_branching(Some(crate::ResolvedBranching::unbranched()));
+        .with_resolved_parametrization(Some(crate::ResolvedParametrization::unparametrized()));
         let scheduled = relay
             .units
             .get(&crate::Unit::SINGLE)
@@ -1545,7 +1549,7 @@ mod tests {
     #[test]
     fn a_recovered_lifetime_answers_a_later_report_of_the_same_refusal() {
         let mut processor = wasm_processor(1, nonzero!(1_000u64));
-        let scope = WasmStateResetScope::Unbranched;
+        let scope = WasmStateResetScope::Unparametrized;
         let refused = WasmStateGeneration::FIRST;
         let request = scope.recovery_request(refused);
 
@@ -1588,12 +1592,13 @@ mod tests {
 
     #[test]
     fn a_recovery_request_names_its_scope_and_generation_without_a_branch_key() {
-        let unbranched = WasmStateResetScope::Unbranched.recovery_request(generation(4));
-        assert_eq!(unbranched.as_str(), "wasm-recovery.4.unbranched");
+        let unparametrized = WasmStateResetScope::Unparametrized.recovery_request(generation(4));
+        assert_eq!(unparametrized.as_str(), "wasm-recovery.4.unparametrized");
 
-        let branched = WasmStateResetScope::Branch(branch(0xab)).recovery_request(generation(12));
+        let parametrized =
+            WasmStateResetScope::Branch(branch(0xab)).recovery_request(generation(12));
         assert_eq!(
-            branched.as_str(),
+            parametrized.as_str(),
             format!("wasm-recovery.12.{}", "ab".repeat(32))
         );
     }
@@ -1622,12 +1627,12 @@ mod tests {
     }
 
     #[test]
-    fn concrete_branch_generations_have_a_json_safe_stored_shape() {
+    fn branch_generations_have_a_json_safe_stored_shape() {
         let mut generations = WasmStateGenerations::first();
         generations.begin_branch(branch(7));
 
         let encoded = serde_json::to_vec(&generations)
-            .expect("concrete branch generations must have a JSON representation");
+            .expect("branch generations must have a JSON representation");
         let decoded = serde_json::from_slice::<WasmStateGenerations>(&encoded)
             .expect("the current branch generation shape must decode");
 
@@ -1642,12 +1647,12 @@ mod tests {
                 name: "events".try_into().expect("valid relay name"),
                 schema: "event".try_into().expect("valid schema name"),
                 buffer: nonzero!(1usize),
-                branching: crate::RelayBranching::unbranched(),
+                parametrization: crate::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([1; 32]),
         )
-        .with_resolved_branching(Some(crate::ResolvedBranching::unbranched()));
+        .with_resolved_parametrization(Some(crate::ResolvedParametrization::unparametrized()));
 
         assert_eq!(relay.wasm_state_generations(), None);
         assert_eq!(
@@ -1712,10 +1717,10 @@ mod tests {
     #[test]
     fn an_inherited_recovery_uses_the_retained_units_lifetime_without_inventing_an_origin() {
         let mut node = partitioned_processor();
-        let Some(crate::ResolvedBranching::Branched { partitions, .. }) =
-            &mut node.resolved_branching
+        let Some(crate::ResolvedParametrization::Parametrized { partitions, .. }) =
+            &mut node.resolved_parametrization
         else {
-            unreachable!("the fixture has a concrete branch");
+            unreachable!("the fixture has a branch");
         };
         *partitions = crate::ResolvedParametrizerPartitions::Inherited(nonzero!(2u16));
         let held = crate::Unit::partition(0);

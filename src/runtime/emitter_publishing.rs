@@ -23,6 +23,7 @@ use nervix_connector::{
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
     physical_time::PhysicalDeadline,
 };
+use nervix_models::ConnectorOutcome;
 
 use super::{
     emitter_buffer::GiveUpClock, emitter_retry::EmitterGiveUp,
@@ -328,7 +329,10 @@ pub(super) enum EmitterConnectorState {
     Open(OpenEmitterConnector),
     /// No connector could be opened, for this reason. The emitter retries on its declared
     /// backoff, and until then a publish attempt fails as one without a client.
-    Unavailable { reason: String, retry_open: bool },
+    Unavailable {
+        reason: String,
+        retry_open: Option<EmitterRetryKind>,
+    },
 }
 
 /// A connector the emitter holds open, and the commit cadence the host measures for what it staged.
@@ -338,14 +342,29 @@ pub(super) enum EmitterConnectorState {
 pub(super) struct OpenEmitterConnector {
     connector: Box<dyn EmitterConnector>,
     lifecycle: super::emitter_lifecycle::EmitterLifecycleState,
-    resume_error: Option<String>,
-    resume_retry_after: Duration,
+    resume_failure: Option<EmitterResumeFailure>,
     /// The `COMMIT EACH` deadline of the staged rows, armed by the first cadence check that finds
     /// them staged and cleared once the connector holds nothing.
     commit_cadence: BranchBufferTimer,
     /// When the emitter gives up committing what the connector staged: its `GIVE UP AFTER` from the
     /// first failed commit attempt since the last one that published everything staged.
     staged_give_up: GiveUpClock,
+}
+
+struct EmitterResumeFailure {
+    reason: String,
+    retry_kind: EmitterRetryKind,
+    wait: Duration,
+}
+
+impl EmitterResumeFailure {
+    fn from_report(error: &Report<EmitterRuntimeError>) -> Self {
+        Self {
+            reason: emitter_error_message(error),
+            retry_kind: EmitterRetryKind::publish(error),
+            wait: super::emitter_retry::emitter_resume_wait(error),
+        }
+    }
 }
 
 /// The owning emitter's stop-drain answer, kept distinct from a missing host-bound answer.
@@ -457,8 +476,7 @@ impl EmitterConnectorState {
         Self::Open(OpenEmitterConnector {
             connector,
             lifecycle: super::emitter_lifecycle::EmitterLifecycleState::new(true),
-            resume_error: None,
-            resume_retry_after: Duration::ZERO,
+            resume_failure: None,
             commit_cadence: BranchBufferTimer::default(),
             staged_give_up: GiveUpClock::NotStarted,
         })
@@ -477,7 +495,7 @@ impl EmitterConnectorState {
             biased;
             _ = wait_for_emitter_work_cancel(work_cancel_rx) => Self::Unavailable {
                 reason: "emitter connector initialization canceled while stopping".to_string(),
-                retry_open: false,
+                retry_open: None,
             },
             connector = Self::open(plan, context, input_schema, output_schema, codec) => connector,
         };
@@ -516,19 +534,39 @@ impl EmitterConnectorState {
             Err(error) => {
                 let reason = emitter_error_message(&error);
                 context.report_init_error(&plan.label, &reason);
-                let configuration = error.frames().any(|frame| {
-                    matches!(
-                        frame.downcast_ref::<nervix_connector::EmitterOpenError>(),
-                        Some(nervix_connector::EmitterOpenError::InvalidConfiguration { .. })
+                let refuses_configuration = Self::refuses_configuration(&error);
+                let misconfigured = refuses_configuration
+                    || error
+                        .downcast_ref::<nervix_connector::EmitterOpenError>()
+                        .is_some_and(|cause| cause.outcome() == ConnectorOutcome::Misconfiguration);
+                let (outcome, kind) = if misconfigured {
+                    (
+                        EmitterOpenOutcome::Misconfigured,
+                        EmitterRetryKind::Misconfigured,
                     )
-                }) || error.current_context()
-                    == &EmitterRuntimeError::InvalidConnectorConfig;
-                Self::Unavailable {
-                    reason,
-                    retry_open: !configuration,
-                }
+                } else {
+                    (EmitterOpenOutcome::Failed, EmitterRetryKind::Infrastructure)
+                };
+                attempt.finish(outcome);
+                let retry_open = (!refuses_configuration).then_some(kind);
+                Self::Unavailable { reason, retry_open }
             }
         }
+    }
+
+    /// Whether `error` judged the emitter's configuration, which no later attempt can change, so
+    /// the host does not open the emitter again: the connector or the pooled client its host
+    /// leased for it refused the configuration, wherever in the typed chain it said so, or the
+    /// host refused the connector's configuration itself.
+    pub(super) fn refuses_configuration(error: &Report<EmitterRuntimeError>) -> bool {
+        let refused_by_connector = error.frames().any(|frame| {
+            matches!(
+                frame.downcast_ref::<nervix_connector::EmitterOpenError>(),
+                Some(nervix_connector::EmitterOpenError::InvalidConfiguration { .. })
+            )
+        });
+        refused_by_connector
+            || error.current_context() == &EmitterRuntimeError::InvalidConnectorConfig
     }
 
     /// The wake that releases this emitter's buffered work on its own flush cadence and its
@@ -586,7 +624,10 @@ impl EmitterConnectorState {
 
     pub(super) fn unavailable_reason(&self) -> Option<&str> {
         match self {
-            Self::Open(open) => open.resume_error.as_deref(),
+            Self::Open(open) => open
+                .resume_failure
+                .as_ref()
+                .map(|failure| failure.reason.as_str()),
             Self::Unavailable { reason, .. } => Some(reason.as_str()),
         }
     }
@@ -595,7 +636,7 @@ impl EmitterConnectorState {
         matches!(
             self,
             Self::Unavailable {
-                retry_open: true,
+                retry_open: Some(_),
                 ..
             }
         )
@@ -617,11 +658,29 @@ impl EmitterConnectorState {
         &self,
         backoff: &mut RuntimeReconnectBackoff,
     ) -> Duration {
-        let minimum = match self {
-            Self::Open(open) => open.resume_retry_after,
-            Self::Unavailable { .. } => Duration::ZERO,
+        let resume_wait = match self {
+            Self::Open(open) => open.resume_failure.as_ref().map(|failure| failure.wait),
+            Self::Unavailable { .. } => None,
         };
-        backoff.take_next_delay().max(minimum)
+        reconnect_backoff::connector_retry_delay(
+            self.installation_retry_kind() == EmitterRetryKind::Misconfigured,
+            backoff
+                .take_next_delay()
+                .max(resume_wait.unwrap_or_default()),
+            backoff.max_delay(),
+        )
+    }
+
+    pub(super) fn installation_retry_kind(&self) -> EmitterRetryKind {
+        match self {
+            Self::Open(open) => match &open.resume_failure {
+                Some(failure) => failure.retry_kind,
+                None => EmitterRetryKind::Infrastructure,
+            },
+            Self::Unavailable { retry_open, .. } => {
+                retry_open.unwrap_or(EmitterRetryKind::Infrastructure)
+            }
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -647,8 +706,16 @@ impl EmitterConnectorState {
             && error.current_context() == &EmitterRuntimeError::ShutdownWhileStalled
             && let Self::Open(open) = self
         {
-            open.resume_error = Some(emitter_error_message(error));
-            open.resume_retry_after = super::emitter_retry::emitter_minimum_retry_delay(error);
+            open.resume_failure = Some(EmitterResumeFailure::from_report(error));
+        }
+        if let Err(error) = &resumed
+            && error.current_context() == &EmitterRuntimeError::ResumeMisconfigured
+            && let Self::Open(open) = self
+        {
+            context.report_init_error(
+                open.connector.lifecycle().kind().connector().keyword(),
+                &emitter_error_message(error),
+            );
         }
         resumed
     }
@@ -667,26 +734,35 @@ impl EmitterConnectorState {
         let resumed = open
             .lifecycle
             .resume(open.connector.lifecycle_mut(), context)
-            .await
-            .change_context(EmitterRuntimeError::ResumeConnector);
+            .await;
         let resumed = match resumed {
             Ok(nervix_connector::EmitterResume::Ready) => Ok(()),
             Ok(nervix_connector::EmitterResume::Waiting { retry_after }) => {
                 Err(Report::new(EmitterRuntimeError::ConnectorWaiting)
-                    .attach(nervix_connector::EmitterRetryDelay(retry_after)))
+                    .attach(super::emitter_retry::EmitterResumeWait(retry_after)))
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                let context =
+                    if let ConnectorOutcome::Misconfiguration = error.current_context().outcome() {
+                        EmitterRuntimeError::ResumeMisconfigured
+                    } else {
+                        EmitterRuntimeError::ResumeConnector
+                    };
+                Err(error.change_context(context))
+            }
         };
         let outcome = match &resumed {
             Ok(()) => EmitterOpenOutcome::Succeeded,
+            Err(error) if error.current_context().is_misconfiguration() => {
+                EmitterOpenOutcome::Misconfigured
+            }
             Err(_) => EmitterOpenOutcome::Failed,
         };
         attempt.finish(outcome);
-        open.resume_error = resumed.as_ref().err().map(emitter_error_message);
-        open.resume_retry_after = match &resumed {
-            Ok(()) => Duration::ZERO,
-            Err(error) => super::emitter_retry::emitter_minimum_retry_delay(error),
-        };
+        open.resume_failure = resumed
+            .as_ref()
+            .err()
+            .map(EmitterResumeFailure::from_report);
         resumed
     }
 
@@ -850,13 +926,15 @@ impl EmitterConnectorState {
                         break;
                     }
                     let reason = emitter_error_message(&error);
-                    let wait = emitter_retry_delay(control.backoff, &error);
+                    let EmitterRetryWait { wait, hint } =
+                        emitter_retry_wait(control.backoff, &error);
                     let give_up_at = control.give_up.next_deadline(buffer);
                     context.record_retry(
                         reason.clone(),
                         wait,
                         EmitterRetryKind::publish(&error),
                         give_up_at,
+                        hint,
                     );
                     context.report_flush_error(label, &reason);
                     let cause = error.current_context().retry_cause();
@@ -1159,12 +1237,17 @@ impl EmitterConnectorState {
         give_up_at: Option<PhysicalDeadline>,
     ) -> EmitterRuntimeResult<bool> {
         let reason = emitter_error_message(error);
-        let wait = control.backoff.next_delay();
+        let wait = reconnect_backoff::connector_retry_delay(
+            error.current_context().is_misconfiguration(),
+            control.backoff.take_next_delay(),
+            control.backoff.max_delay(),
+        );
         context.record_retry(
             reason.clone(),
             wait,
             EmitterRetryKind::commit(error),
             give_up_at,
+            None,
         );
         context.report_flush_error(connector, &reason);
         let retry_wait = async {
@@ -1172,7 +1255,8 @@ impl EmitterConnectorState {
                 .interactions
                 .record_retry(EmitterRetryCause::Commit, wait);
             nervix_primitives::select! {
-                waited = control.backoff.wait_with_ack_alive(
+                waited = RuntimeReconnectBackoff::wait_duration_with_ack_alive(
+                    wait,
                     &context.remote_ack_timing,
                     control.shutdown_rx,
                     acks,
@@ -1422,22 +1506,17 @@ fn stalled_after_resolving<Id: Copy + Ord>(
 pub(super) fn emitter_publish_failure(
     error: Report<EmitterWriteError>,
 ) -> Report<EmitterRuntimeError> {
-    match error.current_context() {
-        EmitterWriteError::Misconfigured { .. } => {
-            error.change_context(EmitterRuntimeError::DestinationMisconfigured)
-        }
-        EmitterWriteError::NotInitialized { .. }
-        | EmitterWriteError::Publish { .. }
-        | EmitterWriteError::Commit { .. } => {
-            error.change_context(EmitterRuntimeError::PublishBatch)
-        }
+    if let ConnectorOutcome::Misconfiguration = error.current_context().outcome() {
+        error.change_context(EmitterRuntimeError::DestinationMisconfigured)
+    } else {
+        error.change_context(EmitterRuntimeError::PublishBatch)
     }
 }
 
 impl EmitterRuntimeError {
     /// The host's existing decision projected into the bounded observation label.
     fn attempt_outcome(&self) -> EmitterAttemptOutcome {
-        if let Self::InvalidConnectorConfig | Self::DestinationMisconfigured = self {
+        if *self == Self::InvalidConnectorConfig || self.is_misconfiguration() {
             return EmitterAttemptOutcome::Misconfigured;
         }
         if self.is_retryable_publish_failure()
@@ -1496,8 +1575,8 @@ pub(super) async fn finish_rejected_records(
                 ))
             })?;
         let newly_rejected = batch
-            .mark_rejected_after_delivery(
-                row_index,
+            .mark_rejected_after_delivery(row_index, async {
+                // The arms resolve the row however they end, so every outcome rejects it here.
                 context
                     .runtime
                     .handle_structured_message_error(MessageErrorHandling {
@@ -1505,16 +1584,16 @@ pub(super) async fn finish_rejected_records(
                         domain: &context.domain,
                         node_kind: ModelKind::Emitter,
                         node: &ModelName::from(&context.emitter),
-                        source_route: None,
-                        policy: &context.error_policies.message,
+                        arms: Some(ErrorArmsSite::Emitter),
                         message: RelayMessage { key, record, acks },
                         error,
                         partial_output,
                         materialized_state,
                         ingest_metadata: None,
                         execution_now,
-                    }),
-            )
+                    })
+                    .await;
+            })
             .await?;
         if newly_rejected {
             outcomes.reject(class);
@@ -1638,8 +1717,6 @@ mod tests {
         let projection = super::super::emitter_values::MappedValuesProjection::compile(
             super::super::emitter_values::MappedValuesProjectionInit {
                 vm_settings: nervix_vm::VmSettings::default(),
-                label: "ClickHouse",
-                namespace: "clickhouse",
                 emitter: &emitter,
                 mapping: &mapping,
                 input_schema: crate::runtime::test_fixtures::input_schema().arrow_schema(),
@@ -1874,6 +1951,7 @@ mod tests {
             EmitterRecordId::new(1),
             Timestamp::from_unix_nanos(1),
             "refused".to_string(),
+            None,
         ));
         outcome.deliver(EmitterRecordId::new(0));
 
@@ -2121,7 +2199,7 @@ mod tests {
         };
         let context = emitter_context();
         let mut connector = EmitterConnectorState::Unavailable {
-            retry_open: false,
+            retry_open: None,
             reason: "test emitter intentionally has no client".to_string(),
         };
         let mut buffer = EmitterBatchBuffer::default();

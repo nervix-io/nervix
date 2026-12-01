@@ -21,8 +21,8 @@ Feature: Relay deduplication
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_source_txns;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_source_txns;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -32,19 +32,17 @@ Feature: Relay deduplication
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """
@@ -93,8 +91,8 @@ Feature: Relay deduplication
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_source_txns;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_source_txns;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/dedup-expire';
         CREATE HTTP ENDPOINT INGESTOR ingestor_txns
@@ -102,19 +100,17 @@ Feature: Relay deduplication
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 1h MAX BATCH SIZE 32B
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME <max_time>
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """
@@ -176,8 +172,8 @@ Feature: Relay deduplication
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_source_txns;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_source_txns;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -187,19 +183,17 @@ Feature: Relay deduplication
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON lower(trim(input.transaction_id)), abs(input.amount)
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2 WHERE tenant = 'acme';
         START;
       """
@@ -256,8 +250,8 @@ Feature: Relay deduplication
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_source_txns;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_source_txns;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress ON edge PATH '/dedup-describe';
         CREATE HTTP ENDPOINT INGESTOR ingestor_txns
@@ -265,19 +259,17 @@ Feature: Relay deduplication
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         DESCRIBE DEDUPLICATOR dedup_txns;
       """
     Then the last command output contains
@@ -340,10 +332,10 @@ Feature: Relay deduplication
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
         CREATE RELAY state_txns
-        SCHEMA transaction BRANCHED BY by_source_txns
+        SCHEMA transaction PARAMETRIZED BY by_source_txns
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_source_txns;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_source_txns;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT state_ingress
         ON edge
@@ -356,31 +348,28 @@ Feature: Relay deduplication
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO state_txns
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_source_txns
+        PARAMETRIZED BY by_source_txns
         USING MATERIALIZED STATE state_txns REQUIRED WAIT
         TO ss2
         INHERIT ALL
         SET source = relay_state.state_txns.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """
@@ -422,16 +411,15 @@ Feature: Relay deduplication
       );
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_dedup_txns SCHEMA transaction_id_branch TTL 5m;
-        CREATE RELAY ss1 SCHEMA notification BRANCHED BY by_dedup_txns;
-        CREATE RELAY ss2 SCHEMA notification BRANCHED BY by_dedup_txns;
+        CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
+        CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_dedup_txns
+        PARAMETRIZED BY by_dedup_txns
         TO ss2
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
 
     Examples:
@@ -472,10 +460,10 @@ Feature: Relay deduplication
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_dedup_default SCHEMA transaction_id_branch TTL 5m;
         CREATE RELAY default_preferences
-        SCHEMA preference BRANCHED BY by_dedup_default
+        SCHEMA preference PARAMETRIZED BY by_dedup_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY ss1 SCHEMA transaction BRANCHED BY by_dedup_default;
-        CREATE RELAY ss2 SCHEMA transaction BRANCHED BY by_dedup_default;
+        CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_dedup_default;
+        CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_dedup_default;
         CREATE VHOST edge http-dedup-default-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -485,22 +473,20 @@ Feature: Relay deduplication
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO ss1
         INHERIT ALL
-        BRANCHED BY by_dedup_default
+        PARAMETRIZED BY by_dedup_default
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE DEDUPLICATOR dedup_defaults FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
-        BRANCHED BY by_dedup_default
+        PARAMETRIZED BY by_dedup_default
         USING MATERIALIZED STATE default_preferences DEFAULT { transaction_id = "unknown", theme = "system", hint = "unset" }
         TO ss2
         INHERIT ALL
         SET source = relay_state.default_preferences.theme,
             note = relay_state.default_preferences.hint
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ss2_subscription TO ss2;
         START;
       """

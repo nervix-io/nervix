@@ -719,7 +719,7 @@ mod tests {
             );
         }
         assert!(
-            !expectations("CREATE JUNCTION j FROM r UNBRANCHED TO s WHERE ")
+            !expectations("CREATE JUNCTION j FROM r UNPARAMETRIZED TO s WHERE ")
                 .contains(&selector_functions),
             "a route filter is no node selector"
         );

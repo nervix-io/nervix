@@ -71,7 +71,7 @@ fn check(bytes: &[u8]) {
     let count = arbitrary.entropy().count(4) + 1;
     let row_schema = schema();
     let mut batch =
-        SubscriptionRowsEncoder::branched(handle(), &SessionLimits::DEFAULT, |writer| {
+        SubscriptionRowsEncoder::parametrized(handle(), &SessionLimits::DEFAULT, |writer| {
             writer.push_string(&text)
         })
         .assured("bounded key fits");
@@ -155,7 +155,7 @@ fn check(bytes: &[u8]) {
                     expected
                         .batch()
                         .branch_key()
-                        .assured("concrete branch exists")
+                        .assured("branch exists")
                         .get(column)
                         .assured("key cell exists"),
                 ],

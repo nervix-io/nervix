@@ -62,7 +62,7 @@ pub(super) enum WindowProcessorError {
     SnapshotArgumentSchema,
     #[error("window snapshot input columns do not match the compiled input schema")]
     SnapshotInputSchema,
-    #[error("window snapshot row belongs to another concrete branch")]
+    #[error("window snapshot row belongs to another branch")]
     SnapshotBranchKey,
     #[error("window snapshot row sequence {found} does not follow sequence {previous}")]
     SnapshotSequence { previous: u64, found: u64 },
@@ -275,7 +275,7 @@ pub(super) async fn flush_ready_window_processor(
     let WindowFlushContext {
         node_kind,
         processor,
-        error_policies,
+        general_error_policy,
         branch,
         output_routes,
         materialized_state,
@@ -290,7 +290,7 @@ pub(super) async fn flush_ready_window_processor(
             &branch.domain,
             node_kind,
             processor,
-            error_policies,
+            general_error_policy,
             state.entries.iter().map(|entry| &entry.message.acks),
             &Report::new(WindowProcessorError::AggregateProgramCount {
                 routes: output_routes.routes.len(),
@@ -312,7 +312,7 @@ pub(super) async fn flush_ready_window_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     state.entries.iter().map(|entry| &entry.message.acks),
                     &error.change_context(WindowProcessorError::EmitAggregate),
                 );
@@ -331,7 +331,7 @@ pub(super) async fn flush_ready_window_processor(
                         &branch.domain,
                         node_kind,
                         processor,
-                        error_policies,
+                        general_error_policy,
                         state.entries.iter().map(|entry| &entry.message.acks),
                         &error,
                     );
@@ -354,7 +354,7 @@ pub(super) async fn flush_ready_window_processor(
                         &branch.domain,
                         node_kind,
                         processor,
-                        error_policies,
+                        general_error_policy,
                         state.entries.iter().map(|entry| &entry.message.acks),
                         &error.change_context(WindowProcessorError::RouteAggregate {
                             relay: output_relay.clone(),
@@ -373,7 +373,7 @@ pub(super) async fn flush_ready_window_processor(
                             &branch.domain,
                             node_kind,
                             processor,
-                            error_policies,
+                            general_error_policy,
                             state.entries.iter().map(|entry| &entry.message.acks),
                             &error.change_context(WindowProcessorError::OutputRow {
                                 relay: output_relay.clone(),
@@ -398,7 +398,7 @@ pub(super) async fn flush_ready_window_processor(
                             &branch.domain,
                             node_kind,
                             processor,
-                            error_policies,
+                            general_error_policy,
                             state.entries.iter().map(|entry| &entry.message.acks),
                             &error.change_context(WindowProcessorError::OutputBatch {
                                 relay: output_relay.clone(),
@@ -414,7 +414,7 @@ pub(super) async fn flush_ready_window_processor(
                     node_kind,
                     entity_kind: ModelKind::WindowProcessor,
                     processor,
-                    error_policies,
+                    general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         materialized_state,
                     ),
@@ -604,7 +604,7 @@ impl WindowProcessorState {
 
     /// Charge retained Arrow allocations, row handles, key storage and every pane's reserved
     /// sketch capacity before changing any state. The branch limit in the model bounds the sum
-    /// across live branches by `MAX INSTANCES * MAX STATE SIZE`.
+    /// across live branches by `MAX BRANCHES * MAX STATE SIZE`.
     pub(super) fn check_admission(
         &self,
         plan: &WindowAccumulatorPlan,

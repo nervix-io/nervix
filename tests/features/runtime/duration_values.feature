@@ -39,18 +39,17 @@ Feature: Duration values
       CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY jobs SCHEMA job BRANCHED BY by_tenant;
-      CREATE RELAY job_plans SCHEMA job_plan BRANCHED BY by_tenant;
-      CREATE RELAY quick_plans SCHEMA quick_plan BRANCHED BY by_tenant;
+      CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE RELAY job_plans SCHEMA job_plan PARAMETRIZED BY by_tenant;
+      CREATE RELAY quick_plans SCHEMA quick_plan PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-values-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/jobs';
       CREATE HTTP ENDPOINT INGESTOR job_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
-        TO jobs INHERIT ALL BRANCHED BY by_tenant
+        TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION plan_jobs FROM jobs BRANCHED BY by_tenant
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+      CREATE JUNCTION plan_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_plans
           SET tenant = input.tenant,
               id = input.id,
@@ -73,14 +72,12 @@ Feature: Duration values
               clamped = clamp(output.wait, 1m, 1h),
               unless_default = nullif(output.wait, 30s)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO quick_plans
           SET tenant = input.tenant,
               id = input.id,
               quick_wait = CASE input.priority WHEN 2 THEN 1h 30m ELSE 30s END
           WHERE output.quick_wait <= 1m
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION job_plans_subscription TO job_plans;
       CREATE SUBSCRIPTION quick_plans_subscription TO quick_plans WHERE input.quick_wait BETWEEN 10s AND 1m;
       START;
@@ -124,8 +121,8 @@ Feature: Duration values
       CREATE JAQ JSON CODEC sample_codec TO SCHEMA sample WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA window_branch (window DURATION);
       CREATE PARAMETRIZER by_window SCHEMA window_branch TTL 5m;
-      CREATE RELAY timed_samples SCHEMA timed_sample BRANCHED BY by_window;
-      CREATE RELAY window_counts SCHEMA window_count BRANCHED BY by_window;
+      CREATE RELAY timed_samples SCHEMA timed_sample PARAMETRIZED BY by_window;
+      CREATE RELAY window_counts SCHEMA window_count PARAMETRIZED BY by_window;
       CREATE VHOST edge duration-branches-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/samples';
       CREATE HTTP ENDPOINT INGESTOR sample_ingestor FROM ingress MODE NO ACK
@@ -133,17 +130,15 @@ Feature: Duration values
         TO timed_samples
           SET id = input.id,
               window = CASE WHEN input.priority > 5 THEN 5m ELSE 1h END
-          BRANCHED BY by_window
+          PARAMETRIZED BY by_window
           SET window = message.window
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR count_windows FROM timed_samples WIDTH 2 MESSAGES STEP 2 MESSAGES
-        BRANCHED BY by_window TO window_counts
+        PARAMETRIZED BY by_window TO window_counts
         SET window = FIRST(input.window),
             samples = COUNT(input.id),
-            first_id = FIRST(input.id)
-        ON MESSAGE ERROR LOG;
+            first_id = FIRST(input.id);
       CREATE SUBSCRIPTION window_counts_subscription TO window_counts;
       START;
       """
@@ -185,9 +180,9 @@ Feature: Duration values
       CREATE JAQ JSON CODEC request_codec TO SCHEMA request WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY timed_requests SCHEMA timed_request BRANCHED BY by_tenant;
-      CREATE RELAY first_waits SCHEMA first_wait BRANCHED BY by_tenant;
-      CREATE RELAY ordered_waits SCHEMA first_wait BRANCHED BY by_tenant;
+      CREATE RELAY timed_requests SCHEMA timed_request PARAMETRIZED BY by_tenant;
+      CREATE RELAY first_waits SCHEMA first_wait PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered_waits SCHEMA first_wait PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-keys-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/requests';
       CREATE HTTP ENDPOINT INGESTOR request_ingestor FROM ingress MODE NO ACK
@@ -196,22 +191,21 @@ Feature: Duration values
           SET tenant = input.tenant,
               id = input.id,
               wait = CASE WHEN input.priority > 5 THEN 30s ELSE 2m END
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR first_per_wait FROM timed_requests
         DEDUPLICATE ON input.wait
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO first_waits INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO first_waits INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER order_by_wait FROM timed_requests
         COLLECT FOR 2s MAX BATCH SIZE 1MiB
         BY input.wait
         MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO ordered_waits INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO ordered_waits INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION first_waits_subscription TO first_waits;
       START;
       """
@@ -262,10 +256,10 @@ Feature: Duration values
       CREATE SCHEMA wait_sketch (tenant STRING, distinct_waits I64, frequent_waits <duration_list>);
       CREATE JAQ JSON CODEC attempt_codec TO SCHEMA attempt WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX INSTANCES 4 EVICT LRU;
-      CREATE RELAY timed_attempts SCHEMA timed_attempt BRANCHED BY by_tenant;
-      CREATE RELAY wait_summaries SCHEMA wait_summary BRANCHED BY by_tenant;
-      CREATE RELAY wait_sketches SCHEMA wait_sketch BRANCHED BY by_tenant;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 4 EVICT LRU;
+      CREATE RELAY timed_attempts SCHEMA timed_attempt PARAMETRIZED BY by_tenant;
+      CREATE RELAY wait_summaries SCHEMA wait_summary PARAMETRIZED BY by_tenant;
+      CREATE RELAY wait_sketches SCHEMA wait_sketch PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-windows-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/attempts';
       CREATE HTTP ENDPOINT INGESTOR attempt_ingestor FROM ingress MODE NO ACK
@@ -274,13 +268,12 @@ Feature: Duration values
           SET tenant = input.tenant,
               id = input.id,
               wait = CASE input.priority WHEN 1 THEN 2m WHEN 2 THEN 750ms ELSE 45s END
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR summarize_waits FROM timed_attempts WIDTH 3 MESSAGES STEP 3 MESSAGES
-        BRANCHED BY by_tenant TO wait_summaries
+        PARAMETRIZED BY by_tenant TO wait_summaries
         SET tenant = FIRST(input.tenant),
             shortest = MIN(input.wait),
             longest = MAX(input.wait),
@@ -289,14 +282,12 @@ Feature: Duration values
             waits = COLLECT_VEC(input.wait),
             quickest_id = ARG_MIN(input.id, input.wait),
             slowest_id = ARG_MAX(input.id, input.wait),
-            attempts = COUNT(input.wait)
-        ON MESSAGE ERROR LOG;
+            attempts = COUNT(input.wait);
       CREATE WINDOW PROCESSOR sketch_waits FROM timed_attempts WIDTH 10s DURATION STEP 5s DURATION
-        MAX STATE SIZE 1MiB BRANCHED BY by_tenant TO wait_sketches
+        MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO wait_sketches
         SET tenant = FIRST(input.tenant),
             distinct_waits = APPROX_COUNT_DISTINCT(input.wait, 10),
-            frequent_waits = APPROX_TOP_K(input.wait, 2, 16)
-        ON MESSAGE ERROR LOG;
+            frequent_waits = APPROX_TOP_K(input.wait, 2, 16);
       CREATE SUBSCRIPTION wait_summaries_subscription TO wait_summaries;
       CREATE SUBSCRIPTION wait_sketches_subscription TO wait_sketches;
       START;
@@ -335,9 +326,9 @@ Feature: Duration values
       CREATE JAQ JSON CODEC call_codec TO SCHEMA call WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY policies SCHEMA policy BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY calls SCHEMA call BRANCHED BY by_tenant;
-      CREATE RELAY judged_calls SCHEMA judged_call BRANCHED BY by_tenant;
+      CREATE RELAY policies SCHEMA policy PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY calls SCHEMA call PARAMETRIZED BY by_tenant;
+      CREATE RELAY judged_calls SCHEMA judged_call PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT policy_ingress ON edge PATH '/policies';
       CREATE HTTP ENDPOINT call_ingress ON edge PATH '/calls';
@@ -346,26 +337,23 @@ Feature: Duration values
         TO policies
           SET tenant = input.tenant,
               timeout = IF input.level > 1 THEN 1m 30s ELSE 10s END
-          BRANCHED BY by_tenant
+          PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE HTTP ENDPOINT INGESTOR call_ingestor FROM call_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING call_codec
-        TO calls INHERIT ALL BRANCHED BY by_tenant
+        TO calls INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION judge_calls FROM calls BRANCHED BY by_tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION judge_calls FROM calls PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE policies REQUIRED WAIT
         TO judged_calls
           SET tenant = input.tenant,
               id = input.id,
               timeout = relay_state.policies.timeout,
               strict = relay_state.policies.timeout < 1m
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION judged_calls_subscription TO judged_calls;
       START;
       """
@@ -392,65 +380,13 @@ Feature: Duration values
       | 1            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: A codec or a UDF that would carry a DURATION is refused when it is applied
-    Given a <cluster_size> node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA timed (id STRING, wait DURATION);
-      CREATE SCHEMA timed_list (id STRING, waits <duration_list>);
-      """
-    When these Plexus commands fail with "<diagnostic>"
-      """
-      <statement>
-      """
-
-    Examples:
-      | cluster_size | statement                                                                                                                                                                    | diagnostic                                                                          | duration_list |
-      | 1            | CREATE WIRE JSON SCHEMA timed_wire MODE STRICT (id string, wait integer); CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed;                    | codec 'timed_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'       | VEC<DURATION> |
-      | 3            | CREATE WIRE JSON SCHEMA timed_wire MODE STRICT (id string, wait string); CREATE WIRE JSON CODEC timed_codec FROM WIRE SCHEMA timed_wire TO SCHEMA timed;                     | codec 'timed_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'       | VEC<DURATION> |
-      | 1            | CREATE WIRE JSON SCHEMA timed_list_wire MODE STRICT (id string, waits array); CREATE WIRE JSON CODEC timed_list_codec FROM WIRE SCHEMA timed_list_wire TO SCHEMA timed_list; | codec 'timed_list_codec' in domain '{{domain}}' cannot carry DURATION field 'waits' | VEC<DURATION> |
-      | 3            | CREATE WIRE CBOR SCHEMA timed_cbor MODE STRICT (id text, wait integer); CREATE WIRE CBOR CODEC timed_cbor_codec FROM WIRE SCHEMA timed_cbor TO SCHEMA timed;                 | codec 'timed_cbor_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'  | VEC<DURATION> |
-      | 1            | CREATE WIRE AVRO SCHEMA timed_avro MODE STRICT (id string, wait long); CREATE WIRE AVRO CODEC timed_avro_codec FROM WIRE SCHEMA timed_avro TO SCHEMA timed;                  | codec 'timed_avro_codec' in domain '{{domain}}' cannot carry DURATION field 'wait'  | VEC<DURATION> |
-      | 3            | CREATE JAQ JSON CODEC timed_jaq TO SCHEMA timed WITH JAQ TRANSFORMATIONS ON INGESTION '.';                                                                                   | codec 'timed_jaq' in domain '{{domain}}' cannot carry DURATION field 'wait'         | VEC<DURATION> |
-      | 1            | CREATE UDF wait_of WITH ROTO_0_13 ARGS (value DURATION) RETURNS I64 CODE $roto$ fn wait_of(value: I64Column) -> I64Column { value } $roto$;                                  | UDF 'wait_of' in domain '{{domain}}' cannot take DURATION argument 'value'          | VEC<DURATION> |
-      | 3            | CREATE UDF wait_for WITH ROTO_0_13 ARGS (value I64) RETURNS DURATION CODE $roto$ fn wait_for(value: I64Column) -> I64Column { value } $roto$;                                | UDF 'wait_for' in domain '{{domain}}' cannot return a DURATION                      | VEC<DURATION> |
-
-  Scenario Outline: A WASM processor whose guest would read a DURATION is refused when it is applied
-    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And a <cluster_size> node nervix cluster is started
-    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE RESOURCE guest;
-      UPLOAD RESOURCE guest VERSION '{{wasm_processor}}';
-      CREATE SCHEMA metric (value I32);
-      CREATE SCHEMA timed_metric (value I32, wait DURATION);
-      CREATE RELAY metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY timed_metrics SCHEMA timed_metric UNBRANCHED;
-      """
-    When these Plexus commands fail with "<diagnostic>"
-      """
-      CREATE WASM PROCESSOR filtering FROM <input> COLLECT FOR 10ms MAX BATCH SIZE 1MiB
-        DETACHED USING RESOURCE guest VERSION 1 FILE 'processors/filter_even.wasm'
-        MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
-        UNBRANCHED TO <output> SET value = value
-        ON MESSAGE ERROR LOG ON GLOBAL ERROR LOG;
-      """
-
-    Examples:
-      | cluster_size | input         | output        | diagnostic                                                                                       |
-      | 1            | timed_metrics | metrics       | WASM processor 'filtering' in domain '{{domain}}' cannot pass DURATION field 'wait' to its guest |
-      | 3            | metrics       | timed_metrics | WASM processor 'filtering' in domain '{{domain}}' cannot pass DURATION field 'wait' to its guest |
-
   Scenario Outline: A database emitter declares a DURATION column value rejected when it is applied
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA timed (id STRING, wait DURATION);
-      CREATE RELAY timed_events SCHEMA timed UNBRANCHED;
+      CREATE RELAY timed_events SCHEMA timed UNPARAMETRIZED;
       CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
       CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mysql://test:test@127.0.0.1:3306/test' };
       CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG { 'addr' = 'http://127.0.0.1:8123', 'user' = 'default', 'database' = 'test', 'timeout_ms' = '1000' };
@@ -461,7 +397,7 @@ Feature: Duration values
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'id' = input.id, 'wait' = input.wait }
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -478,12 +414,12 @@ Feature: Duration values
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA timed (id STRING, wait DURATION);
       CREATE SCHEMA plain (id STRING, count I64);
-      CREATE RELAY timed_events SCHEMA timed UNBRANCHED;
-      CREATE RELAY plain_events SCHEMA plain UNBRANCHED;
+      CREATE RELAY timed_events SCHEMA timed UNPARAMETRIZED;
+      CREATE RELAY plain_events SCHEMA plain UNPARAMETRIZED;
       """
     When these Plexus commands fail with "<diagnostic>"
       """
-      CREATE JUNCTION check_wait FROM timed_events UNBRANCHED TO <target> SET id = input.id, <assignment> FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION check_wait FROM timed_events UNPARAMETRIZED TO <target> SET id = input.id, <assignment> FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -494,4 +430,3 @@ Feature: Duration values
       | 3            | timed_events | wait = 106752d            | does not fit a DURATION                                      |
       | 1            | timed_events | wait = 30 AS DURATION     | converts to no other type                                    |
       | 3            | plain_events | count = input.wait AS I64 | converts to no other type                                    |
-      | 1            | timed_events | wait = input.wait + 1s    | operator Add is not valid for Duration(Nanosecond)           |

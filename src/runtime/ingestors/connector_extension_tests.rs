@@ -5,8 +5,9 @@
 //! - **Owns.** Driving the production ingestor host's poll and batch intake into a full extension
 //!   class, and the delivery, quiesce decisions, stop, transport service and work accounting of a
 //!   payload that waits.
-//! - **Depends on.** The production ingestor host, the endpoint ingestor fixture that installs the
-//!   domain, and a single-worker executor.
+//! - **Depends on.** The production ingestor host and composition path, the endpoint ingestor
+//!   fixture that installs the domain, the scripted connector of each entity, and a single-worker
+//!   executor.
 //! - **Must not know.** Broker drivers or the ingestor loops that call the host.
 
 #![cfg_attr(
@@ -16,36 +17,39 @@
 
 use futures_util::FutureExt as _;
 use nervix_connector::{IngestorPollMessage, NoIngestHeaders, RetainedIngestHeaders};
+use nervix_connector_fake::{
+    FakeIngestor, FakeIngestorEntity as _, FakeKafkaTopic, FakeMqttTopic, FakeNatsStream,
+    FakeNatsSubject, FakePulsarTopic, FakeRabbitMqQueue, FakeRedisPubSub, FakeSqsQueue,
+    FakeSyslogListener, FakeWebsocketsConnection, FakeZeroMqPull,
+};
 use nervix_execution::CpuClass;
 use nervix_models::{
     CreateSchema, IngestQuiesceMode, IngestQuiesceOverflow, ParseAsType, SchemaField,
 };
 
 use super::*;
-use crate::runtime::ingestors::endpoint::tests::{start_endpoint_ingestor, unfolding_wire_format};
-
-/// How a test host takes in what its ingestor hands it.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct HostIntake {
-    /// Whether what the ingestor reads while quiesced passes through the quiesce control.
-    buffered: bool,
-    /// Whether the host flushes the ingest group after each payload it takes in, rather than
-    /// leaving the group to its ingestor loop's flush.
-    flush_each_intake: bool,
-}
+use crate::runtime::ingestors::{
+    composition::BrokerLoop,
+    composition_fixture::{ComposingNode, FakeStartPlan},
+    endpoint::tests::{start_endpoint_ingestor, unfolding_wire_format},
+};
 
 /// The intake of an ingestor whose input passes through its quiesce control, which flushes the
-/// ingest group after each payload.
-pub(super) const WAITING_INTAKE: HostIntake = HostIntake {
-    buffered: true,
-    flush_each_intake: true,
-};
+/// ingest group after each payload, as a WebSocket connection declares.
+pub(super) const WAITING_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
+    nervix_models::IngestorEntityKind::Websockets(
+        nervix_models::WebsocketsIngestorEntity::Connection,
+    )
+    .capabilities(),
+    IngestorAckPolicy::None,
+);
 
 /// The intake a paced ingestor's host has: its loop, not each intake, flushes the ingest group.
-pub(super) const PACED_INTAKE: HostIntake = HostIntake {
-    buffered: false,
-    flush_each_intake: false,
-};
+pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::declared(
+    nervix_models::IngestorEntityKind::Prometheus(nervix_models::PrometheusIngestorEntity::Query)
+        .capabilities(),
+    IngestorAckPolicy::None,
+);
 
 /// A running domain whose endpoint ingestor `event_source` unfolds every payload on the extension
 /// workers of a single-worker executor, and a subscriber to the relay `events` it feeds.
@@ -55,7 +59,7 @@ pub(super) struct UnfoldingDomain {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
-    /// The branched entrypoints the hosts this fixture made feed.
+    /// The parametrized entrypoints the hosts this fixture made feed.
     entrypoints: Vec<Arc<IngestorRouteRuntime>>,
 }
 
@@ -85,7 +89,7 @@ impl UnfoldingDomain {
                     sensitive: false,
                 }],
             })),
-            ResolvedBranching::unbranched(),
+            ResolvedParametrization::unparametrized(),
         );
         let delivered = runtime
             .subscribe_stream(&domain, &named("events"), &subscriber)
@@ -104,7 +108,7 @@ impl UnfoldingDomain {
     /// Stops every entrypoint the fixture's hosts fed, then the runtime.
     pub(super) async fn finish(self) {
         for entrypoint in &self.entrypoints {
-            entrypoint.shutdown(self.runtime.task_stop_grace()).await;
+            entrypoint.stop(RouteStop::Finish).await;
         }
         self.runtime.shutdown().await;
     }
@@ -116,10 +120,28 @@ impl UnfoldingDomain {
         &mut self,
         quiesce: Arc<IngestorQuiesceControl>,
         shutdown: watch::Receiver<bool>,
-        intake: HostIntake,
+        intake: IngestorIntakePolicy,
     ) -> RuntimeIngestorHost {
-        let plan = self
-            .runtime
+        let connector_host = self.connector_host(
+            crate::runtime::ingestors::connector_host::IngestorEntityServices::default(),
+        );
+        self.host_driving(quiesce, shutdown, intake, connector_host)
+            .await
+    }
+
+    /// The handle the fixture's ingestor unit hands its connector, with what `entity` prepared
+    /// for it, as its composer builds it before the connector opens.
+    pub(super) fn connector_host(
+        &self,
+        entity: crate::runtime::ingestors::connector_host::IngestorEntityServices,
+    ) -> IngestorConnectorHost {
+        self.runtime
+            .ingestor_connector_host(&self.planned_ingestor().ingestor, entity)
+    }
+
+    /// The start plan the fixture's execution holds for its one ingestor.
+    fn planned_ingestor(&self) -> Arc<IngestorStartPlan> {
+        self.runtime
             .inner
             .executions
             .get(&self.domain)
@@ -129,7 +151,18 @@ impl UnfoldingDomain {
             .ingestors()
             .find(|plan| plan.ingestor.name == self.ingestor)
             .cloned()
-            .assured("the fixture's execution plans its one ingestor");
+            .assured("the fixture's execution plans its one ingestor")
+    }
+
+    /// A second host for the fixture's ingestor that drives its connector with `connector_host`.
+    pub(super) async fn host_driving(
+        &mut self,
+        quiesce: Arc<IngestorQuiesceControl>,
+        shutdown: watch::Receiver<bool>,
+        intake: IngestorIntakePolicy,
+        connector_host: IngestorConnectorHost,
+    ) -> RuntimeIngestorHost {
+        let plan = self.planned_ingestor();
         let BoundIngestor {
             input,
             dependencies,
@@ -146,13 +179,13 @@ impl UnfoldingDomain {
             output_routes,
             filter_where,
             rate_limit,
-            branched_templates,
+            parametrized_templates,
             metrics,
         } = dependencies;
-        let entrypoints = self.runtime.start_branched_entrypoint_runtimes(
+        let entrypoints = self.runtime.start_parametrized_entrypoint_runtimes(
             &self.domain,
             &ModelName::from(&self.ingestor),
-            branched_templates,
+            parametrized_templates,
         );
         self.entrypoints.extend(entrypoints.runtimes);
         RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
@@ -166,7 +199,7 @@ impl UnfoldingDomain {
             filter_where,
             codec,
             metrics,
-            branched_senders: entrypoints.senders,
+            parametrized_senders: entrypoints.senders,
             quiesce,
             shutdown,
             unit: Unit::SINGLE,
@@ -175,10 +208,10 @@ impl UnfoldingDomain {
                 &self.ingestor,
                 Unit::SINGLE,
             ),
-            buffered_intake: intake.buffered,
-            flush_each_intake: intake.flush_each_intake,
+            intake,
             general_error_policy: plan.ingestor.general_error_policy.clone(),
             rate_limit,
+            connector_host,
         })
     }
 
@@ -251,7 +284,7 @@ fn poll_of(user_id: i64) -> IngestorPoll {
             headers: RetainedIngestHeaders::none(),
             metadata: nervix_connector::RetainedIngestMetadata::none(0),
         }],
-        failures: Vec::new(),
+        undecodable: Vec::new(),
         dropped_header_values: 0,
         observed_at: Timestamp::from_unix_nanos(1),
     }
@@ -713,9 +746,9 @@ async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_
         .host(
             quiesce.clone(),
             shutdown,
-            HostIntake {
-                buffered: false,
-                flush_each_intake: true,
+            IngestorIntakePolicy {
+                quiesced: QuiescedIntake::Dispatched,
+                flushes_each: true,
             },
         )
         .await;
@@ -942,4 +975,143 @@ async fn an_acknowledged_batch_stays_outstanding_until_its_ingestor_settles_it()
         0
     );
     fixture.finish().await;
+}
+
+/// Runs `$check` with the intake of a unit composed for each entity the host's broker loop reads.
+macro_rules! for_every_composed_intake {
+    ($check:ident) => {{
+        let composing = ComposingNode::resolving().await;
+        macro_rules! composed {
+            ($entity:ident) => {{
+                let (_messages, receiver) = mpsc::channel(1);
+                let plan =
+                    FakeStartPlan::<$entity, BrokerLoop>::opening(FakeIngestor::new(receiver));
+                let start = composing.compose(plan).await;
+                $check($entity::KIND, start.intake).await;
+            }};
+        }
+        composed!(FakeKafkaTopic);
+        composed!(FakePulsarTopic);
+        composed!(FakeRabbitMqQueue);
+        composed!(FakeSqsQueue);
+        composed!(FakeMqttTopic);
+        composed!(FakeNatsSubject);
+        composed!(FakeNatsStream);
+        composed!(FakeRedisPubSub);
+        composed!(FakeZeroMqPull);
+        composed!(FakeSyslogListener);
+        composed!(FakeWebsocketsConnection);
+    }};
+}
+
+/// Whatever an entity declares of its intake, what its unit reads waits for the extension workers
+/// when they cannot unfold it now, counting meanwhile as work its unit admitted, and is delivered
+/// once they have room.
+#[nervix_primitives::test]
+async fn what_a_composed_unit_reads_waits_for_the_extension_workers_whatever_its_entity_declares() {
+    async fn check(entity: nervix_models::IngestorEntityKind, intake: IngestorIntakePolicy) {
+        let mut fixture = UnfoldingDomain::start().await;
+        let mut errors = fixture.runtime.events().subscribe();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let quiesce = fixture.quiesce();
+        let mut host = fixture.host(quiesce, shutdown, intake).await;
+
+        let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+        let taken_in = nervix_primitives::task::spawn(async move {
+            let intake = take_in_unacknowledged(&mut host, 7).await;
+            (host, intake)
+        });
+        fixture.reach_unfolding().await;
+        assert_eq!(fixture.admitted_work(), 1, "{entity}");
+        assert!(errors.recv().now_or_never().is_none(), "{entity}");
+
+        filled.release().await;
+        let (mut host, intake) =
+            nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+                .await
+                .expect("the batch is unfolded once the extension workers have room")
+                .expect("the intake task does not panic");
+        assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
+        host.flush().await.expect("the open group flushes");
+        assert_eq!(
+            fixture.delivered_user_ids(1).await,
+            vec![Some(RuntimeValue::I64(7))],
+            "{entity}"
+        );
+        assert_eq!(fixture.admitted_work(), 0, "{entity}");
+        assert_eq!(host.interactions.unfolding_refused.get(), 0, "{entity}");
+        fixture.finish().await;
+    }
+    for_every_composed_intake!(check);
+}
+
+/// A pause that meets what a unit reads while it waits for the extension workers ends the wait of an
+/// entity that declares a buffering mode, whose buffer retains it, and never that of an entity that
+/// only suspends, not even under memory pressure.
+#[nervix_primitives::test]
+async fn a_pause_meets_a_composed_units_waiting_intake_as_its_entity_declares() {
+    async fn check(entity: nervix_models::IngestorEntityKind, intake: IngestorIntakePolicy) {
+        let mut fixture = UnfoldingDomain::start().await;
+        let retains = intake.quiesced.is_decided();
+        let (mode, cause) = if retains {
+            (
+                IngestQuiesceMode::Buffer {
+                    max_size: "1MiB".to_string(),
+                    overflow: IngestQuiesceOverflow::DropOldest,
+                },
+                IngestorQuiesceCause::EntityHold,
+            )
+        } else {
+            (
+                IngestQuiesceMode::Suspend,
+                IngestorQuiesceCause::MemoryPressure,
+            )
+        };
+        let quiesce = quiesce_control(&fixture, mode);
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
+
+        let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+        let taken_in = nervix_primitives::task::spawn(async move {
+            let intake = take_in_unacknowledged(&mut host, 7).await;
+            (host, intake)
+        });
+        fixture.reach_unfolding().await;
+        quiesce.engage(cause);
+        if retains {
+            let (mut host, intake) =
+                nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+                    .await
+                    .expect("the pause ends the wait while the extension class is still full")
+                    .expect("the intake task does not panic");
+            assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
+            assert_eq!(quiesce.counters().buffered_records, 1, "{entity}");
+            quiesce.release(cause);
+            filled.release().await;
+            let drained = host.replay_buffered().await;
+            assert!(matches!(drained, Ok(true)), "{entity}: {drained:?}");
+            host.flush().await.expect("the replayed group flushes");
+        } else {
+            filled.release().await;
+            let (mut host, intake) =
+                nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+                    .await
+                    .expect("the batch is unfolded once the extension workers have room")
+                    .expect("the intake task does not panic");
+            assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
+            host.flush().await.expect("the open group flushes");
+        }
+        assert_eq!(
+            fixture.delivered_user_ids(1).await,
+            vec![Some(RuntimeValue::I64(7))],
+            "{entity}"
+        );
+        assert_eq!(
+            quiesce.counters(),
+            IngestorQuiesceCounters::default(),
+            "{entity}"
+        );
+        fixture.finish().await;
+    }
+    for_every_composed_intake!(check);
 }

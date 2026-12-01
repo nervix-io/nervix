@@ -17,11 +17,11 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     CreateEmitter, DomainName, EmitterInstances, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ParametrizerName, RelayName, ResolvedBranching, SingleInstanceRefusal, Unit,
+    ParametrizerName, RelayName, ResolvedParametrization, SingleInstanceRefusal, Unit,
 };
 use thiserror::Error;
 
-use super::{error::RegistryError, validation::branching::resolved_branch_selection};
+use super::{error::RegistryError, validation::parametrization::resolve_parametrization};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum EmitterInstancingError {
@@ -29,11 +29,11 @@ pub(crate) enum EmitterInstancingError {
     SingleInstance(SingleInstanceRefusal),
     #[error("INSTANCES {count} cannot be represented as execution units on this target")]
     UnaddressableCount { count: NonZeroU64 },
-    #[error("INSTANCES PER PARTITION requires input relays branched by one branch")]
+    #[error("INSTANCES PER PARTITION requires input relays parametrized by one branch")]
     MissingPartitions,
     #[error(
-        "INSTANCES requires every input relay to share one branch or all to be unbranched; input \
-         relay '{relay}' differs"
+        "INSTANCES requires every input relay to share one branch or all to be unparametrized; \
+         input relay '{relay}' differs"
     )]
     DifferentBranch { relay: RelayName },
 }
@@ -73,7 +73,7 @@ impl EmitterUnits {
         if let Some(refused) = entity.capabilities().instancing.refusal(entity) {
             return Err(refusal(EmitterInstancingError::SingleInstance(refused)));
         }
-        let branching = Self::shared_input_branching(domain, emitter, models)?;
+        let parametrization = Self::shared_input_parametrization(domain, emitter, models)?;
         match emitter.instances {
             EmitterInstances::Count(count) => {
                 let capacity = usize::try_from(count.get())
@@ -92,10 +92,12 @@ impl EmitterUnits {
                 Ok(Self::Instances(count))
             }
             EmitterInstances::PerPartition => {
-                let Some(parametrizer) = branching.parametrizer() else {
+                let Some(parametrizer) = parametrization.parametrizer() else {
                     return Err(refusal(EmitterInstancingError::MissingPartitions));
                 };
-                let count = branching.partitions().map(|partitions| partitions.count());
+                let count = parametrization
+                    .partitions()
+                    .map(|partitions| partitions.count());
                 if count.is_some_and(|count| count.get() == 1) {
                     return Ok(Self::Single);
                 }
@@ -110,13 +112,13 @@ impl EmitterUnits {
 
     /// The branch every input relay of an instanced emitter shares, exactly named or absent from
     /// all of them, so partition `p` names the same keys on every input.
-    fn shared_input_branching(
+    fn shared_input_parametrization(
         domain: &DomainName,
         emitter: &CreateEmitter,
         models: &ModelIndex,
-    ) -> Result<ResolvedBranching, Report<RegistryError>> {
+    ) -> Result<ResolvedParametrization, Report<RegistryError>> {
         let identifier = ModelName::from(&emitter.name);
-        let mut shared: Option<ResolvedBranching> = None;
+        let mut shared: Option<ResolvedParametrization> = None;
         for relay in emitter.from.relays() {
             let Some(Model::Relay(model)) = models.get(&NodeRef::new(ModelKind::Relay, relay))
             else {
@@ -124,7 +126,7 @@ impl EmitterUnits {
                 continue;
             };
             let resolved =
-                resolved_branch_selection(domain, &identifier, models, &model.branching)?;
+                resolve_parametrization(domain, &identifier, models, &model.parametrization)?;
             match &shared {
                 None => shared = Some(resolved),
                 Some(expected) => {
@@ -142,7 +144,7 @@ impl EmitterUnits {
                 }
             }
         }
-        Ok(shared.unwrap_or_else(ResolvedBranching::unbranched))
+        Ok(shared.unwrap_or_else(ResolvedParametrization::unparametrized))
     }
 
     pub(in crate::registry) fn resolve_topology(

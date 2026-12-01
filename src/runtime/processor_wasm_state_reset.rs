@@ -5,7 +5,7 @@
 //! - **Owns.** Selecting the branches a reset's scope reaches, preparing their replacement
 //!   lifetimes, committing or aborting the prepared reset, and completing it once the schedule
 //!   marks it ready.
-//! - **Depends on.** Planned processor templates, concrete branch runtimes, runtime persistence and
+//! - **Depends on.** Planned processor templates, branch runtimes, runtime persistence and
 //!   the processor's branch task lifecycle.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
 
@@ -29,14 +29,14 @@ use super::{processor_branch_task::*, *};
 pub(super) struct ProcessorWasmStateResetContext<'a> {
     runtime: &'a Runtime,
     domain: &'a DomainName,
-    template: &'a BranchInstanceTemplate,
+    template: &'a BranchTemplate,
 }
 
 impl<'a> ProcessorWasmStateResetContext<'a> {
     pub(super) fn new(
         runtime: &'a Runtime,
         domain: &'a DomainName,
-        template: &'a BranchInstanceTemplate,
+        template: &'a BranchTemplate,
     ) -> Self {
         Self {
             runtime,
@@ -48,7 +48,7 @@ impl<'a> ProcessorWasmStateResetContext<'a> {
 
 pub(super) fn processor_reset_target_keys(
     processor: &ModelName,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &ProcessorBranches,
     scope: WasmStateResetScope,
     branch_key: Option<BranchKey>,
@@ -59,7 +59,7 @@ pub(super) fn processor_reset_target_keys(
         }));
     }
     match (template.parametrizer.as_ref(), scope, branch_key) {
-        (None, WasmStateResetScope::Unbranched, None) => Ok(vec![None]),
+        (None, WasmStateResetScope::Unparametrized, None) => Ok(vec![None]),
         (Some(_), WasmStateResetScope::Branch(selected), Some(branch))
             if branch.fingerprint() == selected
                 && instances.contains_key(&Some(branch.clone())) =>
@@ -96,7 +96,7 @@ pub(super) fn processor_reset_target_keys(
 async fn restore_processor_wasm_state_reset_branches(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     branches: &mut Vec<PreparedWasmStateResetBranch>,
 ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
@@ -110,8 +110,8 @@ async fn restore_processor_wasm_state_reset_branches(
         let key = branch.key.clone();
         let task = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the missing or replacement concrete branch installs one retained task under its \
-             branch key and incarnation",
+            "the missing or replacement branch installs one retained task under its branch key \
+             and incarnation",
             spawn_processor_branch_task(
                 ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
                 template,
@@ -127,8 +127,8 @@ async fn restore_processor_wasm_state_reset_branches(
         })?;
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the concrete branch creation transition registers its one metric identity",
-            runtime.observe_branch_instance_created(domain, template.parametrizer.as_ref(), &key)
+            "the branch creation transition registers its one metric identity",
+            runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &key)
         );
         instances.insert_changed(key, restored_at, ProcessorBranchSlot::Live(task));
     }
@@ -177,9 +177,8 @@ impl ProcessorWasmStateResetContext<'_> {
             let previous = if let Some(entry) = instances.remove(&key) {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
-                    "the concrete branch ending or detach transition withdraws its exact metric \
-                     identity",
-                    runtime.observe_branch_instance_removed(
+                    "the branch ending or detach transition withdraws its exact metric identity",
+                    runtime.observe_branch_removed(
                         domain,
                         template.parametrizer.as_ref(),
                         &key,
@@ -199,7 +198,7 @@ impl ProcessorWasmStateResetContext<'_> {
                             .live()
                             .verified("the loop skipped every released key before removing it"),
                         ProcessorBranchStopMode::Handoff(response),
-                        runtime.task_stop_grace()
+                        runtime.planned_task_stop()
                     )
                 )
                 .await;
@@ -270,7 +269,7 @@ impl ProcessorWasmStateResetContext<'_> {
 pub(super) async fn abort_processor_wasm_state_reset(
     runtime: &Runtime,
     domain: &DomainName,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     request: &CommandExecutionReference,
     prepared: &mut Option<PreparedWasmStateReset>,
@@ -335,8 +334,8 @@ impl ProcessorWasmStateResetContext<'_> {
 
         let execution_now = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "this task or concrete branch transition attaches its retained domain clock before \
-             executing in the selected lifetime",
+            "this task or branch transition attaches its retained domain clock before executing \
+             in the selected lifetime",
             runtime.bind_domain_clock(domain)
         )
         .change_context_lazy(|| WasmStateResetRuntimeError::InitialCheckpoint {
@@ -355,8 +354,8 @@ impl ProcessorWasmStateResetContext<'_> {
             let key = branch.key.clone();
             let task = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "the missing or replacement concrete branch installs one retained task under its \
-                 branch key and incarnation",
+                "the missing or replacement branch installs one retained task under its branch \
+                 key and incarnation",
                 spawn_processor_branch_task(
                     ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
                     template,
@@ -372,12 +371,8 @@ impl ProcessorWasmStateResetContext<'_> {
             })?;
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "the concrete branch creation transition registers its one metric identity",
-                runtime.observe_branch_instance_created(
-                    domain,
-                    template.parametrizer.as_ref(),
-                    &key
-                )
+                "the branch creation transition registers its one metric identity",
+                runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &key)
             );
             instances.insert_changed(key, execution_now, ProcessorBranchSlot::Live(task));
             branch.activated = true;
@@ -386,7 +381,7 @@ impl ProcessorWasmStateResetContext<'_> {
             nervix::lifecycle_call,
             "a committed guest-state reset offers the recreated branch lifecycle to the replicas \
              once, as the new generation begins",
-            publish_branch_instance_lru_snapshot(runtime, domain, template, instances)
+            publish_branch_lru_snapshot(runtime, domain, template, instances)
         )
         .change_context_lazy(|| WasmStateResetRuntimeError::InitialCheckpoint {
             processor: processor.clone(),
@@ -395,7 +390,7 @@ impl ProcessorWasmStateResetContext<'_> {
             nervix::lifecycle_call,
             "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
              generation; the record path does not invoke it",
-            persist_branch_instance_lru_snapshot(
+            persist_branch_lru_snapshot(
                 runtime,
                 domain,
                 template,
@@ -412,18 +407,11 @@ impl ProcessorWasmStateResetContext<'_> {
                     processor: processor.clone(),
                 }
             })?;
-        let branch_lru_deadline = Instant::now()
-            .checked_add(runtime.inner.data_plane.wasm_checkpoint_timeout())
-            .assured("the configured WASM checkpoint deadline stays within Instant");
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the state-generation reset confirms its exact branch lifecycle before publishing the \
              replacement save",
-            runtime.confirm_branch_lru_checkpoint(
-                &branch_lru,
-                instances.version(),
-                branch_lru_deadline
-            )
+            runtime.confirm_branch_lru_checkpoint(&branch_lru, instances.version())
         )
         .await
         .change_context_lazy(|| WasmStateResetRuntimeError::InitialCheckpoint {

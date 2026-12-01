@@ -14,6 +14,7 @@ use std::{
 };
 
 use ahash_compile_time::{HashSet, HashSetExt};
+use nervix_models::ErrorClassSelector;
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
@@ -88,6 +89,24 @@ impl WalkState {
             .collect()
     }
 
+    /// The applied label at `index`, as the identity of a position names it. The words an error arm
+    /// may write after `ON` are one choice that goes on alike whichever is taken, so each stands
+    /// where the first does; every word of it is still applied.
+    fn position_label(&self, index: usize) -> &str {
+        let label = self.path[index].as_str();
+        let follows_on = index
+            .checked_sub(1)
+            .is_some_and(|before| self.path[before] == "ON");
+        let names_class = ErrorClassSelector::ALL
+            .iter()
+            .any(|selector| selector.keyword() == label);
+        if follows_on && names_class {
+            ErrorClassSelector::Any.keyword()
+        } else {
+            label
+        }
+    }
+
     /// Identity of the grammar position this state stands at. Two states offering the same
     /// continuations after the same recent labels are the same position as far as completion is
     /// concerned, and expanding both only re-walks the same edges.
@@ -102,8 +121,8 @@ impl WalkState {
         for label in self.path.iter().take(SHAPE_LABELS) {
             label.hash(&mut hasher);
         }
-        for label in self.path.iter().rev().take(window) {
-            label.hash(&mut hasher);
+        for index in (0..self.path.len()).rev().take(window) {
+            self.position_label(index).hash(&mut hasher);
         }
         // Depth matters because the walk is breadth-first: without it, a shorter path claims the
         // position first and the longer one is skipped. That is exactly backwards when the longer

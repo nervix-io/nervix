@@ -5,13 +5,14 @@ use crate::{
     AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,
     AlterIngestorError, AlterIngestorOperation, AlterPlacement, AlterPlacementError,
     AlterPlacementOperation, AlterRelay, AlterRelayError, AlterRelayOperation,
-    AlterTransportIngestorOperation, BranchSelection, ClientIngestMode, ClientIngestorEntity,
-    ClientProducerIngestor, CodecBatchContainer, CodecJaqFormat, CodecJaqTransformations,
-    CodecProtobufConfig, CodecWireFormat, CreateGenerator, CreateIngestor, CreatePlacement,
-    CreateRelay, EndpointIngestMode, Expression, FlushPolicy, GeneralErrorPolicy,
-    HttpEndpointIngestor, HttpIngestorEntity, IngestQuiesceMode, IngestorAlteration,
-    IngestorEntityKind, KafkaIngestorEntity, KafkaTopicIngestor, Literal, MaterializedRelayState,
-    ModelKind, PlacementPolicy, ProcessorOutput, ProcessorOutputs, RelayBranching, RetryPolicy,
+    AlterTransportIngestorOperation, ClientIngestMode, ClientIngestorEntity,
+    ClientProducerIngestor, CodecBatchContainer, CodecEncoding, CodecJaqFormat,
+    CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat, CreateGenerator, CreateIngestor,
+    CreatePlacement, CreateRelay, DurationRounding, EndpointIngestMode, Expression, FlushPolicy,
+    GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestorEntity, IngestQuiesceMode,
+    IngestorAlteration, IngestorEntityKind, KafkaIngestorEntity, KafkaTopicIngestor, Literal,
+    MaterializedRelayState, ModelKind, NodeParametrization, PlacementPolicy, ProcessorOutput,
+    ProcessorOutputs, RelayParametrization, RetryPolicy,
 };
 
 fn named<N>(raw: &str) -> N
@@ -42,11 +43,17 @@ fn http_endpoint_alteration(
 }
 
 #[test]
-fn branch_selection_displays_its_named_or_unbranched_declaration() {
+fn branch_selection_displays_its_named_or_unparametrized_declaration() {
     let name = crate::ParametrizerName::parse("by_tenant")
         .assured("by_tenant is a valid branch identifier");
-    assert_eq!(BranchSelection::branched_by(name).to_string(), "by_tenant");
-    assert_eq!(BranchSelection::unbranched().to_string(), "UNBRANCHED");
+    assert_eq!(
+        NodeParametrization::parametrized_by(name).to_string(),
+        "by_tenant"
+    );
+    assert_eq!(
+        NodeParametrization::unparametrized().to_string(),
+        "UNPARAMETRIZED"
+    );
 }
 
 #[test]
@@ -102,7 +109,7 @@ fn relay_alter_applies_operations_in_order_and_is_atomic() {
         name: named("events"),
         schema: named("event_v1"),
         buffer: nonzero!(1usize),
-        branching: RelayBranching::unbranched(),
+        parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     };
     relay
@@ -156,7 +163,7 @@ fn relay_alter_reports_each_typed_error() {
         name: named("events"),
         schema: named("event"),
         buffer: nonzero!(1usize),
-        branching: RelayBranching::unbranched(),
+        parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     };
     let cases = [
@@ -245,8 +252,8 @@ fn ingestor_alter_applies_operations_in_order_and_is_atomic() {
             interval: "1s".to_string(),
             max_batch_size: "1MiB".to_string(),
         }),
-        message_error_policy: super::MessageErrorPolicy::Log,
-        branch: Some(crate::OutputBranch::Unbranched),
+        error_arms: crate::ErrorArms::NONE,
+        parametrization: Some(crate::RouteParametrization::Unparametrized),
     };
     let mut ingestor = CreateIngestor {
         labels: Default::default(),
@@ -571,7 +578,7 @@ fn generator_alter_is_ordered_atomic_and_reports_route_errors() {
         labels: Default::default(),
         name: named("synth"),
         materialized_relay: named("state"),
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         each: "1s"
             .parse()
             .assured("the fixture cadence is a positive duration"),
@@ -988,8 +995,9 @@ fn inherited_topology_retains_the_key_contract_without_inventing_execution_units
             sensitive: false,
         }],
     };
-    let waiting = crate::ResolvedBranching::awaiting_topology(named("by_tenant"), schema.clone());
-    assert!(!waiting.is_unbranched());
+    let waiting =
+        crate::ResolvedParametrization::awaiting_topology(named("by_tenant"), schema.clone());
+    assert!(!waiting.is_unparametrized());
     assert!(waiting.is_awaiting_topology());
     assert_eq!(waiting.fields(), schema.fields.as_slice());
     assert_eq!(waiting.partitions(), None);
@@ -1020,4 +1028,47 @@ fn inherited_declarations_keep_discovered_and_declared_counts_distinct() {
         crate::ParametrizerPartitions::ONE.direct_layout(),
         Some(crate::ResolvedParametrizerPartitions::ONE)
     );
+}
+
+/// Only the coarse duration units take a rounding word: each keeps the word it is given, writes it
+/// after its keyword, and every other rule refuses one.
+#[test]
+fn only_a_coarse_duration_unit_takes_a_rounding_word() {
+    use strum::IntoEnumIterator as _;
+
+    for encoding in CodecEncoding::iter() {
+        let coarse = matches!(
+            encoding,
+            CodecEncoding::Micros { .. }
+                | CodecEncoding::Millis { .. }
+                | CodecEncoding::Seconds { .. }
+        );
+        assert_eq!(encoding.takes_rounding(), coarse, "{encoding}");
+        for rounding in [
+            None,
+            Some(DurationRounding::Round),
+            Some(DurationRounding::Floor),
+        ] {
+            let rounded = encoding.with_rounding(rounding);
+            assert_eq!(rounded.is_some(), coarse, "{encoding} {rounding:?}");
+            if let Some(rounded) = rounded {
+                assert_eq!(rounded.rounding(), rounding, "{encoding}");
+                assert_eq!(rounded.as_ref(), encoding.as_ref());
+            }
+        }
+        assert_eq!(
+            encoding.internal_type() == crate::ParseAsType::Duration,
+            encoding != CodecEncoding::Rfc3339 && encoding != CodecEncoding::Base64,
+            "{encoding}"
+        );
+    }
+    assert_eq!(
+        CodecEncoding::Seconds {
+            rounding: Some(DurationRounding::Ceil)
+        }
+        .to_string(),
+        "SECONDS CEIL"
+    );
+    assert_eq!(CodecEncoding::Iso8601.to_string(), "ISO8601");
+    assert!(CodecEncoding::Nanos.counts_units() && !CodecEncoding::Iso8601.counts_units());
 }

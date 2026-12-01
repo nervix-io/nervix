@@ -57,10 +57,10 @@ impl WasmStateRecoveryRequest {
     }
 
     /// The reset target this refused lifetime selects: the branch that was refused, or the
-    /// processor's explicit unbranched execution.
+    /// processor's explicit unparametrized execution.
     pub(crate) fn target(&self) -> WasmStateResetTarget {
         let key = BranchKey::to_remote_key(&self.placement.branch_key);
-        if key.is_branched() {
+        if key.is_parametrized() {
             match self.unit {
                 Some(unit) => WasmStateResetTarget::BranchInUnit {
                     unit,
@@ -69,7 +69,7 @@ impl WasmStateRecoveryRequest {
                 None => WasmStateResetTarget::Branch(key),
             }
         } else {
-            WasmStateResetTarget::Unbranched
+            WasmStateResetTarget::Unparametrized
         }
     }
 }
@@ -139,9 +139,9 @@ impl Runtime {
             .nodes
             .get(&NodeRef::new(ModelKind::WasmProcessor, processor.clone()))?;
         let inherited = node
-            .resolved_branching
+            .resolved_parametrization
             .as_ref()
-            .and_then(|branching| branching.partitions())
+            .and_then(|parametrization| parametrization.partitions())
             .is_some_and(|partitions| partitions.is_inherited())
             || node
                 .partition_transition

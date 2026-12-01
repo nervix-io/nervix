@@ -123,6 +123,8 @@ pub(crate) fn client_identity_pem(tls: &ClientTlsPaths) -> ClientConfigResult<Op
     match (&tls.cert_file, &tls.key_file) {
         (Some(cert_file), Some(key_file)) => {
             let mut pem = read_tls_file(cert_file, "TLS certificate")?;
+            // A certificate file need not end its last line, and the key's section starts one.
+            pem.push(b'\n');
             pem.extend(read_tls_file(key_file, "TLS private key")?);
             Ok(Some(pem))
         }

@@ -16,21 +16,10 @@
     )
 )]
 
+use nervix_models::SHORTEST_POSITIVE_DURATION;
 use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
-
-/// The shortest wait a grace, recheck or wait ceiling derived from a runtime budget takes, so a
-/// budget too short to divide still waits rather than spinning or ending at once.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "Duration counts whole nanoseconds, so one nanosecond is the shortest positive \
-                  wait"
-    )
-)]
-pub(in crate::runtime) const SHORTEST_WAIT: Duration = Duration::from_nanos(1);
 
 /// A task receives one fifteenth of its domain's drain budget to finish teardown. This keeps
 /// the default two-second grace while scaling the grace with the configured drain contract.
@@ -41,9 +30,49 @@ pub(crate) const fn task_stop_grace(drain: Duration) -> Duration {
         None => unreachable!(),
     };
     if grace.is_zero() {
-        SHORTEST_WAIT
+        SHORTEST_POSITIVE_DURATION
     } else {
         grace
+    }
+}
+
+/// How long the owner of a task it stops waits for that task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum TaskStopWait {
+    /// A planned operation, such as a move, a swap, an eviction, a reset or an alteration, waits
+    /// for the task to finish the work it holds, however long that takes: the stop costs latency,
+    /// never the work. A task still stopping after `report_after` is reported at `warn`, as a
+    /// stop that never ends is a defect to surface, and waited for further.
+    UntilStopped { report_after: Duration },
+    /// Terminal teardown of a domain's execution, or the cleanup of a task that already stopped
+    /// taking its input, gives the task `grace` to finish and aborts it afterwards.
+    Teardown { grace: Duration },
+}
+
+impl TaskStopWait {
+    /// Waits for `stopping` under this bound: its output once it ends, or the grace that passed
+    /// first under [`Self::Teardown`]. `on_slow` reports a planned stop that takes longer than its
+    /// report threshold, once.
+    pub(in crate::runtime) async fn wait<F: std::future::Future>(
+        self,
+        stopping: F,
+        on_slow: impl FnOnce(Duration),
+    ) -> Result<F::Output, Duration> {
+        match self {
+            Self::UntilStopped { report_after } => {
+                tokio::pin!(stopping);
+                if let Ok(output) =
+                    nervix_primitives::time::timeout(report_after, &mut stopping).await
+                {
+                    return Ok(output);
+                }
+                on_slow(report_after);
+                Ok(stopping.await)
+            }
+            Self::Teardown { grace } => nervix_primitives::time::timeout(grace, stopping)
+                .await
+                .map_err(|_| grace),
+        }
     }
 }
 
@@ -1003,9 +1032,9 @@ impl Drop for DomainAlterGuard {
 impl Runtime {
     /// How long a task whose branch ownership is frozen for a handoff waits before it looks at
     /// the freeze again: one twelve-hundredth of the entity gate deadline, 25 milliseconds at the
-    /// default, and never less than [`SHORTEST_WAIT`].
+    /// default, and never less than [`SHORTEST_POSITIVE_DURATION`].
     pub(in crate::runtime) fn ownership_freeze_recheck(&self) -> Duration {
-        (self.entity_gate_deadline() / 1200).max(SHORTEST_WAIT)
+        (self.entity_gate_deadline() / 1200).max(SHORTEST_POSITIVE_DURATION)
     }
 
     pub(crate) fn entity_pause_relays(

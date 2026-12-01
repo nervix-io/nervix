@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_comment_between_two_tokens_is_an_interior_comment() {
-        let input = "CREATE RELAY orders // why\n  SCHEMA order UNBRANCHED CAPACITY 1;";
+        let input = "CREATE RELAY orders // why\n  SCHEMA order UNPARAMETRIZED CAPACITY 1;";
         let tokens = nervix_plexus::lex(input).expect("must lex");
         assert!(contains_interior_comment(input, &(0..input.len()), &tokens));
     }

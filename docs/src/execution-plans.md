@@ -18,7 +18,7 @@ detailed contracts of their respective engines and integrations.
 
 | Layer | Owns | Passes to the next layer |
 | --- | --- | --- |
-| Language and vocabulary | Structured semantic Models, typed names, branch declarations, resource versions, schedules, and state identities | A Model whose expressions are structured rather than executable text |
+| Language and vocabulary | Structured semantic Models, typed names, parametrizations, resource versions, schedules, and state identities | A Model whose expressions are structured rather than executable text |
 | Registry and decisions | Reference, type, sensitivity, capability, branch, and placement validation; pure schedule classification; construction of typed node and domain plans | A complete execution revision and a typed change decision |
 | Control plane | Committing models, domain state and schedules through consensus; ordering activation, quiescence, ownership handoff, and local installation | The committed schedule and domain state to the planner; the resulting revision to the runtime |
 | Engines and infrastructure | VM lowering and compilation, schema and codec engines, connector contracts, resource storage, WASM preparation, and state storage | Prepared programs or local resources when the runtime binds a plan |
@@ -49,7 +49,7 @@ apply anything. The revision holds:
 Each scheduled node owns a map of `Unit` identities with `Single`, `Partition(p)`, or `Instance(i)`
 placements. The unit carries its primary, assigned nodes, ownership transition, and WASM guest
 generations. The revision and planned resource assignments preserve those unit keys, and schedule
-reassignments name the node and unit together. Relays, processors and generators branched by a
+reassignments name the node and unit together. Relays, processors and generators parametrized by a
 branch of several partitions emit one `Partition` unit per partition. An instance-capable ingestor
 emits one `Instance` unit per resolved intake index; other nodes emit one `Single` unit.
 
@@ -98,7 +98,7 @@ ownership and schema/state fingerprints. The window model digest uses the same d
 Changing only metadata therefore preserves every execution and state identity. No record path
 reads labels or reconstructs them from a Model. [Entity Labels](entity-labels.md) owns their
 validation, transaction and inspection contract.
-Resolved branching owns a metadata-free key schema definition. Client endpoint contracts render
+Resolved parametrization owns a metadata-free key schema definition. Client endpoint contracts render
 only the ingestor's execution configuration, input schema definition and resolved branch-key
 schema, so metadata never changes producer attachment identity on a later configuration update.
 
@@ -131,10 +131,10 @@ both use the same schedule-to-revision planning boundary.
 | --- | --- | --- |
 | Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
 | Entrypoints | Ingestor connector, client, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
-| Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per concrete branch |
+| Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
-| Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, and error policies | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
-| Message errors | Source and optional partial-output schemas, target relay and branch, route flush contract, and ordered `SET` program | Bind once for the installed revision; execute it for failed records using their captured state |
+| Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
+| Message errors | Every list of error arms in order, with the source and optional partial-output schemas its programs read, each arm's class and lowered `WHERE`, and each `SEND TO`'s target relay and branch, route flush contract and ordered `SET` program | Bind once for the installed revision; offer each failed record to its list, using the record's captured state |
 
 Inherited entrypoint routes carry a typed projection of the source's committed external set,
 branch layout and epoch, together with the declared immutable partition metadata field. Binding
@@ -158,7 +158,7 @@ Every inferencer lowers to one processor template and one branch operation, with
 The state specification records its validated port pairs, fixed element counts, initial
 expressions and static tensor bytes per branch. Node-local binding prepares each inferencer's
 shared definition before publishing the processor template, materializing the initial tensors of
-one that carries state. Each concrete branch starts with that immutable initial generation and
+one that carries state. Each branch starts with that immutable initial generation and
 exclusively owns its successors. Admission runs the model once per admitted batch before
 output-route buffering, one message at a time in arrival order or one call per group of equally
 shaped messages; native state outputs become the next invocation's inputs without an Arrow round
@@ -182,10 +182,10 @@ without normalization. Iceberg resolves its configured storage
 client into the S3, GCS or Azure Blob backend while constructing this plan; the runtime receives
 that resolved backend and never infers it from the statement or location.
 
-NATS ingestor composition binds the node executor into its connector plan, and its emitter uses
-the executor supplied by the emitter host. Both authenticate through the same options owner;
-mounted credentials reads take filesystem worker admission and charge their temporary bytes
-before allocation. A connector creates no independent executor at startup or reconnect.
+NATS ingestors and emitters take the node's executor from their host handle. Both authenticate
+through the same options owner; mounted credentials reads take filesystem worker admission and
+charge their temporary bytes before allocation. A connector creates no independent executor at
+startup or reconnect.
 
 The registry establishes batching legality and direct-mapping key and type contracts from each
 entity's vocabulary declaration before planning. An emitter that requires `BATCH` therefore receives
@@ -205,8 +205,10 @@ that shared binding.
 Connector plans preserve the vocabulary's connector/entity nesting. The ingestor planner emits,
 for example, `IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(...))`; the emitter planner
 emits `EmitterConnectorPlan::Otel(OtelEmitterPlan::{Logs, Traces, Metrics}(...))`. Each entity has
-its own typed leaf plan and concrete implementation. Per-connector runtime composition matches
-those leaves exhaustively and asserts the implementation's declared kind at compile time. OTEL's
+its own typed leaf plan and concrete implementation. One composition path on each side opens every
+leaf's connector, and each leaf's conversion to its connector's own plan asserts the
+implementation's declared kind at compile time; see [Implementation declarations and
+composition](./connector-contract.md#implementation-declarations-and-composition). OTEL's
 private encoder shares transport and encoding without exposing an entity selector in public
 configuration. HTTP and WebSockets endpoint plans remain distinct entities while sharing the
 host's intake lifetime mechanism. Labels are derived from declarations and retained at plan/start
@@ -214,18 +216,18 @@ time, without an allocation per published batch.
 
 An HTTP polling leaf carries the validated method, header declarations with literal values or
 client-secret keys, and effective response size limit together with its cadence and client reference.
-Runtime composition resolves the client's mount and node DNS handle once and captures the current
-HTTP header caps. When it opens, the connector reads each referenced secret from the client's
-resolved configuration and checks the complete resolved headers against those caps before opening
-a request, retaining sensitivity on secret values. Polling never reads a configuration Model to
-recover the method or the policy.
+Runtime composition renders the client and its mount once and captures the current HTTP header
+caps; the connector takes the node's resolver from its handle. When it opens, it reads each
+referenced secret from the client's resolved configuration and checks the complete resolved headers
+against those caps before opening a request, retaining sensitivity on secret values. Polling never
+reads a configuration Model to recover the method or the policy.
 
 An Iceberg plan carries the statement's validated catalog namespace with its table identity.
 Local opening uses exactly those namespace levels, independently of the Nervix domain name.
 Its commit-size value has already crossed the same positive whole-byte validation boundary as a
 batch-size value; plan construction reads its byte count without interpreting another string.
 The plan also carries the optional validated `BATCH` row and byte limits unchanged into the
-Iceberg-specific connector starter. The connector owns the Parquet measurement and staged-file
+Iceberg connector's plan. The connector owns the Parquet measurement and staged-file
 division; the host applies no second Iceberg batching policy.
 
 A Sentry event plan carries the effective platform as a required string. Planning resolves an
@@ -233,16 +235,17 @@ omitted `PLATFORM` from the entity's declared default once; composition passes t
 the connector configuration. Preparation uses it only when the codec omits `platform`. The
 runtime neither reads the Sentry Model nor selects its own default.
 
-Kafka ingestor installation also binds the node-owned executor into the connector plan. Partition
-inspectors used by scheduling and the host's partition watch use that same node executor. The
-connector interprets the effective native client deadline and admits its synchronous driver calls;
-the decision layer neither opens a consumer nor selects a worker backend.
+A Kafka ingestor also takes the node's executor from its handle. Partition inspectors used by
+scheduling and the host's partition watch use that same node executor. The connector interprets
+the effective native client deadline and admits its synchronous driver calls; the decision layer
+neither opens a consumer nor selects a worker backend.
 
 RabbitMQ's typed input keeps its complete acknowledgement policy. A parallel maximum is a
 `NonZeroU16` at the vocabulary boundary, so installation cannot truncate AMQP's prefetch field.
 Composition converts the policy once into either an automatic consumer or a manual consumer with
 its exact prefetch count; the connector receives that resolved transport choice without reading
-configuration Models. Automatic consumers use the host's refuse-and-count admission policy.
+configuration Models. A delivery either consumer reads waits for its place on the node as every
+intake does.
 
 The tables describe distinct decisions in one revision, not independently selectable runtime
 configurations. Every node, including one placed elsewhere, is planned from the same domain
@@ -313,7 +316,7 @@ schedule fingerprint; the sequence is released before transferring checkpoints o
 A full running build binds the domain clock, pinned resources, codecs, relay boundaries, state
 placements, processor and error plans, connectors, and node tasks from the revision. Its
 `DomainExecution` retains the revision and node-local task ownership. The domain routing snapshot
-holds the coherent relay services, schemas, branch declarations, materialized-state ownership,
+holds the coherent relay services, schemas, parametrizations, materialized-state ownership,
 lookups, UDFs, codecs, signaling protocols, and processor plans that record and batch paths need.
 Lifecycle code stages changes privately and replaces the published snapshot with one pointer
 operation. A reader sees one complete routing snapshot; long-lived tasks cache its handle and
@@ -328,7 +331,7 @@ it has no dispatcher. Binding does not derive that identity again from transport
 The routing snapshot also retains each materialized relay's installed-state publication and the
 domain's relay-state epoch. Assignments are registered before these handles are staged; a missing
 required publication is an installation invariant failure. A materialized origination capability
-moves once into its concrete branch runtime or scheduled relay-state task. That task owns the
+moves once into its branch runtime or scheduled relay-state task. That task owns the
 mutable selections, while dependency readers, generators and captures retain immutable row views.
 Lazy branch installation binds every materialized relay independently within an unchanged routing
 epoch; having installed one relay does not suppress another. Eviction withdraws the branch's
@@ -336,7 +339,7 @@ materialized record before releasing its writer. Read and replica-installation c
 independently retainable.
 
 A stopped domain uses a passive build from the same activation and resource decisions. It keeps
-schemas, codecs, relay descriptions, materialized-state identities, lookups, bound error routes,
+schemas, codecs, relay descriptions, materialized-state identities, lookups, bound error arms,
 and endpoint definitions available for inspection and recovery, while routing is marked passive
 and its graph intake and node execution tasks do not run. Configured server listeners remain
 bound on every live node regardless of domain status, leadership, or placement; a stopped domain
@@ -394,12 +397,39 @@ contains only typed runtime instructions:
 | Unchanged | Keep the installed tasks and state when the predecessor, lifecycle, and start version still match. |
 | Entity labels only | Publish the committed metadata while retaining execution, state, allowances, bindings, connections, buffers and ACK obligations. No pause, force flush, rebuild or relocation is required. |
 | Dynamic | Apply the typed capacity, processor, WASM reset, emitter flush, VHOST TLS or retired partition transition update; bind and publish the desired processor and error plans. A retired transition gates nothing and force-flushes nothing: each local unit the schedule keeps ends its claims in its own task, and each holding unit ends with its placement tasks. |
-| Entity swap | Fence affected input relays, force-flush as required, rebind reassigned placement and selected node tasks, then publish the desired revision and release the gates. A new partition epoch first gives every relay of the branch new boundary services for the new count on the same fan-out. Unaffected nodes and their branch state stay in place. |
+| Entity swap | Stop the replaced parts upstream first, fence affected input relays, force-flush as required, rebind reassigned placement and selected node tasks, then publish the desired revision and release the gates. A new partition epoch first gives every relay of the branch new boundary services for the new count on the same fan-out. Unaffected nodes and their branch state stay in place. |
 | Rebuild | Stop the preceding domain execution and install the complete desired running or passive revision. Domain-wide changes, a domain this node does not run yet, and lifecycle changes can require this path. |
 
 The schedule classifier retains Model-based change-aspect and quiescence decisions in the
 registry. The runtime receives typed dynamic values, affected node identities, state purges,
-and gate relays. It does not reclassify the new schedule.
+gate relays and the order in which the swap stops the parts it replaces. It does not reclassify
+the new schedule.
+
+An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
+stops, with no limit of its own, and the swap holds the input relays of every part it replaces
+until it ends, so a part that delivered into a relay the swap already holds would wait for the swap
+while the swap waited for it. The registry decides the order with the typed change, from the
+schedule the domain runs:
+
+- Before it holds any relay, the swap stops every generator unit it replaces or moves, and every
+  ingestor unit it stops whose rows reach a relay it holds, through any number of routes, error
+  routes, correlation timeouts and running nodes; a read of materialized state carries no rows. A
+  node the same change drops counts too, since a node that has not applied the change yet still runs
+  it. Each finishes the work in its hands into relays nobody holds yet. An ingestor unit whose rows
+  reach no relay the swap holds stops under the swap's hold, so its intake ends no sooner than the
+  swap needs.
+- Then the swap stops each reingestor it replaces where it runs, in the order rows flow through
+  them. It holds that reingestor's input relays and waits for what entered them; the reingestor
+  drains the input it already received and flushes its output into its routes, and its routes
+  finish their deliveries into relays the swap does not hold yet.
+- Then it engages its main hold over every relay it holds, force-flushes the domain and replaces
+  the rest of what it changes.
+
+A domain's graph has no loops, so this order always exists, and no stop waits for a hold its own
+swap engaged. A part the swap replaces or moves stops under the state identity the new revision
+gives it, as it would under the main hold, so the last branch snapshot it writes is the one its
+replacement reads. An ingestor whose unit layout changes stops under the identity installed
+before the swap, since a unit the new layout removes has none afterwards.
 
 The force flush of an entity swap covers the domain's full current execution graph, as engaging any
 entity gate does ([Transaction Quiescence](transaction-quiescence.md)), on every node that applies
@@ -418,8 +448,8 @@ contract, not a loss.
 
 An entity swap that fails on a node never rebuilds the domain there. The swap records each part of
 the running execution it stops, replaces or starts, before the operation that can fail after it.
-When a later step fails, it puts the previous execution back, last change first, while the
-entities stay gated:
+When a later step fails, a hold that cannot be fenced included, it puts the previous execution
+back, last change first, while the entities stay gated, and only then opens every hold it engaged:
 
 - a processor unit's previous task starts again from the plan the domain last published, with the
   branches it handed over; a replacement that already took them hands them back first;
@@ -428,7 +458,10 @@ entities stay gated:
   emitter's held records, as it always has;
 - an ingestor starts again the units the swap stopped. The swap itself starts no ingestor unit: an
   ingestor is a source, so the units the desired revision places on a node start when the revision
-  activates, once every node has prepared it, as after a rebuild;
+  activates, once every node has prepared it, as after a rebuild. Stopping an ingestor's units
+  never fails the swap: an ingestor's own step fails a committed change only while an MQTT
+  replacement prepares or retires a broker session, as described below, so its units start again
+  when another part of the change fails;
 - a relay gets back its previous partition count's services and owner tasks, and a rebound or
   materialized node its previous placement and state tasks;
 - every consumer registration a previous task had is restored, and the routing, state identities
@@ -450,6 +483,11 @@ again on what it left at its broker, with what the broker kept for it meanwhile.
 replacement instance still owes its shared session outlives the domain execution on its node. A
 swap or rebuild that would let that instance run elsewhere under the same session and subscription
 retires the session first, while the change can still fail, and its failure fails the change there.
+A rebuild never puts the previous execution back, so nothing else it owes at a broker fails it: it
+retires the preceding sessions and subscriptions best-effort, reports every failure, and, for MQTT,
+records what each replacement instance it starts owes the session the change left it. A broker that
+does not answer is then the transient error of the instance, which retires its session before it
+first subscribes ([MQTT session retirement](./connector-contract.md#mqtt-session-retirement)).
 
 The swap then fails. The node keeps the previous revision as the one it applied, records the
 failure and its reason in its [application progress](./command-completion.md#application-progress),
@@ -482,7 +520,10 @@ offsets.
 
 The affected relay gates remain closed through publication. An already buffered owner batch takes
 its permit before fan-out: it finishes under the prior consumer set if admitted before the fence,
-or waits for the swap and fans out to the published consumer set.
+or waits for the swap and fans out to the published consumer set. A producer whose batch finds the
+owner's buffer full waits for room before it takes its permit, so the fence never waits for a
+producer that waits for the owner, whose next fan-out waits for the swap. A node that tries a
+failed swap again while records are still in motion therefore reaches its swap at once.
 
 A forced ownership change additionally identifies the input relays of its reassigned nodes. Once
 their local dispatch gates close, installation retires the preceding channel generation of each
@@ -497,8 +538,8 @@ The decision requires an actual execution-owner change: retained recovery metada
 replica-only assignment change does not retire delivery channels.
 
 This removes the remote admission wait on a paused or partitioned former owner from graph
-installation. Admission reconciliation retains its existing five-second budget per interrupted
-attempt, independently of the entity gate deadline and the remote admission's longer total budget.
+installation. Admission reconciliation asks the former owner again until it answers, membership
+removes it, or the delivery's admission bound passes, independently of the entity gate deadline.
 Other local preparation and drain work retain their own bounds. Admission that already won keeps
 its record-ACK obligations; an unconfirmed outcome fails those obligations and the acknowledged
 ingestor retries using the replacement channel. Recovery can replay records already processed, so
@@ -523,9 +564,9 @@ composition passes those typed choices to the connector without inventing a posi
 provisioned cursor. A reingestor binds its source predicates and
 incoming-branch materialized dependencies before attaching relay inputs. Initial build, entity
 swap, reassignment, memory-pressure resume, and Kafka domain-offset placement all use those
-typed contracts. Entrypoint route plans carry either an unbranched destination or a program that
+typed contracts. Entrypoint route plans carry either an unparametrized destination or a program that
 constructs its key. Each reingestor destination parametrization is validated against every input
-relay's parametrization before planning. Branch state remains local to each concrete branch.
+relay's parametrization before planning. Branch state remains local to each branch.
 Transport headers remain connector-owned and enter a relay only when copied into schema-backed
 fields.
 
@@ -538,8 +579,10 @@ same plans, so removing an ingestor after `STOP` can still release its MQTT sess
 host prepares its rendered client configurations, connector plan and resource mounts once
 per logical declaration on a node. Unit starts clone that immutable plan with their own read-ahead
 metric handle, preserving the global instance indices and avoiding repeated identity scans.
-Its connector compares validated session identities and subscriptions, cleans up obsolete identities
-best-effort, and prepares changed sessions at the replacement endpoint before its ingestor starts.
+Its connector compares validated session identities and subscriptions and cleans up obsolete
+identities best-effort. An entity swap then prepares the changed sessions at the replacement
+endpoint before its ingestor starts; after a rebuild, the replacement instance that starts retires
+its own changed session before it first subscribes.
 No Model, ingestor driver, or registry guard is retained across this transition. Ordinary shutdown
 and ownership transfer with an unchanged input preserve external sessions. For Pulsar, a changed
 owned input reaches retirement too: the connector compares the two resolved service endpoints,
@@ -568,19 +611,24 @@ Models, ACK maps, or runtime state. [Connector Crates And The Connector Contract
 external transport's header, retry, ACK, and commit behavior. [Client Session Protocol](./client-session-protocol.md)
 owns native consumer delivery and settlement.
 
-An error route is keyed by its domain, owning node, optional source route, and destination relay.
-The planner resolves the eligible original input, the optional all-nullable partial output,
-captured materialized-state shape, destination schema and exact branch, flush policy, and ordered
-assignments. Installation binds its program against local capabilities once. A failed record
-uses that bound plan with a structured, non-sensitive error reference, code, operation, fields,
-and timestamp. A handler failure cannot invoke the same handler recursively; an unavailable
-route is reported and does not acknowledge the source record. A route change replaces its bound
-plan with the installed revision. Buffered plans retain their prepared delivery queue and exact
-worker handle. Binding starts no worker and retires no active route. Successful running publication
-activates each prepared worker once, retires unselected/replaced workers and publishes the complete
-routing snapshot. Failed and passive builds cannot replace running delivery. Subsequent failed
-records send through the bound handle, selecting retirement against bounded queue admission;
-accepted deliveries drain through the worker that already owns them. [Errors And Diagnostics](./errors-and-diagnostics.md) owns the
+A list of error arms is found by its node and the place of its route there, or by the node alone for
+an emitter, and a list that writes no arm has no plan. Each `SEND TO` is keyed by its domain, owning
+node, that place, the position of its arm, the position of the action in the arm, and its
+destination relay, so two routes to one relay never share one. The planner resolves the eligible
+original input, the optional all-nullable partial output, captured materialized-state shape, each
+condition, and each record's destination schema and exact branch, flush policy, and ordered
+assignments. Installation binds the programs against local capabilities once and keeps each node's
+bound lists beside its error counters, so one lookup of a failed record's node finds both. The
+record is offered to its bound list with a structured, non-sensitive error reference, class,
+operation, fields, and timestamp. An arm that fails is reported and does not acknowledge the source
+record, and no arm is offered that failure. A change of arms replaces the bound lists with the
+installed revision. Buffered plans retain their prepared delivery queue and exact worker handle.
+Binding starts no worker and retires no active route. Successful running publication activates each
+prepared worker once, retires unselected/replaced workers and publishes the complete routing
+snapshot. Failed and passive builds cannot replace running delivery. Subsequent failed records send
+through the bound handle and wait for room in its bounded queue. Accepted deliveries drain through
+the worker that already owns them, and a record whose worker retired before it had room is published
+at once by the row that raised it. [Errors And Diagnostics](./errors-and-diagnostics.md) owns the
 error taxonomy and public reporting contract.
 
 ## Placement, Resources, And Recovery
@@ -678,8 +726,8 @@ artifact, so it is not an independently persisted or user-editable graph.
 
 ## Task Dependency Binding
 
-Installation publishes bound message-error plans inside the domain routing snapshot. A failed
-record retains that snapshot while executing its prepared route. Entity state identity and
+Installation publishes the bound error arms inside the domain routing snapshot. A failed record
+retains that snapshot while the arms of its route handle it. Entity state identity and
 checkpoint primary/executors/replicas publish through one stable assignment slot before reset callbacks;
 WASM states retain that slot across schedule replacements. Task startup also binds connector
 status, accounting, metric, freeze and domain-clock dependencies. Their runtime registries serve

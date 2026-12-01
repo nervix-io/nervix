@@ -1,27 +1,25 @@
-//! Redis Pub/Sub ingestor runtime composition.
+//! Redis Pub/Sub ingestor composition from its typed start plan.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the Redis Pub/Sub connector plan with host-owned intake, whose quiesce
-//!   buffers or drops what the subscription keeps receiving.
-//! - **Depends on.** The connector ingestor contract, the Redis connector, and pre-resolved runtime
-//!   execution handles.
-//! - **Must not know.** The Redis driver, subscription lifecycle, Plexus parsing, registry
-//!   validation, or placement computation.
+//! - **Owns.** Converting the decided Redis Pub/Sub plan to its connector's plan.
+//! - **Depends on.** The composition path, the Redis connector and the decided start plan.
+//! - **Must not know.** The Redis driver, subscription lifecycle, how the host takes in what the
+//!   subscription keeps receiving, Plexus parsing, registry validation, or placement computation.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use error_stack::ResultExt as _;
-use nervix_connector::IngestorConnector as _;
+use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_redis::{RedisPubSubIngestor, RedisPubSubIngestorPlan};
+use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
-    IngestorConnectorStartError, IngestorStartError,
-    connector::{BrokerIngestorStart, IngestorStart},
+    IngestorStartError,
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition},
 };
 
 const _: () = assert!(matches!(
@@ -29,41 +27,24 @@ const _: () = assert!(matches!(
     nervix_models::IngestorEntityKind::Redis(nervix_models::RedisIngestorEntity::PubSub)
 ));
 
-impl RedisPubSubIngestorStartPlan {
-    pub(super) async fn compose(
+impl IngestorComposition for RedisPubSubIngestorStartPlan {
+    type Connector = RedisPubSubIngestor;
+    type Loop = BrokerLoop;
+    type Client = ResolvedClientConfig;
+
+    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+        self.mode.acknowledgement()
+    }
+
+    async fn connector_plan(
         self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let RedisPubSubIngestorStartPlan {
-            client,
-            subscription,
-            mode,
-        } = self;
-        let resolved = runtime
-            .resolve_client_config(&ingestor.domain, client.mount.as_ref(), &client.config)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let Some(dns) = runtime.dns() else {
-            return Err(
-                ingestor.connector_start_failure(IngestorConnectorStartError::NodeDnsUnavailable)
-            );
-        };
-        let connector = RedisPubSubIngestorPlan::new(
-            resolved.entries,
-            subscription,
-            dns.clone(),
-            runtime.outward_tls(),
-        )
-        .change_context_lazy(|| ingestor.initialize_failure())?;
-        BrokerIngestorStart {
-            connector,
-            instances: NonZeroU64::MIN,
-            acknowledgement: mode.acknowledgement(),
-            buffered_intake: true,
-            flush_each_intake: false,
-            client_mounts: resolved.mounts.into_iter().collect(),
-        }
-        .open::<RedisPubSubIngestor>(runtime, ingestor)
-        .await
+        _unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<RedisPubSubIngestorPlan, IngestorStartError> {
+        Ok(RedisPubSubIngestorPlan::new(
+            client.entries,
+            self.subscription,
+        ))
     }
 }

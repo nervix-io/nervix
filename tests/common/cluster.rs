@@ -103,7 +103,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SanType, date_time_ymd,
 };
-use redis::AsyncCommands;
+use redis::{AsyncCommands, acl::Rule as AclRule};
 use rumqttc::{
     AsyncClient, Event as MqttEvent, Incoming, MqttOptions, PublishOptions, QoS, SessionMode,
 };
@@ -207,6 +207,13 @@ const _: () = assert!(
     "scenario cleanup must end well before the watchdog of a node a scenario stops itself"
 );
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// How long a credential probe gives a node, from the probe's start, to accept one of the
+/// connections it dials. The probe dials again within 50 milliseconds of each refusal, so a node
+/// that accepted its credentials would have connected it well within this window, on a loaded
+/// host too.
+const CREDENTIAL_PROBE_REFUSAL_WINDOW: Duration = Duration::from_secs(2);
+/// How long a credential probe waits for the first connection it dials to end, on a loaded host.
+const CREDENTIAL_PROBE_ATTEMPT_BUDGET: Duration = Duration::from_secs(60);
 /// How long a scenario waits for a stopped node's run to leave another node's live gossip. The
 /// failure detector declares a run dead once eight of its smoothed heartbeat intervals pass in
 /// silence. That interval never exceeds the twenty-gossip-interval cap on a sample, ten seconds at
@@ -765,15 +772,15 @@ pub(crate) struct StoppedNodeDatabase {
 enum RestartArrangement<'a> {
     /// Every node starts again as it stopped.
     Unchanged,
-    /// The bootstrap node holds the first heartbeat this voter relays and fails its health probes,
-    /// so the scenario observes scheduling while the voter looks unavailable.
+    /// The bootstrap node holds the first heartbeat this voter relays, so the scenario observes
+    /// scheduling while the voter's gossip looks dead to it. The voter answers its health probes.
     RelayedVoter(&'a str),
     /// The first runtime installation this node begins waits until the scenario releases it.
     HeldRuntimeInstallation(&'a str),
     /// This node runs and gossips as soon as it starts, but the restart counts it ready only once
-    /// the restarted cluster's leader has ended its startup voter observation, as a loaded host can
-    /// keep a live node from reporting ready.
-    ReadyAfterStartupObservation(&'a str),
+    /// a leader of the restarted cluster has judged every voter, as a loaded host can keep a live
+    /// node from reporting ready.
+    ReadyAfterVoterJudgement(&'a str),
 }
 
 impl<'a> RestartArrangement<'a> {
@@ -784,14 +791,14 @@ impl<'a> RestartArrangement<'a> {
             Self::RelayedVoter(voter) => Some(voter),
             Self::Unchanged
             | Self::HeldRuntimeInstallation(_)
-            | Self::ReadyAfterStartupObservation(_) => None,
+            | Self::ReadyAfterVoterJudgement(_) => None,
         }
     }
 
-    /// The node the restart counts ready only once the leader's startup voter observation ended.
-    fn ready_after_startup_observation(self) -> Option<&'a str> {
+    /// The node the restart counts ready only once a leader has judged every voter.
+    fn ready_after_voter_judgement(self) -> Option<&'a str> {
         match self {
-            Self::ReadyAfterStartupObservation(node) => Some(node),
+            Self::ReadyAfterVoterJudgement(node) => Some(node),
             Self::Unchanged | Self::RelayedVoter(_) | Self::HeldRuntimeInstallation(_) => None,
         }
     }
@@ -2150,10 +2157,8 @@ impl Cluster {
         .map_err(|error| io::Error::other(error.to_string()))?;
         let options = TransportOptions {
             connection_setup_timeout: Duration::from_millis(750),
-            request_timeout: Duration::from_millis(750),
             reconnect_backoff: Duration::from_millis(25),
             max_reconnect_backoff: Duration::from_millis(50),
-            shutdown_drain_timeout: Duration::from_millis(250),
             ..TransportOptions::default()
         };
         let dns = DnsResolver::load(
@@ -2183,39 +2188,106 @@ impl Cluster {
             "localhost"
         };
         let peer_target = PeerTarget::new(target_addr, server_name);
-        let attempt = if let InterconnectCredentialFault::WrongNodeIdentity = fault {
-            let addressed_node = ClusterNodeName::parse("node-254").map_err(io::Error::other)?;
-            transport.register_outbound_target(addressed_node.clone(), peer_target.endpoint());
-            transport
-                .send(
-                    &addressed_node,
-                    Envelope::Control(ControlEnvelope::RuntimeErrorEvent(RuntimeErrorEvent {
-                        message: "interconnect identity probe".to_string(),
-                        error: None,
-                    })),
-                )
-                .await
-                .map_err(io::Error::other)
-        } else {
-            // The probe dials a bootstrap host of a cluster the probing credentials claim.
-            let bootstrap =
-                transport.bootstrap_target(peer_target, BootstrapExpectation::AnyMember);
-            match bootstrap.await {
-                Ok(peer_node_id) => transport
+        let attempt = async {
+            if let InterconnectCredentialFault::WrongNodeIdentity = fault {
+                let addressed_node =
+                    ClusterNodeName::parse("node-254").map_err(io::Error::other)?;
+                transport.register_outbound_target(addressed_node.clone(), peer_target.endpoint());
+                transport
                     .send(
-                        &peer_node_id,
+                        &addressed_node,
                         Envelope::Control(ControlEnvelope::RuntimeErrorEvent(RuntimeErrorEvent {
-                            message: "interconnect credential probe".to_string(),
+                            message: "interconnect identity probe".to_string(),
                             error: None,
                         })),
                     )
                     .await
-                    .map_err(io::Error::other),
-                Err(error) => Err(io::Error::other(error)),
+                    .map_err(io::Error::other)
+            } else {
+                // The probe dials a bootstrap host of a cluster the probing credentials claim.
+                let bootstrap =
+                    transport.bootstrap_target(peer_target, BootstrapExpectation::AnyMember);
+                match bootstrap.await {
+                    Ok(peer_node_id) => transport
+                        .send(
+                            &peer_node_id,
+                            Envelope::Control(ControlEnvelope::RuntimeErrorEvent(
+                                RuntimeErrorEvent {
+                                    message: "interconnect credential probe".to_string(),
+                                    error: None,
+                                },
+                            )),
+                        )
+                        .await
+                        .map_err(io::Error::other),
+                    Err(error) => Err(io::Error::other(error)),
+                }
             }
         };
-        transport.shutdown().await;
-        attempt
+        let outcome = Self::judge_credential_probe(&transport, target_node_id, attempt).await;
+        // The probe holds no stream past its one message, so a short ceiling only guards the
+        // harness against a connection that never ends.
+        transport
+            .shutdown(Some(
+                nervix_interconnect::ExchangeDeadline::OperationCeiling(
+                    nervix_primitives::time::Instant::now() + Duration::from_millis(250),
+                ),
+            ))
+            .await;
+        outcome
+    }
+
+    /// Waits for a credential probe's `attempt` to end, and judges it.
+    ///
+    /// A node refuses invalid credentials by refusing every connection the probe dials, which
+    /// ends no exchange: a send waits for a connection its peer accepts for as long as its caller
+    /// lets it. The probe is that caller. Once the refusal window has passed with at least one of
+    /// its connections refused and none established, the node has rejected the probe. Any
+    /// connection it established means the node accepted the probe's credentials.
+    async fn judge_credential_probe(
+        transport: &Transport,
+        target_node_id: &str,
+        attempt: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let started = Instant::now();
+        let mut attempt = std::pin::pin!(attempt);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                result = &mut attempt => return result,
+                () = sleep(POLL_INTERVAL) => {}
+            }
+            let counters = transport.snapshot().counters;
+            let established = counters
+                .connections_established
+                .iter()
+                .any(|count| *count > 0);
+            if established {
+                return Ok(());
+            }
+            let refused = counters
+                .connection_failures
+                .iter()
+                .flatten()
+                .any(|count| *count > 0);
+            let waited = started.elapsed();
+            if refused && waited >= CREDENTIAL_PROBE_REFUSAL_WINDOW {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!(
+                        "node '{target_node_id}' accepted none of the probe's connections within \
+                         {CREDENTIAL_PROBE_REFUSAL_WINDOW:?}; refused connections by pool class \
+                         and reason: {:?}",
+                        counters.connection_failures
+                    ),
+                ));
+            }
+            assert!(
+                waited < CREDENTIAL_PROBE_ATTEMPT_BUDGET,
+                "no connection the credential probe dialed to node '{target_node_id}' ended \
+                 within {CREDENTIAL_PROBE_ATTEMPT_BUDGET:?}"
+            );
+        }
     }
 
     /// Signals a node to exit without waiting for the process. Scenarios that observe a
@@ -2307,43 +2379,43 @@ impl Cluster {
             .await
     }
 
-    /// Restarts every node with `node` counted ready only once the restarted cluster's leader has
-    /// ended its startup voter observation, as when a loaded host keeps a node that already runs
-    /// and gossips from reporting ready.
-    pub(crate) async fn restart_with_node_ready_after_startup_observation(
+    /// Restarts every node with `node` counted ready only once a leader of the restarted cluster
+    /// has judged every voter, as when a loaded host keeps a node that already runs and gossips
+    /// from reporting ready.
+    pub(crate) async fn restart_with_node_ready_after_voter_judgement(
         &mut self,
         node: &str,
     ) -> io::Result<()> {
-        self.restart_arranged(RestartArrangement::ReadyAfterStartupObservation(node))
+        self.restart_arranged(RestartArrangement::ReadyAfterVoterJudgement(node))
             .await
     }
 
     /// Starts every node of a restarted cluster at once, as a restart of the whole cluster does,
     /// and returns once each of them is ready, each inside its own startup budget nested in the
     /// restart's. Starting each node only once the one before it is ready would hold the last voter
-    /// back by every earlier node's startup, which on a loaded host can outlast the grace a newly
-    /// started leader gives voters it has not yet observed before it fails their work over. The
-    /// node `ready_after_startup_observation` names counts as ready only once a leader of the
-    /// restarted cluster has ended that observation, so a restart that waited for it before
-    /// starting the next node would start that node only after the grace.
+    /// back by every earlier node's startup, which on a loaded host can outlast the unavailability
+    /// timeout after which the leader's probes of a voter that has not started record it lost. The
+    /// node `ready_after_voter_judgement` names counts as ready only once a leader of the restarted
+    /// cluster has judged every voter, so a restart that waited for it before starting the next
+    /// node would start that node only once it was recorded lost.
     async fn start_restarted_nodes_together(
         &mut self,
         construction: PhaseDeadline,
-        ready_after_startup_observation: Option<&str>,
+        ready_after_voter_judgement: Option<&str>,
     ) -> io::Result<()> {
         let mut startups = Vec::with_capacity(self.nodes.len());
         for handle in self.nodes.values_mut() {
-            let ready_after_observation_end =
-                ready_after_startup_observation == Some(handle.spec.node_id.as_str());
+            let ready_after_judgement =
+                ready_after_voter_judgement == Some(handle.spec.node_id.as_str());
             startups.push(async move {
                 let node = node_name(&handle.spec.node_id);
                 let budget = construction.nested(NODE_STARTUP_BUDGET);
                 NodeStartup::start(&node, handle, budget, StartupRetryPolicy::Transient)
                     .await
                     .map_err(io::Error::other)?;
-                if ready_after_observation_end {
+                if ready_after_judgement {
                     handle
-                        .wait_for_startup_voter_observation_end(construction)
+                        .wait_for_restarted_voter_judgement(construction)
                         .await?;
                 }
                 Ok::<(), io::Error>(())
@@ -2433,15 +2505,13 @@ impl Cluster {
             RestartArrangement::RelayedVoter(voter) => {
                 self.fault_injection
                     .hold_restarted_voter_heartbeat(node_name(&bootstrap), node_name(voter));
-                self.fault_injection
-                    .fail_health_responses_between(node_name(&bootstrap), node_name(voter));
             }
             RestartArrangement::HeldRuntimeInstallation(node) => {
                 self.fault_injection
                     .pause_runtime_installation_on(node_name(node));
             }
-            RestartArrangement::ReadyAfterStartupObservation(_) => {
-                self.fault_injection.await_startup_voter_observation_end();
+            RestartArrangement::ReadyAfterVoterJudgement(_) => {
+                self.fault_injection.await_restarted_voter_judgement();
             }
         }
         if arrangement.relayed_voter().is_some() {
@@ -2455,12 +2525,12 @@ impl Cluster {
                 .complete(&leader, construction.nested(STATUS_WAIT_BUDGET))
                 .await?;
             self.fault_injection
-                .begin_startup_voter_observation(&node_name(&bootstrap));
+                .begin_relayed_voter_reconciliation(&node_name(&bootstrap));
             return Ok(());
         }
         self.start_restarted_nodes_together(
             construction,
-            arrangement.ready_after_startup_observation(),
+            arrangement.ready_after_voter_judgement(),
         )
         .await?;
         for node_id in &node_ids {
@@ -2806,14 +2876,6 @@ impl Cluster {
     pub(crate) async fn rabbitmq_queue_messages(&self, queue: &str) -> io::Result<usize> {
         let state = rabbitmq_queue_state(&self.dependencies, queue).await?;
         Ok(state.messages)
-    }
-
-    pub(crate) async fn wait_for_redis_channel_subscribers(
-        &self,
-        channel: &str,
-        expected: usize,
-    ) -> io::Result<()> {
-        wait_for_redis_channel_subscribers(&self.dependencies, channel, expected).await
     }
 
     pub(crate) async fn open_session(
@@ -3341,13 +3403,32 @@ impl Cluster {
     /// keeps every CreateTime as its producer wrote it, however far after the broker's clock, so a
     /// record whose timestamp no `DATETIME` holds reaches the topic whatever the broker's default.
     pub(crate) async fn create_kafka_metadata_topic(&self, topic: &str) -> io::Result<()> {
-        let admin = kafka_admin_client(&self.dependencies)?;
         let latest_create_time = i64::MAX.to_string();
         let definition = NewTopic::new(topic, 1, TopicReplication::Fixed(1))
             .set("message.timestamp.type", "CreateTime")
             .set("message.timestamp.after.max.ms", &latest_create_time)
             .set("retention.ms", "-1")
             .set("retention.bytes", "-1");
+        self.create_kafka_topic(topic, definition).await
+    }
+
+    /// Creates `topic` with one partition whose broker refuses every record batch larger than
+    /// `max_message_bytes`, the topic's own `max.message.bytes`, while a producer still takes it.
+    pub(crate) async fn create_kafka_topic_with_max_message_bytes(
+        &self,
+        topic: &str,
+        max_message_bytes: usize,
+    ) -> io::Result<()> {
+        let max_message_bytes = max_message_bytes.to_string();
+        let definition = NewTopic::new(topic, 1, TopicReplication::Fixed(1))
+            .set("max.message.bytes", &max_message_bytes);
+        self.create_kafka_topic(topic, definition).await
+    }
+
+    /// Creates the one-partition `topic` that `definition` describes and waits until the broker
+    /// serves it.
+    async fn create_kafka_topic(&self, topic: &str, definition: NewTopic<'_>) -> io::Result<()> {
+        let admin = kafka_admin_client(&self.dependencies)?;
         let options = AdminOptions::new().request_timeout(Some(Duration::from_secs(5)));
         let created = admin
             .create_topics(&[definition], &options)
@@ -4069,6 +4150,28 @@ impl Cluster {
         self.fault_injection.clear_emitter_client_fault(emitter);
     }
 
+    pub(crate) fn install_fake_emitter_topic(
+        &self,
+        emitter: &str,
+        topic: nervix_connector_fake::ProvisionedTopic,
+    ) {
+        let emitter = nervix_models::EmitterName::parse(emitter)
+            .assured("the scenario supplies a valid emitter name");
+        self.fault_injection
+            .install_fake_emitter_topic(emitter, topic);
+    }
+
+    pub(crate) fn fake_emitter_topic(
+        &self,
+        emitter: &str,
+    ) -> nervix_connector_fake::ProvisionedTopic {
+        let emitter = nervix_models::EmitterName::parse(emitter)
+            .assured("the scenario supplies a valid emitter name");
+        self.fault_injection
+            .fake_emitter_topic(&emitter)
+            .verified("the scenario installed a provisioned topic for this emitter")
+    }
+
     pub(crate) fn observe_emitter_opens(&self, emitter: &str) {
         let emitter = nervix_models::EmitterName::parse(emitter)
             .assured("the scenario supplies a valid emitter name");
@@ -4137,6 +4240,10 @@ impl Cluster {
 
     pub(crate) fn clear_ingestor_fault_on_all_nodes(&self, ingestor: &str) {
         self.fault_injection.clear_ingestor_fault(ingestor);
+    }
+
+    pub(crate) fn refuse_ingestor_credentials_on_all_nodes(&self, ingestor: &str) {
+        self.fault_injection.refuse_ingestor_credentials(ingestor);
     }
 
     pub(crate) async fn wait_for_interconnect_status(
@@ -5323,23 +5430,20 @@ impl NodeHandle {
         Ok(ClusterStatus::parse(status))
     }
 
-    /// Waits, inside the restart's budget, until a leader of the restarted cluster has ended its
-    /// startup voter observation, for a node the restart counts as ready only after that.
-    async fn wait_for_startup_voter_observation_end(
+    /// Waits, inside the restart's budget, until a leader of the restarted cluster has judged every
+    /// voter, for a node the restart counts as ready only after that.
+    async fn wait_for_restarted_voter_judgement(
         &self,
         construction: PhaseDeadline,
     ) -> io::Result<()> {
-        let ended = construction
-            .bound(
-                self.fault_injection
-                    .wait_for_startup_voter_observation_end(),
-            )
+        let judged = construction
+            .bound(self.fault_injection.wait_for_restarted_voter_judgement())
             .await;
-        match ended {
+        match judged {
             BeforeDeadline::Finished(()) => Ok(()),
             BeforeDeadline::Passed => Err(io::Error::other(format!(
-                "no leader of the restarted cluster ended its startup voter observation within \
-                 the restart's budget, so node '{}' never counted as ready",
+                "no leader of the restarted cluster judged every voter within the restart's \
+                 budget, so node '{}' never counted as ready",
                 self.spec.node_id
             ))),
         }
@@ -6780,6 +6884,33 @@ async fn rabbitmq_queue_state(
     })
 }
 
+/// Creates the Redis user `user`, who signs in with `password` and may run every command on every
+/// key but publish or subscribe to no channel, and returns the address that connects as that user.
+pub(crate) async fn create_redis_user_without_channels(
+    dependencies: &DependencyEndpoints,
+    user: &str,
+    password: &str,
+) -> io::Result<String> {
+    let address = dependencies.get(REDIS_ADDR)?;
+    let client = TestRedisClient::open(address)?;
+    let mut connection = client.connect().await?;
+    let rules = [
+        AclRule::On,
+        AclRule::AddPass(password.to_string()),
+        AclRule::AllKeys,
+        AclRule::AllCommands,
+        AclRule::ResetChannels,
+    ];
+    let created: redis::RedisResult<()> = connection.acl_setuser_rules(user, &rules).await;
+    created.map_err(io::Error::other)?;
+    let mut url = url::Url::parse(address).map_err(io::Error::other)?;
+    url.set_username(user)
+        .map_err(|()| io::Error::other("the Redis address names no host to sign in to"))?;
+    url.set_password(Some(password))
+        .map_err(|()| io::Error::other("the Redis address names no host to sign in to"))?;
+    Ok(url.into())
+}
+
 async fn publish_redis(
     dependencies: &DependencyEndpoints,
     channel: &str,
@@ -6886,7 +7017,9 @@ async fn redis_channel_subscriber_count(
         .unwrap_or(0))
 }
 
-async fn wait_for_redis_channel_subscribers(
+/// Waits until the Redis of `dependencies` counts `expected` subscribers of `channel`, whichever
+/// nodes hold them.
+pub(crate) async fn wait_for_redis_channel_subscribers(
     dependencies: &DependencyEndpoints,
     channel: &str,
     expected: usize,
@@ -7830,6 +7963,23 @@ impl SqsQueueHeld {
             ))
         })
     }
+}
+
+/// Deletes `queue` from the scenario's SQS service, as an operator would, so a client still sending
+/// to its URL is told the queue does not exist.
+pub(crate) async fn delete_sqs_queue(
+    dependencies: &DependencyEndpoints,
+    queue: &str,
+) -> io::Result<()> {
+    let client = sqs_client(dependencies).await?;
+    let queue_url = sqs_queue_url(&client, queue).await?;
+    client
+        .delete_queue()
+        .queue_url(queue_url)
+        .send()
+        .await
+        .map_err(io::Error::other)?;
+    Ok(())
 }
 
 /// Creates `queue` on the scenario's SQS service, which serves in-process and real-process

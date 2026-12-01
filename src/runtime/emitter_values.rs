@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** Binding one emitter's lowered `VALUES` mapping once, evaluating it once per batch
 //!   into an Arrow batch of mapped columns, the rows each batch still has to write, handing a row
-//!   emitter every run of successive projected batches of one source relay and concrete branch in one
+//!   emitter every run of successive projected batches of one source relay and branch in one
 //!   write, and handing a row request emitter each projected batch to prepare requests from, whose
 //!   prepared requests the emitter retains and hands back until the emitter answers for them.
 //! - **Depends on.** The VM's compile and execute API, Arrow batches, the connector contract's row
@@ -89,7 +89,7 @@ impl EmitterConnector for MappedRowEmitter {
     }
 
     /// Writes every buffered batch, projecting each once and handing the emitter each run of
-    /// successive batches of one source relay and concrete branch in one call.
+    /// successive batches of one source relay and branch in one call.
     ///
     /// A row emitter answers for each mapped row by its position, so a row it left unresolved is
     /// projected again by the next attempt and nothing is retained between attempts.
@@ -206,8 +206,8 @@ impl MappedRowEmitter {
     }
 }
 
-/// The source relay and concrete branch a buffered batch came from, which every batch of one write
-/// shares. A relay has one fixed named branch declaration, so the relay and the concrete key
+/// The source relay and branch a buffered batch came from, which every batch of one write
+/// shares. A relay has one fixed named parametrization, so the relay and the concrete key
 /// together identify the exact branch.
 #[derive(PartialEq)]
 struct CarrierSource {
@@ -215,7 +215,7 @@ struct CarrierSource {
     branch: Option<BranchKey>,
 }
 
-/// Successive projected batches of one source relay and concrete branch, which one write carries.
+/// Successive projected batches of one source relay and branch, which one write carries.
 struct ProjectedRun {
     source: CarrierSource,
     carriers: Vec<ProjectedValueRows>,
@@ -383,15 +383,20 @@ impl CompiledSqlValuesProgram {
 }
 
 fn compile_sql_values_program(
-    label: &'static str,
-    namespace: &'static str,
     emitter: &EmitterName,
     mapping: &MappedValuesPlan,
     input_schema: StdArc<arrow_schema::Schema>,
     udfs: Option<&UdfExecutor>,
     vm_settings: nervix_vm::VmSettings,
 ) -> error_stack::Result<CompiledSqlValuesProgram, MappedValuesError> {
-    let parsed = &mapping.program;
+    let MappedValuesPlan {
+        label,
+        namespace,
+        columns,
+        program: parsed,
+    } = mapping;
+    let label = *label;
+    let namespace = *namespace;
     let empty_emitter_schema =
         StdArc::new(arrow_schema::Schema::new(Vec::<arrow_schema::Field>::new()));
     let infer_bindings = vec![
@@ -437,7 +442,7 @@ fn compile_sql_values_program(
         let Some(index) = site.operation_index.map(|index| index.arch_into()) else {
             continue;
         };
-        let Some(column) = mapping.columns.get(index) else {
+        let Some(column) = columns.get(index) else {
             continue;
         };
         let internal_target = format!("{namespace}.c{index}");
@@ -484,10 +489,6 @@ fn compile_sql_values_program(
 /// What one emitter's `VALUES` mapping is compiled from.
 pub(in crate::runtime) struct MappedValuesProjectionInit<'a> {
     pub(in crate::runtime) vm_settings: nervix_vm::VmSettings,
-    /// How this emitter names itself in diagnostics, such as `ClickHouse`.
-    pub(in crate::runtime) label: &'static str,
-    /// The expression scope this emitter's mapped columns are written through, such as `clickhouse`.
-    pub(in crate::runtime) namespace: &'static str,
     pub(in crate::runtime) emitter: &'a EmitterName,
     pub(in crate::runtime) mapping: &'a MappedValuesPlan,
     pub(in crate::runtime) input_schema: StdArc<arrow_schema::Schema>,
@@ -513,27 +514,18 @@ impl MappedValuesProjection {
     ) -> error_stack::Result<Self, MappedValuesError> {
         let MappedValuesProjectionInit {
             vm_settings,
-            label,
-            namespace,
             emitter,
             mapping,
             input_schema,
             udfs,
         } = init;
-        let program = compile_sql_values_program(
-            label,
-            namespace,
-            emitter,
-            mapping,
-            input_schema,
-            udfs,
-            vm_settings,
-        )?;
+        let program =
+            compile_sql_values_program(emitter, mapping, input_schema, udfs, vm_settings)?;
         let target_columns = mapping.columns.clone();
         let output_fields = program.program.output_schema.fields();
         if output_fields.len() != target_columns.len() {
             return Err(Report::new(MappedValuesError::ColumnCount {
-                label,
+                label: mapping.label,
                 emitter: emitter.clone(),
                 produced: output_fields.len(),
                 mapped: target_columns.len(),
@@ -783,7 +775,7 @@ mod tests {
                 named::<FieldName>("tenant"),
                 RuntimeValue::String(tenant.to_string()),
             )])
-            .expect("one string field makes a concrete branch key")
+            .expect("one string field makes a branch key")
         });
         EmitterPublishBatch::from_input(named(relay), batch, Timestamp::from_unix_nanos(7))
     }
@@ -856,8 +848,6 @@ mod tests {
 
         MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "ClickHouse",
-            namespace: "clickhouse",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
@@ -963,8 +953,6 @@ mod tests {
             .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "Iceberg",
-            namespace: "iceberg",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
@@ -1000,8 +988,6 @@ mod tests {
             .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "ClickHouse",
-            namespace: "clickhouse",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
@@ -1178,8 +1164,6 @@ mod tests {
             .expect("the mapping should lower");
         MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "OTEL",
-            namespace: "otel",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: input_schema().arrow_schema(),
@@ -1347,8 +1331,6 @@ mod tests {
             .assured("the syntactically valid fixture mapping lowers before type checking");
         let report = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "ClickHouse",
-            namespace: "clickhouse",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),

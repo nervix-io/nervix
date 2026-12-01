@@ -2,7 +2,8 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Preparing forced moves, revalidating their inputs and publishing or rejecting them.
-//! - **Depends on.** Cluster availability, committed planning inputs and the recovery coordinator.
+//! - **Depends on.** The member runs placement counts on, committed planning inputs and the
+//!   recovery coordinator.
 //! - **Must not know.** Placement rules, checkpoint contents or how a destination installs them.
 
 #![cfg_attr(
@@ -10,25 +11,23 @@
     nervix::layer(control_plane, reason = "owns automatic schedule publication")
 )]
 
-use std::collections::BTreeMap;
-
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{AutomaticScheduleInput, ConsensusError, GossipState};
+use nervix_consensus::{AutomaticScheduleInput, ConsensusError};
 use nervix_interconnect::ForcedOwnershipRecoveryRound;
-use nervix_models::{ClusterNodeIncarnation, ClusterNodeName, DomainSchedule};
+use nervix_models::DomainSchedule;
 use tracing::{info, warn};
 
 use super::{
-    ownership_handoff::{ForcedOwnershipRecoveryCoordinator, ForcedRecoveryPreparations},
-    schedule_planning::DomainSchedulePlanningSnapshot,
+    member_runs::MemberRuns,
+    ownership_handoff::{
+        ForcedOwnershipRecoveryCoordinator, ForcedRecoveryPreparations, ForcedRecoveryReadiness,
+    },
     session_service::SessionServiceImpl,
 };
 
 pub(super) struct AutomaticSchedulePublication<'a> {
     pub(super) committed: &'a AutomaticScheduleInput,
-    pub(super) availability: &'a GossipState,
-    pub(super) health_revision: u64,
-    pub(super) live_node_incarnations: &'a BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    pub(super) member_runs: &'a MemberRuns,
 }
 
 impl SessionServiceImpl {
@@ -41,7 +40,9 @@ impl SessionServiceImpl {
     ) -> bool {
         let domain = schedule.domain.clone();
         let fence = inputs.committed.fence();
+        let node_incarnations = inputs.member_runs.incarnations();
         let mut preparations = None;
+        let mut readiness = ForcedRecoveryReadiness::Ready;
         if let Some(current) = current {
             let coordination = self
                 .inner
@@ -53,7 +54,7 @@ impl SessionServiceImpl {
                 coordination,
             };
             let attempts = preparations.insert(ForcedRecoveryPreparations::new(self, round));
-            ForcedOwnershipRecoveryCoordinator {
+            readiness = ForcedOwnershipRecoveryCoordinator {
                 recovery_budget: inputs
                     .committed
                     .runtime_state()
@@ -64,32 +65,26 @@ impl SessionServiceImpl {
                 runtime: &self.inner.runtime,
                 interconnect: &self.inner.interconnect,
                 local_node_id: self.inner.consensus.local_node_id(),
-                node_incarnations: inputs.live_node_incarnations,
+                node_incarnations: &node_incarnations,
             }
             .prepare_schedule(current, &mut schedule, attempts)
             .await;
         }
 
-        let unpublished_reason = if self.inner.consensus.current_leader_tenure().as_ref()
+        let unpublished_reason = if readiness == ForcedRecoveryReadiness::BudgetPassed {
+            Some("a forced recovery reached its budget while the replicas it waited for lived")
+        } else if self.inner.consensus.current_leader_tenure().as_ref()
             != Some(fence.leader_tenure())
         {
             Some("the automatic decision's leader tenure changed")
-        } else if !self
-            .inner
-            .cluster
-            .peer_health_scheduling_revision_is_current(inputs.health_revision)
-        {
-            Some("the peer-health inputs to availability changed")
         } else {
-            let current_availability = self.inner.cluster.availability_state().await;
-            let topology = inputs.committed.topology();
-            (!DomainSchedulePlanningSnapshot::same_eligibility(
-                inputs.availability,
-                &current_availability,
-                topology.voters(),
-                topology.cordoned(),
-            ))
-            .then_some("live or placement-eligible voter incarnations changed")
+            // The committed topology is fenced where the schedule applies. This node's own evidence
+            // is not committed, so it is read again here: a run recorded lost that answers again
+            // while its work was being prepared elsewhere keeps that work.
+            let evidence = self.inner.cluster.run_evidence().await;
+            let current = MemberRuns::of(inputs.committed.topology(), &evidence);
+            (!current.has_the_eligibility_of(inputs.member_runs))
+                .then_some("the member runs placement counts on changed")
         };
         if let Some(reason) = unpublished_reason {
             info!(

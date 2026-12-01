@@ -15,7 +15,7 @@ use crate::{
 
 fn inspected() -> CommandOutcome {
     let limits = SessionLimits::DEFAULT;
-    let mut encoder = StateRowsEncoder::unbranched(&limits);
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
     encoder
         .push_row(|cells| cells.push_u64(u64::MAX))
         .assured("one exact cell fits");

@@ -62,14 +62,13 @@ impl Fixture {
         let source_statement = format!(
             "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events' OFFSET BY DOMAIN \
              INSTANCES {instances} MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO \
-             events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR \
-             LOG"
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG"
         );
         for source in [
             "CREATE SCHEMA event (value I64)",
             "CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer)",
             "CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event",
-            "CREATE RELAY events SCHEMA event UNBRANCHED",
+            "CREATE RELAY events SCHEMA event UNPARAMETRIZED",
             "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
             &source_statement,
         ] {
@@ -205,7 +204,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     runtime
         .commit_domain_kafka_offset(
             source,
-            KafkaOffsetPosition {
+            DomainOffsetPosition {
                 topic: "events".to_owned(),
                 partition: 0,
                 offset: 41,
@@ -298,7 +297,7 @@ async fn a_single_unit_selects_and_persists_its_canonical_start_directly() {
             .start_single_kafka_unit(
                 &fixture.states[0],
                 7,
-                vec![KafkaOffsetPosition {
+                vec![DomainOffsetPosition {
                     topic: "events".to_owned(),
                     partition: 0,
                     offset,
@@ -319,7 +318,7 @@ async fn a_late_unit_adopts_the_canonical_cut_after_a_plain_resume() {
     let starts = [4, 7, 9]
         .into_iter()
         .enumerate()
-        .map(|(partition, offset)| KafkaOffsetPosition {
+        .map(|(partition, offset)| DomainOffsetPosition {
             topic: "events".to_owned(),
             partition: i32::try_from(partition).assured("the fixture has three partitions"),
             offset,
@@ -337,7 +336,7 @@ async fn a_late_unit_adopts_the_canonical_cut_after_a_plain_resume() {
         .runtime
         .commit_domain_kafka_offset(
             &fixture.states[1],
-            KafkaOffsetPosition {
+            DomainOffsetPosition {
                 topic: "events".to_owned(),
                 partition: 1,
                 offset: 41,
@@ -347,7 +346,7 @@ async fn a_late_unit_adopts_the_canonical_cut_after_a_plain_resume() {
         .assured("the initialized unit commits through its own owner");
     let competing = starts
         .into_iter()
-        .map(|position| KafkaOffsetPosition {
+        .map(|position| DomainOffsetPosition {
             offset: 99,
             ..position
         })

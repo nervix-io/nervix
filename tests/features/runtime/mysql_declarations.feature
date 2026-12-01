@@ -43,7 +43,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
       """
@@ -52,7 +52,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       CREATE MYSQL TABLE EMITTER outgoing FROM events TO db TABLE '<table>'
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -72,7 +72,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
       """
@@ -82,14 +82,14 @@ Feature: MySQL declarations describe the table and client Nervix can execute
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'seq' = input.seq, 'seq' = input.seq }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     And these Plexus statements are executed on the leader node
       """
       CREATE MYSQL TABLE EMITTER outgoing FROM events TO db TABLE 'Orders'
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     And these Plexus statements fail with "duplicate"
       """
@@ -155,7 +155,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix' };
       """
@@ -164,7 +164,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       CREATE MYSQL TABLE EMITTER outgoing FROM events TO db TABLE 'Orders'
         MODE <mode> RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = <mapping> }
         <clause> BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -182,7 +182,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( seq I64, data BYTES );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 2
         CONFIG { 'addr' = 'mysql://127.0.0.1:3306/nervix?require_ssl=true' };
       """
@@ -192,7 +192,7 @@ Feature: MySQL declarations describe the table and client Nervix can execute
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'seq' = input.seq, 'data' = input.data } ON CONFLICT <action>
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains

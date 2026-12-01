@@ -39,15 +39,15 @@ pub(super) struct ActivatedDomainSurfaces {
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
 }
 
-/// Every relay that keeps branch instances: each relay a planned ingestor or reingestor route
-/// writes into a branch, and every relay a branched processor reads or writes.
+/// Every relay that keeps branches: each relay a planned ingestor or reingestor route
+/// writes into a branch, and every relay a parametrized processor reads or writes.
 pub(super) fn branch_relays_from_plans(
-    specs: &BranchedNodeSpecs,
+    specs: &ParametrizedNodeSpecs,
     entrypoints: &EntrypointPlans,
 ) -> HashSet<RelayName> {
     let mut relays = HashSet::default();
     for route in entrypoints.routes() {
-        if route.branch.retention().is_some() {
+        if route.parametrization.retention().is_some() {
             relays.insert(route.relay.clone());
         }
     }
@@ -152,7 +152,7 @@ impl Runtime {
         capacity: NonZeroUsize,
         definition: RelaySubscriptionDefinition,
     ) -> RelayBoundaryFanout {
-        let use_branch_collapse = definition.is_branched();
+        let use_branch_collapse = definition.is_parametrized();
         let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone());
         let existing = self
             .inner
@@ -165,7 +165,7 @@ impl Runtime {
                 fanout.subscriptions().declare(definition);
                 return fanout;
             }
-            // Branching changed, which is a change of definition too: the replaced fan-out's
+            // Parametrization changed, which is a change of definition too: the replaced fan-out's
             // subscribers end before the replacement carries a batch.
             fanout.subscriptions().withdraw();
         }
@@ -205,9 +205,9 @@ impl Runtime {
         }
     }
 
-    /// Starts the branched entrypoint runtime every route of one ingestor or reingestor feeds, and
+    /// Starts the parametrized entrypoint runtime every route of one ingestor or reingestor feeds, and
     /// returns them with their senders keyed by the relay each route writes.
-    pub(in crate::runtime) fn start_branched_entrypoint_runtimes(
+    pub(in crate::runtime) fn start_parametrized_entrypoint_runtimes(
         &self,
         domain: &DomainName,
         identifier: &ModelName,
@@ -223,7 +223,7 @@ impl Runtime {
                 domain.clone(),
                 IngestorName::from(identifier),
                 template,
-                self.inner.branch_instance_expiration_scan_interval,
+                self.inner.branch_expiration_scan_interval,
             );
             senders.insert(root_relay, runtime.sender());
             runtimes.push(runtime);
@@ -297,8 +297,15 @@ impl Runtime {
         // Their futures stay indirect to bound this coordinator's debug poll frame.
         let retiring =
             self.retiring_ingestor_inputs(domain, revision.as_deref(), Some(local_node_id));
+        // The installed revision covers the whole domain, whatever units of it run here. It goes
+        // with the execution, which is removed below.
+        let previous_revision = self
+            .inner
+            .executions
+            .get(domain)
+            .map(|execution| execution.revision.clone());
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
-        Box::pin(self.stop_domain_ingestors(domain)).await;
+        Box::pin(self.stop_domain_ingestors(domain, self.domain_route_stop(domain))).await;
         // What an MQTT ingestor instance owes its broker session here outlives the execution; the
         // rebuild settles it only for an instance the revision no longer runs here.
         Box::pin(self.settle_mqtt_session_retirements_for_rebuild(
@@ -307,10 +314,26 @@ impl Runtime {
             Some(local_node_id),
         ))
         .await?;
-        for retirement in retiring.into_values() {
+        // What a replaced MQTT input leaves at its broker is retired on every node that runs units of
+        // the domain, and the instances that start here owe their sessions what it leaves behind.
+        // Nothing here fails the rebuild: a broker that does not answer is the transient error of
+        // the instance that retires its session as it starts.
+        let mut retiring_mqtt = BTreeMap::new();
+        for (name, retirement) in retiring {
             nervix_primitives::task::consume_budget().await;
-            Box::pin(self.retire_ingestor_input(retirement)).await?;
+            if retirement.mqtt_previous().is_some() {
+                retiring_mqtt.insert(name, retirement);
+            } else {
+                Box::pin(self.retire_ingestor_input(retirement)).await;
+            }
         }
+        Box::pin(self.retire_rebuilt_mqtt_inputs(
+            previous_revision.as_deref(),
+            revision.as_deref(),
+            Some(local_node_id),
+            retiring_mqtt,
+        ))
+        .await;
 
         let desired_start_version = match self.inner.domains.get(domain) {
             Some(state) => state.start_version,
@@ -387,7 +410,7 @@ impl Runtime {
             .change_context_lazy(build)?;
         let (shutdown_tx, _) = watch::channel(false);
         let mut relay_builders = HashMap::new();
-        let mut relay_branchings = HashMap::new();
+        let mut relay_parametrizations = HashMap::new();
         let mut relay_schemas = HashMap::new();
         let mut materialized_stream_specs = HashMap::new();
         let mut materialized_stream_owner_nodes = HashMap::new();
@@ -433,8 +456,8 @@ impl Runtime {
             .await
             .change_context(ExecutionBuildError::CompileUdfs)
             .change_context_lazy(build)?;
-        let all_branched_specs = &revision.processors;
-        let branch_relays = branch_relays_from_plans(all_branched_specs, entrypoints);
+        let all_parametrized_specs = &revision.processors;
+        let branch_relays = branch_relays_from_plans(all_parametrized_specs, entrypoints);
 
         let ActivatedDomainSurfaces {
             codecs,
@@ -452,7 +475,7 @@ impl Runtime {
                 .assured("the domain plan contains exactly the scheduled relays");
             // A unit this node owns shares its presence with the unit's state placement, which
             // outlives this execution; every other unit starts from a presence of its own.
-            let partitioning = RelayPartitioning::of(Some(&relay.branching));
+            let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
             let branch_relay = branch_relays.contains(&relay.name);
             let branch_presences = self
                 .relay_branch_presences(domain, &relay.name, partitioning, |unit| {
@@ -466,7 +489,10 @@ impl Runtime {
                 domain,
                 &relay.name,
                 relay.capacity,
-                RelaySubscriptionDefinition::new(relay.schema.clone(), relay.branching.clone()),
+                RelaySubscriptionDefinition::new(
+                    relay.schema.clone(),
+                    relay.parametrization.clone(),
+                ),
             ))
             .await;
             relay_builders.insert(
@@ -480,7 +506,7 @@ impl Runtime {
                     remote_runtime_consumers: Vec::new(),
                 },
             );
-            relay_branchings.insert(relay.name.clone(), relay.branching.clone());
+            relay_parametrizations.insert(relay.name.clone(), relay.parametrization.clone());
             relay_schemas.insert(relay.name.clone(), relay.schema.clone());
             if relay.materialized {
                 materialized_stream_specs.insert(
@@ -488,7 +514,7 @@ impl Runtime {
                     RuntimeMaterializedRelaySpec::new(
                         relay.schema.arrow_schema(),
                         relay.schema.vm_sensitivity(),
-                        relay.branching.clone(),
+                        relay.parametrization.clone(),
                     ),
                 );
                 materialized_stream_owner_nodes
@@ -694,7 +720,7 @@ impl Runtime {
         }
 
         let mut processor_input_specs = Vec::new();
-        for node_spec in &all_branched_specs.processors {
+        for node_spec in &all_parametrized_specs.processors {
             let Some(node) = revision.nodes.get(&NodeRef::new(
                 node_spec.spec.kind,
                 node_spec.spec.processor.clone(),
@@ -810,14 +836,14 @@ impl Runtime {
         let lookup_runtimes = lookup_specs.iter().cloned().collect::<HashMap<_, _>>();
         let previous_processor_plans = HashMap::default();
         let processor_plans = bind_published_processor_plans(
-            &all_branched_specs.processors,
+            &all_parametrized_specs.processors,
             ProcessorPlanBindingContext {
                 runtime: self,
                 domain,
                 local_node_id: Some(local_node_id),
                 relay_schemas: &relay_schemas,
                 relay_services: &relay_services,
-                relay_branchings: &relay_branchings,
+                relay_parametrizations: &relay_parametrizations,
                 materialized_stream_specs: &materialized_stream_specs,
                 lookups: &lookup_runtimes,
                 udfs: Some(&udf_executor),
@@ -829,12 +855,14 @@ impl Runtime {
         .await
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                     vm_settings: self.inner.vm_settings,
+                    counters: &message_errors,
                     relay_services: &relay_services,
                     materialized_stream_specs: &materialized_stream_specs,
                     lookups: &lookup_runtimes,
@@ -859,7 +887,7 @@ impl Runtime {
                     &shutdown_tx,
                     template,
                     inputs,
-                    self.inner.branch_instance_expiration_scan_interval,
+                    self.inner.branch_expiration_scan_interval,
                 ),
             );
         }
@@ -868,7 +896,7 @@ impl Runtime {
             vm_settings: self.inner.vm_settings,
             domain,
             relay_schemas: &relay_schemas,
-            relay_branchings: &relay_branchings,
+            relay_parametrizations: &relay_parametrizations,
             materialized_relay_specs: &materialized_stream_specs,
             lookups: &lookup_runtimes,
             udfs: Some(&udf_executor),
@@ -952,7 +980,7 @@ impl Runtime {
         }
 
         let ReingestorRuntimes {
-            branched_entrypoints,
+            parametrized_entrypoints,
             tasks: reingestor_tasks,
         } = self
             .start_reingestor_runtimes(
@@ -978,17 +1006,13 @@ impl Runtime {
                     domain,
                     DomainRoutingSnapshot {
                         passive_only: false,
-                        message_error_plans,
-                        message_errors: MessageErrorCounters::resolve(
-                            &self.inner.metrics,
-                            domain,
-                            &revision,
-                        ),
+                        error_arms,
+                        message_errors,
                         relay_schemas,
                         relay_services,
                         lookups: lookup_runtimes,
                         udfs: udf_executor,
-                        relay_branchings,
+                        relay_parametrizations,
                         materialized_stream_reads: self.materialized_relay_publications(
                             domain,
                             &materialized_stream_specs,
@@ -1003,7 +1027,7 @@ impl Runtime {
                         processor_plans,
                     },
                 ),
-                branched_entrypoints,
+                parametrized_entrypoints,
                 endpoint_routes,
                 node_tasks,
                 emitter_tasks,
@@ -1067,7 +1091,7 @@ impl Runtime {
             endpoint_routes,
         } = Box::pin(self.activate_domain_surfaces(domain, activation_plan)).await?;
         let mut relay_builders = HashMap::new();
-        let mut relay_branchings = HashMap::new();
+        let mut relay_parametrizations = HashMap::new();
         let mut relay_schemas = HashMap::new();
         let mut materialized_stream_specs = HashMap::new();
         let mut materialized_stream_owner_nodes = HashMap::new();
@@ -1078,10 +1102,13 @@ impl Runtime {
                     domain,
                     &relay.name,
                     relay.capacity,
-                    RelaySubscriptionDefinition::new(relay.schema.clone(), relay.branching.clone()),
+                    RelaySubscriptionDefinition::new(
+                        relay.schema.clone(),
+                        relay.parametrization.clone(),
+                    ),
                 )
                 .await;
-            let partitioning = RelayPartitioning::of(Some(&relay.branching));
+            let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
             relay_builders.insert(
                 relay.name.clone(),
                 RelayBoundaryBuilder {
@@ -1093,7 +1120,7 @@ impl Runtime {
                     remote_runtime_consumers: Vec::new(),
                 },
             );
-            relay_branchings.insert(relay.name.clone(), relay.branching.clone());
+            relay_parametrizations.insert(relay.name.clone(), relay.parametrization.clone());
             relay_schemas.insert(relay.name.clone(), relay.schema.clone());
             if relay.materialized {
                 materialized_stream_specs.insert(
@@ -1101,7 +1128,7 @@ impl Runtime {
                     RuntimeMaterializedRelaySpec::new(
                         relay.schema.arrow_schema(),
                         relay.schema.vm_sensitivity(),
-                        relay.branching.clone(),
+                        relay.parametrization.clone(),
                     ),
                 );
                 let node = revision
@@ -1154,12 +1181,14 @@ impl Runtime {
                 )
             })
             .collect::<HashMap<_, _>>();
-        let message_error_plans = Arc::new(
-            BoundMessageErrorRoutes::bind(
+        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let error_arms = Arc::new(
+            BoundErrorArms::bind(
                 revision.message_errors.clone(),
                 MessageErrorRouteBindingContext {
                     immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                     vm_settings: self.inner.vm_settings,
+                    counters: &message_errors,
                     relay_services: &relay_services,
                     materialized_stream_specs: &materialized_stream_specs,
                     lookups: &lookups,
@@ -1174,7 +1203,6 @@ impl Runtime {
             None => 0,
         };
         let transitions = relay_transitions(&revision);
-        let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
         Ok(DomainExecution {
             mqtt_ingestor_clients: HashMap::default(),
             revision,
@@ -1185,13 +1213,13 @@ impl Runtime {
                 domain,
                 DomainRoutingSnapshot {
                     passive_only: true,
-                    message_error_plans,
+                    error_arms,
                     message_errors,
                     relay_schemas,
                     relay_services,
                     lookups,
                     udfs: udf_executor,
-                    relay_branchings,
+                    relay_parametrizations,
                     materialized_stream_reads: self.materialized_relay_publications(
                         domain,
                         &materialized_stream_specs,
@@ -1206,7 +1234,7 @@ impl Runtime {
                     processor_plans: HashMap::default(),
                 },
             ),
-            branched_entrypoints: HashMap::default(),
+            parametrized_entrypoints: HashMap::default(),
             endpoint_routes,
             node_tasks: HashMap::default(),
             emitter_tasks: HashMap::default(),

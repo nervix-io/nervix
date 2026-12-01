@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** The definitions of the node unavailability timeout, the gossip interval, the
 //!   clock-skew tolerance, the gossip receive queue capacity and the gossip tombstone grace period,
-//!   their single defaults, the failure-detection intervals derived from the gossip interval, the
-//!   capability claim of the gossip bounds, and the group that holds them.
+//!   their single defaults, every value of the gossip failure detector, those it derives from the
+//!   gossip interval and those it fixes, the capability claim of the gossip bounds, and the group
+//!   that holds them.
 //! - **Depends on.** The vocabulary's setting classes, timing prerequisites and capability record,
 //!   and the native primitive channel bound.
 //! - **Must not know.** Command-line parsing or how membership observes a node.
@@ -34,8 +35,9 @@ use nervix_models::{
 use nervix_primitives::sync::Semaphore;
 use thiserror::Error;
 
-/// How many gossip intervals the failure detector assumes between a peer's heartbeats before it
-/// has observed any.
+/// How many gossip intervals long an assumed interval is. The failure detector counts a few of them
+/// beside the intervals it measured between a peer's heartbeats, so that the first few measured do
+/// not decide the peer's usual interval alone.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -58,6 +60,30 @@ const FAILURE_DETECTOR_INITIAL_GOSSIP_INTERVALS: u32 = 10;
 )]
 const FAILURE_DETECTOR_MAX_GOSSIP_INTERVALS: u32 = 20;
 
+/// How many of its usual intervals a peer may be silent, at most, while the failure detector still
+/// judges it live. Chitchat calls the silence divided by the usual interval phi.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Cluster Interconnect chapter fixes one rule for every node: a peer is dead \
+                  once its silence is more than eight of its usual intervals"
+    )
+)]
+const FAILURE_DETECTOR_PHI_THRESHOLD: f64 = 8.0;
+
+/// How many of a peer's newest heartbeat intervals the failure detector takes its usual interval
+/// from.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Cluster Interconnect chapter fixes one rule for every node: a peer's usual \
+                  interval is the mean of its newest 1,000 intervals"
+    )
+)]
+const FAILURE_DETECTOR_SAMPLING_WINDOW: usize = 1_000;
+
 /// How many gossip intervals a stopping node keeps gossiping after it advertised that it is
 /// terminating, so that the advertisement reaches its peers before it leaves.
 #[cfg_attr(
@@ -69,6 +95,18 @@ const FAILURE_DETECTOR_MAX_GOSSIP_INTERVALS: u32 = 20;
     )
 )]
 const TERMINATING_PROPAGATION_GOSSIP_INTERVALS: u32 = 2;
+
+/// How long a run the failure detector judged dead stays in gossip before its state is collected. A
+/// digest describes it for half of that.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Cluster Interconnect chapter keeps a dead peer's state for 24 hours, so a \
+                  node can contact the peer again after a partition heals"
+    )
+)]
+const DEAD_NODE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 const _: () = assert!(
     TERMINATING_PROPAGATION_GOSSIP_INTERVALS <= FAILURE_DETECTOR_MAX_GOSSIP_INTERVALS,
@@ -316,8 +354,8 @@ impl MembershipSettings {
         }
     }
 
-    /// The interval the failure detector assumes between a peer's heartbeats before it has
-    /// observed any: ten gossip intervals.
+    /// The interval the failure detector assumes of a peer, which it counts beside the ones it
+    /// measured between the peer's heartbeats: ten gossip intervals.
     pub fn failure_detector_initial_interval(&self) -> Duration {
         self.gossip_intervals(FAILURE_DETECTOR_INITIAL_GOSSIP_INTERVALS)
     }
@@ -334,12 +372,15 @@ impl MembershipSettings {
         self.gossip_intervals(TERMINATING_PROPAGATION_GOSSIP_INTERVALS)
     }
 
-    /// The failure detector's configuration, with its intervals derived from the gossip cadence.
+    /// The failure detector's configuration: every value a node judges its peers by, so that
+    /// Chitchat's defaults decide none of them.
     pub(super) fn failure_detector_config(&self) -> chitchat::FailureDetectorConfig {
         chitchat::FailureDetectorConfig {
-            initial_interval: self.failure_detector_initial_interval(),
+            phi_threshold: FAILURE_DETECTOR_PHI_THRESHOLD,
+            sampling_window_size: FAILURE_DETECTOR_SAMPLING_WINDOW,
             max_interval: self.failure_detector_max_interval(),
-            ..chitchat::FailureDetectorConfig::default()
+            initial_interval: self.failure_detector_initial_interval(),
+            dead_node_grace_period: DEAD_NODE_RETENTION,
         }
     }
 
@@ -380,6 +421,50 @@ mod tests {
         );
         assert_eq!(GossipInterval::NAME, "gossip-interval");
         assert_eq!(ClockSkewTolerance::NAME, "clock-skew-tolerance");
+    }
+
+    /// Every value of the failure detector is stated here, so a value Chitchat's own defaults would
+    /// decide, or a field a later release adds, does not go unnoticed.
+    #[test]
+    fn the_failure_detector_runs_on_the_values_nervix_states() {
+        let chitchat::FailureDetectorConfig {
+            phi_threshold,
+            sampling_window_size,
+            max_interval,
+            initial_interval,
+            dead_node_grace_period,
+        } = MembershipSettings::default().failure_detector_config();
+        assert_eq!(phi_threshold, 8.0);
+        assert_eq!(sampling_window_size, 1_000);
+        assert_eq!(max_interval, Duration::from_secs(10));
+        assert_eq!(initial_interval, Duration::from_secs(5));
+        assert_eq!(dead_node_grace_period, Duration::from_secs(24 * 60 * 60));
+    }
+
+    #[test]
+    fn a_longer_gossip_interval_stretches_only_the_intervals_derived_from_it() {
+        let defaults = MembershipSettings::default().failure_detector_config();
+        let slower = MembershipSettings::resolve(MembershipValues {
+            gossip_interval: Some(Duration::from_secs(2)),
+            ..MembershipValues::default()
+        })
+        .assured("two seconds is a valid gossip interval")
+        .failure_detector_config();
+        assert_eq!(slower.max_interval, Duration::from_secs(40));
+        assert_eq!(slower.initial_interval, Duration::from_secs(20));
+        assert_eq!(slower.phi_threshold, defaults.phi_threshold);
+        assert_eq!(slower.sampling_window_size, defaults.sampling_window_size);
+        assert_eq!(
+            slower.dead_node_grace_period,
+            defaults.dead_node_grace_period
+        );
+    }
+
+    #[test]
+    fn a_dead_run_stays_in_gossip_for_the_declared_retention() {
+        let failure_detector = MembershipSettings::default().failure_detector_config();
+        assert_eq!(DEAD_NODE_RETENTION, Duration::from_secs(86_400));
+        assert_eq!(failure_detector.dead_node_grace_period, DEAD_NODE_RETENTION);
     }
 
     #[test]

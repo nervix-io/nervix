@@ -1732,10 +1732,10 @@ void Endpoints::run() {
     const uint8_t *fingerprint = nullptr;
     size_t fingerprint_len = 0;
     nx_delivery_source_relay(delivery.get(), &relay, &relay_len);
-    bool branched = nx_delivery_branch_fingerprint(delivery.get(), &fingerprint, &fingerprint_len);
+    bool parametrized = nx_delivery_branch_fingerprint(delivery.get(), &fingerprint, &fingerprint_len);
     std::cout << "DELIVERY relay=" << borrowed(relay, relay_len)
               << " members=" << nx_delivery_members(delivery.get())
-              << " branch=" << (branched ? std::to_string(fingerprint_len) : "none")
+              << " branch=" << (parametrized ? std::to_string(fingerprint_len) : "none")
               << " identity=" << identity(delivery.get()).size()
               << " reference=" << reference(delivery.get()).size() << std::endl;
     uint64_t pending_ids[4] = {0};
@@ -1790,7 +1790,7 @@ void Endpoints::run() {
     retained_batch.reset();
     print_outcome(producer, first);
 
-    // An application rejection finishes the batch through the emitter's message error policy.
+    // An application rejection finishes the batch through the emitter's error arms.
     uint64_t second = submit(producer, build_batch(input_schema.get(), {plain_row(10, "beta")}));
     std::cout << "SUBMITTED second" << std::endl;
     Delivery rejected = next(consumer);

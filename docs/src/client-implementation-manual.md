@@ -302,9 +302,9 @@ archive; see [Restore Streams](#restore-streams).
   domain and MUST match the selected connector and entity; the `HTTP ENDPOINT` and
   `WEBSOCKETS ENDPOINT` targets return endpoints of that `TYPE`, and the others return clients of
   the pair's connector. The ingestor codec target carries a
-  domain and returns only decoding codecs. Its unbranched relay target carries a domain, while its
-  branched relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
-  error relays use the unbranched target. A branch-field lookup carries a domain followed by a
+  domain and returns only decoding codecs. Its unparametrized relay target carries a domain, while its
+  parametrized relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
+  error relays use the unparametrized target. A branch-field lookup carries a domain followed by a
   parametrizer `Model` reference. Decoded and relay output fields
   use the codec-field and relay-field targets above. Processor compatible-input, input-branch
   output, and materialized-relay targets each carry a domain followed by the first input relay's
@@ -313,8 +313,8 @@ archive; see [Restore Streams](#restore-streams).
   uses the ingestor relay target for its selected branch; a reingestor's first input uses the
   ordinary relay target. Reingestor routes that construct a different branch use the ingestor
   relay and branch-field targets. A generator's materialized-relay target carries a domain alone
-  for an unbranched generator, or a domain followed by its parametrizer `Model` reference, and returns
-  only relays with materialized state on exactly that branch declaration; the generator's routes
+  for an unparametrized generator, or a domain followed by its parametrizer `Model` reference, and returns
+  only relays with materialized state on exactly that parametrization; the generator's routes
   then use the input-branch target with that relay as the first input. A placement-member
   target carries a domain and returns exactly the runtime nodes a placement rule accepts as
   `FROM` or `TO` members. An emitter-reference
@@ -326,7 +326,7 @@ archive; see [Restore Streams](#restore-streams).
   followed by the first input relay and requires its exact named schema while allowing different
   input branches. Emitter materialized-state
   and error-relay targets carry a domain followed by every selected input relay, in input order;
-  candidates must match every input's exact branch declaration, and materialized candidates must
+  candidates must match every input's exact parametrization, and materialized candidates must
   declare materialized state. Schema-field targets carry a domain followed by the output schema.
 - **Q-2.** A client MUST use the returned `ChoiceValue`, rather than its presentation label, for
   selection. For completed resource versions it MUST handle `ResourceVersionNumber` and
@@ -583,15 +583,16 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
 
 ## Reading Rows
 
-The reply that opens a subscription carries a `RowSchema`: the relay's fields in declared order,
-each with its name, type, nullability, and sensitivity, and, exactly when the relay is branched, its
-parametrizer with the branch key fields. Every later batch is positional against that schema.
+The reply that opens a subscription carries a `RowSchema`. It lists the relay's fields in declared
+order, with each field's name, type, nullability and sensitivity. A parametrized relay also has a
+`RowParametrization` in the schema's `branch` field. That table names the parametrizer and lists the
+fields of the branch key in key order. Every later batch is positional against the schema.
 
 - **R-1.** A client MUST read a `RowBatch` only against the schema of the generation its frame
   names.
 - **R-2.** Before it exposes any value of a batch, a client MUST check the batch against that
   schema, and MUST treat a batch that does not conform as a protocol violation:
-  - a batch of a branched relay carries a `branch_key`, and a batch of an unbranched relay carries
+  - a batch of a parametrized relay carries a `branch_key`, and a batch of an unparametrized relay carries
     none;
   - a row holds exactly one cell per schema field, and a branch key exactly one cell per key field,
     in declared order;
@@ -628,17 +629,18 @@ The conformance report carries values chosen to break careless readers: every in
 extremes, 64-bit values on both sides of JavaScript's safe-integer boundary, an absent and a
 present-zero optional value, text with multi-byte characters and an embedded NUL, bytes that are not
 UTF-8, empty text and bytes, `-0.0`, the smallest subnormal and the largest finite floats by their
-bits, the extreme `DATETIME` nanoseconds, and a redacted field. The corpus adds lists, a NaN with a
-payload, infinity, and nullable and sensitive branch key fields.
+bits, the extreme `DATETIME` and `DURATION` nanoseconds, and a redacted field. The corpus adds
+lists, a NaN with a payload, infinity, and nullable and sensitive branch key fields.
 
 | Runtime | Pitfall | Required handling |
 | --- | --- | --- |
 | JavaScript and TypeScript | A `Number` holds 53 bits of integer precision. | Read `U64`, `I64`, `DATETIME`, `DURATION`, request identities, generations, and counts as `BigInt`. |
 | JavaScript and TypeScript | JavaScriptCore, which Bun runs on, canonicalizes a NaN it materializes as a `Number`; V8 keeps the payload. | Read a float's bits from the buffer as an unsigned integer when the bits matter, instead of calling the generated `value()` accessor. |
 | JavaScript and TypeScript | `Date` has millisecond precision and a narrower range than the protocol's nanoseconds. | Keep a `DATETIME` as a `BigInt` of nanoseconds. |
-| Java and other JVM languages | There are no unsigned primitive types. | JNI preserves a `U64` in a `long`; compare and print it with the unsigned `Long` operations. Generations, identities, unsigned offsets and durations use the same bit-preserving rule. Values read from the binding's column copies are raw bytes of the declared width, so widen a `U8`, `U16`, or `U32` without sign extension. |
+| Java and other JVM languages | There are no unsigned primitive types. | JNI preserves a `U64` in a `long`; compare and print it with the unsigned `Long` operations. Generations, identities, and unsigned offsets and waits use the same bit-preserving rule, while a `DATETIME` or a `DURATION` is a signed `long`. Values read from the binding's column copies are raw bytes of the declared width, so widen a `U8`, `U16`, or `U32` without sign extension. |
 | C and C++ | Strings may contain NUL, and the binding never terminates them. | Use the length every accessor returns; never treat a value as a C string. |
 | Python | A `memoryview` borrows memory it does not own. | Keep the object that owns the buffer alive for as long as the view is used. |
+| Python | `datetime.timedelta` holds whole microseconds. | Keep a `DURATION` as an `int` of nanoseconds. |
 | Every runtime | A borrowed value reads the frame it was verified in. | Keep the frame alive, and unchanged, while any borrowed value is used, and copy what must outlive it. |
 
 ## Domain Clock Attachment
@@ -1167,10 +1169,10 @@ it. A CPython host follows these rules instead:
   and `uncertainty` raise `TypeMismatchError` otherwise.
 - **N-5.** A host that exchanges Arrow data through the PyCapsule interface MUST give a submission
   the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list element. The package refuses anything
-  else with `InvalidArgumentError` before it sends a batch. A rows event's Arrow export marks every
-  sensitive field nullable and reads a withheld value as a null; a host MUST read `states` to tell a
-  withheld value from a null.
+  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list
+  element. The package refuses anything else with `InvalidArgumentError` before it sends a batch. A
+  rows event's Arrow export marks every sensitive field nullable and reads a withheld value as a
+  null; a host MUST read `states` to tell a withheld value from a null.
 
 The [Python Client Library](client-library-python.md) shows these rules with examples from the
 package's pytest suite.
@@ -1504,7 +1506,9 @@ host guides demonstrate their ownership and committed/staged accessors.
 
 Clients MUST preserve the typed `CommandOutcome.node_inspection` independently of the command's
 display message. A successful `SHOW NODES` can contain an empty vector. Keep the node names
-in order, the four membership flags and the optional committed record per node. For a record,
+in order, the four membership flags, the optional loss verdict and the optional committed record per
+node. For a verdict, retain its full-width incarnation and term and its exact time. A row without one
+is not lost, whatever its flags say: clients MUST NOT derive a loss from the live flag. For a record,
 retain its full-width revision, optional CPU count and byte limit, typed detection values and
 reasons, exact tags, and the per-device and execution-provider order. Read the typed fields from
 the envelope. The command's selected format only governs how it is displayed.
@@ -1515,9 +1519,32 @@ identify a node the selector failed to evaluate. Follow the ordinary reply-trans
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
 
+## Reading Drop And Stop Reports
+
+Clients MUST preserve the typed `CommandOutcome.drop_report` and `CommandOutcome.stop_report`
+independently of the command's display message, and MUST NOT parse the message to reconstruct
+either. [Drop And Stop Reports](client-session-protocol.md#drop-and-stop-reports) says which commands
+carry one. Absence is not an empty report: a drop report is absent when the command dropped no entity
+that runs on nodes, while one that lists an entity with nothing discarded says the drop discarded
+nothing.
+
+For a drop report, keep every entity with its kind and name, every discarded kind with its full-width
+count, and the nodes that did not report. For a stop report, keep the domain, the ending with the
+request that enforced it, and every node with every one of its cuts, distinguishing a node that cut
+nothing from one that did not report. A node that did not report leaves its part unknown, never zero.
+An entity and a kind have at most one cut on a node. Show each cut with the name of its kind: the
+first kinds of [`StopCutKind`](client-session-protocol.md#drop-and-stop-reports) are states of
+motion whose counts overlap, so a client MUST NOT add the counts of different kinds together.
+
+A retry under the same execution reference returns the report of the recorded outcome. The native
+bindings expose both as views that outlive the outcome, with the same enumeration values in every
+host.
+
 ## Reading Typed Materialized State
 
-Clients MUST retain `CommandOutcome.state` independently of the command message and preserve its
+Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [State
+Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
+`CommandOutcome.state` independently of the command message and preserve its
 Page-or-Rejected distinction, complete counts, unit identities, owners/replicas, captured origins,
 section schemas, watermark positions, row frames and continuation. A refused inspection has an
 unsuccessful command disposition while retaining its typed reason. Clients MUST NOT derive success
@@ -1534,8 +1561,9 @@ codes and parameters supplied by the server.
 
 Embedded `NXRB` frames use the existing verified Row/Cell representation and the session transfer
 bound. A retained frame MUST keep its backing bytes alive after its containing outcome is released.
-Clients MUST preserve full integer widths, float bits, datetime values, bytes, nested lists, null
-and redaction. Watermark column identities are their declared positions, never guessed names.
+Clients MUST preserve full integer widths, float bits, datetime and duration values, bytes, nested
+lists, null and redaction. Watermark column identities are their declared positions, never guessed
+names.
 
 Resume the opaque continuation with the same domain, inspected entity and selector. On `StaleContinuation`,
 start a new read; do not combine it with rows from the abandoned sequence. Complete counts describe
@@ -1546,8 +1574,14 @@ retained-row limit or continuation offset. See [Runtime Nodes](./processors.md#i
 for section meanings and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
-A `SHOW WASM PROCESSOR ... STATE` page carries typed WASM tables instead of row sections. Clients
-MUST decode the page's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
+A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
+command outcome. Clients MUST keep the request open through those records and apply them in order.
+Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the
+record arrives. A completed read supplies complete counts and may be folded into the typed page.
+On an interruption, keep the records the reader received. Once a streaming caller has received a
+record, it uses the continuation to resume rather than automatically replaying the command.
+
+Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
 the default generation, the latest reset with its request reference, scope union, phase, reason,
 generation and readiness, the complete entry, checkpoint-stage and recovery-outcome counts, and every
 returned branch entry in order with its optional fingerprint, checkpoint, recovery and guest-state
@@ -1557,7 +1591,7 @@ sensitive: clients MUST present every guest section field as withheld and MUST N
 Clients MUST refuse a zero generation or revision, an unordered or stateless entry, more returned
 entries than the complete count, a description beside no checkpoint, a guest section field that is
 not sensitive, and undeclared enum values or union members, as for every other table. An
-absent fingerprint is the unbranched execution, never an empty or zero fingerprint. Resume a WASM
+absent fingerprint is the unparametrized execution, never an empty or zero fingerprint. Resume a WASM
 continuation with the same domain, processor and selector; a refused resume starts a new read, and
 entries of the abandoned sequence are not combined with the new one.
 

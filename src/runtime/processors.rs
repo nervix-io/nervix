@@ -1,4 +1,4 @@
-//! Prepared processor programs and concrete branch execution.
+//! Prepared processor programs and branch execution.
 //!
 //! Layer: data plane.
 //! - **Owns.** Shared compiled processor artifacts and the state of one concrete processor branch.
@@ -12,10 +12,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, ErrorPolicies, FieldName, InferencerExecutionMode,
+    CorrelatorMatchPolicy, FieldName, GeneralErrorPolicy, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
-    MessageErrorPolicy, ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError,
-    RelayName, ResourceName, RouteConstruction, Timestamp,
+    ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
+    ResourceName, RouteConstruction, Timestamp,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -42,7 +42,7 @@ use super::{
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
-    registry::{BranchInstanceAckBoundary, BranchedProcessorNodeSpec},
+    registry::{BranchAckBoundary, ParametrizedProcessorNodeSpec},
     runtime_ack::AckSet,
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue},
 };
@@ -77,9 +77,9 @@ impl ProcessorPlanRevision {
 /// One fully bound node plan published as part of a complete domain routing revision.
 #[derive(Debug, Clone)]
 pub(super) struct PublishedProcessorPlan {
-    pub(super) source: Arc<BranchedProcessorNodeSpec>,
+    pub(super) source: Arc<ParametrizedProcessorNodeSpec>,
     pub(super) unit_revision: ProcessorUnitRevision,
-    pub(super) template: StdArc<BranchInstanceTemplate>,
+    pub(super) template: StdArc<BranchTemplate>,
 }
 
 /// The state lifetime of one unit, independent of the programs its logical node shares.
@@ -132,14 +132,14 @@ pub(super) struct WasmAckContext {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct BranchInstanceTemplate {
+pub(super) struct BranchTemplate {
     pub(super) revision: ProcessorPlanRevision,
     pub(super) owner: NodeUnitRef,
     pub(super) root_relay: RelayName,
     pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) branch_ttl: Option<Duration>,
-    pub(super) branch_max_instances: Option<NonZeroUsize>,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) branch_max_branches: Option<NonZeroUsize>,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
     pub(super) wasm_state_reset: Option<nervix_models::WasmStateReset>,
@@ -150,8 +150,8 @@ pub(super) struct BranchInstanceTemplate {
 
 #[derive(Debug, Clone)]
 pub(super) struct IngestorRouteTemplate {
-    pub(super) branch: BranchInstanceTemplate,
-    pub(super) ack_boundary: BranchInstanceAckBoundary,
+    pub(super) branch: BranchTemplate,
+    pub(super) ack_boundary: BranchAckBoundary,
     pub(super) flush_policy: RuntimeFlushPolicy,
 }
 
@@ -166,7 +166,7 @@ pub(super) struct RelayProcessorTemplate {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collect_policies: HashMap<RelayName, RuntimeInputCollectPolicy>,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -256,7 +256,6 @@ pub(super) struct RelayProcessorOutputTemplate {
     pub(super) output_relay: RelayName,
     pub(super) construction: nervix_models::RouteConstruction,
     pub(super) flush_policy: Option<RuntimeFlushPolicy>,
-    pub(super) message_error_policy: MessageErrorPolicy,
     pub(super) compiled_program: Option<CompiledProgramWithMaterializedInterest>,
 }
 
@@ -267,7 +266,7 @@ pub(super) struct RelayProcessorNode {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collectors: HashMap<RelayName, RuntimeInputCollector>,
-    pub(super) error_policies: ErrorPolicies,
+    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -716,7 +715,6 @@ pub(super) struct RelayProcessorOutputNode {
     pub(super) relay: RelayName,
     pub(super) construction: nervix_models::RouteConstruction,
     pub(super) flush_policy: Option<RuntimeFlushPolicy>,
-    pub(super) message_error_policy: MessageErrorPolicy,
     pub(super) pending: Vec<RelayRecordBatch>,
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) compiled_program: Option<CompiledProgramWithMaterializedInterest>,
@@ -1145,7 +1143,7 @@ pub(super) struct WindowBounds {
 pub(super) struct WindowFlushContext<'a> {
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
@@ -1156,7 +1154,7 @@ pub(super) struct JunctionFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     /// Resolved when the junction admitted this batch; a junction flushes within the same
     /// execution, so its routes read that snapshot rather than resolving again.
@@ -1168,7 +1166,7 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) error_policies: &'a ErrorPolicies,
+    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) input_relays: &'a [RelayName],
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) resource: &'a ResourceName,
@@ -1181,7 +1179,7 @@ pub(super) struct WasmFlushContext<'a> {
 }
 
 /// The guest module of the one resource version a WASM processor pins, compiled once and shared
-/// by every branch instance of the processor.
+/// by every branch of the processor.
 #[derive(Clone)]
 pub(super) struct WasmCompiledBranchProcessor {
     pub(super) compiled: Arc<CompiledWasmProcessor>,

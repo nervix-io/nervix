@@ -13,16 +13,14 @@
     nervix::context(outside, reason = "owns test WASM state page reply overflows")
 )]
 
-use nervix_models::{
-    DomainName, DomainNodeRef, ModelKind, ModelName, WasmGuestStateRender, WasmUnitStatePage,
-};
+use nervix_models::{DomainName, DomainNodeRef, ModelKind, ModelName};
 
 use super::FaultInjection;
 
 /// Which owner page replies of a WASM processor a scenario made too large for their request class,
 /// as replies whose entries pad beyond the payload limit inside one reply would be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WasmStatePageOverflow {
+pub enum WasmStatePageFault {
     /// Every reply that holds more than one branch entry, so an owner keeps only the first entry of
     /// each page and reports that more remain.
     BeyondOneEntry,
@@ -31,45 +29,17 @@ pub enum WasmStatePageOverflow {
     DescribedEntry,
     /// Every reply, so the owner refuses the read as too large.
     EveryReply,
-}
-
-impl WasmStatePageOverflow {
-    /// Whether this overflow makes the reply of `page` too large for its request class.
-    fn overflows(self, page: &WasmUnitStatePage) -> bool {
-        let entries = &page.state.branches;
-        match self {
-            Self::BeyondOneEntry => entries.len() > 1,
-            Self::DescribedEntry => {
-                // A page holds at most the entries one reply has room for.
-                for entry in entries {
-                    if let Some(description) = &entry.description
-                        && let WasmGuestStateRender::Described { .. } = description.render
-                    {
-                        return true;
-                    }
-                }
-                false
-            }
-            Self::EveryReply => true,
-        }
-    }
+    /// Keep the next branch pending after the first completed record was written.
+    HoldAfterFirstEntry,
 }
 
 impl FaultInjection {
-    /// Makes every owner page reply of `processor`, a WASM processor, that `overflow` names too
-    /// large for its request class, on every node that owns one of the processor's units.
-    pub fn overflow_wasm_state_page_replies(
-        &self,
-        processor: DomainNodeRef,
-        overflow: WasmStatePageOverflow,
-    ) {
-        self.inner
-            .wasm_state_page_overflows
-            .insert(processor, overflow);
+    /// Arms a fault on every owner of a WASM processor's state inspection.
+    pub fn set_wasm_state_page_fault(&self, processor: DomainNodeRef, fault: WasmStatePageFault) {
+        self.inner.wasm_state_page_faults.insert(processor, fault);
     }
 
-    /// Whether a scenario made the reply of `page`, an owner page of WASM processor `processor` of
-    /// `domain`, too large for its request class.
+    /// The overflow a scenario armed for the processor's streamed reply records.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -80,22 +50,16 @@ impl FaultInjection {
             bound = "one keyed read; its guard ends before the page is judged"
         )
     )]
-    pub(crate) fn overflows_wasm_state_page_reply(
+    pub(crate) fn wasm_state_page_fault(
         &self,
         domain: &DomainName,
         processor: &ModelName,
-        page: &WasmUnitStatePage,
-    ) -> bool {
+    ) -> Option<WasmStatePageFault> {
         let processor =
             DomainNodeRef::node_in(domain.clone(), ModelKind::WasmProcessor, processor.clone());
-        let overflow = self
-            .inner
-            .wasm_state_page_overflows
+        self.inner
+            .wasm_state_page_faults
             .get(&processor)
-            .map(|overflow| *overflow.value());
-        let Some(overflow) = overflow else {
-            return false;
-        };
-        overflow.overflows(page)
+            .map(|overflow| *overflow.value())
     }
 }

@@ -19,8 +19,8 @@ use nervix_models::{
     ClusterNodeName, ClusterSchedule, DomainName, DomainSchedule, DynamicModelUpdate, FlushPolicy,
     ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
     OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
-    ParametrizerPartitionEpoch, ResolvedBranching, ScheduledNode, SchemaFingerprint, StatePurge,
-    Unit, WasmStateGenerations, WasmStateReset,
+    ParametrizerPartitionEpoch, ResolvedParametrization, ScheduledNode, SchemaFingerprint,
+    StatePurge, Unit, WasmStateGenerations, WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -28,9 +28,9 @@ use thiserror::Error;
 #[cfg(test)]
 use super::ActiveGraph;
 use super::{
-    DomainActivationPlan, EntrypointPlans, MessageErrorRouteSpecs, ResourceExecutionPlans,
-    ScheduleDelta, entity_pause_relays_for_schedule,
-    processor_plan::{BranchedNodeSpecs, branched_node_specs_from_scheduled_nodes},
+    DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, ResourceExecutionPlans, ScheduleDelta,
+    SwapStopOrder, entity_pause_relays_for_schedule,
+    processor_plan::{ParametrizedNodeSpecs, parametrized_node_specs_from_scheduled_nodes},
 };
 use crate::emitter_execution_plan::EmitterExecutionPlans;
 
@@ -102,7 +102,7 @@ impl ExecutionUnit {
 pub(crate) struct ExecutionNode {
     pub(crate) identifier: ModelName,
     pub(crate) identity: NodeRef,
-    pub(crate) resolved_branching: Option<ResolvedBranching>,
+    pub(crate) resolved_parametrization: Option<ResolvedParametrization>,
     pub(crate) schema_fingerprint: SchemaFingerprint,
     pub(crate) inferencer_model: Option<nervix_models::InferencerModelFingerprint>,
     pub(crate) units: IndexMap<Unit, ExecutionUnit>,
@@ -182,7 +182,7 @@ impl ExecutionNode {
         Self {
             identifier: node.identifier.clone(),
             identity,
-            resolved_branching: node.resolved_branching.clone(),
+            resolved_parametrization: node.resolved_parametrization.clone(),
             schema_fingerprint: node.schema_fingerprint,
             inferencer_model: inferencer_model_fingerprint(node),
             units: node
@@ -333,8 +333,8 @@ pub(crate) struct ExecutionRevision {
     pub(crate) resources: ResourceExecutionPlans,
     pub(crate) entrypoints: EntrypointPlans,
     pub(crate) emitters: EmitterExecutionPlans,
-    pub(crate) processors: BranchedNodeSpecs,
-    pub(crate) message_errors: MessageErrorRouteSpecs,
+    pub(crate) processors: ParametrizedNodeSpecs,
+    pub(crate) message_errors: ErrorArmsSpecs,
     pub(crate) ownership_handoff_fingerprint: [u8; 32],
     /// The partition epoch of every branch whose count changed since it was created; a branch
     /// absent here is in its first epoch, with every key in its partition.
@@ -388,9 +388,9 @@ impl ExecutionRevision {
             .change_context_lazy(|| ExecutionRevisionError::Emitters {
                 domain: domain.clone(),
             })?;
-        let processors = branched_node_specs_from_scheduled_nodes(&schedule.nodes);
+        let processors = parametrized_node_specs_from_scheduled_nodes(&schedule.nodes);
         let message_errors =
-            MessageErrorRouteSpecs::from_scheduled_nodes(domain, &schedule.nodes, &activation)
+            ErrorArmsSpecs::from_scheduled_nodes(domain, &schedule.nodes, &activation)
                 .change_context_lazy(|| ExecutionRevisionError::MessageErrors {
                     domain: domain.clone(),
                 })?;
@@ -440,7 +440,7 @@ impl ExecutionRevision {
         struct ScheduledNodeFingerprint<'a> {
             identifier: &'a ModelName,
             config: std::borrow::Cow<'a, nervix_models::Model>,
-            resolved_branching: &'a Option<ResolvedBranching>,
+            resolved_parametrization: &'a Option<ResolvedParametrization>,
             schema_fingerprint: SchemaFingerprint,
             units: Vec<ScheduledUnitFingerprint<'a>>,
         }
@@ -459,7 +459,7 @@ impl ExecutionRevision {
             .map(|node| ScheduledNodeFingerprint {
                 identifier: &node.identifier,
                 config: node.config.execution_configuration(),
-                resolved_branching: &node.resolved_branching,
+                resolved_parametrization: &node.resolved_parametrization,
                 schema_fingerprint: node.schema_fingerprint,
                 units: node
                     .units
@@ -503,7 +503,7 @@ impl ExecutionRevision {
             identity: &'a NodeRef,
             identifier: &'a ModelName,
             config: std::borrow::Cow<'a, nervix_models::Model>,
-            resolved_branching: &'a Option<ResolvedBranching>,
+            resolved_parametrization: &'a Option<ResolvedParametrization>,
             schema_fingerprint: SchemaFingerprint,
             units: Vec<(&'a Unit, &'a nervix_models::ScheduledUnit)>,
         }
@@ -514,7 +514,7 @@ impl ExecutionRevision {
                 identity,
                 identifier: &node.identifier,
                 config: node.config.execution_configuration(),
-                resolved_branching: &node.resolved_branching,
+                resolved_parametrization: &node.resolved_parametrization,
                 schema_fingerprint: node.schema_fingerprint,
                 units: node.units.iter().collect(),
             })
@@ -671,6 +671,8 @@ pub(crate) struct EntitySwapExecution {
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     /// Input routes whose preceding delivery generation must end before the local swap fence.
     pub(crate) forced_recovery_relays: Vec<nervix_models::RelayName>,
+    /// The order in which the swap stops the parts it replaces, upstream first.
+    pub(crate) stop_order: SwapStopOrder,
 }
 
 pub(crate) enum DynamicExecutionUpdate {
@@ -789,6 +791,18 @@ impl ExecutionDelta {
                 } else {
                     Vec::new()
                 };
+                let stop_order = match existing {
+                    Some(previous) => {
+                        let mut gated = entities.clone();
+                        gated.extend(reassignments.iter().map(|unit| unit.node.clone()));
+                        // The swap holds the input relays every replaced or moved node had and
+                        // the ones it has now, as the runtime engages them.
+                        let mut held = entity_pause_relays_for_schedule(previous, &gated);
+                        held.extend(gate_relays.iter().cloned());
+                        SwapStopOrder::plan(previous, &gated, &held)
+                    }
+                    None => SwapStopOrder::default(),
+                };
                 Self::EntitySwap(EntitySwapExecution {
                     entities,
                     reassignments,
@@ -796,6 +810,7 @@ impl ExecutionDelta {
                     state_purges,
                     gate_relays,
                     forced_recovery_relays,
+                    stop_order,
                 })
             }
             ScheduleDelta::Rebuild => Self::Rebuild,
@@ -820,7 +835,7 @@ mod tests {
 
     use meticulous::OptionExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
-    use nervix_models::{CreateRelay, CreateSchema, Model, RelayBranching, SchemaField};
+    use nervix_models::{CreateRelay, CreateSchema, Model, RelayParametrization, SchemaField};
     use nonzero_ext::nonzero;
 
     use super::*;
@@ -852,22 +867,22 @@ mod tests {
                 name: named("events"),
                 schema: named("event"),
                 buffer: capacity,
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             fingerprint,
         )
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()));
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()));
         DomainSchedule::new(named(domain), vec![schema, relay], Vec::new())
     }
 
     #[test]
     fn inferencer_model_identity_covers_every_pinned_model_and_state_field() {
         use nervix_models::{
-            AckMode, BranchSelection, CreateInferencer, InferencerStateBinding,
-            InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
-            InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
-            InferencerTensorSchema, ProcessorInputs, ProcessorOutputs,
+            AckMode, CreateInferencer, InferencerStateBinding, InferencerStateInitial,
+            InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
+            InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
+            NodeParametrization, ProcessorInputs, ProcessorOutputs,
         };
         let schema = |size| InferencerTensorSchema {
             representation: InferencerTensorRepresentation::Dense,
@@ -881,7 +896,7 @@ mod tests {
             name: named("running"),
             from: ProcessorInputs::single(named("features")),
             output_routes: ProcessorOutputs::single(named("scored")),
-            branched_by: BranchSelection::Unbranched,
+            parametrized_by: NodeParametrization::Unparametrized,
             resource: named("inference"),
             resource_version: 17,
             file: "models/running_sum.onnx".into(),
@@ -1022,8 +1037,11 @@ mod tests {
                 };
                 parametrizer.partitions =
                     nervix_models::ParametrizerPartitions::Direct(partitions.count());
-                let branching =
-                    ResolvedBranching::branched(parametrizer.name.clone(), key_schema, partitions);
+                let parametrization = ResolvedParametrization::parametrized(
+                    parametrizer.name.clone(),
+                    key_schema,
+                    partitions,
+                );
                 let parametrizer = ScheduledNode::new(
                     Model::Parametrizer(parametrizer),
                     SchemaFingerprint::from_digest([7; 32]),
@@ -1036,9 +1054,9 @@ mod tests {
                 let Model::Relay(mut config) = *node.config.clone() else {
                     unreachable!("the scheduled relay carries a relay model");
                 };
-                config.branching = RelayBranching::branched_by(named("by_value"));
+                config.parametrization = RelayParametrization::parametrized_by(named("by_value"));
                 *node = ScheduledNode::new(Model::Relay(config), node.schema_fingerprint)
-                    .with_resolved_branching(Some(branching))
+                    .with_resolved_parametrization(Some(parametrization))
                     .placed_on(Some(owner.clone()), vec![owner.clone()]);
                 let partition = node
                     .units

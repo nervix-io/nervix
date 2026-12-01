@@ -75,7 +75,7 @@ use super::{
         placement_rule_coverage_status, placement_rule_endpoint_nodes,
         placement_rule_runtime_nodes, placement_rule_scope, runtime_ingestor_describe_to_envelope,
     },
-    model_mutation::{command_error, command_failure, command_ok},
+    model_mutation::{command_described, command_error, command_failure, command_ok},
     placement_groups::PlacementGroupIndex,
     session_service::SessionServiceImpl,
     subscription::{
@@ -193,11 +193,7 @@ impl SessionServiceImpl {
         domain: &DomainName,
         describe: DescribeRelay,
     ) -> CommandResult {
-        let SubscriptionTarget {
-            relay: ack_model,
-            branching,
-            ..
-        } = match self
+        let target = match self
             .subscription_target_from_schedule(domain, &describe.relay)
             .await
         {
@@ -217,6 +213,14 @@ impl SessionServiceImpl {
             }
         };
 
+        if describe.bindings.is_empty() {
+            return self.describe_unfiltered_relay(domain, target).await;
+        }
+        let SubscriptionTarget {
+            relay: ack_model,
+            parametrization,
+            ..
+        } = target;
         let schedule = self.inner.consensus.current_schedule().await;
         let scheduled_relay = if let Some(domain_schedule) = schedule.domain(domain) {
             domain_schedule.nodes.get(&NodeRef::new(
@@ -226,39 +230,19 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        if describe.bindings.is_empty() {
-            let metrics = match self
-                .describe_metrics_for_scheduled_node(
-                    domain,
-                    ModelKind::Relay,
-                    &describe.relay,
-                    scheduled_relay,
-                )
-                .await
-            {
-                Ok(metrics) => metrics,
-                Err(message) => return command_error(format!("{message:#}")),
-            };
-            return command_ok(append_metrics_lines(
-                format_relay_describe_output(&ack_model, &branching, scheduled_relay),
-                metrics,
-            ));
-        }
-
-        let filter =
-            match validate_subscription_bindings(&ack_model.name, &branching, &describe.bindings) {
-                Ok(filter) => filter,
-                Err(message) => {
-                    return command_error(format!("{message:#}"));
-                }
-            };
-        let key = match branch_key_from_filter(&branching, &filter) {
-            Ok(key) => key,
-            Err(message) => {
-                return command_error(format!("{message:#}"));
-            }
+        let filter = match validate_subscription_bindings(
+            &ack_model.name,
+            &parametrization,
+            &describe.bindings,
+        ) {
+            Ok(filter) => filter,
+            Err(message) => return command_error(format!("{message:#}")),
         };
-        let unit = match RelayPartitioning::of(Some(&branching)).unit_of(&key) {
+        let key = match branch_key_from_filter(&parametrization, &filter) {
+            Ok(key) => key,
+            Err(message) => return command_error(format!("{message:#}")),
+        };
+        let unit = match RelayPartitioning::of(Some(&parametrization)).unit_of(&key) {
             Ok(unit) => unit,
             Err(error) => return command_error(format!("{error:#}")),
         };
@@ -294,16 +278,13 @@ impl SessionServiceImpl {
             let response = self
                 .inner
                 .interconnect
-                .request_with_timeout(
+                .request(
                     &owner,
                     RemoteDescribeRelayRequest {
                         domain: domain.clone(),
                         relay: describe.relay.clone(),
                         bindings: describe.bindings.clone(),
                     },
-                    self.inner
-                        .interconnect
-                        .request_deadline::<RemoteDescribeRelayRequest>(),
                 )
                 .await;
             match response {
@@ -358,6 +339,41 @@ impl SessionServiceImpl {
         command_ok(lines.join("\n"))
     }
 
+    async fn describe_unfiltered_relay(
+        &self,
+        domain: &DomainName,
+        target: SubscriptionTarget,
+    ) -> CommandResult {
+        let SubscriptionTarget {
+            relay,
+            parametrization,
+            ..
+        } = target;
+        if relay.materialized_state.is_some() {
+            return self
+                .describe_materialized_relay(domain, &relay, &parametrization)
+                .await;
+        }
+        let schedule = self.inner.consensus.current_schedule().await;
+        let scheduled = schedule.domain(domain).and_then(|domain_schedule| {
+            domain_schedule.nodes.get(&NodeRef::new(
+                ModelKind::Relay,
+                ModelName::from(&relay.name),
+            ))
+        });
+        let metrics = match self
+            .describe_metrics_for_scheduled_node(domain, ModelKind::Relay, &relay.name, scheduled)
+            .await
+        {
+            Ok(metrics) => metrics,
+            Err(message) => return command_error(format!("{message:#}")),
+        };
+        command_ok(append_metrics_lines(
+            format_relay_describe_output(&relay, &parametrization, scheduled),
+            metrics,
+        ))
+    }
+
     pub(in crate::application) async fn handle_describe_stream_request(
         &self,
         request: RemoteDescribeRelayRequest,
@@ -376,25 +392,26 @@ impl SessionServiceImpl {
             })?;
         let Some(SubscriptionTarget {
             relay: ack_model,
-            branching,
+            parametrization,
             ..
         }) = target
         else {
             return Err(RemoteOperationFailure::Unavailable { subject });
         };
 
-        let filter = validate_subscription_bindings(&ack_model.name, &branching, &request.bindings)
-            .map_err(|reason| RemoteOperationFailure::Failed {
-                subject: subject.clone(),
-                reason: format!("{reason:#}"),
-            })?;
-        let key = branch_key_from_filter(&branching, &filter).map_err(|reason| {
+        let filter =
+            validate_subscription_bindings(&ack_model.name, &parametrization, &request.bindings)
+                .map_err(|reason| RemoteOperationFailure::Failed {
+                    subject: subject.clone(),
+                    reason: format!("{reason:#}"),
+                })?;
+        let key = branch_key_from_filter(&parametrization, &filter).map_err(|reason| {
             RemoteOperationFailure::Failed {
                 subject: subject.clone(),
                 reason: format!("{reason:#}"),
             }
         })?;
-        let unit = RelayPartitioning::of(Some(&branching))
+        let unit = RelayPartitioning::of(Some(&parametrization))
             .unit_of(&key)
             .map_err(|reason| RemoteOperationFailure::Failed {
                 subject: subject.clone(),
@@ -960,10 +977,12 @@ impl SessionServiceImpl {
         let Some(owner) = node.execution_node() else {
             return self.local_dataflow_node_status_envelope(domain, kind, identifier.clone());
         };
+        // The owner answers while it lives: a slow owner costs the reading command latency, and
+        // the client that issued the command ends the wait by cancelling it.
         let response = self
             .inner
             .interconnect
-            .request_with_timeout(
+            .request(
                 owner,
                 RemoteDataflowNodeStatusRequest {
                     domain: domain.clone(),
@@ -971,7 +990,6 @@ impl SessionServiceImpl {
                     name: identifier.clone(),
                     unit: Unit::SINGLE,
                 },
-                self.coordination_rpc_timeout(),
             )
             .await;
         match response {
@@ -1348,10 +1366,10 @@ impl SessionServiceImpl {
             Ok(metrics) => metrics,
             Err(message) => return command_error(format!("{message:#}")),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_junction_describe_output(&describe.name, &junction, scheduled_node.as_ref()),
             metrics,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_reingestor(
@@ -1395,10 +1413,10 @@ impl SessionServiceImpl {
             Ok(metrics) => metrics,
             Err(message) => return command_error(format!("{message:#}")),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_reingestor_describe_output(&describe.name, &reingestor, scheduled_node.as_ref()),
             metrics,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_correlator(
@@ -1451,10 +1469,10 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_correlator_describe_output(&describe.name, &correlator, scheduled_node.as_ref()),
             lines,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_reorderer(
@@ -1507,10 +1525,10 @@ impl SessionServiceImpl {
             None => Vec::new(),
         };
         lines.extend(metrics);
-        command_ok(append_metrics_lines(
+        command_described(
             format_reorderer_describe_output(&describe.name, &reorderer, scheduled_node.as_ref()),
             lines,
-        ))
+        )
     }
 
     pub(in crate::application) async fn describe_emitter(
@@ -1586,18 +1604,17 @@ impl SessionServiceImpl {
             }
             _ => Vec::new(),
         };
-        let description = match format_emitter_describe_output(
-            &describe.name,
-            &emitter,
-            &payload,
-            scheduled_node.as_ref(),
-            Some(&status),
-            &instances,
-        ) {
-            Ok(description) => description,
-            Err(error) => return command_error(error.to_string()),
-        };
-        command_ok(append_metrics_lines(description, metrics))
+        command_described(
+            format_emitter_describe_output(
+                &describe.name,
+                &emitter,
+                &payload,
+                scheduled_node.as_ref(),
+                Some(&status),
+                &instances,
+            ),
+            metrics,
+        )
     }
 
     pub(in crate::application) async fn describe_wasm_processor(
@@ -1694,7 +1711,7 @@ impl SessionServiceImpl {
             }
             None => Vec::new(),
         };
-        command_ok(append_metrics_lines(
+        command_described(
             format_wasm_processor_describe_output(
                 &describe.name,
                 &processor,
@@ -1702,7 +1719,7 @@ impl SessionServiceImpl {
                 &summaries,
             ),
             runtime_details.metrics,
-        ))
+        )
     }
 
     /// The `M` named `identifier` in `domain`, with the schedule entry that places it.
@@ -2496,7 +2513,8 @@ mod tests {
         } = build_test_service(false).await;
         let domain = named("accounts");
         let lookup: LookupName = named("balances");
-        let peer: ClusterNodeName = named("unavailable_peer");
+        let peer: ClusterNodeName = named("departed_peer");
+        super::super::test_fixtures::publish_membership_of_this_node_alone(&service);
         let node = super::super::test_fixtures::scheduled_node_on(
             "events",
             ModelKind::Junction,
@@ -2510,7 +2528,7 @@ mod tests {
                 Some(&node),
             )
             .await
-            .expect_err("the scheduled owner has no transport route");
+            .expect_err("membership no longer lists the scheduled owner");
         assert!(
             matches!(error.current_context(), ObservationError::RemoteDescribeRequest { domain: actual_domain, entity, node } if actual_domain == &domain && entity.identifier.as_str() == "events" && node == &peer)
         );
@@ -2519,7 +2537,7 @@ mod tests {
         let error = service
             .lookup_query_remote_candidates(&domain, &lookup, "sensitive-key", vec![peer.clone()])
             .await
-            .expect_err("the lookup owner has no transport route");
+            .expect_err("membership no longer lists the lookup owner");
         assert!(
             matches!(error.current_context(), ObservationError::RemoteLookupRequest { domain: actual_domain, name, node } if actual_domain == &domain && name == &lookup && node == &peer)
         );
@@ -2682,13 +2700,13 @@ mod tests {
             .test_command(
                 CommandRequest {
                     query: "BEGIN; CREATE SCHEMA placement_event ( id I64 ); CREATE RELAY \
-                            placement_input SCHEMA placement_event UNBRANCHED; CREATE RELAY \
-                            placement_middle SCHEMA placement_event UNBRANCHED; CREATE RELAY \
-                            placement_output SCHEMA placement_event UNBRANCHED; CREATE JUNCTION \
-                            corridor_source FROM placement_input UNBRANCHED TO placement_middle \
-                            INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE JUNCTION \
-                            corridor_emitter FROM placement_middle UNBRANCHED TO placement_output \
-                            INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG; CREATE PLACEMENT \
+                            placement_input SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
+                            placement_middle SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
+                            placement_output SCHEMA placement_event UNPARAMETRIZED; CREATE \
+                            JUNCTION corridor_source FROM placement_input UNPARAMETRIZED TO \
+                            placement_middle INHERIT ALL FLUSH IMMEDIATE; CREATE JUNCTION \
+                            corridor_emitter FROM placement_middle UNPARAMETRIZED TO \
+                            placement_output INHERIT ALL FLUSH IMMEDIATE; CREATE PLACEMENT \
                             weak_glue FROM corridor_source TO corridor_emitter REQUIRE COLOCATION \
                             RANK 2; CREATE PLACEMENT strong_cut FROM corridor_source TO \
                             corridor_emitter NEUTRAL RANK 1; COMMIT;"

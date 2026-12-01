@@ -29,12 +29,8 @@ pub(super) type EmitterReconfigureResult<T> = Result<T, Report<EmitterReconfigur
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub(super) enum EmitterReconfigureError {
-    #[error("scheduled emitter task timed out accepting reconfiguration")]
-    AcceptTimeout,
     #[error("scheduled emitter task is unavailable for reconfiguration")]
     Unavailable,
-    #[error("scheduled emitter task timed out reconfiguring")]
-    ResponseTimeout,
     #[error("scheduled emitter task dropped its reconfiguration response")]
     ResponseDropped,
 }
@@ -216,8 +212,8 @@ pub(crate) enum EmitterStartError {
     NoInputRelay,
     #[error("input relay '{relay}' has no schema on this node")]
     MissingInputSchema { relay: RelayName },
-    #[error("input relay '{relay}' has no resolved branching on this node")]
-    MissingInputBranching { relay: RelayName },
+    #[error("input relay '{relay}' has no resolved parametrization on this node")]
+    MissingInputParametrization { relay: RelayName },
     #[error("failed to resolve client '{client}'")]
     ResolveClient { client: ClientName },
     #[error("codec '{codec}' is not instantiated on this node")]
@@ -310,25 +306,23 @@ impl ScheduledEmitterTask {
         self.stop_signal.send_replace(Some(deadline));
     }
 
+    /// Hands the emitter task its new flush policy and waits for the task to apply it. A task that
+    /// is busy, publishing to a destination that holds it back, takes the command when it can, so
+    /// the wait costs latency only; it ends early only when the task itself ends.
     pub(super) async fn reconfigure_via(
         commands: &mpsc::Sender<EmitterTaskCommand>,
         flush_policy: FlushPolicy,
-        grace: Duration,
     ) -> EmitterReconfigureResult<()> {
         let (response, receiver) = oneshot::channel();
-        nervix_primitives::time::timeout(
-            grace,
-            commands.send(EmitterTaskCommand::Reconfigure {
+        commands
+            .send(EmitterTaskCommand::Reconfigure {
                 flush_policy,
                 response,
-            }),
-        )
-        .await
-        .map_err(|_| Report::new(EmitterReconfigureError::AcceptTimeout))?
-        .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))?;
-        nervix_primitives::time::timeout(grace, receiver)
+            })
             .await
-            .map_err(|_| Report::new(EmitterReconfigureError::ResponseTimeout))?
+            .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))?;
+        receiver
+            .await
             .map_err(|_| Report::new(EmitterReconfigureError::ResponseDropped))
     }
 
@@ -419,14 +413,15 @@ impl Runtime {
                 relay: input_relay.clone(),
             }));
         };
-        let Some(input_branching) = deps.relay_branchings.get(input_relay).cloned() else {
-            return Err(failure(EmitterStartError::MissingInputBranching {
+        let Some(input_parametrization) = deps.relay_parametrizations.get(input_relay).cloned()
+        else {
+            return Err(failure(EmitterStartError::MissingInputParametrization {
                 relay: input_relay.clone(),
             }));
         };
         Ok(EmitterTaskDeps {
             input_schema,
-            input_branching,
+            input_parametrization,
             materialized_relay_specs: deps.materialized_relay_specs.clone(),
             lookups: deps.lookups.clone(),
         })
@@ -554,25 +549,17 @@ impl Runtime {
         // A client whose templates name the instance that connects renders this unit's index:
         // the instance index of an emitter with instances, and 0 for one that runs a single unit,
         // as CREATE CLIENT validated it.
-        let renders_instance = emitter
-            .connector
-            .connector
-            .kind()
-            .connector()
-            .renders_client_instance();
+        let connector = emitter.connector.connector.kind().connector();
         let resolved = emitter.connector.clone().resolve_clients(|client| {
             let config = &client.config;
-            let rendered = if renders_instance {
-                self.resolve_client_config_with_instance(
-                    domain,
-                    config.mount.as_ref(),
-                    &config.entries,
-                    instance_index(unit),
-                )
-            } else {
-                self.resolve_client_config(domain, config.mount.as_ref(), &config.entries)
-            };
-            rendered.change_context_lazy(|| EmitterStartError::ResolveClient {
+            self.resolve_connector_client_config(
+                domain,
+                connector,
+                config.mount.as_ref(),
+                &config.entries,
+                instance_index(unit),
+            )
+            .change_context_lazy(|| EmitterStartError::ResolveClient {
                 client: client.name.clone(),
             })
         });
@@ -676,8 +663,8 @@ mod tests {
     use std::time::Duration;
 
     use nervix_models::{
-        AckMode, CreateEmitter, CreateRelay, DomainSchedule, EmitterEntity, ErrorPolicies,
-        ProcessorInputs, RelayBranching, RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, CreateEmitter, CreateRelay, DomainSchedule, EmitterEntity, GeneralErrorPolicy,
+        ProcessorInputs, RelayParametrization, RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nervix_primitives::{
         sync::{atomic::AtomicBool, mpsc, oneshot, watch},
@@ -716,7 +703,8 @@ mod tests {
             ))),
             batch: None,
             flush_policy: FlushPolicy::Immediate,
-            error_policies: ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -754,7 +742,7 @@ mod tests {
                     name: named("events"),
                     schema: named("event"),
                     buffer: nonzero!(2usize),
-                    branching: RelayBranching::unbranched(),
+                    parametrization: RelayParametrization::unparametrized(),
                     materialized_state: None,
                 })),
                 scheduled_model(nervix_models::Model::Emitter(emitter)),
@@ -778,7 +766,7 @@ mod tests {
         let runtime = Runtime::default();
         let plan = zero_mq_emitter_plan();
         let relay_schemas = HashMap::default();
-        let relay_branchings = HashMap::default();
+        let relay_parametrizations = HashMap::default();
         let materialized_relay_specs = HashMap::default();
         let lookups = HashMap::default();
 
@@ -788,7 +776,7 @@ mod tests {
                     vm_settings: nervix_vm::VmSettings::default(),
                     domain: &domain("edge"),
                     relay_schemas: &relay_schemas,
-                    relay_branchings: &relay_branchings,
+                    relay_parametrizations: &relay_parametrizations,
                     materialized_relay_specs: &materialized_relay_specs,
                     lookups: &lookups,
                     udfs: None,
@@ -1031,14 +1019,14 @@ mod tests {
     }
 
     #[test]
-    fn an_emitter_without_an_input_relay_or_its_branching_names_the_step_that_failed() {
+    fn an_emitter_without_an_input_relay_or_its_parametrization_names_the_step_that_failed() {
         let runtime = Runtime::default();
         let edge = domain("edge");
         let relay_schemas = HashMap::from_iter([(
             named::<RelayName>("events"),
             test_schema(&[("value", ParseAsType::I64)]),
         )]);
-        let relay_branchings = HashMap::default();
+        let relay_parametrizations = HashMap::default();
         let materialized_relay_specs = HashMap::default();
         let lookups = HashMap::default();
         let mut without_inputs = zero_mq_emitter_plan();
@@ -1050,7 +1038,7 @@ mod tests {
                     vm_settings: nervix_vm::VmSettings::default(),
                     domain: &edge,
                     relay_schemas: &relay_schemas,
-                    relay_branchings: &relay_branchings,
+                    relay_parametrizations: &relay_parametrizations,
                     materialized_relay_specs: &materialized_relay_specs,
                     lookups: &lookups,
                     udfs: None,
@@ -1064,13 +1052,13 @@ mod tests {
             "failed to start emitter 'audit' in domain 'edge': the emitter has no input relay"
         );
 
-        let no_branching = runtime
+        let no_parametrization = runtime
             .emitter_task_deps(
                 ExecutionBuildDeps {
                     vm_settings: nervix_vm::VmSettings::default(),
                     domain: &edge,
                     relay_schemas: &relay_schemas,
-                    relay_branchings: &relay_branchings,
+                    relay_parametrizations: &relay_parametrizations,
                     materialized_relay_specs: &materialized_relay_specs,
                     lookups: &lookups,
                     udfs: None,
@@ -1078,11 +1066,11 @@ mod tests {
                 &zero_mq_emitter_plan(),
             )
             .err()
-            .assured("an input relay without resolved branching cannot start the emitter");
+            .assured("an input relay without resolved parametrization cannot start the emitter");
         assert_eq!(
-            format!("{no_branching:#}"),
+            format!("{no_parametrization:#}"),
             "failed to start emitter 'audit' in domain 'edge': input relay 'events' has no \
-             resolved branching on this node"
+             resolved parametrization on this node"
         );
     }
 

@@ -26,11 +26,13 @@ use std::collections::BTreeSet;
 use arrow_array::{TimestampNanosecondArray, UInt32Array};
 use arrow_schema::FieldRef;
 use error_stack::ResultExt as _;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass, Reservation};
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 
 use super::*;
 use crate::runtime_schema::batch_payload_bytes;
+
+pub(super) mod memory;
 
 /// What one branch task copies of the rows it holds: the rows after the first `skip` of them, in
 /// the order the task lists them, at most `max_rows` rows of at most `max_bytes` payload bytes.
@@ -100,6 +102,85 @@ impl HeldRowsKind {
             Self::Correlator { rows, .. } => rows.len(),
         }
     }
+
+    fn row_cost(
+        &self,
+        index: usize,
+        counts: &HeldSectionRows,
+        remote: bool,
+    ) -> error_stack::Result<HeldRowCost, ProcessorStatePageError> {
+        let timing = memory::slots::<i64>(2)?;
+        match self {
+            Self::Reorderer { key_fields, rows } => {
+                let row = &rows[index];
+                let first = counts.pending == 0;
+                let metadata = memory::add(timing, memory::slots::<u32>(1)?)?;
+                let mut body = if remote {
+                    memory::add(held_row_bytes(&row.row), metadata)?
+                } else {
+                    0
+                };
+                let mut columns = memory::payload_row(&row.row, first)?;
+                columns = memory::add(columns, memory::fixed_columns(metadata, 3, first)?)?;
+                columns = memory::add(columns, memory::slots::<&HeldReordererRow>(1)?)?;
+                if key_fields.len() != row.key.len() {
+                    return Err(Report::new(ProcessorStatePageError::Columns));
+                }
+                for (field, part) in key_fields.iter().zip(&row.key) {
+                    if remote {
+                        let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
+                        body = memory::add(body, values)?;
+                    }
+                    columns =
+                        memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;
+                }
+                Ok(HeldRowCost {
+                    section: ProcessorStateSection::Pending,
+                    columns,
+                    body,
+                    first_in_section: first,
+                })
+            }
+            Self::Correlator { rows, .. } => {
+                let row = &rows[index];
+                let (section, first) = match row.side {
+                    CorrelatorSide::Left => (ProcessorStateSection::Left, counts.left == 0),
+                    CorrelatorSide::Right => (ProcessorStateSection::Right, counts.right == 0),
+                };
+                let body = if remote {
+                    memory::add(held_row_bytes(&row.row), timing)?
+                } else {
+                    0
+                };
+                let columns = memory::payload_row(&row.row, first)?;
+                let columns = memory::add(columns, memory::fixed_columns(timing, 2, first)?)?;
+                let columns = memory::add(columns, memory::slots::<&HeldCorrelatorRow>(1)?)?;
+                Ok(HeldRowCost {
+                    section,
+                    columns,
+                    body,
+                    first_in_section: first,
+                })
+            }
+        }
+    }
+
+    /// Keeps only the first `rows` copied rows.
+    fn truncate(&mut self, rows: usize) {
+        match self {
+            Self::Reorderer { rows: held, .. } => held.truncate(rows),
+            Self::Correlator { rows: held, .. } => held.truncate(rows),
+        }
+    }
+}
+
+/// What admitting one copied row to a page takes: the bytes of its gathered columns, and the bytes
+/// of the body that carries it to another node.
+struct HeldRowCost {
+    section: ProcessorStateSection,
+    columns: u64,
+    body: u64,
+    first_in_section: bool,
 }
 
 /// One row a reorderer holds back on one output route.
@@ -439,7 +520,7 @@ impl SelectedStateBranches {
     /// its own registry without waiting for any branch, so input dispatch is not held behind the
     /// branches' answers.
     ///
-    /// A read of one concrete branch compares fingerprints over the unit's live branches: the
+    /// A read of one branch compares fingerprints over the unit's live branches: the
     /// fingerprint is the only identity the request carries, and the visit is the one a read of all
     /// branches makes, bounded by the processor's branch count.
     ///
@@ -457,13 +538,13 @@ impl SelectedStateBranches {
         selection: StateInspectionBranchSelection,
     ) -> Self {
         let mut branches = Vec::new();
-        for (key, slot) in instances.instances() {
+        for (key, slot) in instances.branches() {
             if slot.live().is_none() {
                 continue;
             }
             let selected = match selection {
                 StateInspectionBranchSelection::All => true,
-                StateInspectionBranchSelection::Unbranched => key.is_none(),
+                StateInspectionBranchSelection::Unparametrized => key.is_none(),
                 StateInspectionBranchSelection::Branch(wanted) => match key {
                     Some(key) => key.fingerprint() == wanted,
                     None => false,
@@ -533,6 +614,135 @@ pub(crate) struct ProcessorStatePageRead<'a> {
 pub(crate) struct ProcessorStatePageBounds {
     pub(crate) rows: usize,
     pub(crate) bytes: u64,
+    /// What admitting the page's rows also sets aside for the reply that carries them.
+    pub(crate) reply: PageReply,
+}
+
+/// How an owner page reaches its reader, which decides what admitting its rows also sets aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageReply {
+    /// This node presents the page itself and writes its rows as Row frames: nothing is set aside.
+    Local,
+    /// Another node reads the page, which travels as a descriptor and native Arrow bodies. The
+    /// page sets aside `descriptor` for the descriptor's encoding. It charges `framing` when it
+    /// admits a section's first row and body bytes for every admitted row.
+    Remote {
+        descriptor: u64,
+        framing: u64,
+        preferred_body_bytes: u32,
+    },
+}
+
+impl PageReply {
+    /// The eight-byte little-endian length that frames a page stream's descriptor.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a page stream frames its descriptor with an eight-byte little-endian length"
+        )
+    )]
+    pub(crate) const DESCRIPTOR_LENGTH_BYTES: u64 = 8;
+
+    /// The charge of the job that computes one body's digest: the least a bounded job carries.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a bounded executor job carries a charge of at least one byte"
+        )
+    )]
+    pub(crate) const DIGEST_JOB_BYTES: u64 = 1;
+
+    /// The reply to another node under `executor`'s bounds: what its descriptor takes and each
+    /// body's framing.
+    pub(crate) fn remote(executor: &Executor, preferred_body_bytes: u32) -> Self {
+        Self::Remote {
+            descriptor: Self::descriptor_share(executor),
+            framing: Self::body_framing(executor),
+            preferred_body_bytes,
+        }
+    }
+
+    /// The reader holds the encoded bodies beside their decoding charge. The decoder's charge
+    /// per byte is highest for bodies below its section ceiling, where its full rate applies.
+    pub(crate) fn preferred_body_bytes(executor: &Executor) -> u32 {
+        let available = executor.memory(MemoryClass::Bulk).available_bytes();
+        let scratch =
+            crate::runtime_schema::RuntimeRecordBatch::snapshot_section_scratch(executor, 1);
+        let per_byte = scratch
+            .checked_add(1)
+            .assured("one encoded byte has a bounded read charge");
+        u32::try_from(available / per_byte).assured("the bulk class bound fits u32")
+    }
+
+    pub(super) fn optional_bodies_fit(self, bytes: u64) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Remote {
+                preferred_body_bytes,
+                ..
+            } => bytes <= u64::from(preferred_body_bytes),
+        }
+    }
+
+    /// What a page another node reads sets aside ahead for its descriptor under `executor`'s
+    /// bounds: the largest descriptor a bulk page stream carries, the length that frames it, and
+    /// the job that computes each body's digest, one body at a time.
+    pub(crate) fn descriptor_share(executor: &nervix_execution::Executor) -> u64 {
+        let descriptor = nervix_interconnect::PoolClass::Bulk.payload_limit(executor);
+        let framed = descriptor
+            .checked_add(Self::DESCRIPTOR_LENGTH_BYTES)
+            .assured("the bulk payload bound leaves room for its length");
+        framed
+            .checked_add(Self::DIGEST_JOB_BYTES)
+            .assured("the bulk payload bound leaves room for its digest job")
+    }
+
+    /// The most one Arrow body's framing, its schema, record batch header and buffer padding, adds
+    /// to its rows' bytes under `executor`'s bounds: the bound on one sealed snapshot header.
+    pub(crate) fn body_framing(executor: &nervix_execution::Executor) -> u64 {
+        executor.limits().snapshot_header_bytes.as_u64()
+    }
+
+    /// Seed an owner page's bulk allowance with room for its logical payload, row selection
+    /// slots, and any reply. The page measures the selected columns under that allowance. It
+    /// retries a required charge that needs more room, and stops before an optional row that does
+    /// not fit.
+    pub(crate) fn initial_share(self, executor: &Executor, max_rows: u64, max_bytes: u64) -> u64 {
+        if max_rows == 0 {
+            return 1;
+        }
+        let free = executor.memory(MemoryClass::Bulk).available_bytes();
+        let Some(seed) = self.seed_bytes(max_rows, max_bytes) else {
+            return free.max(1);
+        };
+        seed.min(free).max(1)
+    }
+
+    fn seed_bytes(self, max_rows: u64, max_bytes: u64) -> Option<u64> {
+        use std::mem::size_of;
+
+        let row_view = size_of::<HeldReordererRow>()
+            .max(size_of::<super::window_state::WindowEntrySnapshot>());
+        let selection = size_of::<&RuntimeRow>().checked_add(size_of::<(usize, usize)>())?;
+        let row_slots = row_view
+            .checked_add(selection)?
+            .checked_add(size_of::<ProcessorStateRun>())?;
+        let row_slots = u64::try_from(row_slots).assured("row metadata sizes fit u64");
+        let working = max_rows.checked_mul(row_slots)?.checked_add(max_bytes)?;
+        match self {
+            Self::Local => Some(working),
+            Self::Remote {
+                descriptor,
+                framing,
+                ..
+            } => working
+                .checked_add(max_bytes)?
+                .checked_add(descriptor)?
+                .checked_add(framing),
+        }
+    }
 }
 
 /// The ordinary branch selector and, only during repartitioning, copies selected elsewhere.
@@ -582,6 +792,27 @@ pub(crate) struct ProcessorStatePage {
 pub(crate) struct ProcessorStatePageMemory {
     pub(super) _reservation: nervix_execution::Reservation,
     pub(super) _windows: Vec<super::window_state::AdmittedWindowSnapshot>,
+    /// What a page read for another node set aside for its reply; absent for a page that set
+    /// nothing aside.
+    pub(super) reply: Option<ReplyMemory>,
+}
+
+impl ProcessorStatePageMemory {
+    /// Takes what the page set aside for its reply to another node.
+    pub(crate) fn take_reply(&mut self) -> Option<ReplyMemory> {
+        self.reply.take()
+    }
+}
+
+/// What a page read for another node set aside for its reply when it admitted its rows, so that
+/// encoding the reply never waits for room the page itself holds.
+pub(crate) struct ReplyMemory {
+    /// Encodes the reply's descriptor.
+    pub(crate) descriptor: nervix_execution::Reservation,
+    /// Encodes the bodies: every admitted row's bytes, and each section body's framing.
+    pub(crate) bodies: nervix_execution::Reservation,
+    /// The most one body's Arrow framing adds to its rows' bytes.
+    pub(crate) framing: u64,
 }
 
 /// One section of a unit page: how many rows of it the unit holds, and the returned rows as Arrow
@@ -606,6 +837,18 @@ pub(crate) struct ProcessorStateRun {
     pub(crate) rows: usize,
 }
 
+impl ProcessorStateRun {
+    pub(super) fn continues(
+        &self,
+        section: ProcessorStateSection,
+        branch: &Option<BranchKey>,
+    ) -> bool {
+        self.section == section
+            && self.branch.as_ref().map(BranchKey::fingerprint)
+                == branch.as_ref().map(BranchKey::fingerprint)
+    }
+}
+
 /// The columns of a page, and the runs that order its returned rows.
 struct GatheredSections {
     runs: Vec<ProcessorStateRun>,
@@ -625,8 +868,7 @@ impl Runtime {
     /// between two of its batches, after skipping the rows earlier pages returned, within the rows
     /// and bytes still left. Every selected branch is asked even once the page is full, because the
     /// counts are complete and the page names the exact state of every branch. The caller bounds the
-    /// whole read with the inspection deadline, and runs it within the allowances its charges
-    /// draw from through `executor`.
+    /// whole read with the inspection deadline.
     pub(crate) async fn local_processor_state_page(
         &self,
         executor: &Executor,
@@ -692,8 +934,6 @@ impl Runtime {
         let mut rows_left = bounds.rows;
         let mut bytes_left = bounds.bytes;
         let mut counts = StateInspectionCounts::default();
-        let mut returned = 0_u64;
-        let mut last_branch = None;
         let mut previous_branch = None;
         let mut digest = nervix_crypto::digest::Sha256::new();
         digest.update(b"nervix/state-inspection/processor-branches");
@@ -742,7 +982,6 @@ impl Runtime {
                 .verified("skipped is the smaller of skip and the branch's rows");
             let copied = held.kind.copied();
             if copied > 0 {
-                last_branch = fingerprint;
                 // A branch copies within the rows and bytes it was asked for, so an answer beyond
                 // them breaks the read contract rather than the page bounds.
                 rows_left = rows_left
@@ -751,9 +990,6 @@ impl Runtime {
                 bytes_left = bytes_left
                     .checked_sub(held.copied_bytes)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
-                returned = returned
-                    .checked_add(u64::try_from(copied).assured("a bounded row count fits u64"))
-                    .assured("a page returns fewer rows than its unit holds");
             }
             copies.push(CopiedBranch {
                 key: branch.key,
@@ -763,57 +999,307 @@ impl Runtime {
         if start > counts.rows || after.is_some_and(|(expected, _)| expected != previous_branch) {
             return Err(Report::new(ProcessorStatePageError::Position));
         }
-        let offset = start
-            .checked_add(returned)
-            .ok_or_else(|| Report::new(ProcessorStatePageError::Position))?;
-        let gathered = self
-            .processor_state_sections(executor, processor.kind, copies)
+        let copied = CopiedPage {
+            copies,
+            start,
+            counts,
+            generation,
+            digest,
+        };
+        self.held_rows_page(executor, processor.kind, bounds.reply, copied)
+            .await
+    }
+
+    /// The page of the rows `copied` holds for a `kind` unit: admitted to the bulk memory the
+    /// page holds, those it keeps gathered into columns, and what it set aside for `reply`.
+    async fn held_rows_page(
+        &self,
+        executor: &Executor,
+        kind: ModelKind,
+        reply: PageReply,
+        copied: CopiedPage,
+    ) -> error_stack::Result<ProcessorStatePage, ProcessorStatePageError> {
+        let CopiedPage {
+            copies,
+            start,
+            counts,
+            generation,
+            digest,
+        } = copied;
+        let memory = HeldRowsMemory::new(executor, reply)?;
+        let held = self
+            .processor_state_sections(executor, kind, copies, memory)
             .await?;
+        let offset = start
+            .checked_add(held.admitted.returned)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Position))?;
+        let (rows_memory, reply) = held.memory.finish()?;
+        let gathered = held.gathered;
         Ok(ProcessorStatePage {
             partition_catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
             fingerprint: digest.finish(),
             generation,
             counts,
             offset,
-            last_branch,
+            last_branch: held.admitted.last_branch,
             more: offset < counts.rows,
             runs: gathered.runs,
             sections: gathered.sections,
-            memory: None,
+            memory: Some(ProcessorStatePageMemory {
+                _reservation: rows_memory,
+                _windows: Vec::new(),
+                reply,
+            }),
         })
     }
 
-    /// Gathers the copied rows into Arrow columns per section on the bulk executor, admitted before
-    /// any column is built.
+    /// Admits the copied rows to `memory` and gathers those it keeps into Arrow columns per
+    /// section, on the bulk executor, before any column is built.
     async fn processor_state_sections(
         &self,
         executor: &Executor,
         kind: ModelKind,
-        copies: Vec<CopiedBranch>,
-    ) -> error_stack::Result<GatheredSections, ProcessorStatePageError> {
-        let mut copied_bytes = 0_u64;
-        for copy in &copies {
-            copied_bytes = copied_bytes
-                .checked_add(copy.held.copied_bytes)
-                .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-        }
-        let admission = executor
-            .reserve(MemoryClass::Bulk, copied_bytes.max(1))
-            .await
-            .change_context(ProcessorStatePageError::Admission)?;
+        mut copies: Vec<CopiedBranch>,
+        memory: HeldRowsMemory,
+    ) -> error_stack::Result<HeldSections, ProcessorStatePageError> {
+        let HeldRowsMemory {
+            memory: charge,
+            reply,
+            bodies,
+        } = memory;
         executor
-            .run_cpu(CpuClass::Bulk, admission, move |_charge, cancellation| {
+            .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(ProcessorStatePageError::Admission)?;
-                match kind {
-                    ModelKind::Reorderer => reorderer_sections(copies),
-                    ModelKind::Correlator => correlator_sections(copies),
-                    _ => Err(Report::new(ProcessorStatePageError::Columns)),
-                }
+                let mut memory = HeldRowsMemory {
+                    memory: charge,
+                    reply,
+                    bodies,
+                };
+                let admitted = memory.admit_copies(&mut copies, cancellation)?;
+                let gathered = match kind {
+                    ModelKind::Reorderer => reorderer_sections(copies, &admitted)?,
+                    ModelKind::Correlator => correlator_sections(copies, &admitted)?,
+                    _ => return Err(Report::new(ProcessorStatePageError::Columns)),
+                };
+                memory::assert_buffers(&gathered.sections, admitted.columns);
+                assert_eq!(gathered.runs.capacity(), admitted.runs);
+                Ok(HeldSections {
+                    gathered,
+                    memory,
+                    admitted,
+                })
             })
             .await
             .change_context(ProcessorStatePageError::Admission)?
+    }
+}
+
+/// What reading a unit's selected branches came to before their rows are admitted to a page:
+/// every branch's copied rows, the offset the page starts at, the complete counts, the newest
+/// incarnation and the fingerprint so far.
+struct CopiedPage {
+    copies: Vec<CopiedBranch>,
+    start: u64,
+    counts: StateInspectionCounts,
+    generation: u64,
+    digest: nervix_crypto::digest::Sha256,
+}
+
+/// The columns of a page of held rows, the memory that holds them, and what admitting its rows
+/// left it with.
+struct HeldSections {
+    gathered: GatheredSections,
+    memory: HeldRowsMemory,
+    admitted: AdmittedRows,
+}
+
+/// The bulk memory of a page of held rows: the bytes of the rows' gathered columns and, for a page
+/// another node reads, what encoding its reply takes, set aside as the rows are admitted.
+struct HeldRowsMemory {
+    memory: Reservation,
+    reply: PageReply,
+    /// The bytes set aside so far for the bodies of a reply to another node.
+    bodies: u64,
+}
+
+/// What admitting the copied rows left a page with.
+#[derive(Default)]
+struct AdmittedRows {
+    returned: u64,
+    rows: HeldSectionRows,
+    columns: u64,
+    runs: usize,
+    last_branch: Option<BranchKeyFingerprint>,
+}
+
+#[derive(Default)]
+struct HeldSectionRows {
+    pending: usize,
+    left: usize,
+    right: usize,
+}
+
+impl HeldSectionRows {
+    fn record(&mut self, section: ProcessorStateSection) {
+        let count = match section {
+            ProcessorStateSection::Pending => &mut self.pending,
+            ProcessorStateSection::Left => &mut self.left,
+            ProcessorStateSection::Right => &mut self.right,
+            _ => unreachable!("held rows only have pending, left and right sections"),
+        };
+        *count = count
+            .checked_add(1)
+            .assured("a page's row limit bounds its sections");
+    }
+}
+
+impl HeldRowsMemory {
+    /// A page another node reads sets aside its descriptor before admitting rows.
+    fn new(
+        executor: &Executor,
+        reply: PageReply,
+    ) -> error_stack::Result<Self, ProcessorStatePageError> {
+        let mut page = Self {
+            memory: executor.charge_nothing(MemoryClass::Bulk),
+            reply,
+            bodies: 0,
+        };
+        if let PageReply::Remote { descriptor, .. } = reply {
+            page.reserve(descriptor)?;
+        }
+        Ok(page)
+    }
+
+    /// Takes `bytes` more, as a charge the page requires: drawn from the page's allowance, a share
+    /// without room for it runs the read again within a larger one.
+    fn reserve(&mut self, bytes: u64) -> error_stack::Result<(), ProcessorStatePageError> {
+        let total = self
+            .memory
+            .bytes()
+            .checked_add(bytes)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        self.memory
+            .grow_to(total)
+            .change_context(ProcessorStatePageError::Admission)
+    }
+
+    /// Admits the copied rows in page order while the page's share has room for each now, and
+    /// keeps only those. Every row after the page's first is optional, so the page ends before the
+    /// first row the share has no room for, with its complete counts. The first row is required: a
+    /// share without room for it runs the read again within a larger one.
+    fn admit_copies(
+        &mut self,
+        copies: &mut [CopiedBranch],
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<AdmittedRows, ProcessorStatePageError> {
+        let mut admitted = AdmittedRows::default();
+        let mut full = false;
+        let remote = matches!(self.reply, PageReply::Remote { .. });
+        for copy in copies.iter_mut() {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            let mut kept = 0_usize;
+            if !full {
+                let mut section = None;
+                for index in 0..copy.held.kind.copied() {
+                    let cost = copy.held.kind.row_cost(index, &admitted.rows, remote)?;
+                    let new_run = section != Some(cost.section);
+                    if !self.admit(&cost, new_run, admitted.returned == 0)? {
+                        full = true;
+                        break;
+                    }
+                    if new_run {
+                        admitted.runs = admitted
+                            .runs
+                            .checked_add(1)
+                            .assured("a page has at most one run per row");
+                        section = Some(cost.section);
+                    }
+                    admitted.rows.record(cost.section);
+                    admitted.columns = memory::add(admitted.columns, cost.columns)?;
+                    kept = kept
+                        .checked_add(1)
+                        .assured("a page keeps no more rows than were copied");
+                    admitted.returned = admitted
+                        .returned
+                        .checked_add(1)
+                        .assured("a page returns fewer rows than its unit holds");
+                }
+            }
+            copy.held.kind.truncate(kept);
+            if kept > 0 {
+                admitted.last_branch = copy.key.as_ref().map(BranchKey::fingerprint);
+            }
+        }
+        Ok(admitted)
+    }
+
+    /// Admits one row whose columns, and for another node its body, take `cost`. A page's `first`
+    /// row is required; every later row joins only while the share has room for it now.
+    fn admit(
+        &mut self,
+        cost: &HeldRowCost,
+        new_run: bool,
+        first: bool,
+    ) -> error_stack::Result<bool, ProcessorStatePageError> {
+        let mut body = cost.body;
+        if let PageReply::Remote { framing, .. } = self.reply
+            && cost.first_in_section
+        {
+            body = memory::add(body, framing)?;
+        }
+        let bodies = memory::add(self.bodies, body)?;
+        if !first && !self.reply.optional_bodies_fit(bodies) {
+            return Ok(false);
+        }
+        let run = memory::slots::<ProcessorStateRun>(usize::from(new_run))?;
+        let charge = memory::add(memory::add(cost.columns, body)?, run)?;
+        let target = self
+            .memory
+            .bytes()
+            .checked_add(charge)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        if first {
+            self.memory
+                .grow_to(target)
+                .change_context(ProcessorStatePageError::Admission)?;
+        } else if self.memory.try_grow_to(target).is_err() {
+            return Ok(false);
+        }
+        self.bodies = bodies;
+        Ok(true)
+    }
+
+    /// The page's memory split into what its rows hold and, for a reply to another node, what it
+    /// set aside for encoding the reply.
+    fn finish(
+        self,
+    ) -> error_stack::Result<(Reservation, Option<ReplyMemory>), ProcessorStatePageError> {
+        match self.reply {
+            PageReply::Local => Ok((self.memory, None)),
+            PageReply::Remote {
+                descriptor,
+                framing,
+                ..
+            } => {
+                let (descriptor, rest) = self
+                    .memory
+                    .split(descriptor)
+                    .change_context(ProcessorStatePageError::Admission)?;
+                let (bodies, rest) = rest
+                    .split(self.bodies)
+                    .change_context(ProcessorStatePageError::Admission)?;
+                let reply = ReplyMemory {
+                    descriptor,
+                    bodies,
+                    framing,
+                };
+                Ok((rest, Some(reply)))
+            }
+        }
     }
 }
 
@@ -824,9 +1310,7 @@ pub(super) fn extend_runs(
     branch: &Option<BranchKey>,
 ) {
     if let Some(last) = runs.last_mut()
-        && last.section == section
-        && last.branch.as_ref().map(BranchKey::fingerprint)
-            == branch.as_ref().map(BranchKey::fingerprint)
+        && last.continues(section, branch)
     {
         last.rows = last
             .rows
@@ -843,11 +1327,12 @@ pub(super) fn extend_runs(
 
 fn reorderer_sections(
     copies: Vec<CopiedBranch>,
+    admitted: &AdmittedRows,
 ) -> error_stack::Result<GatheredSections, ProcessorStatePageError> {
     let mut held_rows = 0_u64;
     let mut key_fields = Vec::new();
-    let mut runs = Vec::new();
-    let mut rows = Vec::<&HeldReordererRow>::new();
+    let mut runs = Vec::with_capacity(admitted.runs);
+    let mut rows = Vec::<&HeldReordererRow>::with_capacity(admitted.rows.pending);
     for copy in &copies {
         held_rows = held_rows
             .checked_add(copy.held.rows)
@@ -879,17 +1364,13 @@ fn reorderer_sections(
             rows.iter().map(|row| row.output),
         ));
         appended.push(output);
+        if rows.iter().any(|row| row.key.len() != key_fields.len()) {
+            return Err(Report::new(ProcessorStatePageError::Columns));
+        }
         for (index, field) in key_fields.iter().enumerate() {
-            let mut parts = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let Some(part) = row.key.get(index) else {
-                    return Err(Report::new(ProcessorStatePageError::Columns));
-                };
-                parts.push(part);
-            }
-            let column =
-                ReorderKeyPart::typed_column(field.data_type(), parts.into_iter(), rows.len())
-                    .change_context(ProcessorStatePageError::Columns)?;
+            let parts = rows.iter().map(|row| &row.key[index]);
+            let column = ReorderKeyPart::typed_column(field.data_type(), parts, rows.len())
+                .change_context(ProcessorStatePageError::Columns)?;
             appended.push(column);
         }
         appended.push(timestamp_column(rows.iter().map(|row| row.received_at)));
@@ -909,12 +1390,13 @@ fn reorderer_sections(
 
 fn correlator_sections(
     copies: Vec<CopiedBranch>,
+    admitted: &AdmittedRows,
 ) -> error_stack::Result<GatheredSections, ProcessorStatePageError> {
     let mut left_rows = 0_u64;
     let mut right_rows = 0_u64;
-    let mut runs = Vec::new();
-    let mut left = Vec::<&HeldCorrelatorRow>::new();
-    let mut right = Vec::<&HeldCorrelatorRow>::new();
+    let mut runs = Vec::with_capacity(admitted.runs);
+    let mut left = Vec::<&HeldCorrelatorRow>::with_capacity(admitted.rows.left);
+    let mut right = Vec::<&HeldCorrelatorRow>::with_capacity(admitted.rows.right);
     for copy in &copies {
         let HeldRowsKind::Correlator {
             left: held_left,
@@ -975,7 +1457,7 @@ fn correlator_sections(
 /// Takes the selected rows' payload values column by column from the shared batches they live in.
 /// Only the selected values are copied; the source batches are read, never rebuilt.
 pub(super) fn payload_columns<'a>(
-    rows: impl Iterator<Item = &'a RuntimeRow>,
+    rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
 ) -> error_stack::Result<Vec<ArrayRef>, ProcessorStatePageError> {
     let rows = rows.collect::<Vec<_>>();
     let Some(first) = rows.first() else {

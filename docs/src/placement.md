@@ -54,10 +54,10 @@ it does not randomize placement or disable the scheduler's normal heuristics.
 
 ## Execution Units And Hop Classes
 
-A runtime node has one or more execution units. Unbranched work and a branch with one partition
+A runtime node has one or more execution units. Unparametrized work and a branch with one partition
 have one unit. A branch with several partitions has one unit per partition index. An instanced
 ingestor has one unit per instance index. Each unit has its own primary owner, replicas and
-ownership transition. Concrete branch keys within one partition share that partition's owner.
+ownership transition. Branch keys within one partition share that partition's owner.
 
 Nervix classifies each directed hop before applying its effective policy:
 
@@ -282,7 +282,7 @@ unavailable.
 Colocation rules constrain primary owners. They do not control replica count or replica
 placement; a node rule's requirement restricts every assignment slot, replicas included. An
 ordinary relay has no replicas; a materialized relay's replicas contain only materialized state.
-Concrete branch keys do not have separate placement: their declared partition is the unit of
+Branch keys do not have separate placement: their declared partition is the unit of
 ownership. The scheduler balances primary counts across eligible cluster nodes before comparing
 ordinary assignment load, then uses round-robin ordering to break ties. Replicas do not count as
 additional active consumers. Existing live assignments remain sticky.
@@ -668,10 +668,11 @@ and restart procedure.
 ## Selecting Nodes
 
 Use `SHOW NODES` to list the cluster nodes that the answering node knows about. Each row shows
-whether the node is live, a voter, cordoned or terminating. A node's committed record adds its
-revision, CPU count, memory limit, detected properties and operator tags. A departed node's record
-remains visible until `DROP NODE` removes it. A node that is still announcing its record appears
-without a record in the unfiltered list.
+whether the node is live, a voter, cordoned, terminating or lost. A lost node's row adds the run that
+the leader recorded lost, since when, and the leader term that recorded it. A node's committed record
+adds its revision, CPU count, memory limit, detected properties and operator tags. A departed node's
+record remains visible until `DROP NODE` removes it. A node that is still announcing its record
+appears without a record in the unfiltered list.
 
 Add `WHERE` to preview a selector against the committed records. For example, this lists the
 nodes tagged `zone=eu` whose GPU and ONNX Runtime can use CUDA.

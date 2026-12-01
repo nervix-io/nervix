@@ -93,7 +93,7 @@ impl fmt::Display for RuntimeStatePlacement {
         let branch_scope = if self.branch_key.is_some() {
             "branch-local"
         } else {
-            "unbranched"
+            "unparametrized"
         };
         write!(
             formatter,
@@ -849,8 +849,8 @@ pub(crate) enum StoredStateIssue {
     KeyUnitInvalid,
     #[error("runtime state key has no execution unit separator")]
     KeyUnitSeparator,
-    #[error("runtime state key continues after its unbranched scope")]
-    KeyAfterUnbranchedScope,
+    #[error("runtime state key continues after its unparametrized scope")]
+    KeyAfterUnparametrizedScope,
     #[error("runtime state key has an invalid branch key")]
     KeyBranchKey,
     #[error("runtime state key has an invalid branch scope")]
@@ -2142,7 +2142,7 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
@@ -2177,7 +2177,7 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
@@ -2287,7 +2287,7 @@ impl RuntimeStateStore {
         let placement = placement.clone();
         let reservation = self
             .executor
-            .reserve(MemoryClass::Bulk, 1)
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let installed = self
@@ -2749,7 +2749,7 @@ fn stored_placement(key: &[u8]) -> Result<StoredPlacement, Report<RuntimePersist
                 .checked_add(1)
                 .verified("the branch flag read above is inside this key");
             if key.len() != scope_end {
-                return Err(StoredStateIssue::KeyAfterUnbranchedScope.decode_failure());
+                return Err(StoredStateIssue::KeyAfterUnparametrizedScope.decode_failure());
             }
             None
         }

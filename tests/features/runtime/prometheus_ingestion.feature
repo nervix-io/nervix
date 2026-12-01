@@ -21,7 +21,7 @@ Feature: Prometheus ingestion
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
-        CREATE RELAY samples SCHEMA sample BRANCHED BY by_prom_samples;
+        CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
           'addr' = '{{prometheus_dns_addr}}',
@@ -32,10 +32,9 @@ Feature: Prometheus ingestion
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples
         INHERIT ALL
-        BRANCHED BY by_prom_samples
+        PARAMETRIZED BY by_prom_samples
         SET source = message.source
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION samples_subscription TO samples;
         START;
@@ -74,7 +73,7 @@ Feature: Prometheus ingestion
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
-        CREATE RELAY samples SCHEMA sample BRANCHED BY by_prom_samples;
+        CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
           'addr' = '{{prometheus_addr}}',
@@ -85,10 +84,9 @@ Feature: Prometheus ingestion
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples
         INHERIT ALL
-        BRANCHED BY by_prom_samples
+        PARAMETRIZED BY by_prom_samples
         SET source = message.source
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION samples_subscription TO samples;
         START;
@@ -132,7 +130,7 @@ Feature: Prometheus ingestion
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
-        CREATE RELAY samples SCHEMA sample BRANCHED BY by_prom_samples;
+        CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
           'addr' = '{{prometheus_addr}}',
@@ -145,10 +143,9 @@ Feature: Prometheus ingestion
         FILTER WHERE payload.bytes > (0 AS U64)
         TO samples
         INHERIT ALL
-        BRANCHED BY by_prom_samples
+        PARAMETRIZED BY by_prom_samples
         SET source = message.source
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE SUBSCRIPTION samples_subscription TO samples;
       """
@@ -270,7 +267,7 @@ Feature: Prometheus ingestion
       CREATE SCHEMA sample ( source STRING, value F64, timestamp STRING );
       CREATE JAQ JSON CODEC sample_codec TO SCHEMA sample
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
-      CREATE RELAY samples SCHEMA sample UNBRANCHED;
+      CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
         'addr' = 'http://prometheus.nervix.test:9090',
         'timeout_ms' = 5000
@@ -282,17 +279,17 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'up' EVERY 1s
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING sample_codec
-        TO samples INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "found BATCH"
       """
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
-        TO samples INHERIT ALL UNBRANCHED
+        TO samples INHERIT ALL UNPARAMETRIZED
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements fail with "PROMETHEUS QUERY ingestors do not support read_header or read_headers"
       """
@@ -301,16 +298,16 @@ Feature: Prometheus ingestion
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL
         SET source = read_header('source')
-        UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements are executed on the leader node
       """
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
-        TO samples INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR prom_samples;
       """
     Then the last command output contains
@@ -336,7 +333,7 @@ Feature: Prometheus ingestion
       CREATE SCHEMA bulk_sample ( value F64, timestamp STRING );
       CREATE WIRE JSON SCHEMA bulk_sample_wire MODE LOOSE ( value number, timestamp string );
       CREATE WIRE JSON CODEC bulk_sample_codec FROM WIRE SCHEMA bulk_sample_wire TO SCHEMA bulk_sample;
-      CREATE RELAY samples SCHEMA bulk_sample UNBRANCHED;
+      CREATE RELAY samples SCHEMA bulk_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
         'addr' = '{{mock_http_addr}}/prometheus-vector/{{test_id}}/100/always',
         'timeout_ms' = 5000
@@ -347,16 +344,16 @@ Feature: Prometheus ingestion
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'bulk' MAX BODY SIZE 0B EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING bulk_sample_codec
-        TO samples INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements are executed on the leader node
       """
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'bulk' MAX BODY SIZE 1KiB EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING bulk_sample_codec
-        TO samples INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE INGESTOR prom_samples;
       """
     Then the last command output contains
@@ -396,7 +393,7 @@ Feature: Prometheus ingestion
       CREATE SCHEMA bulk_sample ( value F64, timestamp STRING );
       CREATE WIRE JSON SCHEMA bulk_sample_wire MODE LOOSE ( value number, timestamp string );
       CREATE WIRE JSON CODEC bulk_sample_codec FROM WIRE SCHEMA bulk_sample_wire TO SCHEMA bulk_sample;
-      CREATE RELAY samples SCHEMA bulk_sample UNBRANCHED;
+      CREATE RELAY samples SCHEMA bulk_sample UNPARAMETRIZED;
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
         'addr' = '{{mock_http_addr}}/prometheus-vector/{{test_id}}/50000/once',
         'timeout_ms' = 5000
@@ -404,8 +401,8 @@ Feature: Prometheus ingestion
       CREATE PROMETHEUS QUERY INGESTOR prom_samples
         FROM prom_main QUERY 'bulk' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING bulk_sample_codec
-        TO samples INHERIT ALL UNBRANCHED
-        FLUSH EACH 1h MAX BATCH SIZE 1B ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH EACH 1h MAX BATCH SIZE 1B ON GENERAL ERROR LOG;
       START;
       """
     Then within "60s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "samples" across physical nodes totals 50000
@@ -414,6 +411,48 @@ Feature: Prometheus ingestion
       """
       options: QUERY 'bulk' MAX BODY SIZE 16MiB EVERY 1s
       """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @prometheus_poll_backoff
+  Scenario Outline: A query asked to slow down until between two beats runs at the instant its Retry-After names, evaluated at the beat it deferred, on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"1"]}]}}
+      respond 503; header Retry-After: 4
+      respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"2"]}]}}
+      respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"3"]}]}}
+      """
+    And HTTP receiver "api" answers unscripted requests with 'respond 200; body {"status":"success","data":{"resultType":"vector","result":[]}}'
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA sample ( value F64 );
+      CREATE SCHEMA evaluated_sample ( value F64, evaluated_at DATETIME OPTIONAL );
+      CREATE WIRE JSON SCHEMA sample_wire MODE LOOSE ( value number );
+      CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
+      CREATE RELAY samples SCHEMA evaluated_sample UNPARAMETRIZED;
+      CREATE PROMETHEUS CLIENT prom_main CONFIG {
+        'addr' = '{{http_receiver.api}}', 'timeout_ms' = 5000
+      };
+      CREATE PROMETHEUS QUERY INGESTOR prom_samples
+        FROM prom_main QUERY 'up' EVERY 3s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
+        TO samples INHERIT ALL SET evaluated_at = metadata.evaluated_at UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION samples_subscription TO samples;
+      START;
+      """
+    # The second query is answered 503 and asked to wait four seconds, which ends between the next
+    # two beats. The next beat's query waits for that instant and still evaluates at its beat; the
+    # beat after it queries as usual.
+    Then within "60s" the relay subscription receives payloads whose "evaluated_at" steps by "6s, 3s"
+    And HTTP receiver "api" request 3 arrived at least "4s" after request 2
 
     Examples:
       | cluster_size |

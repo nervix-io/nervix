@@ -263,6 +263,19 @@ pub(in crate::application) enum PersistentCommandRequestError {
 }
 
 impl PersistentCommandRequest {
+    /// Whether the command decides from the cluster's licensing state.
+    fn decides_licensing(&self) -> bool {
+        matches!(
+            &self.body,
+            PersistentCommandRequestBody::Statement {
+                statement: Statement::ActivateLicense(_)
+                    | Statement::ReleaseLicense(_)
+                    | Statement::RotateLicenseClusterKey(_),
+                ..
+            }
+        )
+    }
+
     /// Non-security BLAKE3: detects changed authenticated requests; password checks remain separate.
     pub(in crate::application) fn from_operations(
         operations: &[SessionCommandOperation],
@@ -572,6 +585,14 @@ impl SessionServiceImpl {
             let service = self.clone();
             self.inner.service_tasks.spawn(async move {
                 let _execution_guard = execution_guard;
+                let execution = if decides_licensing(&execution) {
+                    match service.caught_up_execution(&execution.reference).await {
+                        Ok(execution) if execution.is_applying() => execution,
+                        Ok(_) | Err(_) => return,
+                    }
+                } else {
+                    execution
+                };
                 let mut subscriptions = SessionSubscriptions::for_user(owner.clone());
                 let result = service
                     .execute_persistent_command(&execution, &mut subscriptions)
@@ -692,49 +713,46 @@ impl SessionServiceImpl {
         })
     }
 
-    pub(in crate::application) async fn admit_persistent_command(
+    /// The record `reference` already has, which `request` was admitted under.
+    async fn recorded_persistent_command(
         &self,
-        reference: CommandExecutionReference,
-        owner: UserName,
+        reference: &CommandExecutionReference,
+        owner: &UserName,
         request: &PersistentCommandRequest,
-    ) -> Result<CommandAdmission, Box<CommandResult>> {
-        if let Some(existing) = self
+    ) -> Result<Option<CommandExecution>, Box<CommandResult>> {
+        let Some(existing) = self
             .inner
             .consensus
-            .current_command_execution(&reference)
+            .current_command_execution(reference)
             .await
-        {
-            self.validate_persistent_command_retry(&reference, &owner, request, &existing)
-                .await?;
-            return Ok(CommandAdmission::Existing(existing));
-        }
+        else {
+            return Ok(None);
+        };
+        self.validate_persistent_command_retry(reference, owner, request, &existing)
+            .await?;
+        Ok(Some(existing))
+    }
 
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .pause_command_reference_lookup_if_armed(self.inner.consensus.local_node_id())
-            .await;
-
+    /// The effect `request` is admitted with under `reference`, or the answer of one that is not
+    /// admitted.
+    async fn prepare_persistent_command(
+        &self,
+        reference: &CommandExecutionReference,
+        request: &PersistentCommandRequest,
+    ) -> Result<CommandExecutionEffect, Box<CommandResult>> {
         let effect = match &request.body {
             PersistentCommandRequestBody::Statement {
                 statement: Statement::RotateLicenseClusterKey(_),
                 ..
-            } => self
-                .prepare_cluster_key_rotation()
-                .map_err(|error| Box::new(command_error(format!("{error:#}"))))?,
+            } => self.prepare_cluster_key_rotation().await?,
             PersistentCommandRequestBody::Statement {
                 statement: Statement::ReleaseLicense(_),
                 ..
-            } => self
-                .prepare_license_release()
-                .map_err(|error| Box::new(command_error(format!("{error:#}"))))?,
+            } => self.prepare_license_release().await?,
             PersistentCommandRequestBody::Statement {
                 statement: Statement::ActivateLicense(activate),
                 ..
-            } => self
-                .prepare_license_activation(&reference, activate)
-                .await
-                .map_err(|error| Box::new(command_error(format!("{error:#}"))))?,
+            } => self.prepare_license_activation(reference, activate).await?,
             PersistentCommandRequestBody::Statement {
                 statement: Statement::AlterCluster(alter),
                 ..
@@ -854,6 +872,40 @@ impl SessionServiceImpl {
                 *archive,
             ))),
         };
+        Ok(effect)
+    }
+
+    pub(in crate::application) async fn admit_persistent_command(
+        &self,
+        reference: CommandExecutionReference,
+        owner: UserName,
+        request: &PersistentCommandRequest,
+    ) -> Result<CommandAdmission, Box<CommandResult>> {
+        if let Some(existing) = self
+            .recorded_persistent_command(&reference, &owner, request)
+            .await?
+        {
+            return Ok(CommandAdmission::Existing(existing));
+        }
+
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .pause_command_reference_lookup_if_armed(self.inner.consensus.local_node_id())
+            .await;
+
+        if request.decides_licensing() {
+            // Its leader first applies what its predecessors committed, and this command's own
+            // admission may be part of that.
+            self.licensing_caught_up().await?;
+            if let Some(existing) = self
+                .recorded_persistent_command(&reference, &owner, request)
+                .await?
+            {
+                return Ok(CommandAdmission::Existing(existing));
+            }
+        }
+        let effect = self.prepare_persistent_command(&reference, request).await?;
         let admitted_at = current_timestamp();
         let policy = self.command_execution_policy().admission_at(admitted_at);
         let execution = CommandExecution::applying_at_position(
@@ -1069,6 +1121,7 @@ impl SessionServiceImpl {
                     return Box::pin(self.process_session_command_operations(
                         vec![SessionCommandOperation::Execute(command)],
                         subscriptions,
+                        &mut super::command_result::discard_wasm_state_record,
                     ))
                     .await;
                 }
@@ -1080,8 +1133,8 @@ impl SessionServiceImpl {
             CommandExecutionEffect::ReleaseLicense { binding, .. } => {
                 self.release_license(&execution.reference, *binding).await
             }
-            CommandExecutionEffect::ActivateLicense { binding, decision } => {
-                self.apply_license_activation(&execution.reference, *binding, *decision)
+            CommandExecutionEffect::ActivateLicense { decision, .. } => {
+                self.apply_license_activation(&execution.reference, decision.request_id)
                     .await
             }
             CommandExecutionEffect::CreateUser {
@@ -1206,11 +1259,33 @@ impl SessionServiceImpl {
         }
     }
 
+    /// The record of an admitted licensing command, once its leader applied what its predecessors
+    /// committed. The command may have ended in an entry applied until then.
+    async fn caught_up_execution(
+        &self,
+        reference: &CommandExecutionReference,
+    ) -> Result<CommandExecution, Box<CommandResult>> {
+        self.licensing_caught_up().await?;
+        self.inner
+            .consensus
+            .current_command_execution(reference)
+            .await
+            .ok_or_else(|| Box::new(expired_reference(reference)))
+    }
+
     pub(in crate::application) async fn complete_persistent_command_request(
         &self,
         execution: CommandExecution,
         subscriptions: &mut SessionSubscriptions,
     ) -> CommandResult {
+        let execution = if decides_licensing(&execution) {
+            match self.caught_up_execution(&execution.reference).await {
+                Ok(execution) => execution,
+                Err(result) => return unknown_while_applying(&execution.reference, *result),
+            }
+        } else {
+            execution
+        };
         let mut result = match &execution.state {
             CommandExecutionState::Applying { .. } => {
                 let result =
@@ -1218,25 +1293,8 @@ impl SessionServiceImpl {
                 let result = self
                     .command_with_transaction_status(result, subscriptions)
                     .await;
-                if let CommandDisposition::NotLeader(redirect) = &result.disposition {
-                    // The command was admitted before this node stopped acting as the leader, so
-                    // it is not refused: the node that leads next resumes it, and its outcome is
-                    // not known yet. The redirect says whether leadership moved or the lease went
-                    // unconfirmed.
-                    let message = format!(
-                        "{} while command execution reference '{}' was applying; retry it with \
-                         the same reference to learn its outcome",
-                        redirect.leadership_change(),
-                        execution.reference
-                    );
-                    CommandResult {
-                        diagnostics: result.diagnostics,
-                        transaction: result.transaction,
-                        ..CommandResult::new(
-                            CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost),
-                            message,
-                        )
-                    }
+                if let CommandDisposition::NotLeader(_) = &result.disposition {
+                    unknown_while_applying(&execution.reference, result)
                 } else {
                     match self
                         .finish_persistent_command(
@@ -1309,6 +1367,43 @@ impl SessionServiceImpl {
         } else if subscriptions.transaction_id() == Some(target) {
             self.release_session_transaction_binding(subscriptions);
         }
+    }
+}
+
+/// Whether an admitted command that still applies decides from the cluster's licensing state.
+fn decides_licensing(execution: &CommandExecution) -> bool {
+    matches!(
+        execution.effect(),
+        Some(
+            CommandExecutionEffect::ActivateLicense { .. }
+                | CommandExecutionEffect::ReleaseLicense { .. }
+                | CommandExecutionEffect::RotateLicenseClusterKey { .. }
+        )
+    )
+}
+
+/// The answer to an admitted command whose node stopped acting as the leader before it ended. The
+/// command is not refused: the node that leads next resumes it, and its outcome is not known yet.
+/// The redirect says whether leadership moved or the lease went unconfirmed. Any other answer stays.
+fn unknown_while_applying(
+    reference: &CommandExecutionReference,
+    result: CommandResult,
+) -> CommandResult {
+    let CommandDisposition::NotLeader(redirect) = &result.disposition else {
+        return result;
+    };
+    let message = format!(
+        "{} while command execution reference '{reference}' was applying; retry it with the same \
+         reference to learn its outcome",
+        redirect.leadership_change()
+    );
+    CommandResult {
+        diagnostics: result.diagnostics,
+        transaction: result.transaction,
+        ..CommandResult::new(
+            CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost),
+            message,
+        )
     }
 }
 
@@ -1407,6 +1502,8 @@ fn durable_command_result(
         transaction_admission: result.transaction_admission.clone(),
         backup,
         restore: result.restore.as_deref().cloned(),
+        drop_report: result.drop_report.as_deref().cloned(),
+        stop_report: result.stop_report.as_deref().cloned(),
     })
 }
 
@@ -1465,6 +1562,8 @@ fn command_result(result: CommandExecutionResult) -> CommandResult {
         transaction_admission: result.transaction_admission,
         backup: result.backup.map(|archive| Box::new(archive.summary)),
         restore: result.restore.map(Box::new),
+        drop_report: result.drop_report.map(Box::new),
+        stop_report: result.stop_report.map(Box::new),
         ..CommandResult::new(disposition, result.message)
     }
 }
@@ -1510,12 +1609,17 @@ fn statement_result(result: CommandExecutionStatementResult) -> CommandResult {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::collections::BTreeMap;
+
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
     use nervix_models::{
-        CreateStatement, CreateUser, ImpactPlanningBasis, ResetWasmState, StateBranchSelection,
-        TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
-        TransactionPosition, TransactionPreviewIdentity, WasmProcessorName,
+        ClusterNodeName, CreateStatement, CreateUser, DiscardedWork, DiscardedWorkKind,
+        DomainStopReport, DropReport, ImpactPlanningBasis, ModelKind, ModelName, NodeRef,
+        NodeStopReport, ResetWasmState, StateBranchSelection, StopCutKind, StopCuts, StopEnding,
+        StopReport, StopRequestId, TransactionLifecycle, TransactionOperationAdmission,
+        TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity,
+        WasmProcessorName,
     };
     use nervix_recovery::Discarded as _;
 
@@ -2103,6 +2207,69 @@ mod tests {
             })
         );
         assert_eq!(command_result(durable), result);
+    }
+
+    #[test]
+    fn the_reports_of_a_drop_and_of_a_stop_survive_the_durable_record() {
+        let reorderer = NodeRef::new(
+            ModelKind::Reorderer,
+            ModelName::parse("held").assured("the test entity name is valid"),
+        );
+        let mut drop_report = DropReport::of([reorderer.clone()]);
+        drop_report.add(DiscardedWork {
+            entity_kind: reorderer.kind,
+            entity: reorderer.identifier.clone(),
+            kind: DiscardedWorkKind::HeldRows,
+            items: 12,
+        });
+        drop_report.unreported.insert(
+            ClusterNodeName::parse("node-3").assured("the test cluster node name is valid"),
+        );
+        let stop_report = StopReport {
+            domain: domain(),
+            ending: StopEnding::Enforced {
+                by: StopRequestId::Operator(test_execution_reference()),
+            },
+            teardown: DomainStopReport {
+                nodes: BTreeMap::from([(
+                    ClusterNodeName::parse("node-1").assured("the test cluster node name is valid"),
+                    NodeStopReport::Reported {
+                        cuts: {
+                            let mut cuts = StopCuts::default();
+                            cuts.add(reorderer.clone(), StopCutKind::ReordererRows, 3);
+                            cuts.add(reorderer, StopCutKind::NodeWorkInMotion, 1);
+                            cuts
+                        },
+                    },
+                )]),
+            },
+        };
+        let completed = || {
+            CommandResult::new(
+                CommandDisposition::Completed {
+                    already_existed: false,
+                },
+                "the answer's text".to_string(),
+            )
+        };
+        for result in [
+            CommandResult {
+                drop_report: Some(Box::new(drop_report)),
+                ..completed()
+            },
+            CommandResult {
+                stop_report: Some(Box::new(stop_report)),
+                ..completed()
+            },
+            completed(),
+        ] {
+            let durable = durable_command_result(&result, &holder())
+                .assured("a completed command has a terminal outcome");
+
+            assert_eq!(durable.drop_report.as_ref(), result.drop_report.as_deref());
+            assert_eq!(durable.stop_report.as_ref(), result.stop_report.as_deref());
+            assert_eq!(command_result(durable), result);
+        }
     }
 
     #[test]

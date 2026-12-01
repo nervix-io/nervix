@@ -9,7 +9,7 @@ Feature: Web console cluster events
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA source_event ( value I64 );
-      CREATE RELAY events SCHEMA source_event UNBRANCHED;
+      CREATE RELAY events SCHEMA source_event UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the web console is opened on node "{{leader}}"
@@ -18,7 +18,7 @@ Feature: Web console cluster events
     When selector ".prompt-row input" is filled with "START;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "starting domain '{{domain}}'"
-    When selector ".prompt-row input" is filled with "CREATE RELAY audit SCHEMA source_event UNBRANCHED;"
+    When selector ".prompt-row input" is filled with "CREATE RELAY audit SCHEMA source_event UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "quiesce level: DOMAIN_PAUSE; planned relocations: 0"
     When selector ".prompt-row input" is filled with "CREATE SUBSCRIPTION live_events TO events;"

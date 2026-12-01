@@ -46,19 +46,24 @@ impl RequestOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestEvent {
     Committed,
+    /// The service answered, and this node could not write the answer as the leader. The cluster
+    /// decided nothing about it, so the event counts no outcome and observes only the connection.
+    Unapplied,
     RejectedByCluster,
     RefusedByService(nervix_licensing_vocabulary::ProblemCode),
     Unreachable,
     Timeout,
 }
 impl RequestEvent {
-    fn outcome(self) -> RequestOutcome {
+    /// The outcome the event counts, unless nothing was decided about the request yet.
+    fn outcome(self) -> Option<RequestOutcome> {
         match self {
-            Self::Committed => RequestOutcome::Committed,
-            Self::RejectedByCluster => RequestOutcome::RejectedByCluster,
-            Self::RefusedByService(_) => RequestOutcome::RefusedByService,
-            Self::Unreachable => RequestOutcome::Unreachable,
-            Self::Timeout => RequestOutcome::Timeout,
+            Self::Committed => Some(RequestOutcome::Committed),
+            Self::Unapplied => None,
+            Self::RejectedByCluster => Some(RequestOutcome::RejectedByCluster),
+            Self::RefusedByService(_) => Some(RequestOutcome::RefusedByService),
+            Self::Unreachable => Some(RequestOutcome::Unreachable),
+            Self::Timeout => Some(RequestOutcome::Timeout),
         }
     }
 }
@@ -87,14 +92,18 @@ impl Default for RequestObservations {
 }
 impl RequestObservations {
     pub(super) fn record(&self, operation: Operation, event: RequestEvent, at: Timestamp) {
-        self.counters
-            .get(&(operation.as_str(), event.outcome().as_str()))
-            .verified("each declared outcome has one counter")
-            .fetch_add(1, Ordering::Relaxed);
+        if let Some(outcome) = event.outcome() {
+            self.counters
+                .get(&(operation.as_str(), outcome.as_str()))
+                .verified("each declared outcome has one counter")
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.connectivity.send_modify(|observation| {
             use nervix_models::{LicensingConnectionState as State, LicensingTransportFailure};
             match event {
-                RequestEvent::Committed | RequestEvent::RejectedByCluster => {
+                RequestEvent::Committed
+                | RequestEvent::Unapplied
+                | RequestEvent::RejectedByCluster => {
                     observation.last_success = Some(at);
                     observation.state = State::Reachable;
                 }
@@ -146,6 +155,33 @@ mod tests {
     use nervix_models::{LicensingConnectionState as State, LicensingTransportFailure};
 
     use super::*;
+
+    #[nervix_primitives::test]
+    async fn an_answer_the_leader_could_not_write_observes_the_connection_and_counts_no_outcome() {
+        let observations = RequestObservations::default();
+        let at = Timestamp::from_unix_nanos;
+        observations.record(Operation::Refresh, RequestEvent::Unreachable, at(1));
+        observations.record(Operation::Refresh, RequestEvent::Unapplied, at(2));
+        let observed = *observations.connectivity.borrow();
+        assert_eq!(observed.state, State::Reachable);
+        assert_eq!(observed.last_success, Some(at(2)));
+        assert_eq!(observed.last_failure, Some(at(1)));
+        for outcome in RequestOutcome::ALL {
+            let expected = match outcome {
+                RequestOutcome::Unreachable => 1,
+                RequestOutcome::Committed
+                | RequestOutcome::RejectedByCluster
+                | RequestOutcome::RefusedByService
+                | RequestOutcome::Timeout => 0,
+            };
+            assert_eq!(
+                observations.count(Operation::Refresh, outcome),
+                expected,
+                "{}",
+                outcome.as_str()
+            );
+        }
+    }
 
     #[nervix_primitives::test]
     async fn observations_keep_refusal_and_outage_causes_without_resetting_their_start() {

@@ -696,9 +696,9 @@ mod tests {
             .test_command(
                 test_command_request(
                     "BEGIN; CREATE SCHEMA event ( id I64 ); CREATE RELAY events SCHEMA event \
-                     UNBRANCHED; CREATE RELAY forwarded SCHEMA event UNBRANCHED; CREATE JUNCTION \
-                     forward FROM events UNBRANCHED TO forwarded INHERIT ALL FLUSH IMMEDIATE ON \
-                     MESSAGE ERROR LOG; COMMIT;",
+                     UNPARAMETRIZED; CREATE RELAY forwarded SCHEMA event UNPARAMETRIZED; CREATE \
+                     JUNCTION forward FROM events UNPARAMETRIZED TO forwarded INHERIT ALL FLUSH \
+                     IMMEDIATE; COMMIT;",
                     "default",
                 ),
                 &mut subscriptions,
@@ -785,7 +785,7 @@ mod tests {
             .assured("the fixture node applies the stopped domain");
         assert_eq!(
             service.inner.runtime.stop_report(&domain, start_version),
-            StopReportAnswer::Reported(Vec::new()),
+            StopReportAnswer::Reported(nervix_models::StopCuts::default()),
             "the node's teardown ran whole, so it reports the stop, which cut nothing"
         );
 

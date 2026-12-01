@@ -18,16 +18,22 @@ use std::collections::BTreeSet;
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
-use nervix_consensus::{DomainPlanningInputs, TransactionScheduleEligibility};
+use nervix_consensus::{
+    DomainPlanningInputs, ScheduleTopologyInputs, TransactionScheduleEligibility,
+};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName, DomainName, DomainSchedule};
 use sorted_vec::SortedSet;
 use thiserror::Error;
 
 use super::{
+    member_runs::MemberRuns,
     ownership_handoff::{planned_relocation_count, prefer_former_owners_as_replicas},
     session_service::SessionServiceImpl,
 };
-use crate::registry::{ActiveGraph, NodeRuleBreaches, RegistryError};
+use crate::{
+    cluster::RunEvidence,
+    registry::{ActiveGraph, NodeRuleBreaches, RegistryError},
+};
 
 /// A domain schedule computed from a candidate graph, with how many runtime nodes it moves off
 /// the node that owns them today.
@@ -86,8 +92,8 @@ impl SchedulePlanningMode {
 #[derive(Clone)]
 pub(in crate::application) struct DomainSchedulePlanningSnapshot {
     domain: DomainName,
-    voters: SortedSet<ClusterNodeName>,
-    cordoned: Vec<ClusterNodeName>,
+    /// The committed topology the plan was captured under, which its publication fence compares.
+    topology: ScheduleTopologyInputs,
     live_identities: BTreeSet<ClusterNodeIdentity>,
     /// Captured process state for diagnostics, independent of the placement publication fence.
     terminating_node_ids: BTreeSet<ClusterNodeName>,
@@ -107,10 +113,9 @@ pub(in crate::application) struct DomainSchedulePlanningSnapshot {
     standing_breaches: NodeRuleBreaches,
 }
 
-/// Where a domain's units can run, as the gossip availability and the domain's committed topology
-/// show it. Unlike a planning snapshot it reads no cluster parameter.
+/// Where a domain's units can run, as the committed topology and the member runs placement counts
+/// on show it. Unlike a planning snapshot it reads no cluster parameter.
 struct DomainPlacementView {
-    voters: SortedSet<ClusterNodeName>,
     live_identities: BTreeSet<ClusterNodeIdentity>,
     placement_candidate_identities: BTreeSet<ClusterNodeIdentity>,
     terminating_node_ids: BTreeSet<ClusterNodeName>,
@@ -120,85 +125,21 @@ struct DomainPlacementView {
 }
 
 impl DomainPlacementView {
-    fn capture(
-        availability: &nervix_consensus::GossipState,
-        inputs: &DomainPlanningInputs,
-    ) -> Self {
-        let voters: SortedSet<ClusterNodeName> =
-            inputs.topology().voters().iter().cloned().collect();
-        let cordoned = inputs.topology().cordoned();
-        let (live_identities, placement_candidate_identities) =
-            DomainSchedulePlanningSnapshot::eligibility_inputs(availability, &voters, cordoned);
-        let records = inputs
-            .topology()
-            .records()
-            .iter()
-            .filter(|(_, committed)| live_identities.contains(committed.record.identity()))
-            .map(|(node, committed)| (node.clone(), committed.clone()))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let terminating_node_ids = availability
-            .latest_nodes_by_id()
-            .into_values()
-            .filter(|node| node.terminating && live_identities.contains(&node.identity()))
-            .map(|node| node.node_id)
-            .collect();
-        let live_voters: SortedSet<ClusterNodeName> = availability
-            .live_node_ids()
-            .into_iter()
-            .filter(|node| voters.contains(node))
-            .collect();
-        let cluster_nodes: SortedSet<ClusterNodeName> = availability
-            .placement_candidate_node_ids()
-            .into_iter()
-            .filter(|node| {
-                voters.contains(node) && !cordoned.contains(node) && records.contains_key(node)
-            })
-            .collect();
+    fn capture(evidence: &RunEvidence, inputs: &DomainPlanningInputs) -> Self {
+        let topology = inputs.topology();
+        let member_runs = MemberRuns::of(topology, evidence);
         Self {
-            voters,
-            live_identities,
-            placement_candidate_identities,
-            terminating_node_ids,
-            live_voters,
-            cluster_nodes,
-            records,
+            live_identities: member_runs.voter_identities(),
+            placement_candidate_identities: member_runs.open_identities(),
+            terminating_node_ids: member_runs.terminating_voters(),
+            live_voters: member_runs.voters().cloned().collect(),
+            cluster_nodes: member_runs.candidates().cloned().collect(),
+            records: member_runs.current_records(topology),
         }
     }
 }
 
 impl DomainSchedulePlanningSnapshot {
-    fn eligibility_inputs(
-        availability: &nervix_consensus::GossipState,
-        voters: &[ClusterNodeName],
-        cordoned: &[ClusterNodeName],
-    ) -> (BTreeSet<ClusterNodeIdentity>, BTreeSet<ClusterNodeIdentity>) {
-        let live_identities = availability
-            .live_identities()
-            .into_iter()
-            .filter(|identity| voters.contains(identity.node_id()))
-            .collect::<BTreeSet<_>>();
-        let placement_candidates = availability.placement_candidate_node_ids();
-        let placement_candidate_identities = live_identities
-            .iter()
-            .filter(|identity| {
-                placement_candidates.contains(identity.node_id())
-                    && !cordoned.contains(identity.node_id())
-            })
-            .cloned()
-            .collect();
-        (live_identities, placement_candidate_identities)
-    }
-
-    pub(in crate::application) fn same_eligibility(
-        planned: &nervix_consensus::GossipState,
-        current: &nervix_consensus::GossipState,
-        voters: &[ClusterNodeName],
-        cordoned: &[ClusterNodeName],
-    ) -> bool {
-        Self::eligibility_inputs(planned, voters, cordoned)
-            == Self::eligibility_inputs(current, voters, cordoned)
-    }
-
     pub(in crate::application) fn prepare(
         &self,
         inputs: &DomainPlanningInputs,
@@ -348,7 +289,7 @@ impl DomainSchedulePlanningSnapshot {
     pub(in crate::application) fn transaction_eligibility(&self) -> TransactionScheduleEligibility {
         TransactionScheduleEligibility::new(
             self.domain.clone(),
-            self.voters.iter().cloned().collect(),
+            self.topology.voters().to_vec(),
             self.live_identities.iter().cloned().collect(),
             self.placement_candidate_identities
                 .iter()
@@ -357,7 +298,8 @@ impl DomainSchedulePlanningSnapshot {
         )
     }
 
-    /// Recheck the volatile liveness and process-incarnation inputs consumed by this plan.
+    /// Recheck this node's own evidence about the runs this plan counts on, which no committed
+    /// fence covers: that each still answers as it did and whether it began terminating.
     /// A captured cordon already excludes its node from placement; observing that same live
     /// incarnation terminate does not change a destination the plan could use. The node's live
     /// identity remains fenced because it may still own the state being handed over.
@@ -365,11 +307,10 @@ impl DomainSchedulePlanningSnapshot {
         &self,
         service: &SessionServiceImpl,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        let availability = service.inner.cluster.availability_state().await;
-        let (live_identities, placement_candidate_identities) =
-            Self::eligibility_inputs(&availability, &self.voters, &self.cordoned);
-        if self.live_identities != live_identities
-            || self.placement_candidate_identities != placement_candidate_identities
+        let evidence = service.inner.cluster.run_evidence().await;
+        let member_runs = MemberRuns::of(&self.topology, &evidence);
+        if self.live_identities != member_runs.voter_identities()
+            || self.placement_candidate_identities != member_runs.open_identities()
         {
             return Err(Report::new(SchedulePlanningStale::Eligibility {
                 domain: self.domain.clone(),
@@ -384,25 +325,19 @@ impl SessionServiceImpl {
         &self,
         expected: &TransactionScheduleEligibility,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        let availability = self.inner.cluster.availability_state().await;
-        let inputs = self
-            .inner
-            .consensus
-            .domain_planning_inputs(expected.domain())
-            .await;
-        let (live_identities, placement_candidate_identities) =
-            DomainSchedulePlanningSnapshot::eligibility_inputs(
-                &availability,
-                expected.voters(),
-                inputs.topology().cordoned(),
-            );
-        let expected_live = expected.live_identities().iter().cloned().collect();
+        let member_runs = self.member_runs().await;
+        let expected_live = expected
+            .live_identities()
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let expected_candidates = expected
             .placement_candidate_identities()
             .iter()
             .cloned()
-            .collect();
-        if live_identities != expected_live || placement_candidate_identities != expected_candidates
+            .collect::<BTreeSet<_>>();
+        if member_runs.voter_identities() != expected_live
+            || member_runs.open_identities() != expected_candidates
         {
             return Err(Report::new(SchedulePlanningStale::Eligibility {
                 domain: expected.domain().clone(),
@@ -452,17 +387,15 @@ impl SessionServiceImpl {
         &self,
         inputs: &DomainPlanningInputs,
     ) -> DomainSchedulePlanningSnapshot {
-        let availability = self.inner.cluster.availability_state().await;
+        let evidence = self.inner.cluster.run_evidence().await;
         let DomainPlacementView {
-            voters,
             live_identities,
             placement_candidate_identities,
             terminating_node_ids,
             live_voters,
             cluster_nodes,
             records,
-        } = DomainPlacementView::capture(&availability, inputs);
-        let cordoned = inputs.topology().cordoned();
+        } = DomainPlacementView::capture(&evidence, inputs);
         #[cfg(feature = "testing")]
         let mode = match self.inner.runtime.scheduler_mode() {
             crate::registry::SchedulerMode::Sticky => SchedulePlanningMode::Sticky,
@@ -480,8 +413,7 @@ impl SessionServiceImpl {
         );
         DomainSchedulePlanningSnapshot {
             domain: inputs.domain().clone(),
-            voters,
-            cordoned: cordoned.to_vec(),
+            topology: inputs.topology().clone(),
             live_identities,
             terminating_node_ids,
             placement_candidate_identities,
@@ -506,8 +438,8 @@ impl SessionServiceImpl {
         std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         BTreeSet<ClusterNodeName>,
     ) {
-        let availability = self.inner.cluster.availability_state().await;
-        let view = DomainPlacementView::capture(&availability, inputs);
+        let evidence = self.inner.cluster.run_evidence().await;
+        let view = DomainPlacementView::capture(&evidence, inputs);
         (view.records, view.cluster_nodes.iter().cloned().collect())
     }
 
@@ -552,29 +484,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_consensus::{GossipNode, GossipState};
-    use nervix_models::{
-        ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainSchedule, DomainStatus,
-        ResourceName,
-    };
+    use nervix_models::{DomainName, DomainSchedule, DomainStatus, ResourceName};
     use nervix_recovery::Discarded as _;
 
-    use super::{DomainSchedulePlanningSnapshot, SchedulePlanningStale};
+    use super::SchedulePlanningStale;
     use crate::application::test_fixtures::{TestService, build_test_service};
-
-    fn gossip_node(name: &str, incarnation: u64, terminating: bool) -> GossipNode {
-        GossipNode {
-            licensing: None,
-            parameters: None,
-            node_id: ClusterNodeName::parse(name).assured("the test node name is valid"),
-            incarnation: ClusterNodeIncarnation::new(incarnation),
-            terminating,
-            client_url: None,
-            console_url: None,
-            interconnect_endpoint: None,
-            prerequisites: None,
-        }
-    }
 
     #[nervix_primitives::test]
     async fn planning_parameter_fence_preflight_tracks_the_complete_parameter_record() {
@@ -681,70 +595,6 @@ mod tests {
         std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
     }
 
-    #[test]
-    fn schedule_eligibility_tracks_voter_termination_and_incarnation_only() {
-        let voter = ClusterNodeName::parse("node-1").assured("the test node name is valid");
-        let voters = [voter];
-        let planned = GossipState {
-            live_nodes: vec![gossip_node("node-1", 1, false)],
-            dead_node_ids: BTreeSet::new(),
-            dead_node_identities: BTreeSet::new(),
-        };
-        let terminating = GossipState {
-            live_nodes: vec![gossip_node("node-1", 1, true)],
-            dead_node_ids: BTreeSet::new(),
-            dead_node_identities: BTreeSet::new(),
-        };
-        let restarted = GossipState {
-            live_nodes: vec![gossip_node("node-1", 2, false)],
-            dead_node_ids: BTreeSet::new(),
-            dead_node_identities: BTreeSet::new(),
-        };
-        let unrelated = GossipState {
-            live_nodes: vec![
-                gossip_node("node-1", 1, false),
-                gossip_node("learner", 1, true),
-            ],
-            dead_node_ids: BTreeSet::new(),
-            dead_node_identities: BTreeSet::new(),
-        };
-
-        assert!(!DomainSchedulePlanningSnapshot::same_eligibility(
-            &planned,
-            &terminating,
-            &voters,
-            &[],
-        ));
-        assert!(!DomainSchedulePlanningSnapshot::same_eligibility(
-            &planned,
-            &restarted,
-            &voters,
-            &[],
-        ));
-        assert!(DomainSchedulePlanningSnapshot::same_eligibility(
-            &planned,
-            &unrelated,
-            &voters,
-            &[],
-        ));
-        assert!(DomainSchedulePlanningSnapshot::same_eligibility(
-            &planned,
-            &terminating,
-            &voters,
-            &voters,
-        ));
-        assert!(!DomainSchedulePlanningSnapshot::same_eligibility(
-            &planned, &restarted, &voters, &voters,
-        ));
-        let absent = GossipState {
-            live_nodes: Vec::new(),
-            dead_node_ids: BTreeSet::new(),
-            dead_node_identities: BTreeSet::new(),
-        };
-        assert!(!DomainSchedulePlanningSnapshot::same_eligibility(
-            &planned, &absent, &voters, &voters,
-        ));
-    }
     #[nervix_primitives::test]
     async fn a_cordoned_owner_can_begin_terminating_after_its_schedule_is_planned() {
         let TestService {

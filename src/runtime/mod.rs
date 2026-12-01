@@ -51,9 +51,8 @@ use fjall::Database;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
-use nervix_branch_instances::{
-    BranchInstanceRegistry, BranchInstanceSnapshotEntry, BranchPresence, GetOrCreateBranchInstance,
-    OwnedBranches,
+use nervix_branches::{
+    BranchPresence, BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch, OwnedBranches,
 };
 use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
 use nervix_dns::DnsResolver;
@@ -69,18 +68,18 @@ use nervix_models::{
     CommandExecutionReference, CoordinationIdentity, CorrelationTimeoutAction,
     CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef,
     DomainNodeUnitRef, DomainState, EmitterName, EndpointName, EndpointType, EntityGateTargets,
-    ErrorPolicies, FieldName, FieldPath, FlushPolicy, GeneralErrorPolicy, GeneratorName,
-    InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow, IngestTimestampSource,
-    IngestorName, Literal as ModelLiteral, LookupName, MaterializedStatePolicy, MessageErrorClass,
-    MessageErrorOperation, MessageErrorPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
-    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed, RaisedMessageError,
-    RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution,
-    RemoteRuntimeField, ReportedError, ResolvedBranching, ResolvedParametrizerPartitions,
-    ResourceId, ResourceName, RetryPolicy, RouteConstruction, SchemaFingerprint,
-    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
-    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
-    WasmStateGeneration, WasmStateResetScope, message_error_scope,
+    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GeneralErrorPolicy,
+    GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow,
+    IngestTimestampSource, IngestorName, Literal as ModelLiteral, LookupName,
+    MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
+    NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
+    OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
+    RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
+    RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
+    ResolvedParametrizerPartitions, ResourceId, ResourceName, RetryPolicy, RouteConstruction,
+    SchemaFingerprint, SignalingProtocolName, SignalingWireFormat, StructuredMessageError,
+    SubscriptionName, Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy,
+    WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope, message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(
@@ -94,7 +93,7 @@ mod fixture_vocabulary {
     pub(super) use nervix_models::{
         ClusterSchedule, CreateClientHttp, CreateClientPrometheus, CreateClientRabbitMq,
         CreateEmitter, CreateIngestor, CreateReingestor, CreateRelay, DomainSchedule,
-        IngestorEntity, Model, OutputBranch, ScheduledNode, ScheduledNodes,
+        IngestorEntity, Model, RouteParametrization, ScheduledNode, ScheduledNodes,
     };
 }
 #[cfg(test)]
@@ -156,8 +155,6 @@ use upon::Engine as TemplateEngine;
 #[cfg(test)]
 use crate::registry::ActiveGraph;
 #[cfg(test)]
-use crate::registry::MessageErrorRouteSpec;
-#[cfg(test)]
 use crate::runtime_schema::test_runtime_row;
 use crate::{
     ConfiguredFaultInjection, cluster,
@@ -171,25 +168,27 @@ use crate::{
         RuntimeMetrics, RuntimeMetricsSnapshot,
     },
     registry::{
-        BranchInstanceAckBoundary, BranchedNodeSpecs, BranchedProcessorNodeSpec,
-        BranchedProcessorOperationSpec, BranchedProcessorOutputSpec, BranchedProcessorOutputsSpec,
-        BranchedProcessorSpec, ClientIngestorStartPlan, DomainActivationPlan,
+        BranchAckBoundary, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
         DynamicExecutionUpdate, EndpointIntakeStartPlan, EndpointRequestPlan, EntitySwapExecution,
-        EntrypointPlans, ExecutionDelta, ExecutionNode, ExecutionRevision, GeneratorExecutionPlan,
-        GeneratorRoutePlan, HttpEndpointIngestorStartPlan, HttpIngestorStartPlan,
-        HttpRequestIngestorStartPlan, IngestorConnectorPlan, IngestorInputPlan, IngestorSpec,
-        IngestorStartPlan, KafkaDomainOffsetPlacement, KafkaIngestorStartPlan, KafkaOffsetPlan,
-        KafkaTopicIngestorStartPlan, LookupResourcePlan, LoweredConstruction,
-        MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpecs,
-        MqttIngestorStartPlan, MqttTopicIngestorStartPlan, NatsIngestorStartPlan,
-        NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan, PlannedClusterRevision,
-        PlannedCodec, PlannedCodecWireFormat, PlannedEntryRoute, PlannedRouteBranch,
-        PlannedSignalingProtocol, PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan,
-        PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
-        RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
-        ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
-        SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan, TransportInputPlan,
-        WasmModulePlan, WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
+        EntrypointPlans, ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec,
+        ErrorArmsSpecs, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
+        GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,
+        HttpIngestorStartPlan, HttpRequestIngestorStartPlan, IngestorConnectorPlan,
+        IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaDomainOffsetPlacement,
+        KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan,
+        LoweredConstruction, MessageErrorCompileSchemas, MessageErrorRouteKey,
+        MessageErrorRouteSpec, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
+        NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
+        ParametrizedNodeSpecs, ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+        ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
+        ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
+        PlannedEntryRoute, PlannedRouteParametrization, PlannedSignalingProtocol,
+        PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
+        PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
+        RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, ReingestorInputPlan, ReingestorPlan,
+        SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SwapStopOrder, SyslogIngestorStartPlan,
+        SyslogListenerIngestorStartPlan, TransportInputPlan, WasmModulePlan,
+        WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
         WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
     },
     resource::ResourceStore,
@@ -304,9 +303,11 @@ mod materialized_read;
 mod materialized_snapshot;
 mod materialized_state;
 mod message_error;
+mod message_error_arms;
 mod message_error_decode;
 mod message_error_delivery;
 mod message_error_plan;
+mod message_error_program;
 mod native_checkpoint_encoding;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -376,6 +377,7 @@ mod schedule_apply;
 mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
+mod swap_stops;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod task_handle_benchmark;
@@ -389,6 +391,8 @@ mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
 mod state_store;
+mod stop_step;
+pub(crate) use stop_step::RuntimeStopStep;
 mod subscription_interests;
 mod subscription_predicate;
 #[cfg(test)]
@@ -421,9 +425,9 @@ use branch_lru_state::{
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, ParkedMaterializedBatch, PendingMaterializedBatch,
-    branch_lru_placement, flush_branch_junction, internal_processor_error_policies,
-    persist_branch_instance_lru_snapshot, publish_branch_instance_lru_snapshot,
+    MaterializedDomainHandles, ParkedMaterializedBatch, PendingMaterializedBatch, RouteStop,
+    branch_lru_placement, flush_branch_junction, persist_branch_lru_snapshot,
+    publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 pub(crate) use client_emitter::{
@@ -467,7 +471,7 @@ use domain_execution::{
 use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterPublication,
-    EmitterPublishBatch, PublishReport, RowToPack,
+    EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows, RowToPack,
 };
 use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
@@ -484,7 +488,8 @@ use emitter_record_writes::{
     PreparedWrite, RowAnswers, RowPreparationViolation, RowRequestBody,
 };
 use emitter_retry::{
-    EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, emitter_retry_delay,
+    EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
+    emitter_retry_wait,
 };
 use emitter_supervision::{
     EmitterRetryKind, EmitterRetryStatus, EmitterStartError, EmitterTaskCommand,
@@ -492,7 +497,7 @@ use emitter_supervision::{
 };
 use emitter_task::{
     EmitterConnectorContext, EmitterRuntimeError, EmitterRuntimeResult, emitter_error_message,
-    emitter_init_error, emitter_publish_error_is_retryable, emitter_report,
+    emitter_publish_error_is_retryable, emitter_report,
 };
 use emitter_task_programs::EmitterTaskPrograms;
 use emitter_values::{
@@ -511,12 +516,12 @@ use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeR
 use entity_gate::{
     ActiveDomainAlter, BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation,
     EntityGateTasks, NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
-    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch,
+    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
 use entrypoint_routes::{
     BoundEntryRoute, BoundIngestorRoutes, BoundReingestorInput, BoundReingestorRoute,
-    BoundRouteBranch, RelayRuntimeHandles,
+    BoundRouteParametrization, RelayRuntimeHandles,
 };
 pub(in crate::runtime) use events::RuntimeEvents;
 use filter_map::{
@@ -529,17 +534,17 @@ use force_flush::{
     DomainForceFlush, DomainForceFlushCompletion, DomainForceFlushParticipant,
     IngestorAckRootTrackers,
 };
-use generator::GeneratorTaskSpec;
+use generator::{GeneratorTask, GeneratorTaskSpec};
 use http_request_fields::{
     AcceptedHttpRequests, AdmittedHttpRequests, CompiledHttpRequestFields, HttpRequestEvaluation,
     HttpRequestFields, HttpRequestInput, HttpRequestSchemas, SourceRecords,
 };
 use inferencer_state::ReplicatedInferencerState;
 use ingest_group::{
-    BatchPayload, BoundIngestor, BoundIngestorInput, BranchedEntrypointInput, ClientBatchDispatch,
-    ClientBatchMetadata, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
+    BatchPayload, BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata,
+    EntrypointInput, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
     IngestorRouteRuntimes, PayloadDecodeFailure, RawIngestAcceptance, RefusedEntry, SplitPayloads,
-    decode_ingested_payload, prepare_branched_entrypoint_input,
+    decode_ingested_payload, prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -554,7 +559,9 @@ pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
     IngestorQuiesceIntake, MemoryPressurePause,
 };
-use ingestor_quiesce::{IngestorInstanceReadiness, IngestorStatus, RuntimeReconnectStatus};
+use ingestor_quiesce::{
+    IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
+};
 use ingestor_start::IngestorRuntime;
 use kafka_offset_state::{
     KafkaOffsetOriginatorSlot, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
@@ -571,7 +578,8 @@ pub(crate) use materialized_snapshot::{
     materialized_container_header, materialized_identity_section,
 };
 use materialized_snapshot::{
-    RestoredMaterializedSnapshot, SealedSource, empty_sealed_container, inspect_sealed_container,
+    RelayContainerSource, RestoredMaterializedSnapshot, SealedContainerLayout, SealedGroupLayout,
+    SealedSource, empty_sealed_container, inspect_sealed_container,
 };
 use materialized_state::{
     MaterializedRelaySnapshotInstaller, MaterializedRelayStateAssignment,
@@ -579,17 +587,20 @@ use materialized_state::{
     MaterializedRelayStateRead, ReplicatedMaterializedRelayState,
 };
 use message_error::{
-    InvalidOutputRows, MessageErrorFailure, MessageErrorHandling, MessageErrorSourceContext,
+    InvalidOutputRows, MessageErrorFailure, MessageErrorSourceContext,
     SingleRecordFilterMapOutcome, captured_partial_output, finalized_partial_output,
     planned_message_error, raised_message_error, vm_partial_output_row_to_runtime_batch,
 };
+use message_error_arms::{MessageErrorHandling, MessageErrorOutcome};
 use message_error_delivery::{
     MessageErrorDelivery, MessageErrorRouteRuntime, MessageErrorRouteTarget,
 };
 use message_error_plan::{
-    BoundMessageErrorRoute, BoundMessageErrorRoutes, MessageErrorRouteBindingContext,
+    BoundErrorArm, BoundErrorArmAction, BoundErrorArms, BoundMessageErrorRoute,
+    MessageErrorRouteBindingContext,
 };
-use nervix_connector_kafka::KafkaOffsetPosition;
+use message_error_program::MessageErrorProgramScope;
+use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
 pub(in crate::runtime) use node::RuntimeInner;
@@ -620,16 +631,16 @@ use processor_state_inspection::{
     SelectedStateBranches, answer_branch_state, held_row_bytes,
 };
 pub(crate) use processor_state_inspection::{
-    BranchStateReadError, ProcessorStatePageBounds, ProcessorStatePageError,
+    BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
     ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection,
+    ProcessorStateSelection, ReplyMemory,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
     RetainedStateOpening, wasm_guest_call_schemas, wasm_instance_next_deadline,
 };
 use processors::{
-    BranchInstanceTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
+    BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
     CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
     CorrelatorBranchState, CorrelatorPendingMessage, FilterMapPlan, IngestorRouteTemplate,
     JunctionFlushContext, PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult,
@@ -644,7 +655,9 @@ use processors::{
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
-use reingestor::{PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes};
+use reingestor::{
+    PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes, ReingestorTask,
+};
 pub(in crate::runtime) use relay_batch::RelayDispatchResult;
 use relay_batch::build_stream_record_batch_preserving_acks;
 #[cfg(any(test, feature = "benchmarks"))]
@@ -663,7 +676,6 @@ use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
 use relay_processor_node::RelayProcessorError;
-use relay_send_attempts::GrantCapacityRefusals;
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
     RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRoutedAdmission,
@@ -677,7 +689,7 @@ use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
     ScheduledNodePlacement, ScheduledNodeTask,
 };
-pub(in crate::runtime) use shared_clients::{SharedClientError, SharedClientLease};
+pub(in crate::runtime) use shared_clients::SharedClientError;
 use snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
 pub(crate) use snapshot_staging::{
     SnapshotStagingError, StagedArtifact, StagedArtifactReader, StagedSnapshotWriter,
@@ -702,21 +714,21 @@ use test_fixtures::{
     TWO_ITEM_TEST_CHANNEL_CAPACITY, TestIngestHeaders, TestWindow, accepted_large_value_batch,
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
-    branch_lifecycle_snapshot, branch_model, branched_by, concrete_branch_key, construction,
-    domain, execute_filter_map_for_test, expression, ingest_metadata_for_test,
-    install_test_domain_execution, install_unpaced_test_domain, junction_branch_template,
-    key_label, named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings,
-    paced_domain_state, planned_entrypoints_for_test, processor_branched_by,
+    branch_key, branch_lifecycle_snapshot, construction, domain, execute_filter_map_for_test,
+    expression, ingest_metadata_for_test, install_test_domain_execution,
+    install_unpaced_test_domain, junction_branch_template, key_label, named, nonzero_capacity,
+    offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
+    parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    scheduled_model, string_branch_key, test_branching, test_domain_clock,
+    runtime_with_dns, scheduled_model, string_branch_key, test_domain_clock,
     test_domain_clock_authority, test_execution_revision, test_ingestor_quiesce_control,
-    test_named_branching, test_optional_schema, test_relay_boundary_services, test_schema,
-    u32_branch_key, unbranched_subscription_definition, unpaced_domain_state,
-    validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
-    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
-    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
-    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
-    with_inherit_all,
+    test_named_parametrization, test_optional_schema, test_parametrization,
+    test_relay_boundary_services, test_schema, u32_branch_key, unpaced_domain_state,
+    unparametrized_subscription_definition, validate_wasm_test_output_groups,
+    validate_wasm_test_outputs, vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm,
+    wasm_generated_pool, wasm_guest_column, wasm_guest_stream, wasm_input_acks,
+    wasm_input_for_records, wasm_input_for_values, wasm_test_generated_output, wasm_test_output,
+    window_aggregate, window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
@@ -733,11 +745,12 @@ use vm_compile::{
     bind_processor_output_filter_map_program, bind_scoped_filter_program,
     collect_expression_field_paths, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,
-    compile_message_error_set_program, compile_processor_output_filter_map_program,
-    compile_reorderer_program, compile_scoped_filter_program,
-    compile_wasm_output_filter_map_program, compiled_message_error_sites,
-    evaluate_constant_expression_vm, referenced_materialized_stream_bindings,
-    relay_schema_for_routing, runtime_udf_compile_options, runtime_udf_signatures,
+    compile_message_error_condition, compile_message_error_set_program,
+    compile_processor_output_filter_map_program, compile_reorderer_program,
+    compile_scoped_filter_program, compile_wasm_output_filter_map_program,
+    compiled_message_error_sites, evaluate_constant_expression_vm,
+    referenced_materialized_stream_bindings, relay_schema_for_routing, runtime_udf_compile_options,
+    runtime_udf_signatures,
 };
 use vm_input::{
     SharedBatchColumns, VmInputProjectionSources, compute_lookup_hash_map_columns,
@@ -765,7 +778,9 @@ use wasm_state::{
     CapturedWasmCheckpoint, CompletedWasmCheckpoint, LocallyDurableWasmCheckpoint,
     ReplicatedWasmProcessorState, RestorableGuestState, WasmCheckpointBoundary, WasmGuestState,
 };
-pub(crate) use wasm_state_description::{WasmDescriptionSize, WasmDescriptionSource};
+pub(crate) use wasm_state_description::{
+    WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,
+};
 use wasm_state_recovery::RaisedWasmStateRecoveries;
 pub(crate) use wasm_state_recovery::WasmStateRecoveryRequest;
 pub(crate) use wasm_state_reset::WasmStateResetPreparation;
@@ -790,7 +805,7 @@ use window_state::{
 };
 
 #[cfg(test)]
-use crate::registry::{PlannedModel, branched_node_specs_from_models};
+use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 
 #[cfg(test)]
 #[cfg_attr(
@@ -1057,7 +1072,7 @@ use ingest_task_handles::IngestTaskHandles;
 pub(crate) use ingestor_quiesce::IngestorQuiesceCounters;
 pub(crate) use ingestors::IngestorStartError;
 use message_error_decode::DecodeRejections;
-pub(crate) use message_error_decode::{DecodeRejection, TransportPosition};
+pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
 pub use nervix_models::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,
@@ -1078,7 +1093,7 @@ pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapsho
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};
 pub(crate) use state_inspection_read::{
     MaterializedInspectionPage, MaterializedPageBounds, MaterializedPageQuery,
-    MaterializedStateCapture, StatePageReadError,
+    MaterializedPageReply, MaterializedStateCapture, StatePageReadError,
 };
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};

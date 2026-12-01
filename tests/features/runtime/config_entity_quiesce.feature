@@ -16,7 +16,7 @@ Feature: Config entity quiesce classification
       CREATE WIRE JSON CODEC config_event_codec
         FROM WIRE SCHEMA config_event_wire
         TO SCHEMA config_event;
-      CREATE RELAY config_events SCHEMA config_event UNBRANCHED;
+      CREATE RELAY config_events SCHEMA config_event UNPARAMETRIZED;
 
       CREATE ZEROMQ CLIENT config_sink
         CONFIG {
@@ -32,9 +32,8 @@ Feature: Config entity quiesce classification
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING config_event_codec
         TO config_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER config_out
@@ -42,7 +41,6 @@ Feature: Config entity quiesce classification
         TO config_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING config_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -110,7 +108,6 @@ Feature: Config entity quiesce classification
         TO config_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING config_event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       COMMIT;
       """

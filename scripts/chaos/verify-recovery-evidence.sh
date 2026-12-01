@@ -13,8 +13,7 @@ usage:
   verify-recovery-evidence.sh pre-admission --samples FILE --address ADDRESS --isolated-at-ms MS
       --min-window-ms N --max-gap-ms N --output FILE
   verify-recovery-evidence.sh admission --log FILE --not-before-ns NS --output FILE
-  verify-recovery-evidence.sh ownership --before FILE --after FILE --samples FILE --starts FILE
-      --grace-ms N --output FILE
+  verify-recovery-evidence.sh ownership --before FILE --after FILE --samples FILE --output FILE
 
 snapshot-catch-up requires every survivor to have purged its log past the stopped follower's
 last possible index before the follower restarted, the restarted follower to hold a snapshot
@@ -30,9 +29,8 @@ samples must run from --isolated-at-ms, when the isolation was verified, until a
 admission requires the node log to report that runtime execution waited for linearizable
 consensus catch-up and was admitted no earlier than --not-before-ns.
 
-ownership compares the owners before and after a whole-cluster restart with the voter observation
-grace: when every node that led after the restart observed every voter live within the grace of
-its own process start, each owner must keep its work; otherwise failover is permitted.
+ownership compares the owners before and after a whole-cluster restart with the verdicts the nodes
+reported: an owner may lose its work only if a status sample reports its run recorded lost.
 EOF
 }
 
@@ -241,17 +239,15 @@ admission() {
 }
 
 ownership() {
-    local before="" after="" samples="" starts="" grace_ms="" output=""
+    local before="" after="" samples="" output=""
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
-            --before | --after | --samples | --starts | --grace-ms | --output)
+            --before | --after | --samples | --output)
                 [[ "$#" -ge 2 ]] || fail_usage "$1 requires a value"
                 case "$1" in
                     --before) before="$2" ;;
                     --after) after="$2" ;;
                     --samples) samples="$2" ;;
-                    --starts) starts="$2" ;;
-                    --grace-ms) grace_ms="$2" ;;
                     --output) output="$2" ;;
                 esac
                 shift 2
@@ -260,60 +256,41 @@ ownership() {
         esac
     done
     [[ -n "${output}" ]] || fail_usage '--output is required'
-    [[ "${grace_ms}" =~ ^[0-9]+$ ]] || fail_usage '--grace-ms must be a millisecond count'
     require_file "${before}"
     require_file "${after}"
-    require_file "${starts}"
     [[ -f "${samples}" ]] || fail_usage "status samples are missing: ${samples}"
     jq -e '(.owners | type == "object" and length > 0) and (.voters | type == "array" and length > 0)' \
         "${before}" >/dev/null 2>&1 || fail_usage "owners before the restart do not match their contract: ${before}"
     jq -e '(.owners | type == "object" and length > 0) and (.live_voters | type == "array")' \
         "${after}" >/dev/null 2>&1 || fail_usage "owners after the restart do not match their contract: ${after}"
-    jq -e 'type == "object" and length > 0 and all(.[]; type == "number")' "${starts}" >/dev/null 2>&1 \
-        || fail_usage "node start times do not match their contract: ${starts}"
     jq -n \
         --slurpfile before "${before}" \
         --slurpfile after "${after}" \
-        --slurpfile starts "${starts}" \
-        --slurpfile samples "${samples}" \
-        --argjson grace_ms "${grace_ms}" '
+        --slurpfile samples "${samples}" '
         $before[0] as $before
         | $after[0] as $after
-        | $starts[0] as $starts
-        | ($grace_ms * 1000000) as $grace_ns
         | [$samples[] | select(.answered)] as $answered
         | ([$answered[] | select(.state == "Leader") | .node] | unique) as $leaders
-        | [$leaders[] as $leader
-            | ($answered | map(select(.node == $leader))) as $views
-            | $starts[$leader] as $started
-            | (if $started == null then null else $started + $grace_ns end) as $grace_end
-            | ($before.voters
-               | map(. as $voter
-                     | {key: $voter,
-                        value: ([$views[] | select(.live | index($voter) != null) | .at_ns] | min)})
-               | from_entries) as $observed
-            | {node: $leader,
-               process_started_ns: $started,
-               grace_ends_ns: $grace_end,
-               voters_observed_ns: $observed,
-               all_observed_within_grace: ($grace_end != null
-                   and all($observed[]; . != null and . <= $grace_end))}] as $leader_views
-        | (($leader_views | length) > 0 and all($leader_views[]; .all_observed_within_grace)) as $within_grace
+        | ([$answered[] | . as $sample | .lost[] | {node: ., at_ns: $sample.at_ns}]
+            | group_by(.node)
+            | map({key: .[0].node, value: (map(.at_ns) | min)})
+            | from_entries) as $recorded_lost
         | ([$before.owners | to_entries[]
             | select($after.owners[.key] != .value)
-            | {entity: .key, from: .value, to: $after.owners[.key]}]) as $moved
+            | {entity: .key, from: .value, to: $after.owners[.key],
+               first_reported_lost_ns: $recorded_lost[.value]}]) as $moved
         | ([$after.owners | to_entries[] | .value as $owner
             | select(($after.live_voters | index($owner)) == null)
             | {entity: .key, owner: $owner}]) as $unavailable_owners
         | {
             owners_on_live_voters: (($unavailable_owners | length) == 0),
-            owners_kept_within_grace: ($within_grace | not) or (($moved | length) == 0)
+            owners_kept_unless_recorded_lost: all($moved[]; .first_reported_lost_ns != null)
           } as $checks
         | {
             verdict: (if all($checks[]; .) then "pass" else "fail" end),
-            grace_ms: $grace_ms,
-            contract: (if $within_grace then "owners keep their work" else "failover permitted" end),
-            leaders_observed: $leader_views,
+            contract: (if ($recorded_lost | length) == 0 then "owners keep their work" else "failover of lost runs permitted" end),
+            leaders_observed: $leaders,
+            recorded_lost_ns: $recorded_lost,
             owners_before: $before.owners,
             owners_after: $after.owners,
             moved: $moved,

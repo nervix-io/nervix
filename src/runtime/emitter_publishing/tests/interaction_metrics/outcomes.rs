@@ -50,7 +50,7 @@ async fn emitter_outcomes_count_every_typed_finish_and_its_exact_deadline() {
     assert_eq!(observations.lock().finishes, [deadline; 4]);
     let mut unavailable = EmitterConnectorState::Unavailable {
         reason: "not acquired".to_owned(),
-        retry_open: false,
+        retry_open: None,
     };
     assert!(matches!(
         unavailable.finish_transport(&context, deadline).await,
@@ -281,6 +281,7 @@ async fn emitter_outcomes_count_the_first_drain_attempt_of_an_already_pending_re
             reason: Some("destination refused the first attempt"),
             kind: EmitterRetryKind::Infrastructure,
             give_up_at: None,
+            hint: None,
         },
     );
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -325,6 +326,7 @@ async fn emitter_outcomes_classify_member_and_prepare_refusals_without_error_tex
         position(0),
         at,
         "refused".to_owned(),
+        None,
     ));
     answers.reject(RejectedEmitterMember::oversize(
         position(1),
@@ -430,6 +432,7 @@ fn emitter_outcomes_record_only_successfully_scheduled_retry_delays() {
                 reason: Some("retry"),
                 kind: EmitterRetryKind::Infrastructure,
                 give_up_at: None,
+                hint: None,
             },
         );
     }
@@ -443,6 +446,7 @@ fn emitter_outcomes_record_only_successfully_scheduled_retry_delays() {
             reason: Some("outside the monotonic range"),
             kind: EmitterRetryKind::Infrastructure,
             give_up_at: None,
+            hint: None,
         },
     );
     let metrics = DestinationProbe { context: &context };

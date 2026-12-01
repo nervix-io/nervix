@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The state task's lifetime and stop, applying the unit's batches to its replicated
 //!   materialized state as the latest record by timestamp, expiring and evicting the unit's
-//!   branches by the relay's TTL and `MAX INSTANCES`, and, while the relay's branch changes its
+//!   branches by the relay's TTL and `MAX BRANCHES`, and, while the relay's branch changes its
 //!   partition count, the order in which the unit's claims, parked batches and holder steps apply.
 //! - **Depends on.** The relay's fan-in, its replicated materialized state, the relay interaction,
 //!   the domain clock, the unit's ownership freeze and its partition moves.
@@ -19,8 +19,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "relay membership and channel installation establish retained concrete branch \
-                  and delivery handles"
+        reason = "relay membership and channel installation establish retained branch and \
+                  delivery handles"
     )
 )]
 
@@ -69,15 +69,25 @@ pub(super) struct RelayStateTask {
 impl RelayStateTask {
     pub(super) async fn stop(
         mut self,
-        grace: Duration,
+        wait: TaskStopWait,
     ) -> error_stack::Result<(), RelayTaskStopError> {
         self.shutdown.send_replace(true);
-        match nervix_primitives::time::timeout(grace, &mut self.task).await {
+        let unit = self.unit;
+        let stopped = wait
+            .wait(&mut self.task, |waited| {
+                warn!(
+                    unit = ?unit,
+                    waited = %humantime::format_duration(waited),
+                    "relay state task is still finishing the work it holds; waiting for it"
+                );
+            })
+            .await;
+        match stopped {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(Report::new(error).change_context(RelayTaskStopError::Join {
                 task: RelayTaskKind::State,
             })),
-            Err(_) => {
+            Err(grace) => {
                 self.task.abort();
                 self.task.join_after_shutdown("relay state").await;
                 Err(Report::new(RelayTaskStopError::DrainTimeout {
@@ -188,7 +198,7 @@ impl RelayStateRun {
     }
 
     /// Records the activity of `key` at `now`, evicting the least recently active branches past the
-    /// relay's `MAX INSTANCES`.
+    /// relay's `MAX BRANCHES`.
     async fn track(&mut self, key: &Option<BranchKey>, now: Timestamp) -> ControlFlow<()> {
         if (key
             .as_ref()
@@ -422,7 +432,7 @@ impl Runtime {
         } = spec;
         let runtime = self.clone();
         let domain = domain.clone();
-        let expiration_scan_interval = self.inner.branch_instance_expiration_scan_interval;
+        let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
         // While its branch's keys move between units, the unit's claim tasks report through its own

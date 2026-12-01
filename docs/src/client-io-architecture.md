@@ -41,7 +41,7 @@ Starting a domain needs no connected application. With no consumer, an emitter r
 pending work and applies graph backpressure.
 
 The language parses Plexus once into structured Models. The registry validates domain references,
-exact schemas, sensitivity, branch declarations, construction, policies and capabilities. Pure
+exact schemas, sensitivity, parametrizations, construction, policies and capabilities. Pure
 decisions lower those validated inputs into native ingestor and emitter plans in one execution revision.
 The data plane executes plans without reading Models or reparsing executable Plexus.
 
@@ -50,7 +50,7 @@ The data plane executes plans without reading Models or reparsing executable Ple
 | Vocabulary | Schemas, domain generations, endpoint contracts, typed attachment/delivery identities, limits and outcomes |
 | Language | `CLIENT PRODUCER INGESTOR` and `TO CLIENT` grammar, semantic Models, canonical rendering and composed completion |
 | Decisions | Validate the candidate graph and produce typed ingestor, route, emitter and message-error plans |
-| Data plane | One ingestor endpoint/admission owner; concrete branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
+| Data plane | One ingestor endpoint/admission owner; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
 | Control plane | Commit configuration, install revisions, establish generations, coordinate scoped holds and ownership handoff |
 | Edges | Authenticate sessions, reserve attachment capacity, correlate requests, route control/data and forward to the scheduled owner |
 | Application client | Retain desired handles and pending results, process output concurrently, decide replay and maintain application identities |
@@ -84,15 +84,15 @@ administrative commands retain their leader routing. A healthy native attachment
 a leader change that leaves its execution owner and session intact. A console leader change ends
 the WebSocket session and is a session gap.
 
-### Concrete Branches And Forwarding
+### Branches And Forwarding
 
 Each ingestor has one scheduled execution and a shared ingestor ACK window. Its routes construct
 outgoing branch keys. A producer cannot choose a relay, inject a branch key as transport metadata,
 or create another execution by connecting again. Route buffering and downstream execution remain
-local to each concrete branch. Unbranched work has an absent branch key.
+local to each branch. Unparametrized work has an absent branch key.
 
 An emitter consumes all its configured source branches. Collection, flush, prepared payloads and
-ACK windows remain separate for each source relay and concrete branch. Equal keys from different
+ACK windows remain separate for each source relay and branch. Equal keys from different
 source relays never merge. Consumers receive the constructed schema plus a source-relay name,
 optional opaque branch fingerprint, member count, execution snapshot, delivery identity and attempt
 reference. The fingerprint exposes no branch-key values. Copy a required branch value into a schema
@@ -151,7 +151,7 @@ CREATE SCHEMA application_output (
 CREATE SCHEMA tenant_key (tenant STRING);
 CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10m;
 CREATE RELAY application_events
-  SCHEMA application_event BRANCHED BY by_tenant CAPACITY 16;
+  SCHEMA application_event PARAMETRIZED BY by_tenant CAPACITY 16;
 
 CREATE CLIENT PRODUCER INGESTOR submit_events
   FROM SCHEMA application_event
@@ -161,9 +161,8 @@ CREATE CLIENT PRODUCER INGESTOR submit_events
   TIMESTAMP NOW
   TO application_events
     INHERIT ALL
-    BRANCHED BY by_tenant SET tenant = input.tenant
+    PARAMETRIZED BY by_tenant SET tenant = input.tenant
     FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE CLIENT CONSUMER EMITTER receive_events
@@ -176,7 +175,6 @@ CREATE CLIENT CONSUMER EMITTER receive_events
   SET private_note = leak_sensitive(input.private_note)
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
   FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 COMMIT;
 ```
@@ -236,7 +234,7 @@ owns conversion and leakage semantics.
 
 Ingestors cannot read materialized state. Emitters can declare ordered, node-wide dependencies
 after their source list and before `TO`. Each dependency names a materialized relay in the same
-domain with the exact branch declaration of every source. For example, the following additional
+domain with the exact parametrization of every source. For example, the following additional
 configuration runs in the `application` graph above, selected with `--domain application`. Its
 typed default works before a branch has materialized state; another source may later populate
 `tenant_limits`.
@@ -245,7 +243,7 @@ typed default works before a branch has materialized state; another source may l
 BEGIN;
 CREATE SCHEMA tenant_limit (maximum I64);
 CREATE RELAY tenant_limits
-  SCHEMA tenant_limit BRANCHED BY by_tenant
+  SCHEMA tenant_limit PARAMETRIZED BY by_tenant
   WITH MATERIALIZED STATE LAST BY TIMESTAMP;
 CREATE CLIENT CONSUMER EMITTER receive_bounded_events
   FROM application_events
@@ -259,7 +257,6 @@ CREATE CLIENT CONSUMER EMITTER receive_bounded_events
   WHERE input.value <= relay_state.tenant_limits.maximum
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 COMMIT;
 ```
@@ -278,7 +275,7 @@ value, offset and validity bytes, excluding spare buffer capacity. `FLUSH EACH` 
 domain time. `FLUSH IMMEDIATE` is the physical 100 microsecond minimum batching window, with the
 normal forced-flush exceptions; it is not a guarantee of one-row output. Optional input collection
 has its own per-source/per-branch logical cadence. Each ingestor route also requires `FLUSH` and
-`ON MESSAGE ERROR`; general errors remain node-wide.
+handles the errors of its rows with its own arms; general errors remain node-wide.
 
 A malformed native input is refused as a whole before any row enters the graph. After admission,
 row errors follow their route policy and do not make the batch an atomic transaction. On an
@@ -286,7 +283,7 @@ ingestor route, `IGNORE` acknowledges the failed row, `LOG` negatively acknowled
 `SEND TO` acknowledges it once its constructed error record is published to the error relay.
 An attached error emitter is therefore outside that ingestor ACK chain. Error records use the
 ordinary typed code, operation, affected fields, reference, occurrence time and non-sensitive
-message. Ingestor error targets are unbranched; other error targets preserve the failed execution's
+message. Ingestor error targets are unparametrized; other error targets preserve the failed execution's
 exact branch. Error construction never recursively invokes the same policy.
 
 ## Native Batches And Public APIs
@@ -306,7 +303,8 @@ admission to make a mismatched stream fit.
 
 The output is likewise one canonical stream of the announced output schema. The client checks its
 row count against the delivery's member count. DATETIME uses the existing Unix-nanosecond Arrow
-representation and DURATION its signed-nanosecond `Duration(Nanosecond)` representation; strings, bytes and lists retain their exact representations and typed nulls.
+representation and DURATION its signed-nanosecond `Duration(Nanosecond)` representation; strings,
+bytes and lists retain their exact representations and typed nulls.
 Read the [schema mapping](./schemas-and-codecs.md) and
 [manual rules P-3 and E-3](./client-implementation-manual.md#producers) before writing IPC with
 another language's Arrow tools. The generic wire crate carries opaque IPC bytes and does not
@@ -413,8 +411,8 @@ ingestor result does not cancel admitted work, which may still finish afterwards
 
 Consumers of one emitter compete fairly for available work. One attempt belongs to one worker;
 another worker receives it only after revocation. Consecutive batches of one branch may go to
-different consumers. Sequential mode permits one unresolved batch per source relay/concrete
-branch. Parallel mode permits up to its declared count on that stream across the whole pool and
+different consumers. Sequential mode permits one unresolved batch per source relay and branch.
+Parallel mode permits up to its declared count on that stream across the whole pool and
 allows effects and ACKs to complete out of order. Attaching more workers multiplies neither
 window. Separate emitters from the same relay provide independent fan-out, each with its own ACK
 share. There is no total order across sources or branches, or worker affinity.
@@ -425,8 +423,8 @@ Several outstanding submissions can therefore produce output in a different orde
 first sends. Keep one producer batch outstanding when that order is required.
 
 Reading, decoding, queuing or transporting output is not ACK. `ack` awaits `Confirmed`; `retry`
-retains work on declared physical backoff; `reject` follows the emitter's message-error policy for
-every member. Rejection reasons are nonempty, at most 1024 UTF-8 bytes and non-sensitive. The
+retains work on declared physical backoff; `reject` offers every member to the emitter's error arms.
+Rejection reasons are nonempty, at most 1024 UTF-8 bytes and non-sensitive. The
 application settles the entire batch. If it applied only some rows before failure, redelivery can
 repeat every row.
 
@@ -472,7 +470,7 @@ data may be retained on both nodes and is charged there independently. Producer 
 reserves envelope room (currently 256 bytes); applications use the announced grant, not the nominal
 4 MiB frame value. Transferable consumer replies do not enlarge the one-frame producer submission.
 No data is truncated to meet a bound. Invalid/oversized input is refused before admission; an
-output row that cannot fit alone follows `ON MESSAGE ERROR`.
+output row that cannot fit alone is offered to the emitter's error arms.
 
 Submitted work keeps credit through transport, graph processing and outcome observation. Reading
 an output does not return its application credit; settlement or attempt revocation does. Pending
@@ -545,7 +543,7 @@ lease that revokes already-admitted runtime work after every connectivity loss.
 ## ALTER, Failures And Restoration
 
 Endpoint fingerprints describe their effective public contract. Ingestor fingerprints cover input,
-mode, timestamps, filters, routes, errors and referenced branch declarations. Emitter fingerprints
+mode, timestamps, filters, routes, errors and referenced parametrizations. Emitter fingerprints
 cover their canonical contract and ordered output fields. Flush cadence is normalized out, so a
 flush-only change keeps attachments and pending delivery identities. Other effective contract
 changes require explicit application acceptance and a fresh open.
@@ -556,7 +554,7 @@ For an alteration that pauses an ingestor and gates a shared downstream relay, t
 
 1. Engages an ingestor-only admission hold across the live nodes and stops new admission.
 2. Force-flushes existing route work and drains admitted ingestor ACK roots while relay gates stay
-   open. Partial batches from every concrete branch can reach their acknowledging emitters.
+   open. Partial batches from every branch can reach their acknowledging emitters.
 3. Engages the full subgraph hold before releasing the intake hold. Both holds own suspension, so
    releasing intake cannot briefly reopen admission.
 4. Publishes the validated replacement only after its required drain and engagement succeed, then
@@ -614,15 +612,16 @@ The cluster prerequisites for this delivery are resolved: recovered Raft-member 
 seed authenticated gossip contact for a restarted former bootstrap leader ([Interconnect](./interconnect.md#listener-and-peer-topology),
 [Shutdown](./shutdown.md#recovered-ownership-is-fenced)); a routed record reaching no runtime
 consumer fails its ACK ([PR #504](https://github.com/nervix-io/nervix/pull/504)); and forwarded
-record acknowledgements whose receiver stops reporting resolve negatively rather than appearing
-successful ([Interconnect](./interconnect.md#record-acknowledgements-the-receiver-stops-reporting)).
+record acknowledgements whose receiver leaves the cluster, or whose admitting receiver run ends,
+resolve negatively rather than appearing successful
+([Interconnect](./interconnect.md#record-acknowledgements-follow-the-receiver-run)).
 These fixes underpin the completed cluster recovery prerequisites. They do not make client payloads
 durable. Native owner-kill, owner-freeze and forwarding-node-kill scenarios separately verify the
 client clearance, unknown-outcome and restoration boundaries.
 
 ## Run The Paced Drivers
 
-The [Paced Simulation Drivers](./paced-simulation-drivers.md) publish the complete branched graph
+The [Paced Simulation Drivers](./paced-simulation-drivers.md) publish the complete parametrized graph
 and Rust/shared-binding Python programs. In a repository checkout with a running cluster, load
 that graph and start its domain, then run either application:
 
@@ -725,7 +724,7 @@ and interpretation. Transaction inspection separately exposes intake/full engage
 | Output waits with no consumer | Open a consumer with room for the declared maximum; use additional competing workers for processing capacity or separate emitters for copies |
 | Output has no expected branch field | Export the required value through schema-backed construction; the opaque fingerprint is metadata |
 | Invalid native stream | Check canonical schema, exact types/nullability, one batch, row/byte bounds, no compression/dictionaries/extensions/field metadata and valid column buffers |
-| Ingestor processing failed | Read its rejected/timeout cause and route error policy; partial effects may already exist |
+| Ingestor processing failed | Read its rejected/timeout cause and the route's error arms; partial effects may already exist |
 | Stale ACK or uncertain settlement | Match the current attachment/attempt; reconcile idempotent effects instead of treating a replacement reference as the old one |
 | Paced admission rejects rows | Inspect reached centers, generation, exact event time and skew; a clock observation cannot extend the server's window |
 | ALTER cannot drain | Continue admitted outcome reads and application ACKs; inspect its actual scope/failure and shared physical deadline before accepting a replacement |

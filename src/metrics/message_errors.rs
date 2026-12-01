@@ -162,6 +162,12 @@ impl NodeMessageErrors {
         // finds.
         cell.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// How many errors of `class` that `operation` raised have been counted.
+    #[cfg(test)]
+    pub(crate) fn total(&self, class: MessageErrorClass, operation: MessageErrorOperation) -> u64 {
+        self.0.cells[class.index()][operation.index()].load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug)]

@@ -18,9 +18,9 @@ Feature: Reorderer
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY incoming_notifications SCHEMA notification BRANCHED BY by_http_notifications;
-        CREATE RELAY ordered_notifications SCHEMA notification BRANCHED BY by_http_notifications;
-        CREATE RELAY filtered_notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
+        CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
+        CREATE RELAY filtered_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -30,25 +30,22 @@ Feature: Reorderer
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
         BY input.sequence
         MAX TIME 10s
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         TO ordered_notifications
         INHERIT ALL
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         TO filtered_notifications
         INHERIT ALL
         WHERE sequence < 0
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ordered_notifications_subscription TO ordered_notifications WHERE tenant = 'acme';
         CREATE SUBSCRIPTION filtered_notifications_subscription TO filtered_notifications WHERE tenant = 'acme';
         START;
@@ -105,8 +102,8 @@ Feature: Reorderer
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY incoming_notifications SCHEMA notification BRANCHED BY by_http_notifications;
-        CREATE RELAY ordered_notifications SCHEMA notification BRANCHED BY by_http_notifications;
+        CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
+        CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -116,20 +113,18 @@ Feature: Reorderer
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_notifications
         INHERIT ALL
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
         BY lower(trim(input.category)), abs(input.priority)
         MAX TIME 10s
-        BRANCHED BY by_http_notifications
+        PARAMETRIZED BY by_http_notifications
         TO ordered_notifications
         INHERIT ALL
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ordered_notifications_subscription TO ordered_notifications WHERE tenant = 'acme';
         START;
       """
@@ -175,7 +170,7 @@ Feature: Reorderer
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands fail with "expected TO | LABELS | ; | end of input, found ON"
+    When these Plexus commands fail with "found GENERAL"
       """
       CREATE SCHEMA notification (
         tenant STRING,
@@ -183,18 +178,16 @@ Feature: Reorderer
       );
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_order_notifications SCHEMA tenant_branch TTL 5m;
-        CREATE RELAY incoming_notifications SCHEMA notification BRANCHED BY by_order_notifications;
-        CREATE RELAY ordered_notifications SCHEMA notification BRANCHED BY by_order_notifications;
+        CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_order_notifications;
+        CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_order_notifications;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
         BY input.sequence
         MAX TIME 10s
-        BRANCHED BY by_order_notifications
+        PARAMETRIZED BY by_order_notifications
         TO ordered_notifications
         INHERIT ALL
         FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
-
         ON GENERAL ERROR LOG;
       """
 
@@ -230,10 +223,10 @@ Feature: Reorderer
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_reorder_default SCHEMA tenant_branch TTL 5m;
         CREATE RELAY default_preferences
-        SCHEMA preference BRANCHED BY by_reorder_default
+        SCHEMA preference PARAMETRIZED BY by_reorder_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-        CREATE RELAY incoming_notifications SCHEMA notification BRANCHED BY by_reorder_default;
-        CREATE RELAY ordered_notifications SCHEMA notification BRANCHED BY by_reorder_default;
+        CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_reorder_default;
+        CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_reorder_default;
         CREATE VHOST edge http-reorder-default-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingress
         ON edge
@@ -243,23 +236,21 @@ Feature: Reorderer
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_notifications
         INHERIT ALL
-        BRANCHED BY by_reorder_default
+        PARAMETRIZED BY by_reorder_default
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
         BY input.sequence
         MAX TIME 10s
-        BRANCHED BY by_reorder_default
+        PARAMETRIZED BY by_reorder_default
         USING MATERIALIZED STATE default_preferences DEFAULT { tenant = "unknown", theme = "system", hint = "unset" }
         TO ordered_notifications
         INHERIT ALL
         SET payload = relay_state.default_preferences.theme,
             note = relay_state.default_preferences.hint
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION ordered_notifications_subscription TO ordered_notifications;
         START;
       """

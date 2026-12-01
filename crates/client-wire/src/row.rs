@@ -25,13 +25,13 @@ use crate::{
 pub struct RowSchema {
     /// One entry per cell of a row, in row order.
     pub fields: Vec<SchemaField>,
-    /// The declared branch and its key fields, or `None` for an unbranched relay.
-    pub branch: Option<RowBranch>,
+    /// The declared branch and its key fields, or `None` for an unparametrized relay.
+    pub branch: Option<RowParametrization>,
 }
 
-/// The declared branch of a branched relay and the fields of its key.
+/// The declared branch of a parametrized relay and the fields of its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowBranch {
+pub struct RowParametrization {
     parametrizer: ParametrizerName,
     fields: Vec<SchemaField>,
 }
@@ -41,7 +41,7 @@ pub struct RowBranch {
 #[error("a branch key must have at least one field")]
 pub struct EmptyBranchKey;
 
-impl RowBranch {
+impl RowParametrization {
     pub fn new(
         parametrizer: ParametrizerName,
         fields: Vec<SchemaField>,
@@ -83,15 +83,18 @@ impl RowSchema {
         })?;
         let branch = match &self.branch {
             Some(branch) => {
-                let name = encoder.text("RowBranch.parametrizer", branch.parametrizer.as_str())?;
+                let name = encoder.text(
+                    "RowParametrization.parametrizer",
+                    branch.parametrizer.as_str(),
+                )?;
                 let fields = encoder.table_vector(
-                    "RowBranch.fields",
+                    "RowParametrization.fields",
                     &branch.fields,
                     |field, encoder| encode_field(field, encoder, branch_field_depth),
                 )?;
-                Some(wire::RowBranch::create(
+                Some(wire::RowParametrization::create(
                     encoder.fbb(),
-                    &wire::RowBranchArgs {
+                    &wire::RowParametrizationArgs {
                         parametrizer: Some(name),
                         fields: Some(fields),
                     },
@@ -117,16 +120,18 @@ impl RowSchema {
         })?;
         let branch = match schema.branch() {
             Some(branch) => {
-                let name = decoder.name("RowBranch.parametrizer", branch.parametrizer())?;
-                let fields =
-                    decoder.table_vector("RowBranch.fields", branch.fields(), |field| {
-                        decode_field(decoder, field)
-                    })?;
-                match RowBranch::new(name, fields) {
+                let name =
+                    decoder.name("RowParametrization.parametrizer", branch.parametrizer())?;
+                let fields = decoder.table_vector(
+                    "RowParametrization.fields",
+                    branch.fields(),
+                    |field| decode_field(decoder, field),
+                )?;
+                match RowParametrization::new(name, fields) {
                     Ok(branch) => Some(branch),
                     Err(error) => {
                         return Err(error.change_context(WireDecodeError::EmptyCollection {
-                            field: "RowBranch.fields",
+                            field: "RowParametrization.fields",
                         }));
                     }
                 }
@@ -619,7 +624,7 @@ impl<'a> RowBatchView<'a> {
         Self { batch }
     }
 
-    /// The concrete branch the rows belong to, or `None` for an unbranched relay.
+    /// The branch the rows belong to, or `None` for an unparametrized relay.
     pub fn branch_key(&self) -> Option<CellsView<'a>> {
         self.batch.branch_key().map(|branch_key| CellsView {
             cells: branch_key.cells(),
@@ -1036,9 +1041,9 @@ impl fmt::Display for RowLocation {
 /// How a batch departs from its subscription's schema.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RowConformanceError {
-    #[error("the batch carries a branch key, but the relay is unbranched")]
+    #[error("the batch carries a branch key, but the relay is unparametrized")]
     UnexpectedBranchKey,
-    #[error("the relay is branched, but the batch carries no branch key")]
+    #[error("the relay is parametrized, but the batch carries no branch key")]
     MissingBranchKey,
     #[error("{location} holds {actual} cells for {expected} fields")]
     CellCount {

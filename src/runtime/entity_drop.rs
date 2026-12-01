@@ -109,6 +109,31 @@ struct DropLedgerEntry {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DomainDropLedger {
     entries: Vec<DropLedgerEntry>,
+    /// The newest report that gave way to a later drop. A range at or before this point may be
+    /// missing work, so this run cannot vouch for its total.
+    forgotten_through: Option<u64>,
+}
+
+impl DomainDropLedger {
+    fn record(&mut self, revision: u64, discarded: Vec<DiscardedWork>) {
+        let mut forgotten_through = self.forgotten_through;
+        self.entries.retain(|entry| {
+            if !entry.collected {
+                return true;
+            }
+            forgotten_through = Some(match forgotten_through {
+                Some(previous) => previous.max(entry.revision),
+                None => entry.revision,
+            });
+            false
+        });
+        self.forgotten_through = forgotten_through;
+        self.entries.push(DropLedgerEntry {
+            revision,
+            discarded,
+            collected: false,
+        });
+    }
 }
 
 /// The runtime revisions this run of the node applied: the first tells a report for an earlier
@@ -150,16 +175,12 @@ impl Runtime {
         discarded: Vec<DiscardedWork>,
     ) {
         let mut ledger = self.inner.drop_ledgers.entry(domain.clone()).or_default();
-        ledger.entries.retain(|entry| !entry.collected);
-        ledger.entries.push(DropLedgerEntry {
-            revision,
-            discarded,
-            collected: false,
-        });
+        ledger.record(revision, discarded);
     }
 
-    /// What this node discarded for `domain` in every revision from `revision` on: pending until
-    /// this node applied `revision`, and unknown when an earlier run of the node applied it.
+    /// What this node discarded for `domain` from `revision` through the optional end. The answer
+    /// is pending until this run reaches the first revision, and unknown when the requested
+    /// history no longer belongs to the retained ledger.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -167,7 +188,12 @@ impl Runtime {
             reason = "the drop's coordinator collects what this node discarded"
         )
     )]
-    pub(crate) fn drop_report(&self, domain: &DomainName, revision: u64) -> DropReportAnswer {
+    pub(crate) fn drop_report(
+        &self,
+        domain: &DomainName,
+        revision: u64,
+        through_revision: Option<u64>,
+    ) -> DropReportAnswer {
         let applied = *self.inner.applied_runtime_revisions.borrow();
         let (Some(first), Some(latest)) = (applied.first, applied.latest) else {
             return DropReportAnswer::Pending;
@@ -180,8 +206,18 @@ impl Runtime {
         }
         let mut discarded = Vec::new();
         if let Some(mut ledger) = self.inner.drop_ledgers.get_mut(domain) {
+            if let Some(forgotten) = ledger.forgotten_through
+                && forgotten >= revision
+            {
+                return DropReportAnswer::Unknown;
+            }
             for entry in &mut ledger.entries {
                 if entry.revision < revision {
+                    continue;
+                }
+                if let Some(through) = through_revision
+                    && entry.revision > through
+                {
                     continue;
                 }
                 entry.collected = true;
@@ -457,15 +493,18 @@ impl Runtime {
             }
             (
                 tasks,
-                execution.branched_entrypoints.remove(&entity.identifier),
+                execution
+                    .parametrized_entrypoints
+                    .remove(&entity.identifier),
             )
         };
         let tasks = tasks.unwrap_or_default();
         let released = self
             .discard_reingestor_tasks(domain, entity, tasks.len())
             .await;
-        for mut task in tasks {
+        for task in tasks {
             nervix_primitives::task::consume_budget().await;
+            let mut task = task.into_task();
             if nervix_primitives::time::timeout(self.task_stop_grace(), &mut task)
                 .await
                 .is_err()
@@ -475,9 +514,9 @@ impl Runtime {
             }
         }
         // The reingestor's routes publish what they already built, as an entry point's routes do
-        // when it ends.
+        // when it ends, with no limit of their own.
         for route in routes.into_iter().flatten() {
-            route.shutdown(self.task_stop_grace()).await;
+            route.stop(RouteStop::Finish).await;
         }
         released
     }
@@ -508,6 +547,7 @@ impl Runtime {
         // A generator's records come from no source, so ending it leaves no share to release.
         for task in tasks {
             nervix_primitives::task::consume_budget().await;
+            let task = task.into_task();
             task.abort();
             task.join_after_shutdown("dropped generator").await;
         }
@@ -547,7 +587,12 @@ impl Runtime {
                     control.counters().buffered_records.arch_into(),
                 );
             }
-            if let Err(error) = self.stop_ingestor_unit(domain, &ingestor, unit).await {
+            // What the unit already admitted travels on: its routes finish with no limit of their
+            // own.
+            if let Err(error) = self
+                .stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+                .await
+            {
                 warn!(
                     domain = domain.as_str(),
                     ingestor = ingestor.as_str(),
@@ -563,10 +608,14 @@ impl Runtime {
             local_node_id,
         ))
         .await;
-        let retirement = match (settled, retirement) {
-            (Err(error), _) => Err(error),
-            (Ok(()), Some(retirement)) => Box::pin(self.retire_ingestor_input(retirement)).await,
-            (Ok(()), None) => Ok(()),
+        let retirement = match settled {
+            Err(error) => Err(error),
+            Ok(()) => {
+                if let Some(retirement) = retirement {
+                    Box::pin(self.retire_ingestor_input(retirement)).await;
+                }
+                Ok(())
+            }
         };
         IngestorDestruction {
             released,
@@ -615,7 +664,12 @@ impl Runtime {
         };
         for task in owner_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(error) = task.stop(self.branch_task_stop_timeout()).await {
+            if let Err(error) = task
+                .stop(TaskStopWait::Teardown {
+                    grace: self.branch_task_stop_timeout(),
+                })
+                .await
+            {
                 warn!(
                     domain = domain.as_str(),
                     relay = relay.as_str(),
@@ -626,7 +680,7 @@ impl Runtime {
         }
         for task in state_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(error) = task.stop(self.task_stop_grace()).await {
+            if let Err(error) = task.stop(self.teardown_task_stop()).await {
                 warn!(
                     domain = domain.as_str(),
                     relay = relay.as_str(),
@@ -751,29 +805,35 @@ mod tests {
             kind: DiscardedWorkKind::UndeliveredRecords,
             items: 2,
         };
-        assert_eq!(runtime.drop_report(&domain, 3), DropReportAnswer::Pending);
+        assert_eq!(
+            runtime.drop_report(&domain, 3, None),
+            DropReportAnswer::Pending
+        );
 
         runtime.record_applied_runtime_revision(3);
         assert_eq!(
-            runtime.drop_report(&domain, 3),
+            runtime.drop_report(&domain, 3, None),
             DropReportAnswer::Reported(Vec::new()),
             "a node that ran none of the dropped entities discarded nothing"
         );
         assert_eq!(
-            runtime.drop_report(&domain, 2),
+            runtime.drop_report(&domain, 2, None),
             DropReportAnswer::Unknown,
             "an earlier run of the node applied that revision"
         );
-        assert_eq!(runtime.drop_report(&domain, 4), DropReportAnswer::Pending);
+        assert_eq!(
+            runtime.drop_report(&domain, 4, None),
+            DropReportAnswer::Pending
+        );
 
         runtime.record_drop(&domain, 4, vec![held.clone()]);
         runtime.record_applied_runtime_revision(4);
         assert_eq!(
-            runtime.drop_report(&domain, 4),
+            runtime.drop_report(&domain, 4, None),
             DropReportAnswer::Reported(vec![held.clone()])
         );
         assert_eq!(
-            runtime.drop_report(&domain, 4),
+            runtime.drop_report(&domain, 4, None),
             DropReportAnswer::Reported(vec![held]),
             "a coordinator's retry reads the same report"
         );
@@ -782,13 +842,43 @@ mod tests {
         runtime.record_drop(&domain, 5, Vec::new());
         runtime.record_applied_runtime_revision(5);
         assert_eq!(
-            runtime.drop_report(&domain, 4),
-            DropReportAnswer::Reported(Vec::new())
+            runtime.drop_report(&domain, 4, None),
+            DropReportAnswer::Unknown,
+            "a collected and superseded report cannot confirm that nothing was dropped"
         );
         runtime.forget_drop_ledger(&domain);
         assert_eq!(
-            runtime.drop_report(&domain, 5),
+            runtime.drop_report(&domain, 5, None),
             DropReportAnswer::Reported(Vec::new())
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_drop_report_excludes_work_discarded_by_a_subsequent_drop() {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("dropping").assured("the test domain name is valid");
+        let first = DiscardedWork {
+            entity_kind: ModelKind::Emitter,
+            entity: named("published"),
+            kind: DiscardedWorkKind::UndeliveredRecords,
+            items: 2,
+        };
+        let later = DiscardedWork {
+            items: 5,
+            ..first.clone()
+        };
+        runtime.record_applied_runtime_revision(3);
+        // This node installed the first drop at 5, one revision after the transaction published it.
+        runtime.record_drop(&domain, 5, vec![first.clone()]);
+        runtime.record_drop(&domain, 8, vec![later.clone()]);
+        runtime.record_applied_runtime_revision(8);
+        assert_eq!(
+            runtime.drop_report(&domain, 4, Some(6)),
+            DropReportAnswer::Reported(vec![first]),
+        );
+        assert_eq!(
+            runtime.drop_report(&domain, 8, Some(9)),
+            DropReportAnswer::Reported(vec![later]),
         );
     }
 

@@ -22,6 +22,14 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        executor,
+        reason = "the NATS subject emitter runs its client's credential work on its node's \
+                  bounded executor"
+    )
+)]
 
 mod ingestor;
 impl nervix_connector::EmitterConnector for NatsSubjectEmitter {
@@ -271,10 +279,13 @@ impl CoreWrites {
                     Ok(reply) => Some(Subject::from(reply.to_string())),
                     Err(cause) => {
                         let report = Report::new(cause);
+                        // The client refused the reply subject itself; a Core NATS server answers
+                        // no publish, so no record carries a code.
                         outcome.reject(RejectedEmitterMember::external(
                             record_id,
                             occurred_at,
                             format!("{} reply subject rejected: {report:#}", ConnectorKind::Nats),
+                            None,
                         ));
                         continue;
                     }
@@ -299,11 +310,14 @@ impl CoreWrites {
                     handed_over.push(record_id);
                     self.pending.accepted(connection);
                 }
+                // The client refused a payload above the server's `max_payload` before writing
+                // it, so no server answered it with a code.
                 Err(error) if NatsSubjectEmitter::is_core_record_rejection(&error) => {
-                    outcome.reject(RejectedEmitterMember::external(
+                    outcome.reject(RejectedEmitterMember::over_destination_limit(
                         record_id,
                         occurred_at,
-                        format!("nats rejected record: {error}"),
+                        format!("{error:#}"),
+                        None,
                     ));
                 }
                 Err(error) => return Err(NatsSubjectEmitter::publish_error(error)),
@@ -1078,9 +1092,15 @@ mod tests {
         let rejected = outcome
             .rejected
             .iter()
-            .map(|rejected| rejected.id)
+            .map(|rejected| (rejected.id, rejected.error.class))
             .collect::<Vec<_>>();
-        assert_eq!(rejected, vec![EmitterRecordId::new(1)]);
+        assert_eq!(
+            rejected,
+            vec![(
+                EmitterRecordId::new(1),
+                nervix_models::RejectedErrorClass::DestinationLimit
+            )]
+        );
         assert!(outcome.infrastructure_error.is_none());
         let (plain, tagged, _connection) = script.await.expect("the scripted server ran");
         assert_eq!(plain, b"plain");

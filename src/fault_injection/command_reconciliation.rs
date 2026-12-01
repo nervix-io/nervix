@@ -45,6 +45,27 @@ impl FaultInjection {
         pause.release();
     }
 
+    /// Waits at a background worker before it takes ownership of the deferred execution.
+    pub(crate) async fn wait_for_command_reconciliation_release(
+        &self,
+        node: &ClusterNodeName,
+        reference: &CommandExecutionReference,
+    ) {
+        let point = CommandPausePoint::Reconciliation {
+            node: node.clone(),
+            reference: reference.clone(),
+        };
+        let Some(pause) = self
+            .inner
+            .command_pauses
+            .get(&point)
+            .map(|pause| pause.value().clone())
+        else {
+            return;
+        };
+        pause.wait_until_released().await;
+    }
+
     /// Captures one pass's holds without retaining a map guard while execution proceeds.
     pub(crate) fn deferred_command_reconciliations(
         &self,

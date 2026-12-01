@@ -9,8 +9,8 @@
 //!   the envelope it was first written with, and a drain never reads the emitter empty while one of
 //!   its members is unresolved.
 //! - **Depends on.** The emitter's buffer, its buffered batches and their row states, its retained
-//!   batch payloads and the answers applied to them, acknowledgement sets, and the server Shuttle
-//!   runner.
+//!   batch payloads and the answers applied to them, acknowledgement sets, the retry policy and
+//!   the server Shuttle runner.
 //! - **Must not know.** Which connector writes a payload, how rows are encoded or packed, or how the
 //!   emitter task schedules its attempts.
 
@@ -34,7 +34,12 @@ use nervix_primitives::{
 };
 
 use super::*;
-use crate::{runtime::test_fixtures::input_schema, runtime_ack::AckProgress};
+use crate::{
+    runtime::{
+        RuntimeReconnectBackoff, emitter_retry::emitter_retry_wait, test_fixtures::input_schema,
+    },
+    runtime_ack::AckProgress,
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -117,10 +122,78 @@ fn answered(records: &[EmitterRecord]) -> PerRecordOutcome<EmitterRecordId> {
         if record.payload == CONFIRMED_PAYLOAD {
             outcome.deliver(record.id);
         } else {
-            outcome.reject(record.rejected("refused".to_string()));
+            outcome.reject(record.rejected("refused".to_string(), None));
         }
     }
     outcome
+}
+
+#[test]
+fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_backoff() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let (ack, completion) = AckSet::root();
+            let confirmed = StdArc::new(AtomicBool::new(false));
+            let observed_confirmation = confirmed.clone();
+            let acknowledgement = nervix_primitives::task::spawn(async move {
+                let outcome = completion.wait().await;
+                assert!(
+                    observed_confirmation.load(Ordering::SeqCst),
+                    "the held record resolves only after the destination confirms it"
+                );
+                outcome
+            });
+            let mut batches = [one_batch(vec![ack])];
+            let mut retained = PreparedPayloads::default();
+            retained
+                .retain(payload(&[0], CONFIRMED_PAYLOAD), &mut batches)
+                .assured("the payload starts with one pending row");
+            let mut connector = FakeEmitter::<Records>::new([
+                PublishAnswer::Misconfigured,
+                PublishAnswer::Misconfigured,
+                PublishAnswer::ConfirmAll,
+            ]);
+            let maximum = std::time::Duration::from_millis(100);
+            let mut backoff = RuntimeReconnectBackoff::from_policy(
+                nervix_connector::ParsedRetryPolicy {
+                    backoff: std::time::Duration::from_millis(10),
+                    max_backoff: maximum,
+                },
+                nervix_connector::RetryBackoffSettings::default(),
+            );
+
+            for _ in 0..2 {
+                let write = retained.next_write();
+                assert_eq!(write.records[0].payload, CONFIRMED_PAYLOAD);
+                let outcome = connector.publish(write.records).await;
+                let answers = retained
+                    .answers(&mut batches, write.payloads, outcome)
+                    .assured("the fake destination only answers records of this write");
+                assert!(answers.rejected.is_empty());
+                let error = answers
+                    .unresolved
+                    .assured("the setup refusal leaves the record unresolved");
+                assert_eq!(emitter_retry_wait(&mut backoff, &error).wait, maximum);
+                assert_eq!(batches[0].resolved_rows(), [false]);
+                nervix_primitives::task::yield_now().await;
+            }
+
+            let write = retained.next_write();
+            assert_eq!(write.records[0].payload, CONFIRMED_PAYLOAD);
+            let outcome = connector.publish(write.records).await;
+            confirmed.store(true, Ordering::SeqCst);
+            let answers = retained
+                .answers(&mut batches, write.payloads, outcome)
+                .assured("the repaired destination confirms the retained record");
+            assert!(answers.unresolved.is_none());
+            assert!(answers.rejected.is_empty());
+            assert!(retained.next_write().records.is_empty());
+            assert_eq!(
+                acknowledgement.await.assured(MODEL_TASK_JOINS),
+                AckOutcome::Ack
+            );
+        });
+    });
 }
 
 /// How the sibling emitter that shares every source message ends.

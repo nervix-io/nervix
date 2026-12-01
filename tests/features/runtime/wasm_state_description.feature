@@ -13,7 +13,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -33,9 +33,9 @@ Feature: Guest-rendered WASM state sections
     Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 2 with <replica_count> confirmed replicas
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 2
@@ -57,6 +57,19 @@ Feature: Guest-rendered WASM state sections
       /units/0/wasm/branches/1/description/sections/0/fields/0/sensitive = true
       """
     And the last WASM state inspection JSON descriptions restored their checkpoints' committed revisions
+    And the last WASM state inspection JSON owner of unit 0 is saved as placeholder "read_owner"
+    When extension execution is saturated on every node
+    And these Plexus commands begin executing in the background
+      """
+      SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
+      """
+    Then within "3s" a extension job waits for a place on node "{{read_owner}}"
+    And the background Plexus execution is still running after "6s"
+    When extension execution is released on every node
+    Then the background Plexus execution succeeds
+    And the last WASM state read reports 2 completed guest sections
+    When the CLI executes "SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES FORMAT JSONL;" on node "node-1"
+    Then the CLI reports 2 complete WASM branch records as JSON lines
     When these Plexus commands are executed on the leader node
       """
       SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
@@ -66,6 +79,9 @@ Feature: Guest-rendered WASM state sections
       guest state branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1 generation=1 revision=2: values withheld, guest state is always sensitive
       guest section branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1 name=counters rows=1 fields=count U32
       """
+    Given WASM PROCESSOR "counting_guest" holds its state read after the first branch record
+    And client "prefix_reader" is connected to node "node-1"
+    Then client "prefix_reader" receives and resumes a cut WASM state read of "counting_guest"
 
     Examples:
       | cluster_size | replica_count |
@@ -94,8 +110,8 @@ Feature: Guest-rendered WASM state sections
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-description-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -103,10 +119,9 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
@@ -114,11 +129,10 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
@@ -134,9 +148,9 @@ Feature: Guest-rendered WASM state sections
     Then within "30s" the 2 branches of WASM PROCESSOR "failing_guest" have committed revision 1 with <replica_count> confirmed replicas
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR failing_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSON;
+      SHOW WASM PROCESSOR failing_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /units/0/wasm/branches/0/checkpoint/stage = "replica_confirmed"
@@ -193,8 +207,8 @@ Feature: Guest-rendered WASM state sections
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-description-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -202,10 +216,9 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
@@ -213,11 +226,10 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
@@ -233,9 +245,9 @@ Feature: Guest-rendered WASM state sections
     Then within "30s" the 2 branches of WASM PROCESSOR "failing_guest" have committed revision 1 with <replica_count> confirmed replicas
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR failing_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSON;
+      SHOW WASM PROCESSOR failing_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /units/0/wasm/branches/0/checkpoint/stage = "replica_confirmed"
@@ -263,7 +275,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -280,9 +292,9 @@ Feature: Guest-rendered WASM state sections
     Given every owner page reply of WASM PROCESSOR "counting_guest" holding more than one entry overflows
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 3 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 3 FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 3
@@ -292,12 +304,12 @@ Feature: Guest-rendered WASM state sections
       """
     And the last WASM state inspection JSON lists 1 branch entries
     And the last WASM state inspection JSON branch fingerprints are saved as placeholder "first_page"
-    And the last command output JSON value at "/continuation" is saved as placeholder "continuation"
+    And the last WASM state read value at "/continuation" is saved as placeholder "continuation"
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 3 AFTER '{{continuation}}' FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 3 AFTER '{{continuation}}' FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 3
@@ -307,12 +319,12 @@ Feature: Guest-rendered WASM state sections
     And the last WASM state inspection JSON lists 1 branch entries
     And the last WASM state inspection JSON branch fingerprints are disjoint from placeholder "first_page"
     And the last WASM state inspection JSON branch fingerprints are saved as placeholder "second_page"
-    And the last command output JSON value at "/continuation" is saved as placeholder "continuation"
+    And the last WASM state read value at "/continuation" is saved as placeholder "continuation"
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 3 AFTER '{{continuation}}' FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 3 AFTER '{{continuation}}' FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 3
@@ -334,7 +346,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -347,9 +359,9 @@ Feature: Guest-rendered WASM state sections
     Given every owner page reply of WASM PROCESSOR "counting_guest" holding a described entry overflows
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 1
@@ -370,9 +382,9 @@ Feature: Guest-rendered WASM state sections
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 2
@@ -381,12 +393,12 @@ Feature: Guest-rendered WASM state sections
       """
     And the last WASM state inspection JSON lists 1 branch entries
     And the last WASM state inspection JSON branch fingerprints are saved as placeholder "first_page"
-    And the last command output JSON value at "/continuation" is saved as placeholder "continuation"
+    And the last WASM state read value at "/continuation" is saved as placeholder "continuation"
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 AFTER '{{continuation}}' FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE LIMIT 2 AFTER '{{continuation}}' FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /counts/branches = 2
@@ -407,7 +419,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -421,14 +433,14 @@ Feature: Guest-rendered WASM state sections
     And client "reader" is connected to node "node-1"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;
       """
-    Then the typed inspection refuses the read with "reply_too_large"
+    Then the typed WASM state read refuses with "reply_too_large"
     When client "reader" submits this Plexus command request
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'beta' } FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'beta' } FORMAT JSONL;
       """
-    Then the typed inspection refuses the read with "reply_too_large"
+    Then the typed WASM state read refuses with "reply_too_large"
 
     Examples:
       | cluster_size | replica_count |
@@ -440,7 +452,7 @@ Feature: Guest-rendered WASM state sections
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -452,15 +464,15 @@ Feature: Guest-rendered WASM state sections
     Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with 1 confirmed replicas
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;
       """
     Then the last WASM state inspection JSON owner of unit 0 is saved as placeholder "owner"
     And a cluster node other than placeholder "owner" is saved as placeholder "reader"
     When these Plexus commands are attempted on node "{{reader}}"
       """
-      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /units/0/owner = "{{owner}}"
@@ -471,13 +483,16 @@ Feature: Guest-rendered WASM state sections
       /units/0/wasm/branches/1/description/revision = 1
       /units/0/wasm/branches/1/description/sections/0/name = "counters"
       """
+    Given WASM PROCESSOR "counting_guest" holds its state read after the first branch record
+    And client "remote_prefix_reader" is connected to node "{{reader}}"
+    Then client "remote_prefix_reader" receives and resumes a cut WASM state read of "counting_guest"
 
   @wasm_state_inspection
   Scenario Outline: A branch whose guest state was reset renders the new lifetime's checkpoint
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a branched state-counting WASM reset graph is running
+    And a parametrized state-counting WASM reset graph is running
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
@@ -497,9 +512,9 @@ Feature: Guest-rendered WASM state sections
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSON;
+      SHOW WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' } FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /units/0/wasm/branches/0/checkpoint/generation = 2
@@ -536,8 +551,8 @@ Feature: Guest-rendered WASM state sections
       CREATE WIRE JSON CODEC limited_input_codec FROM WIRE SCHEMA limited_input_wire TO SCHEMA limited_input_event;
       CREATE SCHEMA limited_branch_key ( tenant STRING );
       CREATE PARAMETRIZER by_limited_tenant SCHEMA limited_branch_key TTL 5m;
-      CREATE RELAY limited_input_events SCHEMA limited_input_event BRANCHED BY by_limited_tenant;
-      CREATE RELAY limited_events SCHEMA limited_output_event BRANCHED BY by_limited_tenant;
+      CREATE RELAY limited_input_events SCHEMA limited_input_event PARAMETRIZED BY by_limited_tenant;
+      CREATE RELAY limited_events SCHEMA limited_output_event PARAMETRIZED BY by_limited_tenant;
       CREATE VHOST edge wasm-description-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR limited_ingestor
@@ -545,10 +560,9 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING limited_input_codec
         TO limited_input_events
         INHERIT ALL
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR failing_guest FROM limited_input_events
         USING RESOURCE wasm_failing_guest VERSION 1
@@ -556,11 +570,10 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 1MiB
         MAX TABLE ELEMENTS 4096
-        BRANCHED BY by_limited_tenant
+        PARAMETRIZED BY by_limited_tenant
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
@@ -599,8 +612,8 @@ Feature: Guest-rendered WASM state sections
       CREATE SCHEMA metric ( value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
-      CREATE RELAY raw_metrics SCHEMA metric UNBRANCHED;
-      CREATE RELAY filtered_metrics SCHEMA metric UNBRANCHED;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY filtered_metrics SCHEMA metric UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/metrics';
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
@@ -608,9 +621,8 @@ Feature: Guest-rendered WASM state sections
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
@@ -618,10 +630,9 @@ Feature: Guest-rendered WASM state sections
         MAX FUEL 1000000000
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
-        UNBRANCHED
+        UNPARAMETRIZED
         TO filtered_metrics
         SET value = value
-        ON MESSAGE ERROR LOG
         ON GLOBAL ERROR LOG;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
@@ -640,13 +651,13 @@ Feature: Guest-rendered WASM state sections
       """
     And within "30s" SHOW WASM PROCESSOR "filter_even_rows" STATE on the leader node contains
       """
-      guest section branch=unbranched name=progress rows=1 fields=processed_rows U64
+      guest section branch=unparametrized name=progress rows=1 fields=processed_rows U64
       """
     When these Plexus commands are executed on the leader node
       """
-      SHOW WASM PROCESSOR filter_even_rows STATE FORMAT JSON;
+      SHOW WASM PROCESSOR filter_even_rows STATE FORMAT JSONL;
       """
-    Then the last command output is a JSON document where
+    Then the last WASM state read contains these facts
       """
       /outcome = "page"
       /units/0/wasm/branches/0/branch = null

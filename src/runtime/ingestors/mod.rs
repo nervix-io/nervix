@@ -3,10 +3,10 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Starting an ingestor: preparing its quiescence, refusing a second start, compiling
-//!   its dependencies, and mapping its input plan to the connector that runs a transport or to the
-//!   client ingestor the node hosts, which is the only place an input plan's kind selects anything.
-//! - **Depends on.** Ingestor start plans, the host ingestor launcher, every ingestor connector, and
-//!   the endpoint and client ingestors the server keeps.
+//!   its dependencies, and handing its input plan to the composition path that opens a transport's
+//!   connector, or to the client ingestor the node hosts.
+//! - **Depends on.** Ingestor start plans, the composition path, the host ingestor launcher, and the
+//!   client ingestor the server keeps.
 //! - **Must not know.** Plexus parsing, registry validation, or placement computation.
 
 #![cfg_attr(
@@ -23,7 +23,15 @@
 
 use super::{ingestor_start::RetiringIngestorInput, *};
 
+mod composition;
+#[cfg(test)]
+mod composition_fixture;
+#[cfg(all(test, feature = "shuttle"))]
+mod composition_shuttle_tests;
+#[cfg(test)]
+mod composition_tests;
 mod connector;
+mod connector_host;
 pub(in crate::runtime) mod endpoint;
 pub(in crate::runtime) mod http;
 pub(in crate::runtime) mod kafka;
@@ -116,6 +124,18 @@ pub(crate) enum DeliverySetting {
 }
 
 impl RetiringIngestorInput {
+    /// The MQTT topic input that is retired, absent when the retired input reads none.
+    pub(super) fn mqtt_previous(&self) -> Option<&MqttTopicIngestorStartPlan> {
+        let IngestorInputPlan::Transport(input) = &self.previous.input else {
+            return None;
+        };
+        let IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(source)) = &input.source
+        else {
+            return None;
+        };
+        Some(source)
+    }
+
     /// The MQTT topic input the replacement reads, absent when it reads none.
     fn mqtt_replacement(&self) -> Option<&MqttTopicIngestorStartPlan> {
         let IngestorInputPlan::Transport(input) = &self.replacement.as_deref()?.input else {
@@ -142,35 +162,32 @@ impl RetiringIngestorInput {
 }
 
 impl Runtime {
-    /// Applies external retirement after the previous execution stopped, in one step where
-    /// nothing puts the previous input back, as a domain rebuild. Cleanup is best-effort; a
-    /// replacement prepares its own changed sessions before its new input can become ready.
-    pub(super) async fn retire_ingestor_input(
-        &self,
-        retirement: RetiringIngestorInput,
-    ) -> error_stack::Result<(), RuntimeError> {
+    /// Retires, best-effort, what an input keeps at its broker once nothing puts it back, as when a
+    /// change removes the input, and reports every failure. A broker that does not answer never
+    /// fails the change. A rebuild retires what an MQTT replacement leaves behind through
+    /// [`Runtime::retire_rebuilt_mqtt_inputs`] instead, which also records what the replacement's
+    /// instances owe their sessions.
+    pub(super) async fn retire_ingestor_input(&self, retirement: RetiringIngestorInput) {
         let IngestorInputPlan::Transport(input) = &retirement.previous.input else {
-            return Ok(());
+            return;
         };
         match &input.source {
             IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(source)) => {
                 source
-                    .retire_before(
+                    .retire_obsolete(
                         self,
                         &retirement.previous.ingestor,
                         &retirement.units,
                         retirement.mqtt_replacement(),
                     )
-                    .await
+                    .await;
             }
             IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(source)) => {
                 self.retire_pulsar_input(source, &retirement).await;
-                Ok(())
             }
             IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(_))
             | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(_)) => {
                 self.retire_endpoint_input(&retirement);
-                Ok(())
             }
             IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(_))
             | IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(_))
@@ -182,7 +199,7 @@ impl Runtime {
             | IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(_))
             | IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(_))
             | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(_))
-            | IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(_)) => Ok(()),
+            | IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(_)) => {}
         }
     }
 
@@ -350,7 +367,7 @@ impl Runtime {
                 ingestor.runtime_key(),
                 IngestorRuntime {
                     shutdown,
-                    branched: Vec::new(),
+                    parametrized: Vec::new(),
                     tasks: Vec::new(),
                     domain_offsets: None,
                 },
@@ -368,53 +385,7 @@ impl Runtime {
                 return Ok(());
             }
         };
-        let connector = match entity {
-            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Subject(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Stream(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::RabbitMq(RabbitMqIngestorStartPlan::Queue(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Redis(RedisIngestorStartPlan::PubSub(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Prometheus(PrometheusIngestorStartPlan::Query(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-            IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(plan)) => {
-                plan.compose(self, ingestor).await?
-            }
-        };
+        let connector = self.compose_transport(entity, ingestor).await?;
         self.host_ingestor(ingestor, quiesce, dependencies, codec, connector);
         Ok(())
     }
@@ -458,7 +429,10 @@ mod tests {
 
     /// The models of a domain whose ingestor `orders_ingestor` reads `entity` through
     /// `client_model` with a JSON codec into the relay `events`.
-    fn transport_ingestor_models(entity: IngestorEntity, client_model: Model) -> Vec<Model> {
+    pub(super) fn transport_ingestor_models(
+        entity: IngestorEntity,
+        client_model: Model,
+    ) -> Vec<Model> {
         let ingestor = CreateIngestor {
             labels: Default::default(),
             name: named("orders_ingestor"),
@@ -466,7 +440,7 @@ mod tests {
                 "events",
             )))
             .with_flush_policy(FlushPolicy::Immediate)
-            .with_branch(OutputBranch::Unbranched),
+            .with_parametrization(RouteParametrization::Unparametrized),
             input: nervix_models::IngestorInput::Transport(nervix_models::TransportIngestorInput {
                 source: entity,
                 codec: named("json"),
@@ -510,7 +484,7 @@ mod tests {
                 name: named("events"),
                 schema: named("payload"),
                 buffer: nonzero_ext::nonzero!(2usize),
-                branching: nervix_models::RelayBranching::unbranched(),
+                parametrization: nervix_models::RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             client_model,
@@ -577,6 +551,41 @@ mod tests {
         assert!(!retopiced.may_find_subscription_of(&clean_previous));
     }
 
+    /// One MQTT ingestor `orders_ingestor`: what it reads through a persistent session at QoS 1
+    /// unless stated, the client it reads through, and the node each of its instances executes on,
+    /// in instance order. It reads no topic where there is none.
+    struct MqttIngestorFixture<'fixture> {
+        topic: Option<&'fixture str>,
+        session: MqttSession,
+        client_config: Vec<nervix_models::ClientConfigEntry>,
+        owners: Vec<&'fixture str>,
+    }
+
+    impl<'fixture> MqttIngestorFixture<'fixture> {
+        fn reading(topic: &'fixture str, owners: &[&'fixture str]) -> Self {
+            Self {
+                topic: Some(topic),
+                session: MqttSession::Persistent,
+                client_config: Vec::new(),
+                owners: owners.to_vec(),
+            }
+        }
+
+        fn connecting_through(self, entries: &[(&str, &str)]) -> Self {
+            let mut client_config = Vec::new();
+            for (key, value) in entries {
+                client_config.push(nervix_models::ClientConfigEntry {
+                    key: (*key).to_string(),
+                    value: (*value).to_string(),
+                });
+            }
+            Self {
+                client_config,
+                ..self
+            }
+        }
+    }
+
     /// The revision of `domain` whose ingestor `orders_ingestor` reads `topic` through a persistent
     /// session at QoS 1 with two instances, each executing on the node `owners` names for it, or a
     /// revision without that ingestor when there is no topic.
@@ -585,19 +594,49 @@ mod tests {
         topic: Option<&str>,
         owners: [&str; 2],
     ) -> Arc<ExecutionRevision> {
+        mqtt_revision_of(
+            domain,
+            MqttIngestorFixture {
+                topic,
+                session: MqttSession::Persistent,
+                client_config: Vec::new(),
+                owners: owners.to_vec(),
+            },
+        )
+    }
+
+    /// The revision of `domain` whose ingestor `orders_ingestor` is `fixture`.
+    fn mqtt_revision_of(
+        domain: &DomainName,
+        fixture: MqttIngestorFixture<'_>,
+    ) -> Arc<ExecutionRevision> {
+        let MqttIngestorFixture {
+            topic,
+            session,
+            client_config,
+            owners,
+        } = fixture;
         let client_name: ClientName = named("broker");
         let client = Model::ClientMqtt(CreateClientMqtt {
             labels: Default::default(),
             name: client_name.clone(),
             mount: None,
-            config: Vec::new(),
+            config: client_config,
         });
         let entity = IngestorEntity::Mqtt(MqttIngestor::Topic(MqttTopicIngestor {
             client: client_name,
             topic: nervix_models::MqttTopicFilter::parse(topic.unwrap_or("unread"))
                 .expect("valid topic filter"),
-            instances: nervix_models::IngestorInstances::Count(nonzero_ext::nonzero!(2u64)),
-            session: MqttSession::Persistent,
+            instances: nervix_models::IngestorInstances::Count(
+                std::num::NonZeroU64::new(
+                    owners
+                        .len()
+                        .try_into()
+                        .expect("the fixture has few instances"),
+                )
+                .expect("the fixture has at least one instance"),
+            ),
+            session,
             qos: MqttQos::Qos1,
             mode: MqttIngestMode::NoAck,
             rate_limits: nervix_models::RateLimits::NONE,
@@ -610,7 +649,7 @@ mod tests {
                 if topic.is_none() {
                     continue;
                 }
-                for (index, owner) in (0_u64..).zip(owners) {
+                for (index, owner) in (0_u64..).zip(&owners) {
                     let unit = Unit::try_instance(index)
                         .assured("the fixture index fits the execution-unit range");
                     let scheduled = node
@@ -707,6 +746,320 @@ mod tests {
         assert!(runtime.inner.mqtt_session_retirements.is_empty());
     }
 
+    /// The instances of `orders_ingestor` in `domain` that owe their broker sessions a retirement
+    /// on `runtime`, out of the two a fixture declares.
+    fn owed_instances(runtime: &Runtime, domain: &DomainName, name: &IngestorName) -> Vec<u64> {
+        let mut owed = Vec::new();
+        for instance in [0, 1] {
+            if runtime
+                .outstanding_mqtt_session_retirement(domain, name, instance)
+                .is_some()
+            {
+                owed.push(instance);
+            }
+        }
+        owed
+    }
+
+    /// Runs the rebuild that replaces `previous` with `desired` on `here`, retiring nothing that
+    /// ends there, as a node that runs no unit of the previous ingestor does.
+    async fn rebuild_mqtt_sessions(
+        runtime: &Runtime,
+        previous: &ExecutionRevision,
+        desired: &ExecutionRevision,
+        here: &ClusterNodeName,
+    ) {
+        runtime
+            .retire_rebuilt_mqtt_inputs(Some(previous), Some(desired), Some(here), BTreeMap::new())
+            .await;
+    }
+
+    #[nervix_primitives::test]
+    async fn a_rebuild_owes_the_sessions_a_changed_topic_left_to_the_instances_it_runs_here() {
+        let runtime = runtime_with_dns().await;
+        let domain = named("sessions");
+        let name = named("orders_ingestor");
+        let here: ClusterNodeName = named("node-1");
+        let client = [("addr", "mqtt://127.0.0.1:1883")];
+        let previous = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-2"])
+                .connecting_through(&client),
+        );
+        // Instance 0 stays here and instance 1 moves here with the same change. Each instance's
+        // session may still hold the subscription to the preceding topic, wherever it ran before.
+        let desired = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("orders", &["node-1", "node-1"])
+                .connecting_through(&client),
+        );
+        rebuild_mqtt_sessions(&runtime, &previous, &desired, &here).await;
+        assert_eq!(owed_instances(&runtime, &domain, &name), vec![0, 1]);
+
+        // Instance 1 runs on node-2, which runs no unit of the replacement: it owes nothing here.
+        let moved_away = runtime_with_dns().await;
+        let moved = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("orders", &["node-1", "node-1"])
+                .connecting_through(&client),
+        );
+        rebuild_mqtt_sessions(&moved_away, &previous, &moved, &named("node-2")).await;
+        assert!(owed_instances(&moved_away, &domain, &name).is_empty());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_rebuild_owes_nothing_for_a_session_the_change_keeps() {
+        let runtime = runtime_with_dns().await;
+        let domain = named("sessions");
+        let name = named("orders_ingestor");
+        let here: ClusterNodeName = named("node-1");
+        let client = [
+            ("addr", "mqtt://127.0.0.1:1883"),
+            ("keep_alive_ms", "60000"),
+        ];
+        let previous = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-1"])
+                .connecting_through(&client),
+        );
+
+        // The declaration changed, but the broker, identity, filter, session mode and QoS did not:
+        // the broker keeps what it queued in both sessions.
+        let retimed = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-1"]).connecting_through(&[
+                ("addr", "mqtt://127.0.0.1:1883"),
+                ("keep_alive_ms", "30000"),
+            ]),
+        );
+        rebuild_mqtt_sessions(&runtime, &previous, &retimed, &here).await;
+        assert!(owed_instances(&runtime, &domain, &name).is_empty());
+
+        // A replacement whose sessions start clean drops what they hold as it connects.
+        let clean = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture {
+                session: MqttSession::Clean,
+                ..MqttIngestorFixture::reading("orders", &["node-1", "node-1"])
+                    .connecting_through(&client)
+            },
+        );
+        rebuild_mqtt_sessions(&runtime, &previous, &clean, &here).await;
+        assert!(owed_instances(&runtime, &domain, &name).is_empty());
+
+        // The instance an alteration adds resumes what its own session holds. Without an explicit
+        // identity the instance that was the only one would take a session of its own, so each
+        // instance names its own here.
+        let instance_client = [
+            ("addr", "mqtt://127.0.0.1:1883"),
+            ("client_id", "orders-{{instance}}"),
+        ];
+        let previous_single = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1"])
+                .connecting_through(&instance_client),
+        );
+        let widened = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-1"])
+                .connecting_through(&instance_client),
+        );
+        let runtime = runtime_with_dns().await;
+        rebuild_mqtt_sessions(&runtime, &previous_single, &widened, &here).await;
+        assert!(owed_instances(&runtime, &domain, &name).is_empty());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_rebuild_owes_the_sessions_of_every_instance_a_changed_client_identity_replaces() {
+        let runtime = runtime_with_dns().await;
+        let domain = named("sessions");
+        let name = named("orders_ingestor");
+        let here: ClusterNodeName = named("node-1");
+        let previous = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-1"]).connecting_through(&[
+                ("addr", "mqtt://127.0.0.1:1883"),
+                ("client_id", "before-{{instance}}"),
+            ]),
+        );
+        let desired = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-1"]).connecting_through(&[
+                ("addr", "mqtt://127.0.0.1:1883"),
+                ("client_id", "after-{{instance}}"),
+            ]),
+        );
+        rebuild_mqtt_sessions(&runtime, &previous, &desired, &here).await;
+        assert_eq!(owed_instances(&runtime, &domain, &name), vec![0, 1]);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_rebuild_whose_sessions_cannot_be_resolved_owes_what_the_declaration_shows() {
+        // No resolver is installed, so nothing of the connector resolves.
+        let runtime = Runtime::with_executor(Executor::default());
+        let domain = named("sessions");
+        let name = named("orders_ingestor");
+        let here: ClusterNodeName = named("node-1");
+        let previous = mqtt_revision(&domain, Some("events"), ["node-1", "node-1"]);
+        let retopiced = mqtt_revision(&domain, Some("orders"), ["node-1", "node-1"]);
+        rebuild_mqtt_sessions(&runtime, &previous, &retopiced, &here).await;
+        assert_eq!(owed_instances(&runtime, &domain, &name), vec![0, 1]);
+
+        // A changed client that subscribes to the same topic shows nothing to retire on its own.
+        let reclient = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-1"])
+                .connecting_through(&[("addr", "mqtt://127.0.0.1:1884")]),
+        );
+        let runtime = Runtime::with_executor(Executor::default());
+        rebuild_mqtt_sessions(&runtime, &previous, &reclient, &here).await;
+        assert!(owed_instances(&runtime, &domain, &name).is_empty());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_broker_that_refuses_the_connection_leaves_the_session_to_the_instance_that_starts() {
+        let runtime = runtime_with_dns().await;
+        let domain = named("sessions");
+        let name = named("orders_ingestor");
+        let here: ClusterNodeName = named("node-1");
+        // A connection to this port is refused at once, as a broker that does not answer would be.
+        let client = [("addr", "mqtt://127.0.0.1:1")];
+        let previous = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1", "node-1"])
+                .connecting_through(&client),
+        );
+        let desired = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("orders", &["node-1", "node-1"])
+                .connecting_through(&client),
+        );
+        let plan_of = |revision: &ExecutionRevision| {
+            revision
+                .entrypoints
+                .ingestor(&name, Unit::FIRST_INSTANCE)
+                .expect("the revision plans the ingestor")
+                .clone()
+        };
+        let second = Unit::try_instance(1).expect("the fixture has a second instance");
+        let retiring = BTreeMap::from([(
+            name.clone(),
+            RetiringIngestorInput {
+                previous: plan_of(&previous),
+                replacement: Some(plan_of(&desired)),
+                units: vec![Unit::FIRST_INSTANCE, second],
+            },
+        )]);
+        // Nothing fails: the instances that start here retire their sessions themselves.
+        runtime
+            .retire_rebuilt_mqtt_inputs(Some(&previous), Some(&desired), Some(&here), retiring)
+            .await;
+        assert_eq!(owed_instances(&runtime, &domain, &name), vec![0, 1]);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_rebuild_waits_once_for_the_brokers_of_every_ingestor_it_replaces() {
+        let runtime = runtime_with_dns().await;
+        let domain = named("sessions");
+        let name = named("orders_ingestor");
+        let here: ClusterNodeName = named("node-1");
+        let broker = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the silent broker binds");
+        let addr = format!(
+            "mqtt://{}",
+            broker
+                .local_addr()
+                .expect("the silent broker has an address")
+        );
+        let previous = mqtt_revision_of(
+            &domain,
+            MqttIngestorFixture::reading("events", &["node-1"])
+                .connecting_through(&[("addr", addr.as_str())]),
+        );
+        let plan = previous
+            .entrypoints
+            .ingestor(&name, Unit::FIRST_INSTANCE)
+            .expect("the revision plans the ingestor");
+        // Two ingestors the rebuild removes, whose sessions are cleaned at the same broker.
+        let mut retiring = BTreeMap::new();
+        for retired in [named("orders_ingestor"), named("invoices_ingestor")] {
+            retiring.insert(
+                retired,
+                RetiringIngestorInput {
+                    previous: plan.clone(),
+                    replacement: None,
+                    units: vec![Unit::FIRST_INSTANCE],
+                },
+            );
+        }
+        // The broker accepts and never answers. Both cleanups reach it before either has run out
+        // of its budget, and the broker that hangs up then ends both.
+        let connected = async {
+            let first = broker.accept().await.expect("the first cleanup connects");
+            let second = broker.accept().await.expect("the second cleanup connects");
+            drop((first, second));
+        };
+        let rebuild =
+            runtime.retire_rebuilt_mqtt_inputs(Some(&previous), None, Some(&here), retiring);
+        nervix_primitives::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(connected, rebuild)
+        })
+        .await
+        .expect("both cleanups run at once, within the budget of one connection");
+        assert!(owed_instances(&runtime, &domain, &name).is_empty());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_newly_owed_retirement_leaves_what_other_instances_owe() {
+        let runtime = Runtime::with_executor(Executor::default());
+        let domain = named("sessions");
+        let name = named("orders_ingestor");
+        let here: ClusterNodeName = named("node-1");
+        let previous = mqtt_revision(&domain, Some("events"), ["node-1", "node-1"]);
+        let desired = mqtt_revision(&domain, Some("orders"), ["node-1", "node-1"]);
+        runtime.owe_mqtt_session_retirements(&domain, &name, &previous, &desired, Some(&here));
+        let paid = runtime
+            .outstanding_mqtt_session_retirement(&domain, &name, 0)
+            .expect("instance 0 owes its session a retirement here");
+        let waiting = runtime
+            .outstanding_mqtt_session_retirement(&domain, &name, 1)
+            .expect("instance 1 owes its session a retirement here");
+        paid.complete();
+        assert!(
+            runtime
+                .outstanding_mqtt_session_retirement(&domain, &name, 0)
+                .is_none()
+        );
+
+        // A later rebuild makes instance 0 owe again and leaves instance 1's debt as it is: the
+        // retirement instance 1 was handed still settles it.
+        let ingestor = desired
+            .entrypoints
+            .ingestor(&name, Unit::FIRST_INSTANCE)
+            .expect("the revision plans the ingestor")
+            .ingestor
+            .clone();
+        runtime.owe_mqtt_session_retirements_of(
+            &domain,
+            &name,
+            &planned_mqtt_input("orders", MqttSession::Persistent, MqttQos::Qos1),
+            &ingestor,
+            BTreeSet::from([0]),
+        );
+        assert!(
+            runtime
+                .outstanding_mqtt_session_retirement(&domain, &name, 0)
+                .is_some()
+        );
+        waiting.complete();
+        assert!(
+            runtime
+                .outstanding_mqtt_session_retirement(&domain, &name, 1)
+                .is_none()
+        );
+    }
+
     #[nervix_primitives::test]
     async fn a_removed_domain_forgets_only_its_own_owed_retirements() {
         let runtime = Runtime::with_executor(Executor::default());
@@ -732,66 +1085,6 @@ mod tests {
                 .outstanding_mqtt_session_retirement(&kept, &name, 0)
                 .is_some()
         );
-    }
-
-    #[nervix_primitives::test]
-    async fn a_broker_unit_opens_its_global_index_independently() {
-        use nervix_connector_fake::{FakeIngestor, FakeIngestorPlan, IngestorObservations};
-        use nervix_primitives::sync::blocking::Mutex;
-        let domain = named("instances");
-        let plans = planned_transport_ingestor(
-            &domain,
-            IngestorEntity::Kafka(nervix_models::KafkaIngestor::Topic(
-                nervix_models::KafkaTopicIngestor {
-                    client: named("broker"),
-                    topic: named("events"),
-                    offset_mode: nervix_models::KafkaOffsetMode::Domain,
-                    instances: nervix_models::IngestorInstances::Count(nonzero_ext::nonzero!(3u64)),
-                    mode: nervix_models::KafkaIngestMode::NoAck,
-                    rate_limits: nervix_models::RateLimits::NONE,
-                    quiesce: IngestQuiesceMode::Suspend,
-                },
-            )),
-            Model::ClientKafka(nervix_models::CreateClientKafka {
-                labels: Default::default(),
-                name: named("broker"),
-                mount: None,
-                config: vec![],
-            }),
-        );
-        let runtime = Runtime::with_executor(Executor::default());
-        for index in [2, 0] {
-            let connector = FakeIngestorPlan::new(
-                [(
-                    index,
-                    Ok(FakeIngestor::empty(Arc::new(Mutex::new(
-                        IngestorObservations::default(),
-                    )))),
-                )]
-                .into_iter()
-                .collect(),
-            );
-            let plan = plans
-                .ingestor(
-                    &named("orders_ingestor"),
-                    Unit::try_instance(index)
-                        .assured("the fixture index fits the execution-unit range"),
-                )
-                .expect("each global unit has its plan");
-            let start = connector::BrokerIngestorStart {
-                connector,
-                instances: nonzero_ext::nonzero!(3u64),
-                acknowledgement: nervix_models::IngestAcknowledgement::Unacknowledged,
-                buffered_intake: true,
-                flush_each_intake: true,
-                client_mounts: Vec::new(),
-            };
-            // Only the selected global slot exists, even when index 2 is the first local unit.
-            start
-                .open::<FakeIngestor>(&runtime, &plan.ingestor)
-                .await
-                .expect("only the selected global index opens");
-        }
     }
 
     #[nervix_primitives::test]
@@ -1031,27 +1324,9 @@ mod tests {
             let IngestorInputPlan::Transport(transport) = &plan.input else {
                 panic!("the fixture ingestor reads a transport");
             };
-            let result = match transport.source.clone() {
-                IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Prometheus(PrometheusIngestorStartPlan::Query(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::RabbitMq(RabbitMqIngestorStartPlan::Queue(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Redis(RedisIngestorStartPlan::PubSub(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(source)) => {
-                    source.compose(&runtime, &plan.ingestor).await
-                }
-                _ => panic!("the fixture only includes ingestors that resolve names"),
-            };
+            let result = runtime
+                .compose_transport(transport.source.clone(), &plan.ingestor)
+                .await;
             let Err(report) = result else {
                 panic!(
                     "an ingestor that resolves names must fail without node DNS before it opens"
@@ -1111,12 +1386,9 @@ mod tests {
         let IngestorInputPlan::Transport(transport) = &plan.input else {
             panic!("the fixture ingestor reads a transport");
         };
-        let IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(zeromq)) =
-            transport.source.clone()
-        else {
-            panic!("the fixture ingestor reads a ZeroMQ client");
-        };
-        zeromq.compose(runtime, &plan.ingestor).await
+        runtime
+            .compose_transport(transport.source.clone(), &plan.ingestor)
+            .await
     }
 
     #[nervix_primitives::test]
@@ -1199,9 +1471,8 @@ mod tests {
             Ok(start) => start,
             Err(report) => panic!("a ZeroMQ source over an installed mount composes: {report:?}"),
         };
-        assert_eq!(
-            start.client_mounts.len(),
-            1,
+        assert!(
+            start.client_mounts.is_some(),
             "the source keeps its client mount for as long as its instance runs"
         );
     }

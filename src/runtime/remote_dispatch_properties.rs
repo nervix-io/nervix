@@ -61,9 +61,9 @@ impl RoutedCase {
     fn new(arbitrary: &mut Arbitrary<'_>) -> Self {
         // What shapes the case is read before its batch: an ordinary run's few bytes run out while
         // a batch is generated, and a choice read after that takes its first option, which would
-        // leave nearly every case unbranched, attached and without a registration.
+        // leave nearly every case unparametrized, attached and without a registration.
         let mut key = BranchKey::generated_scope(arbitrary);
-        // A branched batch belongs to a relay of one through a few partitions; an unbranched one to
+        // A parametrized batch belongs to a relay of one through a few partitions; an unparametrized one to
         // a relay with one owner.
         let layout = key
             .as_ref()
@@ -78,7 +78,7 @@ impl RoutedCase {
                 .assured("a generated concrete key has fields");
             let partition =
                 nervix_models::ExternalPartition::new(u32::from(arbitrary.entropy().byte()));
-            key = BranchKey::from_remote_key(nervix_models::RemoteBranchKey::branched(
+            key = BranchKey::from_remote_key(nervix_models::RemoteBranchKey::parametrized(
                 fields,
                 Some(nervix_models::InheritedPartitionOrigin {
                     partition,
@@ -88,9 +88,9 @@ impl RoutedCase {
             ))
             .assured("the inherited wrapper preserves the generated valid fields");
         }
-        let unit = partitioning
-            .unit_of(&key)
-            .assured("a branched batch has a partition and an unbranched one the single unit");
+        let unit = partitioning.unit_of(&key).assured(
+            "a parametrized batch has a partition and an unparametrized one the single unit",
+        );
         let mode = arbitrary
             .entropy()
             .pick([AckMode::Attached, AckMode::Detached]);
@@ -214,7 +214,7 @@ fn exact_element_bits(element: &nervix_models::RemoteRuntimeElementValue) -> Str
 
 /// A relay batch a node routes to a consumer on another node arrives there as exactly that batch:
 /// the receiver decodes the routed payload into the same rows of the relay's exact schema, every
-/// value and null with floats by their bits, the same concrete branch or the absence of one, every
+/// value and null with floats by their bits, the same branch or the absence of one, every
 /// row's watermarks, and one acknowledgement registration per row exactly as the sender
 /// registered them. The payload names the unit of the relay that owns its key, and the key the
 /// receiver decodes keeps its partition seed, so it lands in that same unit.
@@ -250,7 +250,7 @@ fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
                 assert_eq!(
                     decoded.key.as_ref().map(BranchKey::as_str),
                     case.batch.key.as_ref().map(BranchKey::as_str),
-                    "the concrete branch, or its absence, is kept"
+                    "the branch, or its absence, is kept"
                 );
                 assert_eq!(
                     exact_key(&BranchKey::to_remote_key(&decoded.key)),

@@ -1,11 +1,10 @@
-//! SQS ingestor runtime composition.
+//! SQS queue ingestor composition from its typed start plan.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Composing the SQS connector plan with the declared acknowledgement policy and
-//!   host-owned intake.
-//! - **Depends on.** The connector ingestor contract, the SQS connector, the node resolver, and
-//!   pre-resolved runtime execution handles.
+//! - **Owns.** Converting the decided SQS queue plan to its connector's plan, whose client is built
+//!   without a request.
+//! - **Depends on.** The composition path, the SQS connector and the decided start plan.
 //! - **Must not know.** The SQS SDK, queue polling, Plexus parsing, registry validation, or
 //!   placement computation.
 
@@ -15,13 +14,14 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::IngestorConnector as _;
+use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_sqs::{SqsQueueIngestor, SqsQueueIngestorPlan};
+use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
-    IngestorConnectorStartError, IngestorStartError,
-    connector::{BrokerIngestorStart, IngestorStart},
+    IngestorStartError,
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition},
 };
 
 const _: () = assert!(matches!(
@@ -29,40 +29,29 @@ const _: () = assert!(matches!(
     nervix_models::IngestorEntityKind::Sqs(nervix_models::SqsIngestorEntity::Queue)
 ));
 
-impl SqsQueueIngestorStartPlan {
-    pub(super) async fn compose(
+impl IngestorComposition for SqsQueueIngestorStartPlan {
+    type Connector = SqsQueueIngestor;
+    type Loop = BrokerLoop;
+    type Client = ResolvedClientConfig;
+
+    fn instances(&self) -> NonZeroU64 {
+        self.instances
+    }
+
+    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+        self.mode.acknowledgement()
+    }
+
+    async fn connector_plan(
         self,
-        runtime: &Runtime,
-        ingestor: &IngestorSpec,
-    ) -> error_stack::Result<IngestorStart, IngestorStartError> {
-        let SqsQueueIngestorStartPlan {
-            client,
-            queue,
-            instances,
-            mode,
-        } = self;
-        let resolved = runtime
-            .resolve_client_config(&ingestor.domain, client.mount.as_ref(), &client.config)
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        let Some(dns) = runtime.dns() else {
-            return Err(
-                ingestor.connector_start_failure(IngestorConnectorStartError::NodeDnsUnavailable)
-            );
-        };
+        unit: &ComposedUnit<'_>,
+        client: ResolvedClientConfig,
+        host: &IngestorHost,
+    ) -> error_stack::Result<SqsQueueIngestorPlan, IngestorStartError> {
         // The plan builds its client without a request; each instance looks the queue up when it
         // resumes, so an unreachable service is a transient ingestor failure, not a failed start.
-        let connector = SqsQueueIngestorPlan::new(&resolved.entries, queue, dns.clone())
+        SqsQueueIngestorPlan::new(&client.entries, self.queue, host)
             .await
-            .change_context_lazy(|| ingestor.initialize_failure())?;
-        BrokerIngestorStart {
-            connector,
-            instances,
-            acknowledgement: mode.acknowledgement(),
-            buffered_intake: false,
-            flush_each_intake: false,
-            client_mounts: resolved.mounts.into_iter().collect(),
-        }
-        .open::<SqsQueueIngestor>(runtime, ingestor)
-        .await
+            .change_context_lazy(|| unit.ingestor.initialize_failure())
     }
 }
