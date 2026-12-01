@@ -4156,6 +4156,18 @@ scheduled, so a capped hint reads shorter there.
   counter, and for that pool the resolver, the executor and the outward TLS policy its
   `PooledClientHost` hands over.
 
+  An error reply of Redis is read in one place, the crate's outcome owner, against the
+  [outcomes](#failure-and-observation) the vocabulary declares for the emitter. By its prefix,
+  `NOAUTH`, `WRONGPASS` and `NOPERM` are misconfigurations on either side. The two declared texts,
+  read only in a reply whose prefix is `ERR`, are a rejection of the record whose `PUBLISH` they
+  answer. Everything else is transient. The ingestor sends its own login, database selection and
+  subscription and so reads Redis's prefix itself. The driver sets a command connection up, and
+  reports a refused RESP2 login without its prefix and a refused `SELECT` under `ERR`: the crate gives
+  the first the outcome declared for `WRONGPASS`, and the second is transient. `bb8` hands a waiting
+  checkout no failure of a connection it opens or tests, so the pool keeps the last failure `bb8`
+  gave its error sink, if that one is a misconfiguration. A checkout that runs out of its deadline
+  reports it when it came after the checkout began and the pool has no connection established.
+
   The ingestor implements `BrokerIngestorConnector`. `open` reads the client: its address, its
   deadlines, its read-ahead capacity and, for a secure address, the files and trust its connections
   use, which it reads on the node's bounded executor. It makes no lookup and no connection. A client
@@ -4174,12 +4186,12 @@ scheduled, so a capped hint reads shorter there.
   it before the emitter opens. The emitter's `open` takes that lease and the counter of its declared
   event from its handle and performs no I/O. Opening the pool establishes its `POOL SIZE MIN`
   connections; one that cannot be established fails the emitter's initialization, and the host opens
-  the pool again on the emitter's `RETRY POLICY`. Each record borrows one command connection for its
-  `PUBLISH` through `PooledClientLease::checkout` and returns it with Redis's answer. The emitter
-  therefore holds no connection between publishes, its `suspend` and `resume` have none to end or
-  acquire, and its `finish` has nothing to send. A connection that broke fails the `PING` of a later
-  checkout, and the pool replaces it. That test makes every checkout wait for Redis, so each
-  `PUBLISH` follows one published wait, however short.
+  the pool again on the emitter's `RETRY POLICY`, after its `MAX` where Redis refused the login. Each
+  record borrows one command connection for its `PUBLISH` through `PooledClientLease::checkout` and
+  returns it with Redis's answer. The emitter therefore holds no connection between publishes, its
+  `suspend` and `resume` have none to end or acquire, and its `finish` has nothing to send. A
+  connection that broke fails the `PING` of a later checkout, and the pool replaces it. That test
+  makes every checkout wait for Redis, so each `PUBLISH` follows one published wait, however short.
 
   The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
   [emission](./emitters.md#redis-pubsub) define the public behavior, and

@@ -1157,8 +1157,9 @@ beneath `EmitterWriteError::Publish` for the emitter host to retry. No caller wa
 a pool opens to restore its `POOL SIZE MIN`, so the pool itself is the only witness of a restoration
 that fails: it reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
 `DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
-name check or failed Redis protocol setup is a connection failure: none rejects an input message or
-changes Redis Pub/Sub's server-acceptance boundary for `PUBLISH`.
+name check or failed Redis protocol setup is a connection failure, or a misconfiguration where Redis
+refused the login: none rejects an input message or changes Redis Pub/Sub's server-acceptance
+boundary for `PUBLISH`.
 
 A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
 A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
@@ -1195,6 +1196,18 @@ idle pool. A server `57014` becomes `PostgresWriteError::StatementCanceled` when
 configured deadline: it reports that safe SQLSTATE and configured bound without treating every
 operator cancellation as a proven timeout. Both remain transient publish failures, with no record
 rejection or exposed server response text.
+
+Redis refuses a command with an error reply, which stays the driver's typed `RedisError` beneath the
+crate's own context. The crate classifies it once, by its prefix or by a declared text of a reply
+whose prefix is `ERR`, against the [outcomes](connector-contract.md#failure-and-observation) the
+emitter's vocabulary declares. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
+resumes or reads, `EmitterWriteError::Misconfigured` for a publish or the checkout before it, and
+`EmitterOpenError::DestinationMisconfigured`, attached to the pool's failure, for a login refused
+while the pool opens. A size refusal is a record rejection of the `publish` operation with the class
+`destination_limit`. Any other reply keeps the failed operation's own context and is transient.
+`DESCRIBE` shows the reply as the driver prints it, such as `NoPerm: No permissions to access a
+channel`. The driver keeps the prefix of neither a refused RESP2 login nor a refused `SELECT`, so the
+first is classified by its kind and carries no external code, and the second is transient.
 
 Redis subscription protocol and read failures retain their driver causes beneath
 `RedisPubSubIngestorError::SubscriptionSetup` or `SubscriptionRead`. An unanswered idle probe keeps
