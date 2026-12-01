@@ -503,3 +503,144 @@ Feature: MQTT sessions belong to their declared ingestor
       "user_id":113
       """
     And the relay subscription does not receive a payload within "1s"
+
+  @mqtt_session_ownership
+  @mqtt_source_retirement
+  Scenario Outline: A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes
+    Given MQTT is running
+    And a stallable MQTT endpoint is configured
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And an MQTT session ingestor named "events" runs with client id "restarted_{{test_id}}"
+    When these Plexus statements are executed
+      """
+      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'restarted_{{test_id}}' };
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'session_{{test_id}}'
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      CREATE SUBSCRIPTION session_output TO output;
+      """
+    And MQTT QoS 1 message is published to topic "session_{{test_id}}"
+      """
+      {"user_id":121}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":121
+      """
+    # The endpoint stays paused from the alteration until the node that runs the replacement has
+    # stopped and started again, so nothing retires the broker session the replacement shares with
+    # the preceding topic in between. The restarted node builds the domain from what the cluster
+    # committed, and the replacement still retires the session before it subscribes.
+    When the stallable endpoint "mqtt" is paused
+    And these Plexus statements are executed
+      """
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'replacement_{{test_id}}'
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      """
+    And MQTT QoS 2 message is published directly to broker topic "session_{{test_id}}"
+      """
+      {"user_id":122}
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "ingestor" "events" is saved as placeholder "ingestor_owner"
+    When node "{{ingestor_owner}}" is stopped
+    And node "{{ingestor_owner}}" is started
+    Then node "{{ingestor_owner}}" eventually observes a stable leader
+    When these Plexus commands are executed on node "{{ingestor_owner}}"
+      """
+      CREATE SUBSCRIPTION recovered_output TO output;
+      """
+    And the stallable endpoint "mqtt" resets its connections and each one ends
+    And the stallable endpoint "mqtt" is resumed
+    Then within "60s" DESCRIBE INGESTOR "events" on the leader node contains
+      """
+      ready: true
+      """
+    And the relay subscription does not receive a payload within "1s"
+    When MQTT QoS 1 message is published to topic "replacement_{{test_id}}"
+      """
+      {"user_id":123}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":123
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @mqtt_session_ownership
+  @mqtt_source_retirement
+  Scenario: A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes
+    Given MQTT is running
+    And a stallable MQTT endpoint is configured
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And an MQTT session ingestor named "events" runs with client id "failed_over_{{test_id}}"
+    When these Plexus statements are executed
+      """
+      CREATE MQTT CLIENT proxied CONFIG { 'addr' = '{{mqtt_stallable_addr}}', 'client_id' = 'failed_over_{{test_id}}' };
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'session_{{test_id}}'
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      CREATE SUBSCRIPTION session_output TO output;
+      """
+    And MQTT QoS 1 message is published to topic "session_{{test_id}}"
+      """
+      {"user_id":131}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":131
+      """
+    # The endpoint stays paused from the alteration until the node that runs the replacement has
+    # stopped and its instance runs on another node. That node never applied the owed retirement
+    # as an owner, and it still retires the session before the replacement subscribes.
+    When the stallable endpoint "mqtt" is paused
+    And these Plexus statements are executed
+      """
+      ALTER MQTT TOPIC INGESTOR events
+        SET FROM proxied TOPIC 'replacement_{{test_id}}'
+        SESSION PERSISTENT QOS 1 MODE NO ACK ON QUIESCE SUSPEND;
+      """
+    And MQTT QoS 2 message is published directly to broker topic "session_{{test_id}}"
+      """
+      {"user_id":132}
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "ingestor" "events" is saved as placeholder "ingestor_owner"
+    And a node other than placeholder "ingestor_owner" is saved as placeholder "survivor"
+    When node "{{ingestor_owner}}" is stopped
+    Then node "{{survivor}}" eventually observes a stable leader
+    And within "120s" node "{{survivor}}" eventually reports scheduled "ingestor" "events" owner different from placeholder "ingestor_owner"
+    When these Plexus commands are executed on node "{{survivor}}"
+      """
+      CREATE SUBSCRIPTION recovered_output TO output;
+      """
+    And the stallable endpoint "mqtt" resets its connections and each one ends
+    And the stallable endpoint "mqtt" is resumed
+    Then within "60s" DESCRIBE INGESTOR "events" on node "{{survivor}}" contains
+      """
+      ready: true
+      """
+    And the relay subscription does not receive a payload within "1s"
+    When MQTT QoS 2 message is published directly to broker topic "replacement_{{test_id}}"
+      """
+      {"user_id":133}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":133
+      """
+    And the relay subscription does not receive a payload within "1s"

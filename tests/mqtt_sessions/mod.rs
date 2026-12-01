@@ -90,6 +90,37 @@ async fn then_every_instance_is_ready(world: &mut ScenarioWorld, duration: Strin
     }
 }
 
+/// Reads the ingestor through one named node, for a scenario in which another node is stopped.
+#[then(expr = "within {string} DESCRIBE INGESTOR {string} on node {string} contains")]
+async fn then_ingestor_on_node_contains(
+    world: &mut ScenarioWorld,
+    duration: String,
+    name: String,
+    node_id: String,
+    #[step] step: &Step,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    let expected = expand_placeholders(world, docstring(step));
+    let command = format!("DESCRIBE INGESTOR {};", expand_placeholders(world, &name));
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let output = run_plexus_commands_on_node(world, &node_id, &command)
+            .await
+            .unwrap_or_else(|error| error);
+        if output.contains(expected.trim()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for DESCRIBE INGESTOR '{name}' on node '{node_id}' to contain \
+             '{expected}'. last output: {output}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(expr = "the MQTT broker retains session {string}")]
 async fn then_session_is_retained(world: &mut ScenarioWorld, client_id: String) {
     let client_id = expand_placeholders(world, &client_id);
