@@ -12,6 +12,7 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_connector::EmitterStartResult;
 use nervix_connector_syslog::{SyslogCollectorEmitter, SyslogCollectorEmitterConfig};
 
 use super::{
@@ -39,9 +40,9 @@ impl EmitterComposition for SyslogCollectorEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> SyslogCollectorEmitterConfig {
-        SyslogCollectorEmitterConfig {
+    ) -> EmitterStartResult<SyslogCollectorEmitterConfig> {
+        Ok(SyslogCollectorEmitterConfig {
             config: self.client.config.entries.clone(),
-        }
+        })
     }
 }

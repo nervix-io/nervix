@@ -103,7 +103,9 @@ connector's plan, opens the connector, and pairs it with the host loop and the i
 [declares](#ingestor-host-policy). A plan that pairs its entity with a loop the entity does not
 declare fails compilation. An emitter's path prepares the input the host hands the connector, which
 is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
-client its entity shares, converts its start plan, opens the connector, and pairs it with that input.
+client its entity shares, converts its start plan to its connector's plan, opens the connector, and
+pairs it with that input. Either conversion can refuse a plan its connector could never open with,
+before anything of that connector opens.
 A plan that prepares another input than the body its entity declares fails compilation too.
 A step that fails ends the composition before the next one runs, and an ingestor unit is registered
 only after the last, so one that cannot start leaves nothing running.
@@ -2041,11 +2043,13 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
-The host hands a plan prepared for one instance to `IngestorConnector::open_owned`. A connector
-can move the parts it needs for the instance's lifetime out of the plan. The host uses
-`IngestorConnector::open` when several instances share the plan. The Prometheus query plan carries the
-validated API root and the query into the paced ingestor. The HTTP client takes its resolver and
-outward TLS policy from `IngestorHost` when it opens.
+The composition path opens every unit through `IngestorConnector::open_owned`, handing over the plan
+it converted for that unit alone. The contract's own `open_owned` lends that plan to `open`. A
+connector that keeps parts of its plan for as long as its instance lives implements `open_owned` and
+moves them out of the plan instead, as the [Prometheus query](#integration-specific-boundaries)
+ingestor does. Units whose configuration their node renders once for all of them, as
+[MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
+entries.
 
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
@@ -2825,7 +2829,11 @@ retains its ordered source relay edges and lowered source predicates, and lowers
 request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
 also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
 A Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the composition root
-converts them to the confirmation its connector publishes under.
+converts them to the confirmation its connector publishes under. A Sentry emitter's plan keeps its
+client and its effective platform, and the composition root converts the rendered client to the
+project its `dsn` names, read by Sentry's own parser, beside the client's other settings in their
+order. A `dsn` that names no project makes no plan: the conversion refuses it as a configuration the
+emitter could never open with, and never shows it.
 Initial startup, reassignment and an entity swap use that same plan. A swap publishes new ingestor and
 remote consumer edges from the new plan; it does not reconstruct the emitter from a Model in the
 host. The host resolves resource mounts and binds the lowered VM programs to installed schemas and
@@ -3409,9 +3417,9 @@ only when the field is absent, and fills an absent `timestamp` from the batch's 
 An absent `platform` takes the typed plan's platform, resolved from the entity's `PLATFORM` option
 or its declared `other` default. A codec-supplied platform is preserved. The strict Sentry client
 schema requires a positive request timeout, and its native DSN parser runs at the existing
-pre-commit offline boundary without network I/O. Both the
-envelope header and the event carry that identity, and every attempt sends the retained envelope
-byte for byte, including after the host resumes the emitter. Preparation checks the final event
+pre-commit offline boundary without network I/O, and again when the emitter's plan is converted.
+Both the envelope header and the event carry that identity, and every attempt sends the retained
+envelope byte for byte, including after the host resumes the emitter. Preparation checks the final event
 against the vocabulary-owned 1 MB decompressed event limit. It writes every other member with the value it
 read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
 their transport and service failures retain their existing retry boundaries.
@@ -3524,8 +3532,10 @@ The shared client owns that file through its last clone; its final drop deletes 
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
-bytes; the one- and three-node Sentry scenarios qualify those bytes through a resumed connector
-after a mock endpoint's `503` response. See
+bytes, and `sentry-emitter-plan` the plan the composition root converts a client and its platform
+to. The one- and three-node Sentry scenarios qualify those bytes through a resumed connector after
+a mock endpoint's `503` response, and the client that sends them, whose TLS files are removed before
+the retry, as the one the emitter opened with. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#behavioral-properties).
 
 Iceberg is a row emitter. It appends every staged batch as its own Arrow IPC record-batch message
@@ -4094,6 +4104,46 @@ answer:
   The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
   [emission](./emitters.md#redis-pubsub) define the public behavior, and
   [Database client pools](./database-client-pools.md) the bounds.
+- **Prometheus query.** `PROMETHEUS QUERY` is an ingestor; the crate has no emitter. It implements
+  `IngestorConnector` and `PacedIngestorConnector`. Its plan carries configuration only: the API
+  root its client's `addr` names, the statement's query and `MAX BODY SIZE`, and the client's other
+  resolved entries. The composition root makes that plan with
+  `PrometheusQueryIngestorPlan::from_rendered_config`, which reads `addr` once, through the
+  vocabulary's `PrometheusApiRoot`, the owner of the rule the registry and the pre-commit check hold
+  the same client to. Entries that break the rule fail the ingestor's start, with the broken rule as
+  the typed cause, and no poll parses an address again. `open_owned` moves the root, the query and
+  the bound out of the unit's plan into its instance. The ingestor declares the two services it
+  reaches, its node's resolver and outward TLS policy. It takes both as it opens, and a poll takes
+  nothing from the handle it is given.
+
+  Opening builds the one HTTP client the instance sends through, with the shared `HttpClientConfig`
+  that [HTTP client transport](#http-client-transport) describes. It reads the host's trust store
+  and the client's TLS files, and a file it cannot use fails the start. It makes no lookup and no
+  connection. The instance keeps that HTTP client, whose own pool holds the connections, for as long
+  as it lives. It therefore has none to acquire, end or repair, and keeps the contract's defaults
+  for `resume`, `suspend`, `close`, `needs_resume` and `verify_entity`: it is ready before the API
+  has answered anything, an API it cannot reach shows as failed polls, and a failed poll leaves it
+  ready for the next.
+
+  A poll sends one instant query, evaluated at the instant the host scheduled the poll for, and
+  reads the answer within the client's `timeout_ms` and the statement's `MAX BODY SIZE`. Each float
+  sample becomes one message: the object the vocabulary declares as `PrometheusSample`, no headers,
+  and the query and evaluation instant as metadata, one copy of which all messages of the poll
+  share. A sample whose value or instant that object cannot hold goes to
+  `IngestorPoll::undecodable`, and the samples beside it are delivered. Any other failure ends the
+  whole poll beneath `IngestorError::Read`, which is transient, with the
+  [back-off hint](#back-off-hints) a `429` or `503` states. The connector sends no failed query
+  again. The host drops a poll that a stop or a quiesce change meets, and nothing of its answer
+  enters the graph. Reading the TLS files and decoding an answer still run on the host's
+  asynchronous task rather than on the
+  [node's bounded executor](#blocking-work-and-the-nodes-executor).
+
+  The entity declares that the node a unit is scheduled on runs it, that the host polls it on the
+  domain cadence its `EVERY` names, for the first time one period after that cadence binds, that a
+  poll's samples enter the graph in batches of at most 1024, and that the node's resolver is
+  required. `NO ACK` is its only mode, and its position class and acknowledgement confirmation are
+  `none`. Of its two quiesce modes, `BUFFER` keeps the host polling while the ingestor is paused and
+  `SUSPEND` does not. [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;

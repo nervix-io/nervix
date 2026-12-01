@@ -11,7 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterHost;
+use nervix_connector::{EmitterHost, EmitterStartResult};
 use nervix_connector_redis::{RedisCommandPool, RedisPubSubEmitter, RedisPubSubEmitterConfig};
 
 use super::{
@@ -37,9 +37,9 @@ impl EmitterComposition for RedisPubSubEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> RedisPubSubEmitterConfig {
-        RedisPubSubEmitterConfig {
+    ) -> EmitterStartResult<RedisPubSubEmitterConfig> {
+        Ok(RedisPubSubEmitterConfig {
             channel: self.channel.clone(),
-        }
+        })
     }
 }

@@ -11,7 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterHost;
+use nervix_connector::{EmitterHost, EmitterStartResult};
 use nervix_connector_mongodb::{
     MongoDbClient, MongoDbCollectionEmitter, MongoDbCollectionEmitterConfig,
 };
@@ -45,12 +45,12 @@ impl EmitterComposition for MongoDbCollectionEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &MappedRows,
-    ) -> MongoDbCollectionEmitterConfig {
-        MongoDbCollectionEmitterConfig {
+    ) -> EmitterStartResult<MongoDbCollectionEmitterConfig> {
+        Ok(MongoDbCollectionEmitterConfig {
             config: self.client.config.entries.clone(),
             collection: self.collection.clone(),
             conflict_action: self.conflict_action.clone(),
             batch: self.batch,
-        }
+        })
     }
 }
