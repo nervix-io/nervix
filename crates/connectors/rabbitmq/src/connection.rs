@@ -9,10 +9,15 @@
 //!   from a failed handshake, handing the established transport to Lapin for the AMQP handshake,
 //!   the budget its owner opens a channel within, keeping the broker's answer to a step it refused
 //!   beneath its owner's context, and ending a connection that does not open within that budget.
-//! - **Depends on.** The connector contract's client configuration helpers, the crate's address
-//!   owner, `nervix-dns`, `error-stack`, Tokio, Rustls's PEM and alert types, Lapin's transport hook
-//!   and its async runtime, and `socket2` for the second handle on a connection's socket.
+//! - **Depends on.** The connector contract's client configuration helpers and deadlines, the
+//!   crate's address and answer owners, `nervix-dns`, `error-stack`, the recovery classes, Rustls's
+//!   PEM and alert types, Lapin's transport hook and its async runtime, `socket2` for the second
+//!   handle on a connection's socket, and the primitives boundary's timers and bounded queue.
 //! - **Must not know.** Queues, consumers, publisher confirms, the host's retry policy, or Models.
+//!
+//! Current boundary violation: a client's CA file and identity files are read with blocking file I/O
+//! on the asynchronous task that opens an emitter or resumes an ingestor instance, where the node's
+//! bounded executor owns blocking work.
 //!
 //! # One connection
 //!
@@ -400,7 +405,7 @@ struct ClientIdentity {
 
 impl ClientIdentity {
     /// The identity `entries` name, when they name one: blocking I/O on two small local files,
-    /// once for each connection.
+    /// once for each broker [`RabbitMqBroker::from_config`] reads.
     fn of_config(entries: &[ClientConfigEntry]) -> RabbitMqConnectResult<Option<Self>> {
         let tls = client_tls_paths(entries);
         match (tls.cert_file, tls.key_file) {
@@ -457,7 +462,8 @@ impl ClientIdentity {
 
 impl RabbitMqBroker {
     /// The broker `entries` name. Reads the CA file and the client identity an `amqps` client
-    /// names: blocking I/O on small local files, once for each connection.
+    /// names: blocking I/O on small local files, once when an emitter opens and for each connection
+    /// of an ingestor instance.
     pub(crate) fn from_config(
         entries: &[ClientConfigEntry],
         dns: DnsResolver,

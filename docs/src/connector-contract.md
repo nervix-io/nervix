@@ -505,9 +505,9 @@ including a path another feature adds or changes. Each rule names the section th
   [Finishing an emitter](#finishing-an-emitter).
 - **A brokered emitter never resends what its broker confirmed.** A record emitter that awaits its
   broker's answers in `MODE ACK` does so through the contract's `ConfirmationWindow`, which settles
-  every answer already given before a failure ends the publish; see [Emitter boundary](#emitter-boundary).
-  The RabbitMQ emitter, which settles what its broker confirmed itself when it loses a channel, is
-  the one brokered emitter that does not use the window yet.
+  every answer already given before a failure ends the publish. The RabbitMQ emitters read theirs from
+  the window as a group, every answer already given included, and settle them together, because one
+  confirm can carry another message's return; see [Emitter boundary](#emitter-boundary).
 - **A driver sends nothing again that its entity does not declare.** A request a driver would send
   again by itself after writing any of it, beneath the host's `RETRY POLICY`, is turned off in every
   client Nervix builds whose settings the operator cannot reach, as in the shared [HTTP
@@ -677,33 +677,35 @@ credentials.
 
 ### DNS for RabbitMQ
 
-Every RabbitMQ ingestor and emitter also takes the node resolver from its host handle.
-The connector reads the client's `addr` as an AMQP URI and takes its host from the URL grammar,
-because Lapin's own grammar substitutes `localhost` for an IPv6 literal host and for an address that
-names no host. One owner reads the address before a client is committed and again for every
-connection: it refuses an address whose scheme is not `amqp` or `amqps`, that names no host or that
-names port 0, leaves the credentials, virtual host and query options to Lapin's grammar, and never
-repeats the address in a refusal. Every connection resolves that host again through the node resolver: an emitter's start, its
-resumption after a failed connection, and each ingestor instance's resume. A literal IPv4 or IPv6 address
-is its own answer. The connector tries the answers in resolution order, each within an equal share
-of what remains of the client's `connect_timeout_ms`, 30 seconds by default, and for `amqps`
-completes the TLS handshake within what is left. The handshake verifies the broker certificate against the host `addr` names, whichever of its
-addresses was dialled, trusting the platform roots and the client's `tls_ca_file`, and presents the
-client certificate chain and private key of `tls_cert_file` and `tls_key_file` when the client names
-them. The RabbitMQ client declaration permits each TLS file key only when `addr` uses `amqps`;
-authored and rendered configuration cross this shared schema check before file inspection and
-commit. Its typed refusal names the key and required scheme without the address or path. The
-certificate/key pairing rule also applies. The connector reads those files for every TLS connection
-before it dials, and refuses a file that holds no PEM certificate or private key there rather than
-in the handshake. The connector
-then hands the established transport to Lapin through `Connection::connector`. Lapin's own
-reconnection stays off, so it asks that hook for a transport exactly once and runs the AMQP
-handshake over it, within what remains of the same budget. The ingestor then opens its channel, sets
-its prefetch window and starts its consumer, and the emitter opens its channel, selects publisher
-confirms under `ACK` and, when the host verifies it, looks up its queue or its exchange, within the
-rest. `connect_timeout_ms` therefore bounds every step before the entity is ready, and a step that
-runs out of it is reported naming the key and its bound. The URI's `connection_timeout` query
-parameter has no effect.
+Every RabbitMQ ingestor and emitter also takes the node resolver from its host handle: an ingestor
+instance each time it connects, and an emitter once, when it opens. The connector reads the client's
+`addr` as an AMQP URI and takes its host from the URL grammar, because Lapin's own grammar
+substitutes `localhost` for an IPv6 literal host and for an address that names no host. One owner
+reads the address before a client is committed, when an emitter opens and for each connection of an
+ingestor instance: it refuses an address whose scheme is not `amqp` or `amqps`, that names no host
+or that names port 0, leaves the credentials, virtual host and query options to Lapin's grammar, and
+never repeats the address in a refusal. Opening an ingestor or an emitter connects nothing. A resume
+that needs a transport opens the connection, the first as well as every later one, and every
+connection resolves that host again through the node resolver. A literal IPv4 or IPv6 address is its
+own answer. The connector tries the answers in resolution order, each within an equal share of what
+remains of the client's `connect_timeout_ms`, 30 seconds by default, and for `amqps` completes the
+TLS handshake within what is left. The handshake verifies the broker certificate against the host
+`addr` names, whichever of its addresses was dialled, trusting the platform roots and the client's
+`tls_ca_file`, and presents the client certificate chain and private key of `tls_cert_file` and
+`tls_key_file` when the client names them. The RabbitMQ client declaration permits each TLS file key
+only when `addr` uses `amqps`; authored and rendered configuration cross this shared schema check
+before file inspection and commit. Its typed refusal names the key and required scheme without the
+address or path. The certificate/key pairing rule also applies. An ingestor instance reads those
+files for every TLS connection before it dials, and an emitter once, when it opens, for every
+connection it opens later. Either refuses a file that holds no PEM certificate or private key there
+rather than in the handshake. The connector then hands the established transport to Lapin through
+`Connection::connector`. Lapin's own reconnection stays off, so it asks that hook for a transport
+exactly once and runs the AMQP handshake over it, within what remains of the same budget. The
+ingestor then opens its channel, sets its prefetch window and starts its consumer, and the emitter
+opens its channel, selects publisher confirms under `ACK` and, when the host verifies it, looks up
+its queue or its exchange, within the rest. `connect_timeout_ms` therefore bounds every step before
+the entity is ready, and a step that runs out of it is reported naming the key and its bound. The
+URI's `connection_timeout` query parameter has no effect.
 
 Lapin's `hickory-dns` feature is deliberately not selected. It resolves through one process-wide
 async-rs resolver built on first use from the host's `/etc/resolv.conf`, which ignores the node's
@@ -725,20 +727,20 @@ elapsed deadline as its typed cause. A handshake or a channel step the broker an
 connection or the channel keeps that answer, its reply code and text, as its typed cause, and the
 [declared outcome](#failure-and-observation) of its reply code decides how the entity waits: a
 refused login or a user without access is a misconfiguration, and any other answer a resume failure.
-An ingestor reports every other failure as a resume failure and retries on its declared `RETRY
-POLICY`. An emitter reports an invalid address, CA file, client certificate, private key or deadline
-key as a configuration failure when it opens and every other connection failure as a resume failure,
-and the emitter host resumes the retained publisher on its backoff. Neither path
-acknowledges undelivered data: an ingestor that cannot connect holds no delivery, and an emitter that
-cannot connect confirms nothing, so the input stays unacknowledged until a later connection
-delivers it.
+An ingestor reports every other failure as a resume failure and retries on its
+[retry cadence](#retry-cadence). An emitter reports an invalid address, CA file, client certificate,
+private key or deadline key as a configuration failure when it opens and every other connection
+failure as a resume failure, and the emitter host resumes the retained publisher on its backoff.
+Neither path acknowledges undelivered data: an ingestor that cannot connect holds no delivery, and
+an emitter that cannot connect confirms nothing, so the input stays unacknowledged until a later
+connection delivers it.
 
 Lapin runs a connection's IO on a thread of its own from the start of the AMQP handshake, and that
 thread ends only once its socket fails or the broker closes the connection. Before it hands the
 transport over, the connector therefore takes a second handle on the connection's TCP socket. Until
 the ingestor's consumer has started or the emitter's destination is verified, dropping that handle
 shuts the socket down, whether the budget ran out, a step failed or the caller stopped waiting, as a
-stopped resume or emitter start does; Lapin's loop then fails every read and write, ends with its
+stopped resume or verification does; Lapin's loop then fails every read and write, ends with its
 thread, and closes the socket. A connection that opened lets the handle go. A connection that fails
 before its AMQP handshake has started no Lapin
 thread. An established connection is not closed because its host's answer changed or expired; the
@@ -3318,7 +3320,7 @@ closes the producer, leaves it unresolved with its typed cause. An enqueue failu
 window, which settles every answer already given before the retry. The emitter sets the driver's
 `operation_timeout` to the declared `ACK TIMEOUT`, so the driver's thirty-second default cannot end
 a longer declared wait. Driver retries remain disabled; the host's declared retry policy owns
-another attempt. RabbitMQ settles its records when it loses a channel instead.
+another attempt.
 
 Under Pulsar `NO ACK`, accepting a record still delivers it. The emitter retains its receipt until
 it resolves, without retaining the payload or its upstream acknowledgement. Completed receipts
@@ -4010,58 +4012,100 @@ answer:
   began and seals their staging file, so the retry of a failed append commits rows staged since then,
   which a new staging file holds, in a commit of their own instead of acknowledging them unwritten.
   [Iceberg emission](./emitters.md#iceberg) defines the external commit and duplicate limits.
-- **RabbitMQ emitter.** `RABBITMQ QUEUE` and `RABBITMQ EXCHANGE` share one publisher, which writes a
-  queue emitter's messages to the default exchange under the queue's name and an exchange emitter's
-  to its exchange under each record's evaluated routing key, and refuses a key longer than an AMQP
-  short string as a rejection of its record. Each looks its queue or exchange up with a passive
-  declaration in `verify_entity`, on the channel it is about to publish through, and the connection
-  stays in its opening state until the broker has answered it. `EntityVerificationError::Missing`
-  names a queue or an exchange the broker does not have, and `Refused` one its user may not look up.
+- **RabbitMQ.** `RABBITMQ QUEUE` is an ingestor and an emitter, and `RABBITMQ EXCHANGE` an emitter,
+  in one crate. The three share no connection. They share the owner that opens every connection of a
+  client, which [DNS for RabbitMQ](#dns-for-rabbitmq) describes, and the owner that reads the
+  broker's answers. Each plan carries configuration only: the ingestor's is its client's resolved
+  entries, its queue, the consumer tag its instances register under, each with its own index added,
+  and the consumer its delivery mode decided: an automatic one, or an acknowledged one with its
+  prefetch window. An emitter's is its client's resolved entries, its queue or its exchange, and its
+  publishing mode. Each declares the one service it reaches, its node's resolver: an ingestor takes
+  it in every `resume` that connects, and an emitter once, in `open`. Each reads its client's TLS
+  files on the asynchronous task that opens or resumes it, not through the node's executor that
+  [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) asks for and that
+  none of them declares.
+
   Every close the broker sends is read once, by the crate's answer owner, against the
-  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares: 403 and 404 are
-  misconfigurations, the reply text of the size refusal is a rejection of its message, and every
-  other close is transient. A publish the broker answers with 404 names its exchange beneath the
-  misconfigured write, whose records stay unresolved for the host's retry.
+  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares for the entity. For all
+  three, 403 and 404 are misconfigurations. For the emitters, the reply text of the size refusal is
+  a rejection of its message. Every other close is transient.
+
+  The ingestor implements `BrokerIngestorConnector`. `open` reads nothing and connects nothing, so a
+  client it cannot read fails its resumes, not its start. `resume` reads the client, opens the
+  instance's one connection and its one channel, sets the prefetch window of an acknowledged mode
+  and starts the consumer, all within `connect_timeout_ms`, and is ready once the broker started the
+  consumer. The consumer is also how the instance looks its queue up, so the ingestor has no
+  separate check, as [Verification of provisioned entities](#verification-of-provisioned-entities)
+  describes. `suspend` and `close` drop the channel and the connection, and the broker requeues
+  every delivery they still held unacknowledged. A failed read drops the consumer the same way, and
+  the host resumes the same instance on its [retry cadence](#retry-cadence). `acknowledge` and
+  `reject` settle each position on its own, with one `basic.ack` or one `basic.nack` that requeues
+  it, on the channel its delivery arrived on, and return once the settlement is written; under
+  `NO ACK` they do nothing. The connector declares individual settlement, and the entity
+  `broker_redelivered` as its position class and `written` as its acknowledgement confirmation,
+  because AMQP answers neither settlement. Its host policy declares that a unit runs on the node it
+  is scheduled on, that an intake leaves with its ingest group and that the node's resolver is
+  required. `SUSPEND` is its one quiesce mode, so a paused ingestor reads nothing further.
+
+  Both emitters implement `RecordEmitter` over one shared publisher, which writes a queue emitter's
+  messages to the default exchange under the queue's name and an exchange emitter's to its exchange
+  under each record's evaluated routing key, and refuses a key longer than an AMQP short string as a
+  rejection of its record. `open` takes the resolver, reads the client with its TLS files once and
+  connects nothing: an address, a file or a deadline key it cannot read is a configuration failure,
+  and a node without its resolver an initialization failure. `resume` opens the connection and its
+  channel, selects publisher confirms under `ACK` and publishes nothing. `verify_entity` then looks
+  the queue or exchange up with a passive declaration, on the channel the emitter is about to
+  publish through, and the connection stays in its opening state until the broker has answered it.
+  `EntityVerificationError::Missing` names a queue or an exchange the broker does not have, and
+  `Refused` one its user may not look up. `suspend` lets the connection and its channel go, so a
+  retry shares no pending return or confirm with the write it repeats, and the next `resume` opens
+  new ones that are verified again. `finish` answers that nothing is held, because a publish returns
+  only once the broker answered for, or took, every record it settles. A publish the broker answers
+  with 404 names its exchange beneath the misconfigured write, whose records stay unresolved for the
+  host's retry.
+
   A record whose envelope carries `MANDATORY` is published mandatory, and a message the broker
-  returns unrouted rejects its record in either mode. Under `ACK`, the driver can attach a return
-  to another message's confirm. The shared `ConfirmationWindow` retains at most `MAX` messages
-  and collects their answers as a group. The RabbitMQ publisher attributes all returns before
-  refilling the window. It indexes borrowed
-  routing keys and bodies, then compares the actual AMQP properties through the message owner;
-  payloads are not cloned for attribution. Each return rejects the first matching mandatory message
-  in publication order, including when identical messages cannot be distinguished. A positive
-  mandatory answer in an interrupted window stays unresolved if another answer can still carry its
-  return; known rejections and safe nonmandatory answers are retained before retry. Every message
-  keeps its own handover deadline. Under `NO ACK` the emitter drains returns once the round trip
-  that ends the write is answered and attributes them by the same transport contents in written
-  order. A return is never attributed to a later window or write, and an unmatched return fails
-  the write. Size-refusal recovery cannot continue on a replacement channel while a positive
-  mandatory answer still has an undecidable return outcome; the host retries that unresolved prefix.
+  returns unrouted rejects its record in either mode. Under `ACK`, the driver can attach a return to
+  another message's confirm. The shared `ConfirmationWindow` retains at most `MAX` messages and
+  collects their answers as a group. The RabbitMQ publisher attributes all returns before refilling
+  the window. It indexes borrowed routing keys and bodies, then compares the actual AMQP properties
+  through the message owner; payloads are not cloned for attribution. Each return rejects the first
+  matching mandatory message in publication order, including when identical messages cannot be
+  distinguished. A positive mandatory answer in an interrupted window stays unresolved if another
+  answer can still carry its return; known rejections and safe nonmandatory answers are retained
+  before retry. Every message keeps its own handover deadline. Under `NO ACK` the emitter drains
+  returns once the round trip that ends the write is answered and attributes them by the same
+  transport contents in written order. A return is never attributed to a later window or write, and
+  an unmatched return fails the write. Size-refusal recovery cannot continue on a replacement
+  channel while a positive mandatory answer still has an undecidable return outcome; the host
+  retries that unresolved prefix.
+
   The publisher converts each retained record envelope into its complete AMQP basic properties
   before sending that message: persistence, whole-second timestamp, the declared string properties
   and U8 priority, plus the independent header table. A nonrepresentable timestamp or string longer
   than 255 bytes is a typed per-record refusal before transport. Timestamp zero is present, not
-  absent. Every retransmission on a replacement channel and every mandatory-return comparison
-  uses those same prepared properties. Host retries rebuild them from the original retained
-  envelope, whose expressions are never evaluated again.
-  The broker answers no `NO ACK` message itself, so the emitter ends a `NO ACK`
-  write with one round trip on its channel, which the broker answers only after it has taken every
-  message written before it, and the answer delivers the write; a write costs that one round trip,
-  not one per message. When the client sets `timeout_ms`, a round trip the broker does not answer
-  within it fails the write with that bound as its typed cause, the write's messages stay
-  unresolved for the host's retry, and the host resumes the emitter; without the key the round trip
-  waits as long as the connection lives. A broker that closes the channel names its reason, and
-  Lapin hands it only to what was waiting on the channel at that moment, so the emitter reads the
-  reason from its connection's events, once for every channel it loses. The size refusal leaves the
-  connection open, and the emitter opens its next channel on it; a message the broker had not
-  confirmed ahead of the refused one may be in its queue, so the attempt then fails for the host's
-  retry. A close with 403 or 404 is a misconfiguration and any other loss an infrastructure failure;
-  after either the host resumes the emitter and verifies its destination again. Lapin logs
-  every message the broker returns at `warn` with the whole message, its body and properties
-  included, so the node drops that event beneath every trace filter
-  ([The Node's Log](./errors-and-diagnostics.md#the-nodes-log)), and what the log carries about a
-  return is the emitter's own report of it, which names the broker's reply code and text and never
-  the record. [RabbitMQ emission](./emitters.md#rabbitmq) defines the public behavior.
+  absent. Every retransmission on a replacement channel and every mandatory-return comparison uses
+  those same prepared properties. Host retries rebuild them from the original retained envelope,
+  whose expressions are never evaluated again.
+
+  The broker answers no `NO ACK` message itself, so the emitter ends a `NO ACK` write with one round
+  trip on its channel, which the broker answers only after it has taken every message written before
+  it, and the answer delivers the write; a write costs that one round trip, not one per message.
+  When the client sets `timeout_ms`, a round trip the broker does not answer within it fails the
+  write with that bound as its typed cause, the write's messages stay unresolved for the host's
+  retry, and the host resumes the emitter; without the key the round trip waits as long as the
+  connection lives. A broker that closes the channel names its reason, and Lapin hands it only to
+  what was waiting on the channel at that moment, so the emitter reads the reason from its
+  connection's events, once for every channel it loses. The size refusal leaves the connection open,
+  and the emitter opens its next channel on it; a message the broker had not confirmed ahead of the
+  refused one may be in its queue, so the attempt then fails for the host's retry. A close with 403
+  or 404 is a misconfiguration and any other loss an infrastructure failure; after either the host
+  resumes the emitter and verifies its destination again. Lapin logs every message the broker
+  returns at `warn` with the whole message, its body and properties included, so the node drops that
+  event beneath every trace filter ([The Node's Log](./errors-and-diagnostics.md#the-nodes-log)),
+  and what the log carries about a return is the emitter's own report of it, which names the
+  broker's reply code and text and never the record. [RabbitMQ emission](./emitters.md#rabbitmq)
+  defines the public behavior.
 - **Client ingestor.** Each client ingestor a node executes has one endpoint task that outlives
   a single execution of the ingestor. It owns the attached producers, the batches each queued,
   their round-robin admission into the execution's one acknowledgement window, and every batch's

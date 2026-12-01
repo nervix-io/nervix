@@ -5,9 +5,11 @@
 //! - **Owns.** The connection and channel an emitter opened and has yet to verify, the passive
 //!   declaration that looks its queue or its exchange up, and what the broker's answer says about
 //!   it.
-//! - **Depends on.** The crate's opening connection and answer owners, the publisher's destination
-//!   and the connector contract's verification outcomes.
-//! - **Must not know.** Records, publishing modes, confirmations, or the host's retry policy.
+//! - **Depends on.** The crate's opening connection, answer and channel-closure owners, the
+//!   publisher's channel and destination, the connector contract's publishing mode and verification
+//!   outcomes, and the outcomes the RabbitMQ vocabulary declares.
+//! - **Must not know.** Records, what a publishing mode asks of a publish, confirmations, or the
+//!   host's retry policy.
 //!
 //! The lookup runs on the channel the emitter is about to publish through, within what remains of
 //! the client's `connect_timeout_ms`. Until the broker answers it, the connection stays in its

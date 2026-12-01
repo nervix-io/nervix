@@ -1,6 +1,14 @@
 //! How a RabbitMQ client reaches its broker, observed against local DNS authorities and TCP
 //! listeners that stand in for the broker's addresses.
 //!
+//! Layer: test harness.
+//! - **Owns.** The listeners that stand in for a broker's addresses, the authority its name resolves
+//!   through, and the budgets and endings each connection must meet.
+//! - **Depends on.** The connection owner, the node's resolver with the DNS test authority, the
+//!   crate's stand-in broker, Lapin's AMQP error types, and the primitives boundary's sockets,
+//!   channels, tasks and timers.
+//! - **Must not know.** A real broker, queues or the host's retry policy.
+//!
 //! A listener reads the AMQP protocol header Lapin sends over the transport it was handed, and
 //! answers with bytes that are not AMQP, so each connection ends in the AMQP handshake once the
 //! path to the broker has been proven. The real broker is the Cucumber suite's.

@@ -4,13 +4,14 @@
 //!
 //! - **Owns.** The channel an emitter publishes through, which its queue or exchange has to be
 //!   verified for first, where each message goes and under which routing key, AMQP headers on the
-//!   messages it writes, mandatory publishing and the messages the broker returns, publisher
-//!   confirms, the channel round trip that completes a `NO ACK` write and the client `timeout_ms`
-//!   that bounds it, the broker's refusal of a message above its `max_message_size`, and what the
-//!   broker's other answers mean for the emitter's setup.
-//! - **Depends on.** The connector contract, vocabulary values and the outcomes they declare, the
-//!   crate's connection, answer and channel-closure owners, the node resolver, `error-stack`, Tokio
-//!   and `lapin`.
+//!   messages it writes, mandatory publishing and the messages the broker returns, the publisher
+//!   confirms it reads as a group through the contract's window and settles, the channel round trip
+//!   that completes a `NO ACK` write and the client `timeout_ms` that bounds it, the broker's refusal
+//!   of a message above its `max_message_size`, and what the broker's other answers mean for the
+//!   emitter's setup.
+//! - **Depends on.** The connector contract with its shared confirmation window, vocabulary values
+//!   and the outcomes they declare, the crate's connection, answer and channel-closure owners, the
+//!   node resolver, `error-stack`, `lapin`, and the primitives boundary's timers.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 //!

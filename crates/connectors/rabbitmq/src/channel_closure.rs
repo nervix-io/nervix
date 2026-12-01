@@ -6,7 +6,7 @@
 //!   reports for each channel the broker closes, and recognizing in that reason the broker's
 //!   refusal of a message body larger than its `max_message_size`.
 //! - **Depends on.** Lapin's connection, events and errors, the crate's answer owner, the outcomes the
-//!   RabbitMQ vocabulary declares, and Tokio's timer.
+//!   RabbitMQ vocabulary declares, `futures-util`'s streams, and the primitives boundary's timer.
 //! - **Must not know.** Records, the messages a write holds, publishing modes, what a write answers
 //!   for its records, or the host.
 //!
