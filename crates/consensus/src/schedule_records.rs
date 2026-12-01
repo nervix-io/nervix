@@ -15,7 +15,7 @@
     )
 )]
 
-use std::{collections::BTreeMap, io};
+use std::io;
 
 use error_stack::{Report, ResultExt as _};
 use fjall::Keyspace;
@@ -214,26 +214,6 @@ impl ScheduleRecords {
             ModelsWrite::Replace(_) | ModelsWrite::Clear => written.check_units(domain)?,
         }
         Ok(written)
-    }
-
-    /// The writes that put back every record `writes` would change, as it is now.
-    pub(crate) fn replaced_by(&self, domain: &DomainName, writes: &DomainWrites) -> DomainWrites {
-        let models = match &writes.models {
-            ModelsWrite::Keep => ModelsWrite::Keep,
-            ModelsWrite::Replace(_) | ModelsWrite::Clear => match self.schedule(domain) {
-                Some(schedule) => ModelsWrite::Replace(Box::new(schedule.clone())),
-                None => ModelsWrite::Clear,
-            },
-        };
-        let mut units = BTreeMap::new();
-        for unit in writes.units.keys() {
-            let write = match self.unit(domain, unit) {
-                Some(record) => UnitWrite::Place(record.actual.clone()),
-                None => UnitWrite::Remove,
-            };
-            units.insert(unit.clone(), write);
-        }
-        DomainWrites { models, units }
     }
 
     fn write_models(&mut self, domain: &DomainName, schedule: Option<DomainSchedule>) {

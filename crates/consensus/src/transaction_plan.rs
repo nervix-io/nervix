@@ -89,6 +89,16 @@ impl TransactionScheduleEligibility {
         }
     }
 
+    /// What this eligibility says about the nodes one step, which depends on `reads`, counts on.
+    fn of_step(&self, reads: &DomainReads) -> Self {
+        Self::of_nodes(
+            self.domain.clone(),
+            reads.counted_nodes(),
+            self.live_identities.as_slice(),
+            self.placement_candidate_identities.as_slice(),
+        )
+    }
+
     pub fn domain(&self) -> &DomainName {
         &self.domain
     }
@@ -217,6 +227,7 @@ impl TransactionCommitAdmissionPlan {
 pub struct FrozenTransactionCommitStep {
     pub decision: TransactionCommitPlanStep,
     pub reads: DomainReads,
+    /// The eligibility the transaction was admitted under of the nodes this step counts on.
     pub eligibility: TransactionScheduleEligibility,
 }
 
@@ -493,7 +504,7 @@ impl TransactionCommitPlanRecords {
         Ok(FrozenTransactionCommitStep {
             decision: step.decision.clone(),
             reads: step.reads.clone(),
-            eligibility: header.eligibility.clone(),
+            eligibility: header.eligibility.of_step(&step.reads),
         })
     }
 

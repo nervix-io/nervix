@@ -240,17 +240,14 @@ impl SessionServiceImpl {
     /// How an applying step that found no other failure ends. A successful model step that
     /// creates, changes, or drops a VHOST first waits until every live HTTPS listener installed its
     /// runtime revision. When one could not, a step that did not pause is rolled back by the entry
-    /// that records its failure. A paused step, which has already resumed, keeps its committed
-    /// models like any other activation failure, and so does a step whose models were written again
-    /// since, because rolling it back would lose that write.
+    /// that records its failure, and a paused step, which has already resumed, keeps its committed
+    /// models like any other activation failure.
     async fn https_listener_outcome(
         &self,
         transaction: &ReplicatedTransaction,
         applying: &TransactionApplyingStep,
     ) -> TransactionApplicationOutcome {
-        let (Some(TransactionStepEffect::ChangeDomainSchedule { change }), Some(replaced)) =
-            (&applying.effect, &applying.replaced)
-        else {
+        let Some(preceding) = &applying.preceding else {
             return TransactionApplicationOutcome::Applied;
         };
         let planned = applying.result.impact.planned();
@@ -275,16 +272,9 @@ impl SessionServiceImpl {
             return TransactionApplicationOutcome::Failed { error };
         }
         let inputs = Box::pin(self.inner.consensus.domain_planning_inputs(domain)).await;
-        match inputs.rollback_reads(&change.writes, replaced) {
-            Some(reads) => TransactionApplicationOutcome::RolledBack {
-                error: format!("{error}; the model batch was rolled back"),
-                reads: Box::new(reads),
-            },
-            None => TransactionApplicationOutcome::Failed {
-                error: format!(
-                    "{error}; the model batch stays, because the domain was changed after it"
-                ),
-            },
+        TransactionApplicationOutcome::RolledBack {
+            error: format!("{error}; the model batch was rolled back"),
+            reads: Box::new(inputs.rollback_reads(preceding)),
         }
     }
 

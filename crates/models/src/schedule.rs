@@ -26,11 +26,11 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CreateWasmProcessor, DomainName, DomainNodeRef, IngestorEntity, KafkaIngestor, KafkaOffsetMode,
-    Model, ModelKind, ModelName, NodePlacement, NodeRef, OwnershipStateComponent, ParametrizerName,
-    ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition, ResolvedParametrization,
-    ScheduledDomain, SchemaFingerprint, UniquelyKindedModel, Unit,
-    undo::{undone, undone_entries},
+    CreateWasmProcessor, DomainName, DomainNodeRef, IngestorEntity, IngestorName, KafkaIngestor,
+    KafkaOffsetMode, Model, ModelKind, ModelName, NodePlacement, NodeRef, OwnershipStateComponent,
+    ParametrizerName, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+    ResolvedParametrization, ScheduledDomain, SchemaFingerprint, SourcePartitionObservation,
+    UniquelyKindedModel, Unit,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -213,13 +213,29 @@ impl DomainSchedule {
         self
     }
 
-    /// Every node these Models and `other` define differently, one that only either of them has
-    /// included. Labels are no part of a definition.
+    /// The external partitions observed at the source of `node`, which an ingestor's units deal
+    /// among themselves.
+    pub fn observed_source_of(&self, node: &NodeRef) -> Option<&SourcePartitionObservation> {
+        match node.kind {
+            ModelKind::Ingestor => self
+                .partition_topology
+                .sources
+                .get(&IngestorName::from(&node.identifier)),
+            _ => None,
+        }
+    }
+
+    /// Every node these Models and `other` define differently, one that only either of them has and
+    /// an ingestor whose source they observed differently included. Labels are no part of a
+    /// definition.
     pub fn nodes_defined_otherwise_than<'a>(&'a self, other: &'a Self) -> BTreeSet<&'a NodeRef> {
         let mut redefined = BTreeSet::new();
         for (identity, node) in &self.nodes {
             let same = match other.nodes.get(identity) {
-                Some(other) => node.has_same_definition_as(other),
+                Some(other_node) => {
+                    node.has_same_definition_as(other_node)
+                        && self.observed_source_of(identity) == other.observed_source_of(identity)
+                }
                 None => false,
             };
             if !same {
@@ -232,54 +248,6 @@ impl DomainSchedule {
             }
         }
         redefined
-    }
-
-    /// These Models with a write of them undone that left `written` where `put_back` was, and with
-    /// everything else written of them since. What the write created goes with whatever became of
-    /// it. Absent once something the write changed or removed was written otherwise.
-    pub(crate) fn undoing(&self, written: &Self, put_back: &Self) -> Option<Self> {
-        Some(Self {
-            domain: self.domain.clone(),
-            nodes: self.nodes_undoing(written, put_back)?,
-            placement_groups: undone(
-                &self.placement_groups,
-                &written.placement_groups,
-                &put_back.placement_groups,
-            )?,
-            partition_epochs: undone_entries(
-                &self.partition_epochs,
-                &written.partition_epochs,
-                &put_back.partition_epochs,
-            )?,
-            partition_topology: self
-                .partition_topology
-                .undoing(&written.partition_topology, &put_back.partition_topology)?,
-        })
-    }
-
-    /// The nodes of [`Self::undoing`]: those `put_back` has, in its order, and then those created
-    /// since.
-    fn nodes_undoing(&self, written: &Self, put_back: &Self) -> Option<ScheduledNodes> {
-        let mut nodes = ScheduledNodes::new();
-        for (identity, previous) in &put_back.nodes {
-            let left = written.nodes.get(identity);
-            let node = match (self.nodes.get(identity), left) {
-                (Some(current), Some(left)) => current.undoing(left, previous)?,
-                (None, None) => previous.clone(),
-                // The write left the node alone, and it was dropped since.
-                (None, Some(left)) if left == previous => continue,
-                (None, Some(_)) | (Some(_), None) => return None,
-            };
-            nodes.insert(identity.clone(), node);
-        }
-        for (identity, current) in &self.nodes {
-            let written_or_put_back =
-                written.nodes.contains_key(identity) || put_back.nodes.contains_key(identity);
-            if !written_or_put_back {
-                nodes.insert(identity.clone(), current.clone());
-            }
-        }
-        Some(nodes)
     }
 
     /// The partition epoch `branch` executes in: one until its count first changes.
@@ -406,25 +374,6 @@ impl ScheduledNode {
     ) -> Self {
         self.resolved_parametrization = parametrization;
         self
-    }
-
-    /// This node with a write of it undone that left `written` where `put_back` was. Absent once
-    /// what the write changed was written otherwise.
-    fn undoing(&self, written: &Self, put_back: &Self) -> Option<Self> {
-        Some(Self {
-            identifier: self.identifier.clone(),
-            config: undone(&self.config, &written.config, &put_back.config)?,
-            resolved_parametrization: undone(
-                &self.resolved_parametrization,
-                &written.resolved_parametrization,
-                &put_back.resolved_parametrization,
-            )?,
-            schema_fingerprint: undone(
-                &self.schema_fingerprint,
-                &written.schema_fingerprint,
-                &put_back.schema_fingerprint,
-            )?,
-        })
     }
 
     /// Whether `other` defines the same node, labels apart.

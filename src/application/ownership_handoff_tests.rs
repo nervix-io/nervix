@@ -1,11 +1,12 @@
-//! Tests of what a planned handoff's destination checks before it prepares the moved state, before
-//! it confirms a prepared move and before it activates one.
+//! Tests of what a planned handoff's commit counts on, and of what its destination checks before it
+//! prepares the moved state, before it confirms a prepared move and before it activates one.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of a destination's refusal to become a new placement destination while its
-//!   own process incarnation is terminating, at preparation and at confirmation, and of its refusal
-//!   to activate a move prepared for an earlier run of itself.
+//! - **Owns.** Coverage of the runs a handoff's commit counts on, of a destination's refusal to
+//!   become a new placement destination while its own process incarnation is terminating, at
+//!   preparation and at confirmation, and of its refusal to activate a move prepared for an earlier
+//!   run of itself.
 //! - **Depends on.** The ownership handoff control plane and the server test fixture.
 //! - **Must not know.** Connector implementations or runtime execution details.
 
@@ -14,21 +15,78 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
     PrepareOwnershipHandoffStateRequest as RemotePrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, CoordinationIdentity, DomainName, ModelKind, ModelName, NodeRef,
+    ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName, ModelKind,
+    ModelName, NodeRef, NodeSchedule, ScheduledDomain, SchemaFingerprint, Unit,
 };
 use nervix_recovery::Discarded as _;
 
-use super::super::test_fixtures::{TestService, build_test_service};
+use super::{
+    super::test_fixtures::{TestService, build_test_service},
+    planned_handoff_dependencies,
+};
 use crate::runtime::OwnershipHandoffError;
+
+fn node(raw: &str) -> ClusterNodeName {
+    ClusterNodeName::parse(raw).assured("the test node name is valid")
+}
+
+/// A domain of one ingestor with one instance on each of `assignments`, whose first node owns it
+/// and whose others keep its replicas.
+fn instanced_ingestor_domain(assignments: &[&[&str]]) -> ScheduledDomain {
+    let model = Arbitrary::new(&[], Domain::Vocabulary)
+        .model_of(ModelVariant::Ingestor)
+        .try_map_resource_versions(|_, _| Ok::<_, ()>(1_u64))
+        .assured("the fixture pins its resources");
+    let mut units = Vec::new();
+    for index in 0_u64.. {
+        if units.len() == assignments.len() {
+            break;
+        }
+        units.push(Unit::try_instance(index).assured("a small instance index fits its unit"));
+    }
+    let mut ingestor =
+        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32])).with_units(&units);
+    for (unit, assigned) in units.into_iter().zip(assignments) {
+        let assigned = assigned.iter().map(|raw| node(raw)).collect::<Vec<_>>();
+        ingestor
+            .placement
+            .place_unit(unit, assigned.first().cloned(), assigned);
+    }
+    let domain = DomainName::parse("default").assured("the test domain name is valid");
+    ScheduledDomain::new(domain, [ingestor], Vec::new())
+}
+
+/// A regroup captures the ingestor's state on every former owner and prepares it on the owner and
+/// the replicas of each new instance. One that restarts holds none of it any more.
+#[test]
+fn a_regrouped_ingestor_counts_on_every_node_that_captures_or_prepares_its_state() {
+    let current = instanced_ingestor_domain(&[&["node-1", "node-4"]]);
+    let planned = instanced_ingestor_domain(&[&["node-1", "node-4"], &["node-2", "node-5"]]);
+
+    let dependencies = planned_handoff_dependencies(Some(&current), Some(&planned));
+
+    assert_eq!(
+        dependencies.runs,
+        BTreeSet::from(["node-1", "node-2", "node-4", "node-5"].map(node))
+    );
+    assert!(dependencies.units.is_empty());
+    assert!(
+        planned_handoff_dependencies(Some(&current), Some(&current))
+            .runs
+            .is_empty(),
+        "a schedule that moves nothing counts on no run"
+    );
+}
 
 #[nervix_primitives::test]
 async fn a_terminating_destination_refuses_to_prepare_a_planned_handoff() {

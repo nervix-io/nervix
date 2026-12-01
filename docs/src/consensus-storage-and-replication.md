@@ -721,11 +721,11 @@ stores that unit's record, and editing a label stores the Models. A change that 
 node its Models do not schedule, or that writes the Models of another domain, was planned wrongly and
 is refused whole.
 
-An applying transaction step keeps the writes that put back what its effect replaced, until the step
-finishes. Undoing it puts back only what the step changed and keeps whatever else was written of the
-domain since, such as another unit's move or an observed partition topology; what the step created
-goes with whatever became of it. It is refused once something the step changed or dropped was
-written otherwise, because undoing the step would lose that write.
+An applying transaction step keeps the domain's whole schedule as its effect found it, until the step
+finishes. Undoing the step puts that schedule back, writing only the records that differ from it, and
+conflicts when they changed while the undoing was decided. While the transaction owns the domain, only
+an observed partition topology can be written beside the step. What it derived from the step's Models
+goes with them and is observed again.
 
 A node reads the committed records of one revision together: the Models of a domain beside where its
 units run. [Execution Plans](execution-plans.md) are built from that pair, whose two parts stay
@@ -742,11 +742,11 @@ did not read refuses it:
 | The domain's lifecycle and configuration, without its labels and its stop requests and reports | Every change |
 | The generation of the Models | Every change |
 | The generation of each unit the change writes, of every unit of an ingestor it moves a unit of, and of every member of a hard colocation group it moves a member of | Every change that writes units |
-| The generation of every unit of a node the change defines otherwise, labels apart, and of every member of a hard colocation group it forms | A change of the Models |
+| The generation of every unit of a node the change defines otherwise, labels apart, of every unit of an ingestor whose source it observed otherwise, and of every member of a hard colocation group it forms | A change of the Models |
 | The generation of every unit whose node rules admit other nodes than they did, which the plan judged where it is | A change of the Models of an executing domain |
 | The generation of every unit of the processor | A guest-state reset |
 | Each cluster node a unit leaves or takes, and when the unit's owner changes every node it is assigned to before or after: whether the node is a member and a voter, its cordon, the verdict that its run is lost, and its committed record | Every change that places or moves units of a node that stays in the Models |
-| The run of every node the gate of the ownership handoff holds something on, the nodes whose state is captured or prepared under it included: whether the node is a member, the verdict that its run is lost, and the run its record names | A change that moves units behind a planned handoff |
+| The run of every node the gate of the ownership handoff holds something on and of every node state is captured or prepared on for it: whether the node is a member, the verdict that its run is lost, and the run its record names | A change that moves units behind a planned handoff |
 | The run of every node that holds the gate of the reset, which only those runs can activate | A guest-state reset |
 | The generation of a unit, and the run of the node that owns it, for each unit whose owner answered a question the change was decided from | The end of a partition transition, and the admission of a recovery of refused guest state |
 | The resource catalog | A change of the Models, and a change of the catalog |
@@ -759,12 +759,13 @@ anything over: a change of it reads the nodes it leaves and takes, and a start r
 nodes. A node that holds only the gate of a model change is no input either, because each node
 fences its own swap when it applies the change.
 
-A cordon, a join, a restart or a new record of a node therefore refuses no change that does not use
-the node, a cordon or a new record of a node refuses no change that counts on its run alone, and a
-change of one unit refuses no move of a unit that does not move with it. A definition of a node never
-commits behind a move of its units that it was not planned for, so what a move prepared stays good.
-A transaction's commit plan keeps what each of its steps depends on, each derived from what the
-steps before it write, and a resumed commit is refused only when one of those inputs changed.
+A cordon, a join, a restart or a new record of a node therefore refuses no change that neither uses
+the node nor counts on its run. A cordon of a node, or a new record of the same run, refuses no change
+that counts on the run alone, and a change of one unit refuses no move of a unit that does not move
+with it. A definition of a node, or an observation of an ingestor's source, never commits behind a
+move of its units that it was not planned for, so what a move prepared stays good. A transaction's
+commit plan keeps what each of its steps depends on, each derived from what the steps before it
+write, and a resumed commit is refused only when one of those inputs changed.
 
 ### Keyspace Names And The Stored-Shape Marker
 

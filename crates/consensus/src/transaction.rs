@@ -370,9 +370,10 @@ pub struct TransactionApplyingStep {
     pub next_statement: usize,
     pub result: TransactionStepResult,
     pub effect: Option<TransactionStepEffect>,
-    /// What the step's schedule change replaced, which a rollback puts back. Absent for a step that
-    /// changes no schedule.
-    pub replaced: Option<Box<DomainWrites>>,
+    /// The whole schedule of the domain as the step's change found it, which a rollback puts back:
+    /// the writes that give it to a domain without Models. Absent for a step that changes no
+    /// schedule.
+    pub preceding: Option<Box<DomainWrites>>,
     pub completion: Option<TransactionOutcome>,
 }
 
@@ -1435,9 +1436,9 @@ pub enum TransactionApplicationOutcome {
     /// leaves no model change behind.
     RolledBack {
         error: String,
-        /// What undoing the failed step was decided from. The rollback conflicts when these no
-        /// longer describe the domain, or when what the step wrote was written again, so it never
-        /// discards a change made after the step.
+        /// What putting back the domain's schedule was decided from. The rollback conflicts when
+        /// these no longer describe the domain, so it never discards a change made after they were
+        /// read.
         reads: Box<DomainReads>,
     },
 }
@@ -1629,7 +1630,7 @@ pub(crate) fn assert_count_archives(count: usize) {
             },
         },
         effect: None,
-        replaced: None,
+        preceding: None,
         completion: None,
     };
     assert_round_trip(&applying);
@@ -1792,7 +1793,7 @@ mod tests {
                 },
             },
             effect: None,
-            replaced: None,
+            preceding: None,
             completion: Some(TransactionOutcome::Committed),
         }
     }

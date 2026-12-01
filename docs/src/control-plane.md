@@ -1116,8 +1116,6 @@ of every live node has installed the resulting certificates, and fails with the 
 when one cannot. A batch that did not pause is then rolled back, and the command waits until every
 listener presents the restored certificates before it reports the failure. A paused batch has
 already resumed by then, so it keeps its committed models like any other failure after activation.
-So does a transaction's batch when something it changed was written again after it, such as by an
-observed partition topology, because rolling it back would lose that write.
 During a replicated transaction commit, the new schedule and transaction progress become visible in
 one Raft operation. The leader rolls back an unpublished local registry candidate, and
 every node synchronizes its registry cache from the committed schedule across leadership changes.

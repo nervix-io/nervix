@@ -588,7 +588,7 @@ fn applying_step(
     } else {
         None
     };
-    let replaced = match &effect {
+    let preceding = match &effect {
         Some(TransactionStepEffect::ChangeDomainSchedule { .. }) => {
             Some(Box::new(arbitrary.domain_writes(domain)))
         }
@@ -599,7 +599,7 @@ fn applying_step(
         next_statement: step.end_index(),
         result,
         effect,
-        replaced,
+        preceding,
         completion,
     }
 }

@@ -746,29 +746,17 @@ impl DomainPlanningInputs {
         }
     }
 
-    /// The change that undoes an applied step which made `written` in place of `replaced`, keeping
-    /// whatever else was written of the domain since. Absent once something the step wrote was
-    /// written otherwise, which undoing it would lose.
-    pub(crate) fn rollback(
-        &self,
-        written: &DomainWrites,
-        replaced: &DomainWrites,
-    ) -> Option<DomainChange> {
-        let undone = written.undoing(replaced, self.scheduled())?;
-        Some(DomainChange {
-            reads: self.placement_reads(&undone),
-            writes: undone,
-        })
+    /// The change that puts back the whole schedule a failed step found, which `preceding` gives to
+    /// a domain without Models. While the step's transaction owns the domain only an observed
+    /// partition topology can be written beside the step, and what it derived from the step's
+    /// Models goes with them.
+    pub(crate) fn rollback(&self, preceding: &DomainWrites) -> DomainChange {
+        self.placement_change(preceding.applied_to(None).as_ref())
     }
 
-    /// What undoing an applied step that made `written` in place of `replaced` depends on, absent
-    /// once something the step wrote was written otherwise.
-    pub fn rollback_reads(
-        &self,
-        written: &DomainWrites,
-        replaced: &DomainWrites,
-    ) -> Option<DomainReads> {
-        Some(self.rollback(written, replaced)?.reads)
+    /// What [putting back](Self::rollback) the schedule a failed step found depends on.
+    pub fn rollback_reads(&self, preceding: &DomainWrites) -> DomainReads {
+        self.rollback(preceding).reads
     }
 
     /// What a step that resets the guest state of `units` depends on: every unit of their nodes,

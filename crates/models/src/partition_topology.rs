@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use crate::{
     IngestorName, ParametrizerName, PartitionEpochNumber, PartitionSeed,
     ResolvedParametrizerPartitions, Unit,
-    undo::{undone_entries, undone_members},
 };
 
 /// A non-security digest identifying the exact source configuration an observation inspected.
@@ -211,22 +210,6 @@ pub struct PartitionTopology {
     pub sources: BTreeMap<IngestorName, SourcePartitionObservation>,
     pub parametrizers: BTreeMap<ParametrizerName, InheritedPartitionLayout>,
     pub suspended: BTreeSet<IngestorName>,
-}
-
-impl PartitionTopology {
-    /// This topology with a write of it undone that left `written` where `put_back` was. Absent
-    /// once an observation or a layout the write changed or removed was written otherwise.
-    pub(crate) fn undoing(&self, written: &Self, put_back: &Self) -> Option<Self> {
-        Some(Self {
-            sources: undone_entries(&self.sources, &written.sources, &put_back.sources)?,
-            parametrizers: undone_entries(
-                &self.parametrizers,
-                &written.parametrizers,
-                &put_back.parametrizers,
-            )?,
-            suspended: undone_members(&self.suspended, &written.suspended, &put_back.suspended),
-        })
-    }
 }
 
 /// A captured topology and its state-bearing epochs, independent of node placement. Restoring

@@ -138,6 +138,7 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
 /// installs either. The destination then installs both at once, and the move's preparation is as
 /// good as it was: nothing that became of another node decides what the moved unit holds. A node
 /// defined otherwise is another target, so the preparation of its unit's move is not installed.
+/// Neither is it when another operation committed the same target, which brought its own state.
 #[nervix_primitives::test]
 async fn a_committed_move_activates_beside_a_later_definition_of_another_node() {
     let fixture = EmptyRelayHandoffFixture::new("committed-before-another-change");
@@ -164,8 +165,18 @@ async fn a_committed_move_activates_beside_a_later_definition_of_another_node() 
         unreachable!("the moved node is a relay");
     };
     relay.buffer = nonzero!(8usize);
+    let mut another = fixture.target_schedule.clone();
+    another
+        .placement
+        .of_mut(&fixture.entity)
+        .expect("the fixture moves this relay")
+        .single_unit_mut()
+        .ownership_transition
+        .as_mut()
+        .expect("the fixture's target records its move")
+        .id = "another-operation".to_owned();
 
-    for (committed, activates) in [(beside, true), (redefined, false)] {
+    for (committed, activates) in [(beside, true), (redefined, false), (another, false)] {
         let runtime = Runtime::new();
         let destination_incarnation = attach_loopback_cluster(&runtime, &fixture.destination).await;
         fixture

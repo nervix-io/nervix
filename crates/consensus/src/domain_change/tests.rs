@@ -22,10 +22,11 @@ use nervix_models::{
     ClusterParameterChange, ClusterParameterUpdates, CodecName, CreateRelay, DomainConfig,
     DomainName, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainWrites,
     EndpointIngestMode, EndpointName, EntityLabels, HttpEndpointIngestor, HttpIngestor,
-    IngestQuiesceMode, IngestorEntity, IngestorInput, Model, ModelKind, ModelName, ModelsWrite,
-    NodeLoss, NodeRef, NodeSchedule, NodeUnitRef, OwnershipTransition, PlacementGroup,
-    RecordGeneration, RelayName, RelayParametrization, ResourceName, ScheduledDomain,
-    SchemaFingerprint, SchemaName, Timestamp, TransportIngestorInput, Unit, UnitWrite,
+    IngestQuiesceMode, IngestorEntity, IngestorInput, IngestorName, Model, ModelKind, ModelName,
+    ModelsWrite, NodeLoss, NodeRef, NodeSchedule, NodeUnitRef, OwnershipTransition,
+    PartitionSourceFingerprint, PlacementGroup, RecordGeneration, RelayName, RelayParametrization,
+    ResourceName, ScheduledDomain, SchemaFingerprint, SchemaName, SourcePartitionObservation,
+    Timestamp, TransportIngestorInput, Unit, UnitWrite,
 };
 
 use super::{DomainChange, DomainPlanningInputs, DomainReadConflict};
@@ -73,8 +74,8 @@ fn instanced_ingestor(raw: &str, owners: &[&str]) -> NodeSchedule {
     let Model::Ingestor(mut ingestor) = model else {
         unreachable!("the requested fixture is an ingestor")
     };
-    ingestor.name = nervix_models::IngestorName::parse(raw)
-        .assured("the test ingestor is an identifier-shaped literal");
+    ingestor.name =
+        IngestorName::parse(raw).assured("the test ingestor is an identifier-shaped literal");
     let mut units = Vec::new();
     for index in 0_u64.. {
         if units.len() == owners.len() {
@@ -1229,7 +1230,7 @@ fn a_committed_change_is_the_change_its_writes_describe() {
         ])
     );
     let expected = captured.clone().after_writes(&change.writes);
-    let replaced = state.schedule.replaced_by(&tenant(), &change.writes);
+    let preceding = DomainWrites::between(None, captured.scheduled());
 
     assert_eq!(commit(&mut state, &change), ConsensusResponse::Applied);
 
@@ -1240,9 +1241,7 @@ fn a_committed_change_is_the_change_its_writes_describe() {
         "a plan of several steps reads what its earlier steps will have written"
     );
 
-    let rollback = inputs(&state)
-        .rollback(&change.writes, &replaced)
-        .verified("nothing was written since");
+    let rollback = inputs(&state).rollback(&preceding);
     assert_eq!(commit(&mut state, &rollback), ConsensusResponse::Applied);
     assert_eq!(
         state.schedule.scheduled(&tenant()).as_ref(),
@@ -1251,52 +1250,92 @@ fn a_committed_change_is_the_change_its_writes_describe() {
 }
 
 #[test]
-fn a_rollback_undoes_its_step_and_keeps_what_was_written_since() {
+fn a_rollback_puts_back_the_schedule_its_step_found_with_what_was_derived_from_the_step() {
     let mut state = cluster([
         relay("events", "node-1", &[]),
         relay("audit", "node-3", &[]),
-        relay("alerts", "node-4", &[]),
     ]);
     let captured = inputs(&state);
+    let preceding = DomainWrites::between(None, captured.scheduled());
     let after = ScheduledDomain::new(
         tenant(),
         [
             relay("events", "node-2", &[]),
-            relay("alerts", "node-4", &[]),
-            relay("created", "node-4", &[]),
+            instanced_ingestor("intake", &["node-1"]),
         ],
         Vec::new(),
     );
     let step = captured.model_change(Some(&after));
-    let replaced = state.schedule.replaced_by(&tenant(), &step.writes);
     assert_eq!(commit(&mut state, &step), ConsensusResponse::Applied);
-    for (unit, owner) in [("alerts", "node-3"), ("created", "node-1")] {
-        let since = relocation(&state, unit, owner);
-        assert_eq!(commit(&mut state, &since), ConsensusResponse::Applied);
-    }
-    let applied = state.clone();
+    // An observation deals the ingestor the step created into one more instance.
+    let observed = inputs(&state);
+    let mut derived = after.clone();
+    derived.placement.place(
+        NodeRef::new(
+            ModelKind::Ingestor,
+            ModelName::parse("intake").assured("the test ingestor is a valid literal"),
+        ),
+        instanced_ingestor("intake", &["node-1", "node-4"]).placement,
+    );
+    derived
+        .schedule
+        .partition_topology
+        .sources
+        .insert(source("intake"), observation(2));
+    let derived = observed.placement_change(Some(&derived));
+    assert_eq!(commit(&mut state, &derived), ConsensusResponse::Applied);
 
-    let rollback = inputs(&state)
-        .rollback(&step.writes, &replaced)
-        .verified("nothing the step changed was written since");
+    let rollback = inputs(&state).rollback(&preceding);
     assert_eq!(commit(&mut state, &rollback), ConsensusResponse::Applied);
 
     assert_eq!(
-        state.schedule.scheduled(&tenant()),
-        Some(scheduled([
-            relay("events", "node-1", &[]),
-            relay("audit", "node-3", &[]),
-            relay("alerts", "node-3", &[]),
-        ])),
-        "a node the step created goes, and a unit it left alone stays where it was moved"
+        state.schedule.scheduled(&tenant()).as_ref(),
+        captured.scheduled(),
+        "no unit of the ingestor is left without its Model"
     );
+}
 
-    let mut moved_again = applied;
-    let since = relocation(&moved_again, "events", "node-3");
-    assert_eq!(commit(&mut moved_again, &since), ConsensusResponse::Applied);
+/// The ingestor `raw` as a source of external partitions.
+fn source(raw: &str) -> IngestorName {
+    IngestorName::parse(raw).assured("the test ingestor is an identifier-shaped literal")
+}
+
+/// The observation numbered `epoch` of a source whose external object is missing.
+fn observation(epoch: u64) -> SourcePartitionObservation {
+    SourcePartitionObservation {
+        configuration: PartitionSourceFingerprint::from_digest([1; 32]),
+        partitions: None,
+        epoch,
+    }
+}
+
+#[test]
+fn an_observation_of_a_source_reads_the_units_of_the_ingestor_that_reads_it() {
+    let state = cluster([
+        relay("events", "node-1", &[]),
+        instanced_ingestor("intake", &["node-1", "node-2"]),
+    ]);
+    let captured = inputs(&state);
+    let mut after = captured
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    after
+        .schedule
+        .partition_topology
+        .sources
+        .insert(source("intake"), observation(1));
+
+    let observed = captured.placement_change(Some(&after));
+
+    assert!(observed.writes.units.is_empty());
+    let mut read = Vec::new();
+    for (unit, _) in &observed.reads.units {
+        read.push(unit.node.identifier.as_str().to_owned());
+    }
     assert_eq!(
-        inputs(&moved_again).rollback(&step.writes, &replaced),
-        None,
-        "undoing the step would lose the later move"
+        read,
+        ["intake", "intake"],
+        "what its units deal among themselves never changes behind a move of one of them"
     );
 }

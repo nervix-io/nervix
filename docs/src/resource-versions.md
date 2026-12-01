@@ -617,8 +617,7 @@ any node fails the command with
 pause, as for a version-only change, the creation or removal of a VHOST, or any VHOST change in a
 stopped domain, that failure rolls the step back as described above: the error states that the model
 batch was rolled back, and every listener presents the restored certificates before the command
-returns. A step that something wrote again in the meantime, which a rollback would lose, keeps its
-models and says so.
+returns.
 
 Of the changes to an existing VHOST, only a move to another version of the resource it already
 binds is `DYNAMIC`; creating or dropping a VHOST is `DYNAMIC` as well. Endpoint routing reads a

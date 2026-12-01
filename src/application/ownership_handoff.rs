@@ -1057,8 +1057,9 @@ fn ownership_handoff_gate(
 }
 
 /// What a schedule that moves units as `planned` does from `current` depends on besides the units
-/// it moves: the run of every node the handoff's gate holds something on. A run that ends takes the
-/// gate and the state captured or prepared under it along.
+/// it moves: the run of every node the handoff's gate holds something on, and of every node it
+/// captures state on or prepares state on, the replicas of a regrouped ingestor's units included. A
+/// run that ends takes the gate along, and the handoff can no longer be activated with it.
 pub(in crate::application) fn planned_handoff_dependencies(
     current: Option<&ScheduledDomain>,
     planned: Option<&ScheduledDomain>,
@@ -1076,6 +1077,13 @@ pub(in crate::application) fn planned_handoff_dependencies(
             &gate.affected_entities(),
             gate.relays(),
         );
+    }
+    for moved in &moves {
+        let used = moved
+            .source_nodes()
+            .into_iter()
+            .chain(moved.preparation_nodes());
+        dependencies.runs.extend(used.cloned());
     }
     dependencies
 }

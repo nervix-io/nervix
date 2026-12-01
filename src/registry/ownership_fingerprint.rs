@@ -23,10 +23,10 @@ use std::collections::BTreeMap;
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, IngestorName, ModelKind, NodeRef,
-    NodeUnitRef, PartitionTopology, PlacementGroup, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, ScheduledUnit, SchemaFingerprint, SourcePartitionObservation, Unit,
-    WasmStateGenerations, WasmStateReset,
+    ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, ModelKind, NodeRef, NodeUnitRef,
+    PartitionTopology, PlacementGroup, ResolvedParametrization, ScheduledDomain, ScheduledNode,
+    ScheduledUnit, SchemaFingerprint, SourcePartitionObservation, Unit, WasmStateGenerations,
+    WasmStateReset,
 };
 
 use super::execution_revision::{ExecutionRevisionError, ExecutionUnit};
@@ -93,8 +93,7 @@ impl OwnedModels {
         };
         let mut nodes = BTreeMap::new();
         for (identity, node) in &schedule.nodes {
-            let definition = Self::definition(identity, node, &schedule.partition_topology)
-                .map_err(unencodable)?;
+            let definition = Self::definition(identity, node, schedule).map_err(unencodable)?;
             nodes.insert(identity.clone(), definition);
         }
         let encoded = serde_json::to_vec(&OwnedSchedule {
@@ -121,7 +120,7 @@ impl OwnedModels {
     fn definition(
         identity: &NodeRef,
         node: &ScheduledNode,
-        topology: &PartitionTopology,
+        schedule: &DomainSchedule,
     ) -> Result<[u8; 32], serde_json::Error> {
         #[derive(serde::Serialize)]
         struct OwnedNode<'a> {
@@ -132,18 +131,12 @@ impl OwnedModels {
             source: Option<&'a SourcePartitionObservation>,
         }
 
-        let source = match identity.kind {
-            ModelKind::Ingestor => topology
-                .sources
-                .get(&IngestorName::from(&identity.identifier)),
-            _ => None,
-        };
         let encoded = serde_json::to_vec(&OwnedNode {
             identity,
             config: node.config.execution_configuration(),
             resolved_parametrization: &node.resolved_parametrization,
             schema_fingerprint: node.schema_fingerprint,
-            source,
+            source: schedule.observed_source_of(identity),
         })?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/ownership-handoff/node-definition");

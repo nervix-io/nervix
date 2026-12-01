@@ -1658,6 +1658,13 @@ impl Runtime {
         if prepared.target_schedule_fingerprint != schedule_fingerprint {
             return Ok(());
         }
+        // Another operation can commit the same target, such as a failover that takes the unit to
+        // the same node and recovers its state on its own.
+        if let Some(transition) = &node.units[&unit].ownership_transition
+            && transition.id != prepared.operation_id
+        {
+            return Ok(());
+        }
         let committed_transition =
             prepared.belongs_to_committed_transition(node, schedule_fingerprint);
         if !prepared
