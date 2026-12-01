@@ -1,8 +1,9 @@
 //! Native Kafka offset state and assignment-qualified access.
 //!
 //! Layer: data plane.
-//! - **Owns.** Partition offsets, conservative revisions, native
-//!   capture and conversion, replica installation, persistence state and quorum observation.
+//! - **Owns.** Partition offsets, conservative revisions, the handover of the originator a binding
+//!   issues to the unit it keeps running, native capture and conversion, replica installation,
+//!   persistence state and quorum observation.
 //! - **Depends on.** Placement vocabulary, assignment capabilities and execution primitives.
 //! - **Must not know.** Brokers, graph scheduling, Plexus or transfer framing.
 
@@ -32,9 +33,12 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use super::{
     BackupKafkaPartitionOffset, PersistedRuntimeStateEntry, RuntimePersistenceError,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
-    StateAssignmentToken, StateAuthorityError, StateCapability, StateReplicationRoles,
-    lsm_sequence::LsmSequence, state_replication::StateReplicationError,
+    StateAssignmentBinding, StateAssignmentToken, StateAuthorityError, StateCapability,
+    StateReplicationRoles, lsm_sequence::LsmSequence, state_replication::StateReplicationError,
 };
+
+mod unit_originator;
+pub(super) use unit_originator::{CommittedUnitOffset, UnitOffsetOriginator};
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct KafkaOffsetEntrySnapshot {
@@ -315,7 +319,7 @@ pub(super) struct CapturedKafkaOffsets {
     table: StdArc<KafkaOffsetTable>,
 }
 
-/// Authoritative access held by the Kafka ingestor for one concrete assignment generation.
+/// Authoritative access to the offsets for one concrete assignment generation.
 #[derive(Debug, Clone)]
 pub struct KafkaOffsetStateOriginator {
     read: KafkaOffsetStateRead,
@@ -326,35 +330,6 @@ pub struct KafkaOffsetStateOriginator {
 pub(super) enum KafkaStartApplication {
     Canonical,
     Unit,
-}
-
-/// The originator one running Kafka ingestor commits through. A reassignment that keeps the
-/// ingestor running on its node, such as one that replaces a replica of its offsets, rebinds the
-/// offsets to a new assignment generation; schedule application then hands the ingestor the
-/// originator that binding issued. An ingestor instance the schedule stopped keeps the originator
-/// it last held, which every later binding refuses.
-#[derive(Debug)]
-pub(super) struct KafkaOffsetOriginatorSlot {
-    /// Replaced only by schedule application, for as long as the ingestor instance runs.
-    originator: ArcSwap<KafkaOffsetStateOriginator>,
-}
-
-impl KafkaOffsetOriginatorSlot {
-    pub(super) fn new(originator: KafkaOffsetStateOriginator) -> Self {
-        Self {
-            originator: ArcSwap::from_pointee(originator),
-        }
-    }
-
-    /// The originator the ingestor's next operation acts under.
-    pub(super) fn current(&self) -> StdArc<KafkaOffsetStateOriginator> {
-        self.originator.load_full()
-    }
-
-    /// Hands the running ingestor the originator a reassignment's binding issued.
-    pub(super) fn replace(&self, originator: KafkaOffsetStateOriginator) {
-        self.originator.store(StdArc::new(originator));
-    }
 }
 
 /// Replica installation access held by one synchronization task for one assignment generation.
@@ -407,9 +382,39 @@ impl ReplicatedKafkaOffsetState {
         parallelism: usize,
     ) -> KafkaOffsetStateAssignment {
         let binding = state.assignment.rebind(roles, local_node, parallelism);
-        let read = KafkaOffsetStateRead {
-            state: state.clone(),
-        };
+        Self::issue(state, binding)
+    }
+
+    /// Bind the offsets to `roles` and hand `unit`, which keeps running on them here, the
+    /// originator the binding issues in place of the one it supersedes.
+    ///
+    /// The handover ends the critical section that supersedes the unit's originator, so a commit
+    /// this overtakes finds the successor there. A binding that takes the offsets from this node
+    /// issues no originator, and the unit keeps the superseded one.
+    pub(super) fn bind_running(
+        state: &Arc<Self>,
+        roles: StateReplicationRoles,
+        local_node: Option<&ClusterNodeName>,
+        parallelism: usize,
+        unit: &UnitOffsetOriginator,
+    ) -> KafkaOffsetStateAssignment {
+        let binding =
+            state
+                .assignment
+                .rebind_publishing(roles, local_node, parallelism, |binding| {
+                    if let Some(assignment) = binding.token_for(StateCapability::Originate) {
+                        unit.replace(KafkaOffsetStateOriginator {
+                            read: Self::read(state),
+                            assignment,
+                        });
+                    }
+                });
+        Self::issue(state, binding)
+    }
+
+    /// The access `binding` grants to the offsets.
+    fn issue(state: &Arc<Self>, binding: StateAssignmentBinding) -> KafkaOffsetStateAssignment {
+        let read = Self::read(state);
         KafkaOffsetStateAssignment {
             originator: binding
                 .token_for(StateCapability::Originate)
@@ -1597,55 +1602,6 @@ mod tests {
                 .is_some()
         );
         assert_eq!(installer.read().next_offset("events", 0), Some(9));
-    }
-
-    #[test]
-    fn a_reissued_originator_commits_after_a_replica_change_that_fences_the_one_it_replaced() {
-        let owner = ClusterNodeName::parse("node-1").assured("the owner name is valid");
-        let lost = ClusterNodeName::parse("node-2").assured("the lost replica name is valid");
-        let promoted = ClusterNodeName::parse("node-3").assured("the new replica name is valid");
-        let position = |offset| DomainOffsetPosition {
-            topic: "events".into(),
-            partition: 0,
-            offset,
-        };
-        let state = Arc::new(
-            ReplicatedKafkaOffsetState::new(offset_placement(), None)
-                .assured("an empty primary initializes"),
-        );
-        let started = ReplicatedKafkaOffsetState::bind(
-            &state,
-            StateReplicationRoles::new(Some(owner.clone()), vec![lost], 0),
-            Some(&owner),
-            2,
-        )
-        .originator
-        .assured("the primary may commit offsets");
-        let slot = KafkaOffsetOriginatorSlot::new(started.clone());
-        slot.current()
-            .apply_committed_offset(&position(4))
-            .assured("the ingestor commits under the binding it started with");
-
-        let reassigned = ReplicatedKafkaOffsetState::bind(
-            &state,
-            StateReplicationRoles::new(Some(owner.clone()), vec![promoted], 0),
-            Some(&owner),
-            2,
-        )
-        .originator
-        .assured("the primary still originates its offsets");
-        assert!(
-            started.apply_committed_offset(&position(5)).is_err(),
-            "the replica change superseded the binding the ingestor started with"
-        );
-        slot.replace(reassigned);
-        slot.current()
-            .apply_committed_offset(&position(6))
-            .assured("the kept ingestor commits under the binding the reassignment issued");
-        assert_eq!(
-            ReplicatedKafkaOffsetState::read(&state).next_offset("events", 0),
-            Some(6)
-        );
     }
 
     #[test]

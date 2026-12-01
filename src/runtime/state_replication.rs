@@ -2421,27 +2421,29 @@ impl Runtime {
         Ok(())
     }
 
-    /// Record a committed Kafka offset and wait until the offset state's replicas hold it.
+    /// Record an offset the running `unit` committed and wait until the offset state's replicas
+    /// hold it.
     ///
     /// The commit only moves the partition's offset in memory. The offset state's snapshot task
     /// persists it on the snapshot interval and when the domain's execution stops, so a crash
     /// resumes from the last persisted or replicated offsets.
     pub(in crate::runtime) async fn commit_domain_kafka_offset(
         &self,
-        state: &KafkaOffsetStateOriginator,
+        unit: &UnitOffsetOriginator,
         position: DomainOffsetPosition,
     ) -> error_stack::Result<(), StateReplicationError> {
-        let publication = self.backup_publication(&state.placement().domain);
-        let lsm = state
+        let placement = unit.placement();
+        let publication = self.backup_publication(&placement.domain);
+        let CommittedUnitOffset { originator, lsm } = unit
             .apply_committed_offset(&position)
             .change_context_lazy(|| StateReplicationError::CommitKafkaOffset {
-                placement: state.placement().clone(),
+                placement: placement.clone(),
                 topic: position.topic.clone(),
                 partition: position.partition,
                 next_offset: position.offset,
             })?;
         drop(publication);
-        let offsets = state.read();
+        let offsets = originator.read();
         if offsets.required_replica_acks() == 0 {
             return Ok(());
         }
@@ -2584,12 +2586,18 @@ impl Runtime {
             );
             state
         };
-        Ok(ReplicatedKafkaOffsetState::bind(
-            &state,
-            roles,
-            local_node,
-            self.executor().snapshot().data_cpu.workers,
-        ))
+        let parallelism = self.executor().snapshot().data_cpu.workers;
+        let assignment = match self.running_offset_originator(&placement) {
+            Some(unit) => ReplicatedKafkaOffsetState::bind_running(
+                &state,
+                roles,
+                local_node,
+                parallelism,
+                &unit,
+            ),
+            None => ReplicatedKafkaOffsetState::bind(&state, roles, local_node, parallelism),
+        };
+        Ok(assignment)
     }
 
     /// Decode whatever this placement's materialized state should start from, before the state
