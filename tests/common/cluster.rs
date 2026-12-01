@@ -1354,8 +1354,7 @@ impl Cluster {
             spec.set_interconnect_address(address);
             spec.http_intake_ip = config.http_intake_ip;
             spec.dns = dns.as_ref().map(ClusterDns::configuration);
-            fault_injection
-                .set_syslog_ingestor_bind_ip(node_name(&node_id), spec.syslog_ingestor_host);
+            fault_injection.set_listener_bind_ip(node_name(&node_id), spec.syslog_ingestor_host);
             nodes.insert(
                 node_id.clone(),
                 NodeHandle::new(spec, fault_injection.clone(), config.clone(), roots.clone()),
@@ -1870,7 +1869,7 @@ impl Cluster {
         spec.dns = self.dns.as_ref().map(ClusterDns::configuration);
         spec.bootstrap_host = Some(bootstrap_host);
         self.fault_injection
-            .set_syslog_ingestor_bind_ip(node_name(node_id), spec.syslog_ingestor_host);
+            .set_listener_bind_ip(node_name(node_id), spec.syslog_ingestor_host);
         self.nodes.insert(
             node_id.to_string(),
             NodeHandle::new(
@@ -1894,7 +1893,7 @@ impl Cluster {
         })?;
         handle.spec.syslog_ingestor_host = host;
         self.fault_injection
-            .set_syslog_ingestor_bind_ip(node_name(node_id), host);
+            .set_listener_bind_ip(node_name(node_id), host);
         Ok(())
     }
 

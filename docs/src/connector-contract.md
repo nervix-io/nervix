@@ -239,6 +239,7 @@ Every public method of a handle hands over one service:
 | `general_errors` | `handle_general_error` | Emitter | The node's general error policy, applied to acknowledgements the emitter retained. |
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
+| `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
 
 `PooledClientHost` hands over `dns`, `executor` and `tls_policy`, and `PartitionInspectorHost`

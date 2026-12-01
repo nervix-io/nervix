@@ -25,9 +25,10 @@
 #![cfg_attr(
     nervix_lint,
     nervix::host_services(
+        listener,
         tls_policy,
-        reason = "the Syslog listener ingestor accepts TLS connections under the node's outward \
-                  TLS policy"
+        reason = "the Syslog listener ingestor binds the address its node gives its listeners and \
+                  accepts TLS connections under the node's outward TLS policy"
     )
 )]
 
@@ -112,13 +113,12 @@ pub use settings::{
 
 /// What one Syslog listener ingestor binds and reads with, from its typed plan.
 ///
-/// The outward TLS policy a TLS listener's handshakes take reaches the ingestor through its host
-/// handle.
+/// The address the listener binds on its node and the outward TLS policy a TLS listener's
+/// handshakes take reach the ingestor through its host handle.
 #[derive(Clone)]
 pub struct SyslogListenerIngestorPlan {
     settings: SyslogListenerSettings,
     client: SyslogListenerClient,
-    bind_addr: SocketAddr,
     listener_faults: ConfiguredListenerFaults,
     connections: ConnectionDeadlines,
 }
@@ -126,17 +126,14 @@ pub struct SyslogListenerIngestorPlan {
 impl SyslogListenerIngestorPlan {
     pub fn new(
         entries: Vec<ClientConfigEntry>,
-        bind_addr: impl FnOnce(SocketAddr) -> SocketAddr,
         settings: SyslogListenerSettings,
     ) -> error_stack::Result<Self, SyslogConfigError> {
         let client =
             SyslogListenerClient::read(&entries).change_context(SyslogConfigError::Client)?;
         let connections = ConnectionDeadlines::read(&entries)?;
-        let bind_addr = bind_addr(client.bind);
         Ok(Self {
             settings,
             client,
-            bind_addr,
             listener_faults: ConfiguredListenerFaults::default(),
             connections,
         })
@@ -368,9 +365,10 @@ impl IngestorConnector for SyslogListenerIngestor {
                 }
                 SyslogListenerTransport::Udp | SyslogListenerTransport::Tcp { .. } => None,
             };
+            let bind_addr = host.listener_bind_addr(plan.client.bind);
             Ok(Self {
                 client: plan.client,
-                bind_addr: plan.bind_addr,
+                bind_addr,
                 settings: plan.settings,
                 connections: plan.connections,
                 tls_acceptor,

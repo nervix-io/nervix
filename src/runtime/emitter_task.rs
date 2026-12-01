@@ -1334,8 +1334,6 @@ impl EmitterTask {
             .or_default()
             .clone();
         let buffered_messages = Arc::new(EmitterBufferedMessages::new(held_messages.clone()));
-        EmitterConnectorStarter::check_client_config(&plan)
-            .change_context(EmitterStartError::ClientConfig)?;
         let input_collect_policy =
             Runtime::parse_runtime_node_input_collect_policy(emitter.collect_policy.as_ref())
                 .change_context(EmitterStartError::CollectPolicy)?;
