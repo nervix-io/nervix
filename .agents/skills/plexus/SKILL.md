@@ -1052,7 +1052,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   class. The first arm whose class covers the error and whose `WHERE` holds runs, so put a narrower
   arm above a wider one; an arm that can never run is refused. A route needs no arm: what none
   handles is reported and not acknowledged. `DROP` and a completed `SEND TO` acknowledge the row,
-  `RETHROW` returns it to its source without an event or a warning, and only `LOG` reports. Change
+  `RETHROW` returns it to its source without an event or a warning, and only `LOG` reports. Set
+  every required field of the error relay's schema in each `SEND TO ... SET`, because an arm that
+  leaves one unset is refused; an optional field left unset is null. Change
   single arms by the number `DESCRIBE` shows, with `ALTER ROUTE TO <relay> ADD <arm> AT <n>`, `DROP
   ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>`. See [Message
   errors](../../../docs/src/processors.md#message-errors).

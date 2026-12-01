@@ -790,10 +790,12 @@ ON REFUSED ERROR WHERE error.external_code = '23505' DROP
 ON REJECTED ERROR LOG RETHROW
 ```
 
-The first arm, from top to bottom, whose class covers the error and whose `WHERE` holds handles it,
-and no other runs. A row whose arm ends normally is acknowledged. A row whose arm ends with
-`RETHROW` is not, and neither is a row that no arm handles, which is reported as `LOG` reports it. A
-route that writes no arm is valid. An `ALTER` changes a list by position:
+The `SET` of a `SEND TO` sets every required field of the error relay's schema, and a statement that
+leaves one unset is refused. The first arm, from top to bottom, whose class covers the error and
+whose `WHERE` holds handles it, and no other runs. A row whose arm ends normally is acknowledged. A
+row whose arm ends with `RETHROW` is not, and neither is a row that no arm handles, which is
+reported as `LOG` reports it. A route that writes no arm is valid. An `ALTER` changes a list by
+position:
 
 ```plexus,ignore
 <error arm change> ::=
