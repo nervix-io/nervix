@@ -657,6 +657,53 @@ async fn a_keyspace_its_class_could_never_hold_beside_the_description_is_refused
     node.close();
 }
 
+/// A keyspace's room is counted from the keys its descriptor lists, so a group with more keys is
+/// refused before one of them is admitted. Here the full class would otherwise refuse the keys for
+/// room, and the restore would wait for a room its keys do not fit.
+#[nervix_primitives::test]
+async fn a_group_with_more_keys_than_its_descriptor_lists_is_refused_before_they_are_admitted() {
+    let node = Node::new(ByteUnit::Mebibyte(64)).await;
+    let archive = node.verified(LARGE_KEYS).await;
+    let plan = node.planned(&archive).await;
+    let (archived, groups) = archived_keyspace(&archive);
+    let one_listed = DeduplicatorStateDescriptor {
+        keys: 1,
+        ..archived.clone()
+    };
+    let room = archive.conversion_room(node.executor.clone(), plan.domains.values());
+    let held = node.hold_the_rest_of(MemoryClass::RestoreMetadata);
+
+    let failure = timeout(
+        PROGRESS,
+        prepare_deduplicator_checkpoint(
+            node.runtime(),
+            &archive,
+            &room,
+            &one_listed,
+            groups,
+            &key_schema(),
+            node.policy(),
+        ),
+    )
+    .await
+    .expect("the group is refused rather than its keys waited for")
+    .expect_err("the first group holds two keys where its descriptor lists one");
+
+    assert!(
+        matches!(
+            failure.current_context(),
+            BranchStateRestoreError::KeyCount {
+                expected: 1,
+                found: 2
+            }
+        ),
+        "the refusal names both counts: {failure:?}"
+    );
+    drop((held, room, plan, archive));
+    assert_eq!(node.held_restore_metadata(), 0);
+    node.close();
+}
+
 /// A conversion reads its archived groups within its own share of bulk memory. A class full but for
 /// that share never makes a read wait beside it.
 #[nervix_primitives::test]
