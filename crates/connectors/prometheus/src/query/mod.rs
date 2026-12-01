@@ -32,6 +32,8 @@
     )
 )]
 
+use std::future::Future;
+
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -59,17 +61,45 @@ const PROMETHEUS: &str = "prometheus";
 /// The node resolver its client dials through and the outward TLS policy its handshakes take
 /// reach the ingestor through its host handle.
 pub struct PrometheusQueryIngestorPlan {
-    pub config: Vec<ClientConfigEntry>,
-    pub query: String,
+    client_config: Vec<ClientConfigEntry>,
+    query: PrometheusQuery,
+}
+
+impl PrometheusQueryIngestorPlan {
+    /// Converts the host's resolved client options and the query into a plan with a checked API
+    /// root. Client construction takes the remaining options when the plan opens.
+    pub fn from_rendered_config(
+        mut config: Vec<ClientConfigEntry>,
+        expression: String,
+        max_body_size: PayloadSizeLimit,
+    ) -> IngestorResult<Self> {
+        let api_root =
+            PrometheusApiRoot::of_client_config(&config).change_context(IngestorError::Open {
+                connector: PROMETHEUS,
+            })?;
+        config.retain(|entry| entry.key != "addr");
+        Ok(Self {
+            client_config: config,
+            query: PrometheusQuery {
+                api_root,
+                expression,
+                max_body_size,
+            },
+        })
+    }
+}
+
+#[derive(Clone)]
+struct PrometheusQuery {
+    api_root: PrometheusApiRoot,
+    expression: String,
     /// The most bytes of one query response a poll reads.
-    pub max_body_size: PayloadSizeLimit,
+    max_body_size: PayloadSizeLimit,
 }
 
 pub struct PrometheusQueryIngestor {
     client: HttpClient,
-    api_root: PrometheusApiRoot,
-    query: String,
-    max_body_size: PayloadSizeLimit,
+    query: PrometheusQuery,
 }
 
 #[derive(Debug, Error)]
@@ -120,24 +150,29 @@ impl IngestorConnector for PrometheusQueryIngestor {
         host: &IngestorHost,
         _instance_index: u64,
     ) -> IngestorResult<Self> {
-        let api_root = PrometheusApiRoot::of_client_config(&plan.config).change_context(
-            IngestorError::Open {
-                connector: PROMETHEUS,
-            },
-        )?;
-        let dns = host.dns().change_context(IngestorError::Open {
-            connector: PROMETHEUS,
-        })?;
-        let client = Self::client_from_config(&plan.config, &dns, &host.tls_policy())
-            .change_context(IngestorError::Open {
-                connector: PROMETHEUS,
-            })?;
+        let client = Self::open_client(&plan.client_config, host)?;
         Ok(Self {
             client,
-            api_root,
             query: plan.query.clone(),
-            max_body_size: plan.max_body_size,
         })
+    }
+
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes async methods; this entry returns the native future"
+    )]
+    fn open_owned(
+        plan: Self::Plan,
+        host: &IngestorHost,
+        _instance_index: u64,
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let client = Self::open_client(&plan.client_config, host)?;
+            Ok(Self {
+                client,
+                query: plan.query,
+            })
+        }
     }
 }
 
@@ -156,7 +191,8 @@ impl PacedIngestorConnector for PrometheusQueryIngestor {
             .await
             .change_context_lazy(read)?;
         let samples = response.samples().change_context_lazy(read)?;
-        let metadata = Self::poll_metadata(&self.query, scheduled_at, response.body.len());
+        let metadata =
+            Self::poll_metadata(&self.query.expression, scheduled_at, response.body.len());
         let mut messages = Vec::with_capacity(samples.len());
         let mut undecodable = Vec::new();
         for sample in samples {
@@ -184,6 +220,17 @@ impl PacedIngestorConnector for PrometheusQueryIngestor {
 }
 
 impl PrometheusQueryIngestor {
+    fn open_client(
+        config: &[ClientConfigEntry],
+        host: &IngestorHost,
+    ) -> IngestorResult<HttpClient> {
+        let open = || IngestorError::Open {
+            connector: PROMETHEUS,
+        };
+        let dns = host.dns().change_context_lazy(open)?;
+        Self::client_from_config(config, &dns, &host.tls_policy()).change_context_lazy(open)
+    }
+
     fn client_from_config(
         config: &[ClientConfigEntry],
         dns: &DnsResolver,
@@ -218,10 +265,10 @@ impl PrometheusQueryIngestor {
         evaluated_at: Timestamp,
     ) -> Result<PrometheusQueryResponse, Report<PrometheusQueryIngestorError>> {
         let params = vec![
-            ("query".to_string(), self.query.clone()),
+            ("query".to_string(), self.query.expression.clone()),
             ("time".to_string(), Self::query_time_seconds(evaluated_at)),
         ];
-        let url = Self::query_url(&self.api_root, params);
+        let url = Self::query_url(&self.query.api_root, params);
         let response = self.client.get(url).send().await.map_err(|source| {
             Report::new(source.without_url())
                 .change_context(PrometheusQueryIngestorError::QueryRequest)
@@ -230,7 +277,7 @@ impl PrometheusQueryIngestor {
         // An API asking to slow down states how long in its Retry-After, read as the answer
         // arrives; the host decides when the next poll runs.
         let backoff_hint = BackoffHint::slow_down(status, response.headers(), actual_utc_now());
-        match Self::bounded_body(response, self.max_body_size).await {
+        match Self::bounded_body(response, self.query.max_body_size).await {
             Ok(body) => Ok(PrometheusQueryResponse {
                 status,
                 body,
@@ -334,60 +381,130 @@ mod tests {
 
     use super::*;
 
+    fn entry(key: &str, value: &str) -> ClientConfigEntry {
+        ClientConfigEntry {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn plan_conversion_refuses_an_address_with_a_query() {
+        let result = PrometheusQueryIngestorPlan::from_rendered_config(
+            vec![
+                entry("addr", "http://prometheus:9090/?stale=true"),
+                entry("timeout_ms", "5000"),
+            ],
+            "up".to_string(),
+            nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+        );
+        let Err(refused) = result else {
+            panic!("an address with a query string must not make a query plan");
+        };
+        assert!(matches!(
+            refused.current_context(),
+            IngestorError::Open { .. }
+        ));
+        assert_eq!(
+            refused.downcast_ref::<nervix_models::PrometheusApiRootError>(),
+            Some(&nervix_models::PrometheusApiRootError::Query)
+        );
+    }
+
+    #[test]
+    fn bolero_prometheus_query_plan_preserves_the_rendered_configuration() {
+        bolero::check!()
+            .with_type::<(bool, u16, [u8; 16], [u8; 24], u16, u16)>()
+            .for_each(|(https, port, path, query, timeout, limit)| {
+                let scheme = if *https { "https" } else { "http" };
+                let port = (*port).max(1);
+                let prefix: String = path
+                    .iter()
+                    .map(|byte| char::from(b'a' + byte % 26))
+                    .collect();
+                let address = format!("{scheme}://reader:secret@prometheus.test:{port}/{prefix}/");
+                let expression = String::from_utf8_lossy(query).into_owned();
+                let max_body_size = PayloadSizeLimit::new(
+                    NonZeroU64::new(u64::from(*limit) + 1).expect("the bound is positive"),
+                    nervix_models::ByteSizeUnit::B,
+                )
+                .expect("the bound is a byte count");
+                let mut http_options =
+                    vec![entry("timeout_ms", &(u32::from(*timeout) + 1).to_string())];
+                if *https {
+                    http_options.extend([
+                        entry("tls_ca_file", "/resolved/ca.pem"),
+                        entry("tls_cert_file", "/resolved/client.pem"),
+                        entry("tls_key_file", "/resolved/client.key"),
+                    ]);
+                }
+                let mut config = http_options.clone();
+                config.insert(1, entry("addr", &address));
+
+                let plan = PrometheusQueryIngestorPlan::from_rendered_config(
+                    config,
+                    expression.clone(),
+                    max_body_size,
+                )
+                .expect("the generated rendered configuration is valid");
+                let expected_root = Url::parse(&address).expect("an address with a generated path");
+                assert_eq!(plan.query.api_root.url(), &expected_root);
+                assert_eq!(plan.client_config, http_options);
+                assert_eq!(plan.query.max_body_size, max_body_size);
+
+                let requested = PrometheusQueryIngestor::query_url(
+                    &plan.query.api_root,
+                    vec![("query".to_string(), plan.query.expression)],
+                );
+                let parameters: Vec<_> = requested.query_pairs().into_owned().collect();
+                assert_eq!(parameters, [("query".to_string(), expression)]);
+                let root_path = requested
+                    .path()
+                    .strip_suffix("api/v1/query")
+                    .expect("the request goes to the instant-query endpoint")
+                    .to_string();
+                let mut requested_root = requested;
+                requested_root.set_query(None);
+                requested_root.set_path(&root_path);
+                assert_eq!(requested_root, expected_root);
+            });
+    }
+
     #[nervix_primitives::test]
-    async fn prometheus_ingestor_opens_only_with_a_config_its_client_declares()
+    async fn prometheus_ingestor_opens_its_prepared_plan_through_the_node_resolver()
     -> Result<(), Report<nervix_dns::DnsConfigurationError>> {
         let dns = DnsResolver::load(
             nervix_dns::DnsConfiguration::system(),
             nervix_dns::DnsSettings::default(),
         )
         .await?;
-        let plan = |config: Vec<ClientConfigEntry>| PrometheusQueryIngestorPlan {
-            config,
-            query: "up".to_string(),
-            max_body_size: nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
-        };
         let host = nervix_connector_fake::FakeIngestorHost::default()
             .with_dns(dns.clone())
             .host();
-        let entry = |key: &str, value: &str| ClientConfigEntry {
-            key: key.to_string(),
-            value: value.to_string(),
+        let plan = || {
+            PrometheusQueryIngestorPlan::from_rendered_config(
+                vec![
+                    entry("addr", "http://prometheus:9090/base"),
+                    entry("timeout_ms", "5000"),
+                ],
+                "up".to_string(),
+                nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+            )
+            .expect("a declared configuration prepares a plan")
         };
 
-        let ingestor = PrometheusQueryIngestor::open(
-            &plan(vec![
-                entry("addr", "http://prometheus:9090/base"),
-                entry("timeout_ms", "5000"),
-            ]),
-            &host,
-            0,
-        )
-        .await
-        .expect("a declared configuration opens");
+        let prepared = plan();
+        let borrowed = PrometheusQueryIngestor::open(&prepared, &host, 0)
+            .await
+            .expect("the node resolver can open a borrowed plan");
+        let ingestor = PrometheusQueryIngestor::open_owned(prepared, &host, 0)
+            .await
+            .expect("the node resolver can open the prepared plan");
         assert_eq!(
-            ingestor.api_root.url().as_str(),
+            ingestor.query.api_root.url().as_str(),
             "http://prometheus:9090/base"
         );
-
-        let Err(refused) = PrometheusQueryIngestor::open(
-            &plan(vec![entry("addr", "http://prometheus:9090/?stale=true")]),
-            &host,
-            0,
-        )
-        .await
-        else {
-            panic!("an address with a query string must not open");
-        };
-        assert!(matches!(
-            refused.current_context(),
-            IngestorError::Open { .. }
-        ));
-        assert!(
-            refused
-                .downcast_ref::<nervix_models::PrometheusClientConfigError>()
-                .is_some()
-        );
+        assert_eq!(borrowed.query.api_root, ingestor.query.api_root);
 
         let timeout = vec![ClientConfigEntry {
             key: "timeout_ms".to_string(),
@@ -398,11 +515,8 @@ mod tests {
                 .expect_err("invalid Prometheus timeout");
         assert!(error.to_string().contains("Prometheus timeout_ms"));
 
-        let Err(unresolved) = PrometheusQueryIngestor::open(
-            &plan(vec![
-                entry("addr", "http://prometheus:9090/base"),
-                entry("timeout_ms", "5000"),
-            ]),
+        let Err(unresolved) = PrometheusQueryIngestor::open_owned(
+            plan(),
             &nervix_connector_fake::FakeIngestorHost::default().host(),
             0,
         )
@@ -515,10 +629,12 @@ mod tests {
     ) -> PrometheusQueryIngestor {
         PrometheusQueryIngestor {
             client: HttpClient::new(),
-            api_root: PrometheusApiRoot::parse(&format!("http://{address}"))
-                .expect("the test listener's address is an API root"),
-            query: query.to_string(),
-            max_body_size,
+            query: PrometheusQuery {
+                api_root: PrometheusApiRoot::parse(&format!("http://{address}"))
+                    .expect("the test listener's address is an API root"),
+                expression: query.to_string(),
+                max_body_size,
+            },
         }
     }
 
@@ -618,10 +734,12 @@ mod tests {
     async fn prometheus_query_failures_have_distinct_typed_contexts() {
         let unavailable = PrometheusQueryIngestor {
             client: HttpClient::new(),
-            api_root: PrometheusApiRoot::parse("http://127.0.0.1:1")
-                .expect("the unused port's address is an API root"),
-            query: "up".to_string(),
-            max_body_size: nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+            query: PrometheusQuery {
+                api_root: PrometheusApiRoot::parse("http://127.0.0.1:1")
+                    .expect("the unused port's address is an API root"),
+                expression: "up".to_string(),
+                max_body_size: nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+            },
         }
         .query_at(Timestamp::from_unix_nanos(0))
         .await
@@ -828,10 +946,14 @@ mod tests {
     async fn a_failed_request_reports_nothing_of_its_url() {
         let unavailable = PrometheusQueryIngestor {
             client: HttpClient::new(),
-            api_root: PrometheusApiRoot::parse("http://reader:hunter2@127.0.0.1:1/behind-a-proxy")
+            query: PrometheusQuery {
+                api_root: PrometheusApiRoot::parse(
+                    "http://reader:hunter2@127.0.0.1:1/behind-a-proxy",
+                )
                 .expect("the unused port's address is an API root"),
-            query: "secret_metric".to_string(),
-            max_body_size: nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+                expression: "secret_metric".to_string(),
+                max_body_size: nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+            },
         }
         .query_at(Timestamp::from_unix_nanos(1_775_520_000_000_000_000))
         .await
