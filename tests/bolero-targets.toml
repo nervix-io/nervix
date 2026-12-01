@@ -4632,6 +4632,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/sentry/src/event/answer/__fuzz__/event__answer__tests__bolero_answers_settle_their_event_as_their_status_is_declared/corpus"
+domain_version = 1
+features = []
+id = "sentry-refused-envelopes"
+invariant = "Every answer that did not take its envelope settles its event as an oracle without the declaration says of its status: 400, 413 and 422 reject the record, with the destination's limit as the class of a 413 alone, 401, 403 and 404 are misconfigurations and every other status is transient; whatever it ends in keeps the status as its typed cause or text and as its external code, and the failure keeps the longer of the waits its headers state if and only if it is transient."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-sentry"
+random_iterations = 256
+source = "crates/connectors/sentry/src/event/answer/tests.rs"
+test = "event::answer::tests::bolero_answers_settle_their_event_as_their_status_is_declared"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/http/src/request/__fuzz__/request__tests__bolero_response_headers_preserve_utf8_and_count_invalid_values/corpus"
 domain_version = 1
 features = []
