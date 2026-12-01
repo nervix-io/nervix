@@ -4102,10 +4102,10 @@ answer:
   Transport failure requires another resume of the retained ingestor.
   The entity's [host policy](#ingestor-host-policy) declares that each intake flushes its ingest
   group, and its quiesce modes that what it reads while paused passes through the quiesce control.
-  The composition path hands the connector the compiled signaling protocol its client names. While
-  the host holds its loop, such as while a frame waits for the node's extension workers, the
-  ingestor's hold hook keeps reading so it answers the peer's pings, parking the first data frame it
-  reads for its next read.
+  The start plan carries the signaling protocol its client names as the decision layer planned it,
+  and the composition path hands the connector what that plan compiled to. While the host holds its
+  loop, such as while a frame waits for the node's extension workers, the ingestor's hold hook keeps
+  reading so it answers the peer's pings, parking the first data frame it reads for its next read.
   The ingestor's position carries no external acknowledgement, and its acknowledge and reject operations are
   no-ops; reconnection supplies no durable replay guarantee. The host owns graph intake, routing,
   quiesce, admission and retry cadence. Server endpoint listeners use the server's request-scoped
@@ -4116,22 +4116,30 @@ answer:
   caller supplies the accepted-data emitter, and the host still owns intake and routing. A failed
   handshake returns its typed failure and leaves the connection to the caller, which decides how
   that connection ends: the outbound connection offers the Close its classification names, and an
-  endpoint session keeps its own contract. Domain
-  activation resolves the endpoint's VHOST and signaling reference first. The runtime binds the
-  pinned protobuf resource, when present, and hands its send and wait message descriptors to the
-  compiler. The compiled artifact retains the wire format, compiled jaq programs and timeout;
+  endpoint session keeps its own contract.
+  The compiler takes a typed `SignalingPlan` and nothing else: the protocol's name, its wire format,
+  its steps in order with their programs, matchers, captures and guards, the matchers that end any
+  step, when received data becomes payload, and the time the whole handshake may take. The wire
+  variant of a protobuf format holds the send and wait message descriptors, so a plan cannot lack
+  them. Domain activation plans every declared protocol and reads its `TIMEOUT` there, and resolves
+  an endpoint's VHOST and signaling reference; the runtime loads the protobuf resource version a
+  protocol pins, converts the planned protocol to the connector's plan and compiles it. Sharing the
+  engine with endpoint sessions transfers no planning, resource resolution or routing into the
+  connector. The compiled artifact retains the wire format, compiled jaq programs and time limit;
   each connection owns its handshake state. The compiler never chooses a graph route or an
   endpoint listener. A number keeps its value between a frame and the programs that read and
   write it: a protobuf `double` to its bits.
-  The compiler currently also receives the configuration Model's `SignalingWireFormat` and
-  `SignalingProtocolOnConnect`, and parses the latter's timeout text. This contradicts the
-  connector engine's typed-plan input boundary: the decision layer must convert those Model
-  fields and the duration into a typed signaling plan before compilation. The crate and
-  signaling module's ownership headers name this violation; sharing the engine with endpoint
-  sessions does not transfer Model conversion, resource resolution or routing into the connector.
+  A domain's execution compiles each planned protocol once, when it is built, and every endpoint and
+  ingestor of the domain shares it. Declaring or dropping a protocol changes nothing a running
+  domain executes, so the execution may lack the protocol an ingestor's client names by now, or hold
+  what an earlier declaration of that name compiled to. An ingestor's start therefore takes the
+  shared protocol only when it was compiled from exactly the plan the start carries, and compiles
+  that plan otherwise.
   The accepted-data callback is currently the crate's own `SignalingDataEmitter` interface. Its
   host service belongs in the shared connector contract; the signaling module's header names
-  this separate host-interface ownership violation.
+  this host-interface ownership violation.
+  A registered property plans generated declarations in every wire format and requires their
+  conversion to the connector's plan to preserve the complete handshake.
   Registered conversion properties exercise complete messages with explicit scalar presence:
   double and float bits, full-width integers, booleans, strings, ordered repeated fields and
   absent defaults. The generated JSON omits empty repeated fields, which protobuf does not
@@ -4413,15 +4421,16 @@ the mounted-certificate scenario uses an account that requires a client certific
 
 The host's ingestor start keeps every connector report it composes an ingestor from. A client
 configuration that does not resolve, a connector plan that fails, such as a Syslog, WebSocket,
-Pulsar or SQS plan, an instance whose `open` fails, and a domain cadence that does not bind all stay
-beneath the ingestor's initialize failure, which names the ingestor and its domain.
-Host-owned refusals, such as a missing node resolver, signaling protocol or endpoint, Kafka
-`DOMAIN` offsets this node does not own, or a delivery-mode duration that does not parse, are typed
-causes in the same place. Host decoding returns the codec's report through the ingest group
-unchanged, and the decode rejection that replaces the refused payload renders its whole chain once
-as the rejection's message; the host never renders a codec failure into text before that boundary.
-A refusal for room keeps the executor's report beneath the intake's dispatch failure, which an ingestor
-loop reports with its whole chain. A context whose
+Pulsar or SQS plan, a signaling protocol whose descriptors do not load or whose programs do not
+compile, an instance whose `open` fails, and a domain cadence that does not bind all stay beneath
+the ingestor's initialize failure, which names the ingestor and its domain. Host-owned refusals,
+such as a missing node resolver or endpoint, Kafka `DOMAIN` offsets this node does not own, or a
+delivery-mode duration that does not parse, are typed causes in the same place. Host decoding
+returns the codec's report through the ingest group unchanged, and the decode rejection that
+replaces the refused payload renders its whole chain once as the rejection's message; the host never
+renders a codec failure into text before that boundary. A refusal for room keeps the executor's
+report beneath the intake's dispatch failure, which an ingestor loop reports with its whole chain. A
+context whose
 parser or driver error is its `#[source]` leaves that error out of its own message, because the
 report carries the source as the frame beneath it: a rendered chain names each cause once. A
 Syslog `addr` that does not parse therefore reads as the key and the shape it expected, followed by

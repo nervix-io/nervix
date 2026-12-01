@@ -312,6 +312,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__signaling_protocols__tests__bolero_signaling_plans_preserve_every_planned_handshake/corpus"
+domain_version = 1
+features = []
+id = "websocket-signaling-plans"
+invariant = "A generated signaling declaration plans to its name, its wire format with every binding it pins, its data acceptance, its ordered steps with every program, capture and guard, and the exact duration its time limit names; the connector plan converted from it, over the message types of every format, reads back as the complete planned protocol."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/signaling_protocols_tests.rs"
+test = "runtime::signaling_protocols::tests::bolero_signaling_plans_preserve_every_planned_handshake"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/otel/src/otlp/__fuzz__/otlp__hex_id_properties__bolero_hex_ids_match_the_scalar_reference/corpus"
 domain_version = 1
 features = []

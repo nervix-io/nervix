@@ -506,6 +506,7 @@ class InventoryTests(unittest.TestCase):
             "websocket-signaling-protobuf-values",
             "websocket-acknowledgement-values",
             "websocket-signaling-protobuf-malformed",
+            "websocket-signaling-plans",
             "otel-hex-ids",
             "models-header-pairs",
             "models-otel-mappings",
