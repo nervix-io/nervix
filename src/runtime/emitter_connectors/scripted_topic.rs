@@ -11,6 +11,7 @@
     nervix::layer(harness, reason = "owns the topic a scenario scripts for one emitter")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_fake::{FakeEmitter, ProvisionedTopic, PublishAnswer, PublishScript, Records};
 
 use super::{
@@ -41,8 +42,10 @@ impl EmitterComposition for ScriptedKafkaTopic {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> FakeEmitter<Records> {
-        FakeEmitter::new(PublishScript::Repeat(PublishAnswer::ConfirmAll))
-            .with_provisioned_topic(self.0.clone())
+    ) -> EmitterStartResult<FakeEmitter<Records>> {
+        Ok(
+            FakeEmitter::new(PublishScript::Repeat(PublishAnswer::ConfirmAll))
+                .with_provisioned_topic(self.0.clone()),
+        )
     }
 }

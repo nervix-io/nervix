@@ -356,6 +356,70 @@ Feature: Sentry emission
       | 1            | 12345678-1234-5678-1234-567812345678 |
       | 3            | 12345678-1234-5678-1234-567812345678 |
 
+  # The receiver holds the first envelope, so the node has built the client that sent it. The
+  # emitter's TLS files are gone before the receiver refuses that envelope with a 503, so a client
+  # built again for the retry would find no certificate authority to trust and never send it.
+  @sentry_retained_client
+  Scenario Outline: A Sentry emitter keeps its client through a refused envelope and never reads its TLS files again, on <cluster_size> nodes
+    Given HTTPS receiver "sentry" is running with a certificate for "127.0.0.1"
+    And HTTP receiver "sentry" answers with
+      """
+      hold response until released
+      respond 200
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And constructions of emitter "sentry_errors" are observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And node "node-1" has the TLS files of HTTP receiver "sentry" in resource directory "sentry_tls"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA retained_event (message STRING, environment STRING);
+      CREATE JAQ JSON CODEC retained_ingest TO SCHEMA retained_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC retained_codec TO SCHEMA retained_event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.' ON EMITTING BATCH '.[0]';
+      CREATE RELAY errors SCHEMA retained_event UNPARAMETRIZED;
+      CREATE VHOST edge sentry-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT error_ingress ON edge PATH '/errors';
+      CREATE HTTP ENDPOINT INGESTOR error_ingestor
+        FROM error_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retained_ingest
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SENTRY CLIENT sentry_main CONFIG {
+        'dsn' = 'https://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
+        'timeout_ms' = 30000,
+        'tls_ca_file' = '{{sentry_tls}}/ca.pem'
+      };
+      CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
+        TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING retained_codec INHERIT ALL
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
+      """
+      [{"message":"refused once","environment":"{{test_id}}"}]
+      """
+    Then HTTP receiver "sentry" eventually receives at least 1 request
+    When the files of resource directory "sentry_tls" are removed
+    And HTTP receiver "sentry" releases its held responses with "respond 503"
+    Then HTTP receiver "sentry" eventually receives at least 2 requests
+    And HTTP receiver "sentry" request 2 repeats the body of request 1
+    And Sentry receiver "sentry" recorded 1 distinct event across 2 attempts
+      """
+      {"message":"refused once","environment":"{{test_id}}","platform":"other"}
+      """
+    And emitter "sentry_errors" has been constructed exactly 1 time
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @sentry_backoff_hints
   Scenario Outline: A Sentry emitter waits the back-off its answer names, <case>, and only up to MAX
     Given HTTP receiver "sentry" is running
