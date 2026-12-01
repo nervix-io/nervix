@@ -123,7 +123,7 @@ pub(in crate::runtime) struct RuntimeInner {
         RandomState,
     >,
     pub(in crate::runtime) emitter_buffers:
-        DashMap<DomainNodeUnitRef, Arc<AtomicUsize>, RandomState>,
+        DashMap<DomainNodeUnitRef, Arc<EmitterHeldMessages>, RandomState>,
     pub(in crate::runtime) force_flush_by_domain:
         DashMap<DomainName, Arc<DomainForceFlush>, RandomState>,
     pub(in crate::runtime) node_quiesce_counters:

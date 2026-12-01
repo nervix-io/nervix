@@ -812,9 +812,10 @@ CREATE HTTP CLIENT partner CONFIG {
 A flush sends its requests in order and stops at the first one whose outcome is unresolved. That
 request and every request prepared after it stay retained, and records admitted while they wait
 queue behind them. A delivered request completes exactly its own record, and a rejected one resolves
-its record through the error arms; neither is sent again, even when its flush held other records
-that are retried. The retry resends the unresolved requests exactly as they were first sent, ahead
-of any request prepared later.
+its record through the error arms, each as its response arrives and before the next request is sent;
+neither is sent again, even when its flush held other records that are retried or a stop cuts the
+rest of it. The retry resends the unresolved requests exactly as they were first sent, ahead of any
+request prepared later.
 
 Transient retries start at `BACKOFF` and grow up to `MAX`. A `403` waits `MAX` from the first
 failure. A completed flush resets the backoff. The emitter retains unresolved work until it
