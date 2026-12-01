@@ -793,8 +793,8 @@ impl EmitterGeneralErrorHandler for EmitterConnectorContext {
     nervix::dispatch(reason = "the failure is formatted through its context's Display contract")
 )]
 pub(super) fn emitter_error_message<C: error_stack::Context>(error: &Report<C>) -> String {
-    if let Some(verification) = error.downcast_ref::<EntityVerificationError>() {
-        return verification.to_string();
+    if let Some(verification) = EntityVerificationError::description(error) {
+        return verification;
     }
     if let Some(missing) = error.downcast_ref::<MissingExternalEntity>() {
         return missing.to_string();

@@ -293,13 +293,29 @@ mod tests {
         );
         assert_eq!(fixture.observations().readiness, [false, false]);
 
+        topic.set_state(ProvisionedTopicState::Refused);
+        let Err(refused) = state.resume(&mut connector, &fixture).await else {
+            panic!("the probe should report that the topic is refused");
+        };
+        assert!(matches!(
+            refused.current_context(),
+            EmitterLifecycleError::ResumeMisconfigured { .. }
+        ));
+        assert_eq!(
+            refused.downcast_ref::<nervix_connector::EntityVerificationError>(),
+            Some(&nervix_connector::EntityVerificationError::Refused {
+                kind: "topic",
+                name: "orders".to_owned(),
+            }),
+        );
+
         topic.set_state(ProvisionedTopicState::Available);
         let ready = state.resume(&mut connector, &fixture).await;
         assert!(matches!(ready, Ok(EmitterResume::Ready)));
-        assert_eq!(topic.attempts().checks, 2);
+        assert_eq!(topic.attempts().checks, 3);
         assert_eq!(
             fixture.observations().readiness,
-            [false, false, false, true]
+            [false, false, false, false, true]
         );
     }
 

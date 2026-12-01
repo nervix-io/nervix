@@ -698,9 +698,10 @@ then hands the established transport to Lapin through `Connection::connector`. L
 reconnection stays off, so it asks that hook for a transport exactly once and runs the AMQP
 handshake over it, within what remains of the same budget. The ingestor then opens its channel, sets
 its prefetch window and starts its consumer, and the emitter opens its channel, selects publisher
-confirms under `ACK` and checks its queue, within the rest. `connect_timeout_ms` therefore bounds
-every step before the entity is ready, and a step that runs out of it is reported naming the key
-and its bound. The URI's `connection_timeout` query parameter has no effect.
+confirms under `ACK` and, when the host verifies it, looks up its queue or its exchange, within the
+rest. `connect_timeout_ms` therefore bounds every step before the entity is ready, and a step that
+runs out of it is reported naming the key and its bound. The URI's `connection_timeout` query
+parameter has no effect.
 
 Lapin's `hickory-dns` feature is deliberately not selected. It resolves through one process-wide
 async-rs resolver built on first use from the host's `/etc/resolv.conf`, which ignores the node's
@@ -718,10 +719,14 @@ a client certificate and receives none, is `TlsRefused`, naming the host and the
 1.3 that alert can arrive after the client's side of the handshake completed, on the first read of
 the AMQP handshake, and it is classified the same way there. A channel step that fails or runs out
 of the budget is reported beneath the ingestor's or emitter's own context for that step, with the
-elapsed deadline as its typed cause. An ingestor reports the failure as a resume failure and retries on
-its declared `RETRY POLICY`. An emitter reports an invalid address, CA file, client certificate,
-private key or deadline key as a configuration failure and every other connection failure as an
-resume failure, and the emitter host resumes the retained publisher on its backoff. Neither path
+elapsed deadline as its typed cause. A handshake or a channel step the broker answers by closing the
+connection or the channel keeps that answer, its reply code and text, as its typed cause, and the
+[declared outcome](#failure-and-observation) of its reply code decides how the entity waits: a
+refused login or a user without access is a misconfiguration, and any other answer a resume failure.
+An ingestor reports every other failure as a resume failure and retries on its declared `RETRY
+POLICY`. An emitter reports an invalid address, CA file, client certificate, private key or deadline
+key as a configuration failure when it opens and every other connection failure as a resume failure,
+and the emitter host resumes the retained publisher on its backoff. Neither path
 acknowledges undelivered data: an ingestor that cannot connect holds no delivery, and an emitter that
 cannot connect confirms nothing, so the input stays unacknowledged until a later connection
 delivers it.
@@ -729,10 +734,11 @@ delivers it.
 Lapin runs a connection's IO on a thread of its own from the start of the AMQP handshake, and that
 thread ends only once its socket fails or the broker closes the connection. Before it hands the
 transport over, the connector therefore takes a second handle on the connection's TCP socket. Until
-the entity's channel is open, dropping that handle shuts the socket down, whether the budget ran
-out, a step failed or the caller stopped waiting, as a stopped resume or emitter start does; Lapin's
-loop then fails every read and write, ends with its thread, and closes the socket. A connection that
-opened lets the handle go. A connection that fails before its AMQP handshake has started no Lapin
+the ingestor's consumer has started or the emitter's destination is verified, dropping that handle
+shuts the socket down, whether the budget ran out, a step failed or the caller stopped waiting, as a
+stopped resume or emitter start does; Lapin's loop then fails every read and write, ends with its
+thread, and closes the socket. A connection that opened lets the handle go. A connection that fails
+before its AMQP handshake has started no Lapin
 thread. An established connection is not closed because its host's answer changed or expired; the
 next connection uses the new answer.
 
@@ -1261,8 +1267,8 @@ or scenario registration, but neither substitutes for observing the transport.
 
 | Side | What the entity declares |
 | --- | --- |
-| Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
-| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there and an example, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
+| Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
+| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
 | Client | Whether it is pooled and bounds its pool with `POOL SIZE`, who reads its `CONFIG` keys (Nervix, the driver, or Nervix while the driver reads the address URL's query or the object store's and catalog's property namespaces), and the options its statement writes, such as a WebSocket client's signaling protocol. Every client declares its CONFIG key names, required or optional presence, value type, confidentiality, file role and Nervix or driver ownership, and which of its entities read each key: every ingestor and emitter that references the client, or only its ingestors or only its emitters. Only a client both sides reference declares a key for one side; a SYSLOG client does. The registry enforces that declaration where a statement binds a client, at `CREATE` and at every alteration that changes the client: an entity refuses a client that sets a key only the other side reads, naming the key and the side that reads it. A key may also be conditioned on another key's declared choice, as a SYSLOG TLS file is on `protocol`, which `CREATE CLIENT` holds it to. What an entity demands of a client beyond those declarations is the entity's own rule, which it applies at the same binding: a SYSLOG LISTENER binds only a literal socket address, requires a TLS identity, and refuses `connect_timeout_ms` where it performs no handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
@@ -2869,8 +2875,9 @@ A partitioned topic has one producer for each partition. The emitter publishes w
 any of them, and each other partition registers with the next message routed to it, so one
 unavailable partition does not hold the others back.
 
-RabbitMQ isolates an uncertain publish's connection and channel before recovery and repeats its
-passive destination-existence check under the original connect budget. This is readiness validation,
+RabbitMQ isolates an uncertain publish's connection and channel before recovery, and the host's
+verification repeats its passive destination-existence check within the new connection's budget.
+This is readiness validation,
 not repeating configuration or resolving an SQS queue URL. A missing queue or exchange must still
 refuse recovery before the next write; otherwise an unrouteable `NO ACK` write could be discarded.
 
@@ -3986,8 +3993,15 @@ answer:
 - **RabbitMQ emitter.** `RABBITMQ QUEUE` and `RABBITMQ EXCHANGE` share one publisher, which writes a
   queue emitter's messages to the default exchange under the queue's name and an exchange emitter's
   to its exchange under each record's evaluated routing key, and refuses a key longer than an AMQP
-  short string as a rejection of its record. Each checks its queue or exchange with a passive
-  declaration when it opens, and a missing exchange is `EmitterOpenError::MissingExternalEntity`.
+  short string as a rejection of its record. Each looks its queue or exchange up with a passive
+  declaration in `verify_entity`, on the channel it is about to publish through, and the connection
+  stays in its opening state until the broker has answered it. `EntityVerificationError::Missing`
+  names a queue or an exchange the broker does not have, and `Refused` one its user may not look up.
+  Every close the broker sends is read once, by the crate's answer owner, against the
+  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares: 403 and 404 are
+  misconfigurations, the reply text of the size refusal is a rejection of its message, and every
+  other close is transient. A publish the broker answers with 404 names its exchange beneath the
+  misconfigured write, whose records stay unresolved for the host's retry.
   A record whose envelope carries `MANDATORY` is published mandatory, and a message the broker
   returns unrouted rejects its record in either mode. Under `ACK`, the driver can attach a return
   to another message's confirm. The shared `ConfirmationWindow` retains at most `MAX` messages
@@ -4021,7 +4035,8 @@ answer:
   reason from its connection's events, once for every channel it loses. The size refusal leaves the
   connection open, and the emitter opens its next channel on it; a message the broker had not
   confirmed ahead of the refused one may be in its queue, so the attempt then fails for the host's
-  retry. Any other loss is an infrastructure failure, and the host resumes the emitter. Lapin logs
+  retry. A close with 403 or 404 is a misconfiguration and any other loss an infrastructure failure;
+  after either the host resumes the emitter and verifies its destination again. Lapin logs
   every message the broker returns at `warn` with the whole message, its body and properties
   included, so the node drops that event beneath every trace filter
   ([The Node's Log](./errors-and-diagnostics.md#the-nodes-log)), and what the log carries about a
@@ -4316,9 +4331,12 @@ affected work.
   ingestor and a broker ingestor without a declared retry policy use the node's
   `runtime-reconnect-max`.
 
-An entity's external-code declaration can map numeric statuses, named codes such as SQLSTATE,
-and identified text matches where a driver provides only text. The capability matrix projects
-these mappings as `External outcomes`. The connector classifies the answer where it still has
+An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
+rows: an emitter in its external-code declaration, beside the code space `error.external_code`
+reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
+SQLSTATE, or identified text where a driver provides only text, as AMQP does for a message above
+RabbitMQ's `max_message_size`. The capability matrix projects these mappings as `External
+outcomes`. The connector classifies the answer where it still has
 the transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
 ### Verification of provisioned entities
@@ -4330,10 +4348,16 @@ lookup through its retained transport and existing deadline. The lookup never cr
 entity. Each readiness attempt records one connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
-its configured name. The host reports the misconfiguration in `DESCRIBE` and waits the retry
-policy's maximum delay. An outage during lookup leaves the entity's existence unknown and uses the
-transient retry schedule. The same instance retries until the lookup can succeed. An emitter's
-`GIVE UP AFTER` still applies to the work it holds.
+its configured name. When it refuses the lookup itself, such as for a user without permission, the
+typed cause names the entity the same way and says that access to it was refused. The host reports
+either misconfiguration in `DESCRIBE` and waits the retry policy's maximum delay. An outage during
+lookup leaves the entity's existence unknown and uses the transient retry schedule. `DESCRIBE`
+shows a refused or undecided lookup with the cause beneath it. The same instance retries until the
+lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.
+
+An ingestor whose `resume` is itself the lookup performs no separate one, and keeps the same typed
+cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer there, which
+the broker answers with the missing queue or the refused access.
 
 If a write reports that an entity disappeared, the connector retains a typed
 `MissingExternalEntity` cause in the failure report. The next attempt runs through readiness

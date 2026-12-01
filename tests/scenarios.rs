@@ -282,6 +282,7 @@ mod pulsar_producers;
 mod pulsar_readiness;
 mod pulsar_subscription_types;
 mod pulsar_subscriptions;
+mod rabbitmq_access;
 mod rabbitmq_envelope;
 mod rabbitmq_properties;
 mod redis_tls;
@@ -17707,6 +17708,7 @@ fn fake_kafka_topic_for_emitter(
     let state = match state.as_str() {
         "available" => ProvisionedTopicState::Available,
         "missing" => ProvisionedTopicState::Missing,
+        "refused" => ProvisionedTopicState::Refused,
         "unreachable" => ProvisionedTopicState::Unreachable,
         other => panic!("unknown topic state '{other}'"),
     };

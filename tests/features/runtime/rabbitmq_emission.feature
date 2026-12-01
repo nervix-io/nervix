@@ -302,3 +302,190 @@ Feature: RabbitMQ emission
       | filter                             |
       | info                               |
       | info,lapin::returned_messages=warn |
+
+  # The emitter checks its queue with a passive declaration before it publishes. Publishing through
+  # the default exchange to a queue that does not exist would lose the record without an answer.
+  @rabbitmq_outcomes
+  Scenario Outline: A RabbitMQ queue emitter names its missing queue, keeps its record and publishes it once the operator provisions the queue
+    Given RabbitMQ is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge unprovisioned-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ QUEUE EMITTER queued FROM events
+        TO broker QUEUE 'unprovisioned_{{test_id}}'
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "unprovisioned-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" DESCRIBE EMITTER "queued" on the leader node contains
+      """
+      misconfigured: RabbitMQ queue 'unprovisioned_{{test_id}}' does not exist
+      """
+    And within "30s" DESCRIBE EMITTER "queued" on the leader node contains
+      """
+      reconnect backoff: 2s
+      """
+    When the operator recreates RabbitMQ queue "unprovisioned_{{test_id}}" and observes it
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":1}
+      """
+    And within "30s" DESCRIBE EMITTER "queued" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size | mode                           |
+      | 1            | NO ACK                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  # The broker refuses a login by closing the connection, and a publish its user may not make by
+  # closing the channel, both with ACCESS_REFUSED. It took no message either way, so the record is
+  # published exactly once when the operator repairs it.
+  @rabbitmq_outcomes
+  Scenario Outline: A RabbitMQ emitter the broker refuses access keeps its record, is shown as misconfigured and publishes it once the operator repairs it
+    Given RabbitMQ is running
+    And RabbitMQ user "writer-{{test_id}}" connects at placeholder "rabbitmq_writer_addr"
+    And RabbitMQ user "writer-{{test_id}}" <standing>
+    And RabbitMQ exchange "guarded_{{test_id}}" of type direct exists
+    And RabbitMQ queue "guarded_{{test_id}}" is bound to exchange "guarded_{{test_id}}" with routing key "order.created"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "guarded_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64, category STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, category string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge guarded-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
+      CREATE RABBITMQ <entity> EMITTER guarded FROM events
+        TO broker <destination>
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "guarded-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1,"category":"order.created"}
+      """
+    Then within "30s" DESCRIBE EMITTER "guarded" on the leader node contains
+      """
+      misconfigured: <refusal>
+      """
+    And within "30s" DESCRIBE EMITTER "guarded" on the leader node contains
+      """
+      reconnect backoff: 2s
+      """
+    When the operator lets RabbitMQ user "writer-{{test_id}}" access everything
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":1,"category":"order.created"}
+      """
+    And within "30s" DESCRIBE EMITTER "guarded" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size | entity   | destination                                               | mode                               | standing                 | refusal                                                                                                             |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK SEQUENTIAL ACK TIMEOUT 30s     | is unknown to the broker | the AMQP handshake with RabbitMQ host '127.0.0.1' failed: RabbitMQ answered 403: ACCESS_REFUSED - Login was refused |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | is unknown to the broker | the AMQP handshake with RabbitMQ host '127.0.0.1' failed: RabbitMQ answered 403: ACCESS_REFUSED - Login was refused |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | NO ACK                             | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
+      | 3            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
+      | 1            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | ACK SEQUENTIAL ACK TIMEOUT 30s     | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
+
+  # Every attempt ends in an answer of the broker, so its reply code is what the emitter knows of the
+  # failure once it gives the record up, whether a login or the queue's lookup was answered.
+  @rabbitmq_outcomes
+  Scenario Outline: A RabbitMQ emitter that gives a record up reports the reply code the broker answered it with
+    Given RabbitMQ is running
+    And RabbitMQ user "writer-{{test_id}}" connects at placeholder "rabbitmq_writer_addr"
+    And RabbitMQ user "writer-{{test_id}}" <standing>
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE SCHEMA failed_event (
+        seq I64, error_code STRING, operation STRING, external_code STRING OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge abandoned-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
+      CREATE RABBITMQ QUEUE EMITTER abandoned FROM events
+        TO broker QUEUE 'abandoned_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s
+          RETRY POLICY BACKOFF 50ms MAX 200ms GIVE UP AFTER 1s
+          ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events
+          SET seq = input.seq,
+              error_code = error.class,
+              operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    And http payload is posted to host "abandoned-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1 | "error_code":"unavailable" | "operation":"publish" | "external_code":"<reply_code>"
+      """
+
+    Examples:
+      | cluster_size | standing                 | reply_code |
+      | 1            | is unknown to the broker | 403        |
+      | 3            | is unknown to the broker | 403        |
+      | 1            | may access everything    | 404        |
+      | 3            | may access everything    | 404        |

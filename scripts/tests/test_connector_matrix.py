@@ -32,6 +32,7 @@ def declarations():
                      "resolver": "not used"},
             "position": "replayable",
             "confirmation": "answered",
+            "external_outcomes": [],
             "bounds": {
                 "buffers": [{"holds": "messages prefetched per partition", "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
                 "waits": [{"wait": "connection setup", "bound": "driver default: socket.connection.setup.timeout.ms, 30 s"}],
@@ -83,13 +84,20 @@ def reasons():
 
 class ConnectorMatrixTests(unittest.TestCase):
     def test_external_outcomes_follow_the_compiled_declaration(self):
-        surface = declarations()
-        surface["emit"][0]["external_code"]["outcomes"] = [
+        outcomes = [
             {"answer": "403", "outcome": "misconfigured"},
             {"answer": "08006", "outcome": "transient"},
         ]
-        text = matrix.render_matrix(surface, reasons())
-        self.assertIn("| External outcomes | `403`: misconfigured<br>`08006`: transient |", text)
+        rendered = "| External outcomes | `403`: misconfigured<br>`08006`: transient |"
+        self.assertNotIn("External outcomes", matrix.render_matrix(declarations(), reasons()))
+
+        emitter = declarations()
+        emitter["emit"][0]["external_code"]["outcomes"] = outcomes
+        self.assertEqual(matrix.render_matrix(emitter, reasons()).count(rendered), 1)
+
+        ingestor = declarations()
+        ingestor["ingest"][0]["external_outcomes"] = outcomes
+        self.assertEqual(matrix.render_matrix(ingestor, reasons()).count(rendered), 1)
 
     def test_the_host_policy_follows_the_declaration(self):
         surface = declarations()

@@ -23,9 +23,17 @@ pub use exchange::*;
 pub use queue::*;
 
 mod address;
+mod answer;
 mod channel_closure;
 mod connection;
 mod offline_config;
 mod publisher;
+#[cfg(test)]
+mod stand_in_broker;
 pub use connection::RabbitMqConnectError;
 pub use offline_config::validate_client_configuration;
+
+/// What a lookup calls a queue, before its name.
+const QUEUE_ENTITY: &str = "RabbitMQ queue";
+/// What a lookup calls an exchange, before its name.
+const EXCHANGE_ENTITY: &str = "RabbitMQ exchange";

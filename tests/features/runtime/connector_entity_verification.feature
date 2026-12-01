@@ -4,7 +4,7 @@ Feature: Verification of provisioned connector entities
   Background:
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
 
-  Scenario Outline: An emitter distinguishes a missing topic from an interrupted check and recovers
+  Scenario Outline: An emitter distinguishes a missing topic, a refused one and an interrupted check, and recovers
     Given a <cluster_size> node nervix cluster is started
     And fake Kafka emitter "checked" sees topic "orders" as <state>
     And constructions of emitter "checked" are observed
@@ -40,11 +40,13 @@ Feature: Verification of provisioned connector entities
     And emitter "checked" has been constructed exactly 1 times
 
     Examples:
-      | cluster_size | state       | status          | message                         |
-      | 1            | missing     | misconfigured   | topic 'orders' does not exist   |
-      | 3            | missing     | misconfigured   | topic 'orders' does not exist   |
-      | 1            | unreachable | transient error | could not verify topic 'orders' |
-      | 3            | unreachable | transient error | could not verify topic 'orders' |
+      | cluster_size | state       | status          | message                                                                                           |
+      | 1            | missing     | misconfigured   | topic 'orders' does not exist                                                                     |
+      | 3            | missing     | misconfigured   | topic 'orders' does not exist                                                                     |
+      | 1            | refused     | misconfigured   | access to topic 'orders' was refused: the fake broker does not let the client read topic 'orders' |
+      | 3            | refused     | misconfigured   | access to topic 'orders' was refused: the fake broker does not let the client read topic 'orders' |
+      | 1            | unreachable | transient error | could not verify topic 'orders'                                                                   |
+      | 3            | unreachable | transient error | could not verify topic 'orders'                                                                   |
 
   Scenario Outline: An emitter checks its topic once before retrying a missing-entity write
     Given a <cluster_size> node nervix cluster is started

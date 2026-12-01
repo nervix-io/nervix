@@ -355,6 +355,7 @@ class InventoryTests(unittest.TestCase):
             "syslog-listener-metadata",
             "rabbitmq-client-address",
             "rabbitmq-amqp-properties",
+            "rabbitmq-broker-answers",
             "syslog-message-encoding",
             "syslog-encoding-bounds",
             "syslog-message-malformed",

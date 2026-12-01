@@ -2604,6 +2604,7 @@ entity = "RABBITMQ QUEUE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/rabbitmq_exchange_emission.feature", scenario = "MANDATORY rejects a record its deleted queue can no longer receive" },
   { feature = "tests/features/runtime/emitter_batch_brokers.feature", scenario = "A batch within MAX SIZE that the destination cannot carry is rejected with every member" },
+  { feature = "tests/features/runtime/rabbitmq_emission.feature", scenario = "A RabbitMQ emitter that gives a record up reports the reply code the broker answered it with" },
 ]
 
 [[capability]]

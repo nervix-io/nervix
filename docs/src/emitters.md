@@ -2028,7 +2028,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
-| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return or channel close; for example `312` |
+| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
+| External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the queue check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection. |
@@ -2072,7 +2073,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
-| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return or channel close; for example `312` |
+| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
+| External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the exchange check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection.<br>A routing key longer than the 255 bytes an AMQP short string carries is not sent; its record is rejected. |
@@ -2167,10 +2169,21 @@ envelope fields. The same operations apply to an `EXCHANGE` emitter. `SHOW CREAT
 
 #### Unroutable messages and publishing outcomes
 
-Nervix never declares an exchange or a binding. When an exchange emitter opens, it checks that its
-exchange exists with a passive declaration; while it is missing, the emitter stays unavailable with
-`RabbitMQ exchange '<name>' does not exist` as its [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle), confirms nothing, so its input
-stays unacknowledged, and opens on its `RETRY POLICY` backoff once the exchange is declared.
+Nervix never declares a queue, an exchange or a binding. Whenever it connects, the emitter checks
+that its queue or its exchange exists with a passive declaration before it publishes. While the
+broker has none of that name, `DESCRIBE EMITTER` shows `RabbitMQ queue '<name>' does not exist` or
+`RabbitMQ exchange '<name>' does not exist` on its
+[`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), and the
+emitter publishes nothing: it confirms nothing, so its input stays unacknowledged, and checks again
+after its `RETRY POLICY`'s `MAX` until the operator provisions it. An exchange deleted beneath the
+emitter is answered to its next publish. The broker takes no message published after the deletion,
+and the emitter names the exchange the same way and keeps the records it could not publish.
+
+A login the broker refuses, a publish the client's user has no write access for, and a destination
+the user may not look up are setup problems too. The broker answers each with `ACCESS_REFUSED`,
+which `DESCRIBE EMITTER` shows on the same line, and the emitter keeps its records and tries again
+after `MAX` until the operator repairs it. Under `GIVE UP AFTER`, a record the emitter gives up on
+carries the broker's reply code, such as `403`, as `error.external_code`.
 
 A message no binding routes, such as one whose key no binding of a direct exchange names or one for
 a queue deleted under a `RABBITMQ QUEUE` emitter, is the broker's to drop unless the emitter writes
@@ -2233,7 +2246,8 @@ an IPv6 address in brackets, is connected to as written. Resolution, the TCP con
 under `ACK` and checking the queue or the exchange share the client's `connect_timeout_ms`, 30 seconds when it is
 left out; the broker certificate must name the host `addr` names. A connection that fails or runs
 out of that deadline, including a name that does not resolve, leaves the emitter unavailable with
-the failure as its transient error; it confirms nothing, so its input stays unacknowledged, and it
+the failure as its transient error, unless the broker refused the login or the destination; it
+confirms nothing, so its input stays unacknowledged, and it
 reopens on its `RETRY POLICY` backoff. The emitter reads the client's `addr`, trusts its
 `tls_ca_file` and presents its `tls_cert_file` and `tls_key_file` as a RabbitMQ ingestor does; see
 [RabbitMQ](./ingestors.md#rabbitmq). A broker that refuses the TLS session leaves the emitter
