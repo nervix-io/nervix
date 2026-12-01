@@ -4046,13 +4046,13 @@ answer:
   use, which it reads on the node's bounded executor. It makes no lookup and no connection. A client
   it cannot read fails the ingestor's start, and a later resume reads no file. `resume` opens the
   instance's one dedicated connection and returns ready once Redis confirmed the subscription; a
-  connection that is lost afterwards fails the read, and the host resumes the same instance. The
-  instance hands over one message at a time. Acknowledging or rejecting a message does nothing,
-  because Redis keeps none for a subscriber: the entity declares `none` as its position class and as
-  its acknowledgement confirmation. Its host policy declares that a unit runs on the node it is
-  scheduled on, that an intake leaves with its ingest group and that the node's resolver is
-  required. Its quiesce modes, `BUFFER` and `DROP`, keep the host reading while the ingestor is
-  paused.
+  connection that is lost afterwards fails the read, and the host resumes the same instance on its
+  [retry cadence](#retry-cadence). The instance hands over one message at a time. Acknowledging or
+  rejecting a message does nothing, because Redis keeps none for a subscriber: the entity declares
+  `none` as its position class and as its acknowledgement confirmation. Its host policy declares
+  that a unit runs on the node it is scheduled on, that an intake leaves with its ingest group and
+  that the node's resolver is required. Its quiesce modes, `BUFFER` and `DROP`, keep the host reading
+  while the ingestor is paused.
 
   The emitter implements `RecordEmitter` and opens no connection of its own. `RedisCommandPool`
   implements `PooledClient`: the host opens the pool once for the named client on the node and leases
