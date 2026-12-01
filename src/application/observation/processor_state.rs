@@ -28,10 +28,11 @@ use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterSchedule, CreateCorrelator,
     CreateDeduplicator, CreateRelay, CreateReorderer, CreateSchema, CreateWindowProcessor,
     DomainName, DomainNodeRef, DomainSchedule, Expression, FieldScope, ModelKind, NodeRef,
-    ParseAsType, ProcessorStateSection, ResolvedParametrization, ResolvedStateBranchSelection,
-    ScheduledNode, SchemaField, ShowProcessorState, StateInspectedProcessor,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionPosition, StateInspectionRejection, StateInspectionStage, Unit,
+    NodeSchedule, ParseAsType, ProcessorStateSection, ResolvedParametrization,
+    ResolvedStateBranchSelection, ScheduledDomain, ScheduledNode, SchemaField, ShowProcessorState,
+    StateInspectedProcessor, StateInspectionBranchSelection, StateInspectionCounts,
+    StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
+    Unit,
 };
 use nervix_primitives::time::timeout;
 
@@ -69,7 +70,7 @@ struct SectionLayout {
 
 /// The configuration an inspection of one processor reads at one committed control cut.
 struct ProcessorLayout {
-    node: ScheduledNode,
+    scheduled: NodeSchedule,
     sections: Vec<SectionLayout>,
     moving_partitions: Option<nervix_models::ResolvedParametrizerPartitions>,
     _metadata: Option<nervix_execution::Reservation>,
@@ -225,16 +226,17 @@ fn branch_fields(node: &ScheduledNode) -> Vec<SchemaField> {
 
 /// The scheduled processor an inspection names, with the sections its state is read as.
 fn processor_layout(
-    schedule: &DomainSchedule,
+    scheduled: &ScheduledDomain,
     processor: &NodeRef,
 ) -> Result<ProcessorLayout, StateInspectionRejection> {
+    let schedule = &scheduled.schedule;
     let mut layout = match processor.kind {
         ModelKind::Reorderer => {
-            let reorderer = schedule
+            let reorderer = scheduled
                 .scheduled::<CreateReorderer>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let payload = relay_schema_fields(schedule, reorderer.config.from.relays())?;
-            let branch = branch_fields(reorderer.node);
+            let branch = branch_fields(reorderer.placed.node);
             let sensitive_keys = reorderer
                 .config
                 .order_by
@@ -242,7 +244,7 @@ fn processor_layout(
                 .map(|expression| reads_sensitive_field(expression, &payload, &branch))
                 .collect();
             Ok(ProcessorLayout {
-                node: reorderer.node.clone(),
+                scheduled: reorderer.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![SectionLayout {
@@ -253,13 +255,13 @@ fn processor_layout(
             })
         }
         ModelKind::Correlator => {
-            let correlator = schedule
+            let correlator = scheduled
                 .scheduled::<CreateCorrelator>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let left = relay_schema_fields(schedule, correlator.config.left.relays())?;
             let right = relay_schema_fields(schedule, correlator.config.right.relays())?;
             Ok(ProcessorLayout {
-                node: correlator.node.clone(),
+                scheduled: correlator.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![
@@ -277,11 +279,11 @@ fn processor_layout(
             })
         }
         ModelKind::Deduplicator => {
-            let deduplicator = schedule
+            let deduplicator = scheduled
                 .scheduled::<CreateDeduplicator>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let payload = relay_schema_fields(schedule, deduplicator.config.from.relays())?;
-            let branch = branch_fields(deduplicator.node);
+            let branch = branch_fields(deduplicator.placed.node);
             let sensitive_keys = deduplicator
                 .config
                 .deduplicate_on
@@ -289,7 +291,7 @@ fn processor_layout(
                 .map(|expression| reads_sensitive_field(expression, &payload, &branch))
                 .collect();
             Ok(ProcessorLayout {
-                node: deduplicator.node.clone(),
+                scheduled: deduplicator.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![SectionLayout {
@@ -299,7 +301,7 @@ fn processor_layout(
                 }],
             })
         }
-        ModelKind::WindowProcessor => window_layout(schedule, processor),
+        ModelKind::WindowProcessor => window_layout(scheduled, processor),
         _ => Err(StateInspectionRejection::UnknownEntity),
     }?;
     if let ModelKind::Deduplicator | ModelKind::WindowProcessor = processor.kind
@@ -307,7 +309,7 @@ fn processor_layout(
             parametrizer,
             partitions,
             ..
-        }) = &layout.node.resolved_parametrization
+        }) = &layout.scheduled.node.resolved_parametrization
         && schedule.partition_transition_of(parametrizer).is_some()
     {
         layout.moving_partitions = Some(*partitions);
@@ -316,10 +318,11 @@ fn processor_layout(
 }
 
 fn window_layout(
-    schedule: &DomainSchedule,
+    scheduled: &ScheduledDomain,
     processor: &NodeRef,
 ) -> Result<ProcessorLayout, StateInspectionRejection> {
-    let window = schedule
+    let schedule = &scheduled.schedule;
+    let window = scheduled
         .scheduled::<CreateWindowProcessor>(processor.identifier.clone())
         .ok_or(StateInspectionRejection::UnknownEntity)?;
     let payload = relay_schema_fields(schedule, window.config.from.relays())?;
@@ -372,7 +375,7 @@ fn window_layout(
         });
     }
     Ok(ProcessorLayout {
-        node: window.node.clone(),
+        scheduled: window.placed.cloned(),
         moving_partitions: None,
         _metadata: None,
         sections,
@@ -516,7 +519,7 @@ fn unit_replicas(
     placement: &nervix_models::ScheduledUnit,
     owner: &nervix_models::ClusterNodeName,
 ) -> Vec<nervix_models::ClusterNodeName> {
-    if node.config.executes_on_every_cluster_node() {
+    if node.executes_on_every_cluster_node() {
         return Vec::new();
     }
     placement
@@ -551,21 +554,18 @@ fn cursor_reads_this_state(
     cursor: &StateInspectionCursor,
     domain: &DomainName,
     processor: &NodeRef,
-    node: &ScheduledNode,
+    scheduled: &NodeSchedule,
     revision: u64,
     selection: StateInspectionBranchSelection,
 ) -> bool {
-    let unit = match &cursor.position {
-        StateInspectionPosition::AfterUnit(unit) | StateInspectionPosition::Rows { unit, .. } => {
-            unit
-        }
-    };
+    let (StateInspectionPosition::AfterUnit(unit) | StateInspectionPosition::Rows { unit, .. }) =
+        &cursor.position;
     cursor.domain == *domain
         && cursor.entity == *processor
-        && cursor.schema == node.schema_fingerprint
+        && cursor.schema == scheduled.node.schema_fingerprint
         && cursor.control_revision == revision
         && cursor.selection == selection
-        && node.units.contains_key(unit)
+        && scheduled.placement.unit(*unit).is_some()
 }
 
 /// The branch selector a `SHOW ... STATE` names, resolved against the processor's parametrization.
@@ -701,6 +701,7 @@ impl SessionServiceImpl {
             )
             .await?;
         let parametrization = layout
+            .scheduled
             .node
             .resolved_parametrization
             .as_ref()
@@ -754,7 +755,7 @@ impl SessionServiceImpl {
                 cursor,
                 domain,
                 &processor,
-                &layout.node,
+                &layout.scheduled,
                 state.revision,
                 selection,
             )
@@ -791,13 +792,13 @@ impl SessionServiceImpl {
             .capture_partition_inspection(&plan, &incarnations)
             .await?;
         let local = self.inner.consensus.local_node_id();
-        let mut units = plan.layout.node.units.iter().collect::<Vec<_>>();
-        units.sort_by_key(|(unit, _)| **unit);
+        let scheduled = &plan.layout.scheduled;
+        let units = &scheduled.placement.units;
         let mut output = Vec::new();
         let mut counts = StateInspectionCounts::default();
         let mut fingerprint = nervix_crypto::digest::Sha256::new();
         fingerprint.update(b"nervix/state-inspection/processor-owners");
-        fingerprint.update(plan.layout.node.schema_fingerprint.as_digest());
+        fingerprint.update(scheduled.node.schema_fingerprint.as_digest());
         let mut budget = InspectionBudget {
             rows: plan.rows,
             sections: plan.sections,
@@ -808,24 +809,24 @@ impl SessionServiceImpl {
             more: false,
             position: plan.cursor.as_ref().map(|cursor| cursor.position.clone()),
         };
-        for (unit, placement) in &units {
-            let owner = inspection_owner(&plan.layout.node, **unit, local)?;
+        for (&unit, placement) in units {
+            let owner = inspection_owner(scheduled, unit, local)?;
             let incarnation = incarnations
                 .get(&owner)
                 .copied()
                 .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-            let (skip, after) = resume_position(plan.cursor.as_ref(), **unit);
+            let (skip, after) = resume_position(plan.cursor.as_ref(), unit);
             let allowed = budget.allowed_rows(progress.closed, skip);
             let partition_exclusions = match &partitions {
-                Some(partitions) => Some(partitions.exclusions(**unit)?),
+                Some(partitions) => Some(partitions.exclusions(unit)?),
                 None => None,
             };
             let request = ReadProcessorStatePage {
                 domain: domain.clone(),
                 processor: plan.processor.clone(),
-                unit: **unit,
+                unit,
                 control_revision: plan.control_revision,
-                schema: plan.layout.node.schema_fingerprint,
+                schema: scheduled.node.schema_fingerprint,
                 selection: plan.selection,
                 partition_exclusions,
                 after,
@@ -836,13 +837,13 @@ impl SessionServiceImpl {
             };
             let page = self.processor_unit_page(request, &plan).await?;
             if let Some(partitions) = &partitions {
-                partitions.validate(**unit, &page.descriptor.partition_catalog)?;
+                partitions.validate(unit, &page.descriptor.partition_catalog)?;
             }
-            let replicas = unit_replicas(&plan.layout.node, placement, &owner);
+            let replicas = unit_replicas(&scheduled.node, placement, &owner);
             let descriptor = &page.descriptor;
             digest_unit_identity(
                 &mut fingerprint,
-                **unit,
+                unit,
                 &owner,
                 &replicas,
                 &descriptor.origin,
@@ -864,7 +865,7 @@ impl SessionServiceImpl {
             if progress.closed || skip || (supplied == 0 && !metadata) {
                 let unit_more = descriptor.more;
                 output.push(StateInspectionUnit {
-                    unit: **unit,
+                    unit,
                     owner,
                     replicas,
                     origin: descriptor.origin.clone(),
@@ -872,15 +873,15 @@ impl SessionServiceImpl {
                     sections: Vec::new(),
                     wasm: None,
                 });
-                progress.passed_without_rows(**unit, skip, unit_more);
+                progress.passed_without_rows(unit, skip, unit_more);
                 continue;
             }
             let encoded = self.encode_owner_page(&plan, page, budget.bytes).await?;
             budget.spend(&encoded)?;
             let unit_more = encoded.more || encoded.rows < supplied;
-            progress.passed_with_rows(**unit, after, &encoded, unit_more)?;
+            progress.passed_with_rows(unit, after, &encoded, unit_more)?;
             output.push(StateInspectionUnit {
-                unit: **unit,
+                unit,
                 owner,
                 replicas,
                 origin: encoded.origin,
@@ -905,7 +906,7 @@ impl SessionServiceImpl {
                 StateInspectionCursor {
                     domain: plan.domain,
                     entity: plan.processor,
-                    schema: plan.layout.node.schema_fingerprint,
+                    schema: plan.layout.scheduled.node.schema_fingerprint,
                     control_revision: plan.control_revision,
                     generations,
                     selection: plan.selection,
@@ -1103,10 +1104,14 @@ impl SessionServiceImpl {
                 &request.processor,
             )
             .await?;
-        if layout.node.schema_fingerprint != request.schema {
+        if layout.scheduled.node.schema_fingerprint != request.schema {
             return Err(StateInspectionRejection::StaleContinuation);
         }
-        if !layout.node.unit_executes_on(request.unit, local.node_id()) {
+        if !layout
+            .scheduled
+            .placed()
+            .unit_executes_on(request.unit, local.node_id())
+        {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
         let settings = self.inner.runtime.state_inspection_settings();
@@ -1282,24 +1287,22 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         processor: NodeRef,
-        node: &ScheduledNode,
+        scheduled: &NodeSchedule,
     ) -> Vec<String> {
         let state = self.inner.consensus.current_runtime_state().await;
         let incarnations = self.live_node_incarnations().await;
         let local = self.inner.consensus.local_node_id();
         let settings = self.inner.runtime.state_inspection_settings();
-        let partitioned = node.is_partitioned();
-        let mut units = node.units.keys().copied().collect::<Vec<_>>();
-        units.sort();
+        let partitioned = scheduled.placement.is_partitioned();
         let mut lines = Vec::new();
-        for unit in units {
+        for &unit in scheduled.placement.units.keys() {
             nervix_primitives::task::consume_budget().await;
             let prefix = if partitioned {
                 format!("{} ", unit.label_suffix().trim_start())
             } else {
                 String::new()
             };
-            let counts = match inspection_owner(node, unit, local) {
+            let counts = match inspection_owner(scheduled, unit, local) {
                 Ok(owner) => match incarnations.get(&owner).copied() {
                     Some(incarnation) => {
                         let request = ReadProcessorStatePage {
@@ -1307,7 +1310,7 @@ impl SessionServiceImpl {
                             processor: processor.clone(),
                             unit,
                             control_revision: state.revision,
-                            schema: node.schema_fingerprint,
+                            schema: scheduled.node.schema_fingerprint,
                             selection: StateInspectionBranchSelection::All,
                             partition_exclusions: None,
                             after: None,

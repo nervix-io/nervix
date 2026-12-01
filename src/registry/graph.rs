@@ -23,12 +23,12 @@ use nervix_dataflow_graph::{
     DataflowSchemaField,
 };
 #[cfg(test)]
-use nervix_models::ScheduledNode;
+use nervix_models::NodeSchedule;
 use nervix_models::{
     ConcreteBranchCoverage, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind,
     ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, SchemaField,
-    SchemaFingerprint,
+    ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
+    SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::Arc;
 use petgraph::{
@@ -71,8 +71,9 @@ pub(crate) struct UnattributedImpactTopology {
 
 impl ActiveGraph {
     pub(crate) fn from_scheduled_models(
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
     ) -> Result<Self, Report<RegistryError>> {
+        let schedule = &scheduled.schedule;
         let models = schedule
             .nodes
             .values()
@@ -84,7 +85,7 @@ impl ActiveGraph {
             .resolve_partition_topology(
                 &schedule.domain,
                 &schedule.partition_topology,
-                Some(schedule),
+                Some(scheduled),
                 None,
             )
             .map(std::borrow::Cow::into_owned)
@@ -119,7 +120,7 @@ impl ActiveGraph {
         &'a self,
         domain: &DomainName,
         topology: &nervix_models::PartitionTopology,
-        existing: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
         restored: Option<&nervix_models::PartitionTopologySnapshot>,
     ) -> Result<std::borrow::Cow<'a, Self>, Report<RegistryError>> {
         if !self.has_inherited_partitions {
@@ -140,8 +141,8 @@ impl ActiveGraph {
                     node.resolved_parametrization =
                         Some(parametrization.clone().with_partitions(epoch.partitions));
                 } else if parametrization.is_awaiting_topology()
-                    && let Some(previous) =
-                        existing.and_then(|schedule| schedule.nodes.get(&identity))
+                    && let Some(existing) = existing
+                    && let Some(previous) = existing.schedule.nodes.get(&identity)
                     && let Some(previous) = &previous.resolved_parametrization
                     && previous.same_key_as(parametrization)
                     && let Some(partitions) = previous.partitions()
@@ -159,7 +160,7 @@ impl ActiveGraph {
                     domain,
                     &ingestor.name,
                     topology,
-                    existing.and_then(|schedule| schedule.nodes.get(&identity)),
+                    existing.and_then(|existing| existing.node(&identity)),
                     restored
                         .and_then(|snapshot| snapshot.intake_units.get(&ingestor.name))
                         .copied(),
@@ -475,14 +476,14 @@ impl ActiveGraph {
     /// Every node of this graph as an unplaced schedule entry, carrying the parametrization and the
     /// schema fingerprint the registry resolved for it, before a scheduler decides where it runs.
     #[cfg(test)]
-    pub(crate) fn unplaced_schedule_nodes(&self) -> Vec<ScheduledNode> {
+    pub(crate) fn unplaced_schedule_nodes(&self) -> Vec<NodeSchedule> {
         let mut nodes = Vec::with_capacity(self.graph.node_count());
         for index in self.graph.node_indices() {
             let node = self
                 .graph
                 .node_weight(index)
                 .verified("this index came from the same graph, which is not modified here");
-            let mut scheduled = ScheduledNode::new(
+            let mut scheduled = NodeSchedule::new(
                 (*node.config).clone(),
                 self.schema_fingerprint_for_index(index),
             )
@@ -684,7 +685,11 @@ pub(crate) struct ActiveNode {
 }
 
 impl ActiveNode {
+    /// The units this node is scheduled as, none for a node nothing schedules.
     pub(in crate::registry) fn placement_units(&self) -> Vec<nervix_models::Unit> {
+        if !self.kind.is_schedulable() {
+            return Vec::new();
+        }
         super::unit_placement::UnitLayout::of(self)
             .units()
             .collect()

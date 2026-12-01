@@ -543,13 +543,14 @@ impl EntrypointPlans {
     pub(crate) fn from_scheduled_nodes(
         domain: &nervix_models::DomainName,
         nodes: &ScheduledNodes,
+        placement: &nervix_models::DomainPlacement,
         activation: &DomainActivationPlan,
         topology: &nervix_models::PartitionTopology,
         epochs: &BTreeMap<ParametrizerName, nervix_models::ParametrizerPartitionEpoch>,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         let routes = EntrypointRouteContext { activation };
         let mut plans = Self::default();
-        for node in nodes.values() {
+        for (identity, node) in nodes {
             match node.config.as_ref() {
                 Model::Ingestor(ingestor) => {
                     if node.identifier != ModelName::from(&ingestor.name) {
@@ -568,13 +569,14 @@ impl EntrypointPlans {
                             reference: source_ref,
                         }));
                     };
-                    let Some(first_unit) = node.units.keys().next().copied() else {
+                    let placed = placement.of(identity);
+                    let Some(first_unit) = placed.units.keys().next().copied() else {
                         // An inherited declaration has no intake lifetime before topology exists.
                         continue;
                     };
                     let mut plan = IngestorStartPlan::decide(
                         domain,
-                        node,
+                        placed,
                         first_unit,
                         ingestor,
                         source.config.as_ref(),
@@ -640,8 +642,8 @@ impl EntrypointPlans {
                         resolved_routes.push(route);
                     }
                     plan.ingestor.routes = resolved_routes;
-                    for unit in node.units.keys() {
-                        let mut plan = plan.for_unit(*unit, node);
+                    for unit in placed.units.keys() {
+                        let mut plan = plan.for_unit(*unit, placed);
                         if let super::ingestor_plan::IngestorInputPlan::Transport(transport) =
                             &mut plan.input
                             && let Some(observation) = topology.sources.get(&ingestor.name)
@@ -662,7 +664,7 @@ impl EntrypointPlans {
                                                 nervix_models::ExternalPartitionAssignment {
                                                     partitions,
                                                     readers: std::num::NonZeroU64::new(
-                                                        u64::try_from(node.units.len())
+                                                        u64::try_from(placed.units.len())
                                                             .verified("a unit count fits u64"),
                                                     )
                                                     .verified("this loop has at least one unit"),
@@ -679,7 +681,7 @@ impl EntrypointPlans {
                         }
                         plans
                             .ingestors
-                            .insert(NodeUnitRef::new(node.identity(), *unit), Arc::new(plan));
+                            .insert(NodeUnitRef::new(identity.clone(), *unit), Arc::new(plan));
                     }
                 }
                 Model::Reingestor(reingestor) => {
@@ -739,7 +741,7 @@ mod tests {
 
     use nervix_models::{
         AssignmentTarget, AssignmentTargetScope, CreateParametrizer, FieldReference, FieldScope,
-        ParametrizerEviction, ProcessorInputs, ProcessorOutputs,
+        ParametrizerEviction, ProcessorInputs, ProcessorOutputs, ScheduledDomain,
     };
 
     use super::*;
@@ -1041,19 +1043,24 @@ mod tests {
     ) {
         let mut models = domain_models();
         models.push(entrypoint);
-        let mut nodes = unplaced_schedule(models);
-        let mut node = nodes
+        let ScheduledDomain {
+            mut schedule,
+            placement,
+        } = unplaced_schedule(models);
+        let mut node = schedule
+            .nodes
             .shift_remove(&NodeRef::new(kind, named::<ModelName>(name)))
             .assured("the fixture schedules the node under its own name");
         node.identifier = named("renamed");
-        nodes.insert(node.identity(), node);
-        let domain = named::<nervix_models::DomainName>("sales");
-        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
-            .assured("the fixture surfaces resolve");
+        schedule.nodes.insert(node.identity(), node);
+        let activation =
+            DomainActivationPlan::from_scheduled_nodes(&schedule.domain, &schedule.nodes)
+                .assured("the fixture surfaces resolve");
 
         let error = EntrypointPlans::from_scheduled_nodes(
-            &domain,
-            &nodes,
+            &schedule.domain,
+            &schedule.nodes,
+            &placement,
             &activation,
             &nervix_models::PartitionTopology::default(),
             &BTreeMap::new(),

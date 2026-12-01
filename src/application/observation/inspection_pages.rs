@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use nervix_client_wire::{StateInspection, StateInspectionResult};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, FieldName, InspectionFormat,
-    ParseAsType, ScheduledNode, SchemaField, StateInspectionCounts, StateInspectionPosition,
+    NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts, StateInspectionPosition,
     StateInspectionRejection, Unit,
 };
 
@@ -167,14 +167,15 @@ pub(super) fn inspection_refusal(
 /// The node that answers an inspection of `unit`: its execution node, or this node when the unit
 /// executes on every node, this one included.
 pub(super) fn inspection_owner(
-    node: &ScheduledNode,
+    node: &NodeSchedule,
     unit: Unit,
     local: &ClusterNodeName,
 ) -> Result<ClusterNodeName, StateInspectionRejection> {
-    if let Some(owner) = node.unit_execution_node(unit) {
+    let placed = node.placed();
+    if let Some(owner) = placed.unit_execution_node(unit) {
         return Ok(owner.clone());
     }
-    if node.unit_executes_on(unit, local) {
+    if placed.unit_executes_on(unit, local) {
         return Ok(local.clone());
     }
     Err(StateInspectionRejection::OwnerUnavailable)

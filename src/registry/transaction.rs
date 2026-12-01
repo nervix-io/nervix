@@ -23,15 +23,16 @@ use nervix_models::{
     EntityLabelTarget, EntityLabels, ExecutionStepImpactReport, ForceFlushImpact,
     ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEffects, ImpactNodeCoverage,
     ImpactPlanningBasis, ImpactReportCompleteness, ImpactReportError, ImpactTopology,
-    ImpactTopologyEdge, ModelChangeAspect, ModelIndex, MutateEntityLabels, NodeRef,
+    ImpactTopologyEdge, ModelChangeAspect, ModelIndex, MutateEntityLabels, NodeRef, NodeUnitRef,
     OperationImpactReason, OperationImpactReport, OwnershipMoveImpact, ParametrizerName,
     ParametrizerPartitions, PauseRequirement, PlannedExecutionStepImpact, QuiesceLevel,
     QuiesceSubgraph, RebuildImpact, RebuildReason, RequestedResourceVersion, ResetWasmState,
     ResolvedParametrizerPartitions, ResourceBindingImpact, ResourceCatalogAction,
     ResourceCatalogImpact, ResourceName, ResourceUploads, ResourceVersionResolutionError,
-    StateBranchSelectionError, StateResetImpact, Statement, TransactionCommitPlanStep,
-    TransactionCommitStepKind, TransactionImpactReport, TransactionOperation,
-    TransactionOperationNumber, TransactionOperationRange, TransactionPosition,
+    ScheduledDomain, StateBranchSelectionError, StateResetImpact, Statement,
+    TransactionCommitPlanStep, TransactionCommitStepKind, TransactionImpactReport,
+    TransactionOperation, TransactionOperationNumber, TransactionOperationRange,
+    TransactionPosition,
 };
 use thiserror::Error;
 
@@ -58,7 +59,7 @@ pub(crate) struct TransactionPlanningSnapshot {
     /// resolved against these, so `LATEST` names the highest version completed when this snapshot
     /// was captured.
     pub(crate) resource_uploads: ResourceUploads,
-    pub(crate) schedule: Option<DomainSchedule>,
+    pub(crate) schedule: Option<ScheduledDomain>,
     pub(crate) basis: ImpactPlanningBasis,
     pub(crate) operation_references: Vec<CommandExecutionReference>,
 }
@@ -66,7 +67,7 @@ pub(crate) struct TransactionPlanningSnapshot {
 /// The schedule decision supplied to the ordered planner from the same captured topology inputs.
 #[derive(Debug, Clone)]
 pub(crate) struct TransactionScheduleDecision {
-    pub(crate) schedule: Option<DomainSchedule>,
+    pub(crate) schedule: Option<ScheduledDomain>,
     pub(crate) ownership_moves: CanonicalImpactSet<OwnershipMoveImpact>,
 }
 
@@ -94,7 +95,8 @@ pub(crate) enum PlannedTransactionStepKind {
     ResetWasmState {
         reset: Box<ResetWasmState>,
         request: CommandExecutionReference,
-        schedule: Box<DomainSchedule>,
+        /// The units whose guest state the step resets.
+        units: Vec<NodeUnitRef>,
     },
 }
 
@@ -102,8 +104,8 @@ pub(crate) enum PlannedTransactionStepKind {
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedModelTransactionStep {
     pub(crate) planned: Option<PlannedMutations>,
-    pub(crate) expected_schedule: Option<DomainSchedule>,
-    pub(crate) schedule: Option<DomainSchedule>,
+    pub(crate) expected_schedule: Option<ScheduledDomain>,
+    pub(crate) schedule: Option<ScheduledDomain>,
     pub(crate) no_op_operations: BTreeSet<TransactionOperationNumber>,
     pub(crate) model_gate: EntityGatePlan,
     pub(crate) ownership_gate: EntityGatePlan,
@@ -315,7 +317,7 @@ struct ModelRunPlan {
     operations: Vec<PendingOperationImpact>,
     step: PlannedTransactionStep,
     candidate_models: ModelIndex,
-    schedule: Option<DomainSchedule>,
+    schedule: Option<ScheduledDomain>,
 }
 
 struct ModelRunPlanningInput<'a> {
@@ -325,7 +327,7 @@ struct ModelRunPlanningInput<'a> {
     resources: &'a BTreeMap<ResourceName, EntityLabels>,
     resource_uploads: &'a ResourceUploads,
     base_models: ModelIndex,
-    current_schedule: Option<DomainSchedule>,
+    current_schedule: Option<ScheduledDomain>,
     statements: &'a [Statement],
     first_operation_index: usize,
     allow_incomplete: bool,
@@ -398,8 +400,8 @@ struct ModelImpactInput<'a> {
     touched_by_node: &'a BTreeMap<NodeRef, Vec<TransactionOperationNumber>>,
     fallback_attribution: &'a ImpactAttribution,
     planned: Option<&'a PlannedMutations>,
-    current_schedule: Option<&'a DomainSchedule>,
-    next_schedule: Option<&'a DomainSchedule>,
+    current_schedule: Option<&'a ScheduledDomain>,
+    next_schedule: Option<&'a ScheduledDomain>,
     ownership_moves: &'a CanonicalImpactSet<OwnershipMoveImpact>,
     schedule_delta: &'a ScheduleDelta,
     running: bool,
@@ -409,18 +411,19 @@ impl Registry {
     pub(crate) fn restore_transaction_commit_step(
         domain: &DomainName,
         current_models: ModelIndex,
-        expected_schedule: Option<DomainSchedule>,
+        expected_schedule: Option<ScheduledDomain>,
         step: TransactionCommitPlanStep,
     ) -> Result<PlannedTransactionStep, Report<TransactionPlanningError>> {
         let operation = step.impact.operations().first();
         let kind = match step.kind {
             TransactionCommitStepKind::Models {
                 transitions,
-                schedule,
+                writes,
                 no_op_operations,
                 model_gate,
                 ownership_gate,
             } => {
+                let schedule = writes.applied_to(expected_schedule.as_ref());
                 let operation_count = step.impact.operations().operation_count().get();
                 let planned = Self::restore_transaction_model_plan(
                     domain,
@@ -433,7 +436,7 @@ impl Registry {
                     plan: Box::new(PlannedModelTransactionStep {
                         planned: Some(planned),
                         expected_schedule,
-                        schedule: schedule.map(|schedule| *schedule),
+                        schedule,
                         no_op_operations: no_op_operations.into_iter().collect(),
                         model_gate: EntityGatePlan::from_commit_plan(model_gate),
                         ownership_gate: EntityGatePlan::from_commit_plan(ownership_gate),
@@ -455,11 +458,11 @@ impl Registry {
             TransactionCommitStepKind::ResetWasmState {
                 reset,
                 request,
-                schedule,
+                units,
             } => PlannedTransactionStepKind::ResetWasmState {
                 reset,
                 request,
-                schedule,
+                units,
             },
         };
         Ok(PlannedTransactionStep {
@@ -480,7 +483,7 @@ impl Registry {
     where
         F: FnMut(
             Option<ActiveGraph>,
-            Option<&DomainSchedule>,
+            Option<&ScheduledDomain>,
             &ImpactAttribution,
         ) -> Result<TransactionScheduleDecision, Report<super::RegistryError>>,
     {
@@ -508,7 +511,7 @@ impl Registry {
         I: FnOnce(&ModelIndex, &BTreeMap<ResourceName, EntityLabels>) -> T,
         F: FnMut(
             Option<ActiveGraph>,
-            Option<&DomainSchedule>,
+            Option<&ScheduledDomain>,
             &ImpactAttribution,
         ) -> Result<TransactionScheduleDecision, Report<super::RegistryError>>,
     {
@@ -696,11 +699,11 @@ impl Registry {
                     reasons = planned.reasons;
                     contribution = planned.effects;
                     pause = planned.pause;
-                    current_schedule = Some(planned.schedule.clone());
+                    current_schedule = Some(planned.schedule);
                     kind = PlannedTransactionStepKind::ResetWasmState {
                         reset: Box::new(reset.clone()),
                         request: request.clone(),
-                        schedule: Box::new(planned.schedule),
+                        units: planned.units,
                     };
                 }
                 _ => {
@@ -761,7 +764,7 @@ impl Registry {
     where
         F: FnMut(
             Option<ActiveGraph>,
-            Option<&DomainSchedule>,
+            Option<&ScheduledDomain>,
             &ImpactAttribution,
         ) -> Result<TransactionScheduleDecision, Report<super::RegistryError>>,
     {
@@ -833,7 +836,7 @@ impl Registry {
 
             ensure_branch_partitions_change_is_settled(
                 domain,
-                current_schedule.as_ref(),
+                current_schedule.as_ref().map(|current| &current.schedule),
                 statement,
                 number,
             )?;
@@ -1076,14 +1079,14 @@ fn ensure_domain_not_paused(
 fn schedule_model_run<F>(
     domain: &DomainName,
     planned: Option<&PlannedMutations>,
-    current_schedule: Option<DomainSchedule>,
+    current_schedule: Option<ScheduledDomain>,
     attribution: &ImpactAttribution,
     schedule: &mut F,
 ) -> Result<(TransactionScheduleDecision, QuiesceLevel), Report<TransactionPlanningError>>
 where
     F: FnMut(
         Option<ActiveGraph>,
-        Option<&DomainSchedule>,
+        Option<&ScheduledDomain>,
         &ImpactAttribution,
     ) -> Result<TransactionScheduleDecision, Report<super::RegistryError>>,
 {
@@ -1095,11 +1098,14 @@ where
         // plans no ownership move.
         if planned.changes_only_metadata()
             && let Some(current) = current_schedule.as_ref()
-            && let Some(schedule) = planned.definitions_in_place(current)
+            && let Some(schedule) = planned.definitions_in_place(&current.schedule)
         {
             return Ok((
                 TransactionScheduleDecision {
-                    schedule: Some(schedule),
+                    schedule: Some(ScheduledDomain {
+                        schedule,
+                        placement: current.placement.clone(),
+                    }),
                     ownership_moves: CanonicalImpactSet::default(),
                 },
                 planned.quiesce().level(),
@@ -1407,7 +1413,11 @@ fn complete_model_impact(input: ModelImpactInput<'_>) -> CompletedModelImpact {
         && schedule_delta.quiesce_level() != QuiesceLevel::DomainPause
         && !model_gate_entities.is_empty()
     {
-        EntityGatePlan::for_model_change(current_schedule, model_gate_entities, model_gate_roots)
+        EntityGatePlan::for_model_change(
+            current_schedule.map(|current| &current.schedule),
+            model_gate_entities,
+            model_gate_roots,
+        )
     } else {
         EntityGatePlan::default()
     };
@@ -1743,8 +1753,8 @@ fn dynamic_update_activations(
 
 fn add_ownership_pause_nodes(
     gate: &EntityGatePlan,
-    current: Option<&DomainSchedule>,
-    desired: Option<&DomainSchedule>,
+    current: Option<&ScheduledDomain>,
+    desired: Option<&ScheduledDomain>,
     ownership_moves: &CanonicalImpactSet<OwnershipMoveImpact>,
     fallback_attribution: &ImpactAttribution,
     nodes: &mut BTreeMap<ImpactNodeCoverage, BTreeSet<TransactionOperationNumber>>,
@@ -1764,8 +1774,8 @@ fn add_ownership_pause_nodes(
             .entry(entity.clone())
             .or_default()
             .extend(entity_attribution.operations().iter().copied());
-        for schedule in [current, desired].into_iter().flatten() {
-            let Some(scheduled) = schedule.nodes.get(entity) else {
+        for domain in [current, desired].into_iter().flatten() {
+            let Some(scheduled) = domain.schedule.nodes.get(entity) else {
                 continue;
             };
             nodes
@@ -1778,12 +1788,12 @@ fn add_ownership_pause_nodes(
 
 fn add_model_gate_pause_nodes(
     gate: &EntityGatePlan,
-    current: Option<&DomainSchedule>,
+    current: Option<&ScheduledDomain>,
     fallback_attribution: &ImpactAttribution,
     nodes: &mut BTreeMap<ImpactNodeCoverage, BTreeSet<TransactionOperationNumber>>,
     by_entity: &mut BTreeMap<NodeRef, BTreeSet<TransactionOperationNumber>>,
 ) {
-    let Some(schedule) = current else {
+    let Some(ScheduledDomain { schedule, .. }) = current else {
         return;
     };
     for entity in &gate.affected_entities() {
@@ -1808,14 +1818,16 @@ fn add_model_gate_pause_nodes(
 fn attributed_gate_boundaries(
     model_gate: &EntityGatePlan,
     ownership_gate: &EntityGatePlan,
-    current: Option<&DomainSchedule>,
-    desired: Option<&DomainSchedule>,
+    current: Option<&ScheduledDomain>,
+    desired: Option<&ScheduledDomain>,
     entity_operations: &BTreeMap<NodeRef, BTreeSet<TransactionOperationNumber>>,
     fallback_attribution: &ImpactAttribution,
 ) -> Vec<AttributedGateBoundary> {
     if current.is_none() && desired.is_none() {
         return Vec::new();
     }
+    let current = current.map(|current| &current.schedule);
+    let desired = desired.map(|desired| &desired.schedule);
     let mut boundaries =
         BTreeMap::<nervix_models::ImpactGateBoundary, BTreeSet<TransactionOperationNumber>>::new();
     for (gate, schedules) in [

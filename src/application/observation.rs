@@ -49,10 +49,10 @@ use nervix_models::{
     DescribeIngestor, DescribeJunction, DescribeLookup, DescribePlacement, DescribeReingestor,
     DescribeRelay, DescribeReorderer, DescribeResource, DescribeUdf, DescribeWasmProcessor,
     DescribeWindowProcessor, DomainName, DomainStatus, EmitterName, FieldName, IngestorName,
-    LookupName, LookupQuery, Model, ModelKind, ModelName, NodeRef, ParseAsType,
+    LookupName, LookupQuery, Model, ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType,
     ResourceDescription, ResourceId, ResourceName, ResourceUsage, ResourceVersion,
-    ResourceVersionDescription, ResourceVersionEntries, ScheduledNode, SchemaName,
-    UniquelyKindedModel, Unit, UnitKind,
+    ResourceVersionDescription, ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit,
+    UnitKind,
 };
 use nervix_vm::window::{WindowAggregateProgram, lower_window_assignments};
 use tracing::{debug, warn};
@@ -76,7 +76,7 @@ use super::{
         placement_rule_runtime_nodes, placement_rule_scope, runtime_ingestor_describe_to_envelope,
     },
     model_mutation::{command_described, command_error, command_failure, command_ok},
-    placement_groups::PlacementGroupIndex,
+    placement_groups::PlacementGroupHosts,
     session_service::SessionServiceImpl,
     subscription::{
         SubscriptionTarget, branch_key_from_filter, parse_subscription_literal,
@@ -94,14 +94,14 @@ mod wasm_state;
 /// that places it while its domain is running.
 struct DescribedModel<M> {
     config: M,
-    scheduled: Option<ScheduledNode>,
+    scheduled: Option<NodeSchedule>,
 }
 
 /// The hash map a lookup query reaches, as the cluster schedule describes it: the lookup model,
 /// the scheduled node that owns it, and the declared type of its key field.
 struct LookupTarget {
     lookup: CreateLookup,
-    node: ScheduledNode,
+    node: NodeSchedule,
     key_ty: ParseAsType,
 }
 
@@ -221,15 +221,9 @@ impl SessionServiceImpl {
             parametrization,
             ..
         } = target;
-        let schedule = self.inner.consensus.current_schedule().await;
-        let scheduled_relay = if let Some(domain_schedule) = schedule.domain(domain) {
-            domain_schedule.nodes.get(&NodeRef::new(
-                ModelKind::Relay,
-                ModelName::from(&describe.relay),
-            ))
-        } else {
-            None
-        };
+        let scheduled_relay = self
+            .scheduled_model_node(domain, ModelKind::Relay, &describe.relay)
+            .await;
         let filter = match validate_subscription_bindings(
             &ack_model.name,
             &parametrization,
@@ -327,7 +321,7 @@ impl SessionServiceImpl {
                 domain,
                 ModelKind::Relay,
                 &describe.relay,
-                scheduled_relay,
+                scheduled_relay.as_ref(),
             )
             .await
         {
@@ -354,13 +348,10 @@ impl SessionServiceImpl {
                 .describe_materialized_relay(domain, &relay, &parametrization)
                 .await;
         }
-        let schedule = self.inner.consensus.current_schedule().await;
-        let scheduled = schedule.domain(domain).and_then(|domain_schedule| {
-            domain_schedule.nodes.get(&NodeRef::new(
-                ModelKind::Relay,
-                ModelName::from(&relay.name),
-            ))
-        });
+        let scheduled = self
+            .scheduled_model_node(domain, ModelKind::Relay, &relay.name)
+            .await;
+        let scheduled = scheduled.as_ref();
         let metrics = match self
             .describe_metrics_for_scheduled_node(domain, ModelKind::Relay, &relay.name, scheduled)
             .await
@@ -486,12 +477,7 @@ impl SessionServiceImpl {
         lines.push(format!("  rule count: {rule_count}"));
         if let Some(plan) = placement_plan {
             let schedule = self.inner.consensus.current_schedule().await;
-            let domain_schedule = schedule.domain(domain);
-            let groups = match domain_schedule {
-                Some(schedule) => schedule.placement_groups.as_slice(),
-                None => &[],
-            };
-            let group_index = PlacementGroupIndex::new(groups);
+            let hosts = PlacementGroupHosts::of(schedule.domain(domain));
             for rule in &plan.rules {
                 lines.push(format!(
                     "  {} scope={} policy={}",
@@ -512,14 +498,7 @@ impl SessionServiceImpl {
                     "    members: {}",
                     format_placement_unit_nodes(&group.members)
                 ));
-                let host = match group_index
-                    .find(&group.members)
-                    .and_then(|group| group.primary_node.as_ref())
-                {
-                    Some(host) => host.as_str(),
-                    None => "(unassigned)",
-                };
-                lines.push(format!("    host: {host}"));
+                lines.push(format!("    host: {}", hosts.host_of(&group.members)));
                 let members = group
                     .members
                     .iter()
@@ -708,25 +687,13 @@ impl SessionServiceImpl {
             }
         }
         let schedule = self.inner.consensus.current_schedule().await;
-        let domain_schedule = schedule.domain(domain);
-        let groups = match domain_schedule {
-            Some(schedule) => schedule.placement_groups.as_slice(),
-            None => &[],
-        };
-        let group_index = PlacementGroupIndex::new(groups);
+        let hosts = PlacementGroupHosts::of(schedule.domain(domain));
         for group in placement_groups_claimed_by_rule(&plan, rule) {
             lines.push(format!(
                 "group members: {}",
                 format_placement_unit_nodes(&group.members)
             ));
-            let host = match group_index
-                .find(&group.members)
-                .and_then(|group| group.primary_node.as_ref())
-            {
-                Some(host) => host.as_str(),
-                None => "(unassigned)",
-            };
-            lines.push(format!("group host: {host}"));
+            lines.push(format!("group host: {}", hosts.host_of(&group.members)));
             for bond in &group.bonds {
                 lines.push(format!(
                     "bond: {} <-> {} ({})",
@@ -806,15 +773,13 @@ impl SessionServiceImpl {
                     ));
                 }
             };
-            let scheduled = match domain_schedule {
-                Some(domain_schedule) => domain_schedule
-                    .nodes
-                    .get(&NodeRef::new(ModelKind::Ingestor, name.clone()))
-                    .cloned(),
+            let identity = NodeRef::new(ModelKind::Ingestor, name.clone());
+            let scheduled = match domain_schedule.and_then(|domain| domain.node(&identity)) {
+                Some(placed) => Some(placed.cloned()),
                 None => None,
             };
             if let Some(scheduled) = &scheduled {
-                for unit in scheduled.units.keys() {
+                for unit in scheduled.placement.units.keys() {
                     let summary = match self
                         .ingestor_summary(domain, &ingestor, scheduled, *unit)
                         .await
@@ -830,6 +795,7 @@ impl SessionServiceImpl {
                         }
                     };
                     let owner = match scheduled
+                        .placement
                         .unit(*unit)
                         .and_then(|placement| placement.execution_node())
                     {
@@ -910,9 +876,9 @@ impl SessionServiceImpl {
             Err(message) => return command_error(format!("{message:#}")),
         };
 
-        let mut outputs = Vec::with_capacity(ingestor_node.units.len());
+        let mut outputs = Vec::with_capacity(ingestor_node.placement.units.len());
         let mut metric_lines = std::collections::BTreeSet::new();
-        for unit in ingestor_node.units.keys() {
+        for unit in ingestor_node.placement.units.keys() {
             let (summary, metrics) = match self
                 .ingestor_summary(domain, &describe.ingestor, &ingestor_node, *unit)
                 .await
@@ -971,10 +937,11 @@ impl SessionServiceImpl {
             return self.local_dataflow_node_status_envelope(domain, kind, identifier.clone());
         };
         let local_node_id = self.inner.consensus.local_node_id();
-        if node.executes_on(local_node_id) {
+        let placed = node.placed();
+        if placed.executes_on(local_node_id) {
             return self.local_dataflow_node_status_envelope(domain, kind, identifier.clone());
         }
-        let Some(owner) = node.execution_node() else {
+        let Some(owner) = placed.execution_node() else {
             return self.local_dataflow_node_status_envelope(domain, kind, identifier.clone());
         };
         // The owner answers while it lives: a slow owner costs the reading command latency, and
@@ -1055,7 +1022,7 @@ impl SessionServiceImpl {
         domain: &DomainName,
         kind: ModelKind,
         identifier: impl Into<ModelName>,
-        scheduled_node: Option<&ScheduledNode>,
+        scheduled_node: Option<&NodeSchedule>,
     ) -> error_stack::Result<Vec<String>, ObservationError> {
         let identifier = identifier.into();
         let details = self
@@ -1069,7 +1036,7 @@ impl SessionServiceImpl {
         domain: &DomainName,
         kind: ModelKind,
         identifier: impl Into<ModelName>,
-        scheduled_node: Option<&ScheduledNode>,
+        scheduled_node: Option<&NodeSchedule>,
     ) -> error_stack::Result<RemoteDescribeMetricsEnvelope, ObservationError> {
         let identifier = identifier.into();
         let metric_kind = kind.as_str().to_ascii_uppercase();
@@ -1078,16 +1045,18 @@ impl SessionServiceImpl {
         };
         // Each partition owner, and each owner of an emitter's instances, reports the units it
         // executes.
-        if node.is_partitioned() || (kind == ModelKind::Emitter && node.is_instanced()) {
+        let placement = &node.placement;
+        if placement.is_partitioned() || (kind == ModelKind::Emitter && placement.is_instanced()) {
             return self
                 .describe_partitioned_runtime(domain, kind, identifier, node)
                 .await;
         }
         let local_node_id = self.inner.consensus.local_node_id();
-        if node.executes_on(local_node_id) {
+        let placed = node.placed();
+        if placed.executes_on(local_node_id) {
             return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
         }
-        let Some(owner) = node.execution_node() else {
+        let Some(owner) = placed.execution_node() else {
             return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
         };
         self.remote_runtime_describe(domain, kind, identifier, owner)
@@ -1162,7 +1131,8 @@ impl SessionServiceImpl {
         let node = self
             .prepare_owner_control_request(&request.domain, ModelKind::Ingestor, &request.name)
             .await?;
-        if !node.unit_executes_on(request.unit, self.inner.consensus.local_node_id()) {
+        let local_node_id = self.inner.consensus.local_node_id();
+        if !node.placed().unit_executes_on(request.unit, local_node_id) {
             return Err(RemoteOperationFailure::Rejected {
                 subject: RemoteOperationSubject::entity(
                     &request.domain,
@@ -1171,7 +1141,7 @@ impl SessionServiceImpl {
                 ),
             });
         }
-        let nervix_models::Model::Ingestor(config) = node.config.as_ref() else {
+        let nervix_models::Model::Ingestor(config) = node.node.config.as_ref() else {
             unreachable!("ingestor inspection was resolved as an ingestor");
         };
         let ingestor_kind = config.input.entity_kind();
@@ -1223,7 +1193,8 @@ impl SessionServiceImpl {
         };
 
         let local_node_id = self.inner.consensus.local_node_id();
-        let summary: error_stack::Result<_, ObservationError> = if lookup_node
+        let lookup_placed = lookup_node.placed();
+        let summary: error_stack::Result<_, ObservationError> = if lookup_placed
             .executes_on(local_node_id)
         {
             match self
@@ -1244,7 +1215,7 @@ impl SessionServiceImpl {
                     entity: NodeRef::new(ModelKind::Lookup, ModelName::from(&describe.name)),
                 })),
             }
-        } else if let Some(owner) = lookup_node.execution_node() {
+        } else if let Some(owner) = lookup_placed.execution_node() {
             match self
                 .inner
                 .interconnect
@@ -1540,8 +1511,8 @@ impl SessionServiceImpl {
         let scheduled_domain = schedule.domain(domain);
         let emitter_ref = NodeRef::new(ModelKind::Emitter, &describe.name);
         let scheduled_node = scheduled_domain
-            .and_then(|domain| domain.nodes.get(&emitter_ref))
-            .cloned();
+            .and_then(|domain| domain.node(&emitter_ref))
+            .map(|placed| placed.cloned());
         let configured = match self
             .inner
             .registry
@@ -1559,11 +1530,12 @@ impl SessionServiceImpl {
         let (emitter, payload) = if let Some(configured) = configured {
             configured
         } else if let (Some(domain), Some(node)) = (scheduled_domain, scheduled_node.as_ref()) {
-            let emitter = CreateEmitter::from_model_ref(&node.config)
+            let emitter = CreateEmitter::from_model_ref(&node.node.config)
                 .assured("the schedule entry was resolved under the emitter kind");
             let payload = emitter
                 .payload_presentation(|name| {
                     domain
+                        .schedule
                         .nodes
                         .get(&NodeRef::new(ModelKind::Codec, name))
                         .and_then(|node| CreateCodec::from_model_ref(&node.config))
@@ -1598,7 +1570,7 @@ impl SessionServiceImpl {
             Err(message) => return command_error(format!("{message:#}")),
         };
         let instances = match (scheduled_domain, scheduled_node.as_ref()) {
-            (Some(scheduled_domain), Some(node)) if node.is_instanced() => {
+            (Some(scheduled_domain), Some(node)) if node.placement.is_instanced() => {
                 self.emitter_instance_summaries(domain, &emitter, scheduled_domain, node)
                     .await
             }
@@ -1647,14 +1619,15 @@ impl SessionServiceImpl {
             let schedule = self.inner.consensus.current_schedule().await;
             let node = NodeRef::new(ModelKind::WasmProcessor, describe.name.clone());
             match schedule.domain(domain) {
-                Some(domain) => match domain.nodes.get(&node) {
-                    Some(node) => {
-                        let epoch = node
+                Some(domain) => match domain.node(&node) {
+                    Some(placed) => {
+                        let epoch = placed
+                            .node
                             .partition_parametrizer()
-                            .and_then(|branch| domain.partition_epochs.get(branch));
+                            .and_then(|branch| domain.schedule.partition_epochs.get(branch));
                         (
-                            Some(node.clone()),
-                            node.has_inherited_partition_state(epoch),
+                            Some(placed.cloned()),
+                            placed.node.has_inherited_partition_state(epoch),
                         )
                     }
                     None => (None, false),
@@ -1691,7 +1664,8 @@ impl SessionServiceImpl {
                         Vec<nervix_models::WasmCheckpointInspection>,
                     >::new();
                     for checkpoint in runtime_details.checkpoints {
-                        if let Some(unit) = node.unit_of_branch(checkpoint.branch.as_ref()) {
+                        let unit = node.placed().unit_of_branch(checkpoint.branch.as_ref());
+                        if let Some(unit) = unit {
                             by_unit.entry(unit).or_default().push(checkpoint);
                         }
                     }
@@ -1743,7 +1717,7 @@ impl SessionServiceImpl {
         let Some(scheduled) = scheduled else {
             return Ok(None);
         };
-        let config = M::from_model((*scheduled.config).clone()).assured(
+        let config = M::from_model((*scheduled.node.config).clone()).assured(
             "a schedule keys every entry by the kind of the configuration it carries, and this \
              entry was resolved under this model's kind",
         );
@@ -1758,14 +1732,11 @@ impl SessionServiceImpl {
         domain: &DomainName,
         kind: ModelKind,
         identifier: impl Into<ModelName>,
-    ) -> Option<ScheduledNode> {
-        let identifier = identifier.into();
+    ) -> Option<NodeSchedule> {
+        let identity = NodeRef::new(kind, identifier.into());
         let schedule = self.inner.consensus.current_schedule().await;
-        let domain_schedule = schedule.domain(domain)?;
-        domain_schedule
-            .nodes
-            .get(&NodeRef::new(kind, identifier))
-            .cloned()
+        let placed = schedule.domain(domain)?.node(&identity)?;
+        Some(placed.cloned())
     }
 
     pub(in crate::application) async fn prepare_owner_control_request(
@@ -1773,7 +1744,7 @@ impl SessionServiceImpl {
         domain: &DomainName,
         kind: ModelKind,
         identifier: impl Into<ModelName>,
-    ) -> Result<ScheduledNode, RemoteOperationFailure> {
+    ) -> Result<NodeSchedule, RemoteOperationFailure> {
         let identifier = identifier.into();
         self.prepare_control_request_domain(domain).await?;
         let subject = RemoteOperationSubject::Entity {
@@ -1784,7 +1755,7 @@ impl SessionServiceImpl {
             return Err(RemoteOperationFailure::Unavailable { subject });
         };
         let local_node_id = self.inner.consensus.local_node_id();
-        if !node.executes_on(local_node_id) {
+        if !node.placed().executes_on(local_node_id) {
             return Err(RemoteOperationFailure::Rejected { subject });
         }
         Ok(node)
@@ -1795,7 +1766,7 @@ impl SessionServiceImpl {
         domain: &DomainName,
         kind: ModelKind,
         identifier: impl Into<ModelName>,
-    ) -> Result<ScheduledNode, RemoteOperationFailure> {
+    ) -> Result<NodeSchedule, RemoteOperationFailure> {
         let identifier = identifier.into();
         self.prepare_control_request_domain(domain).await?;
         let subject = RemoteOperationSubject::Entity {
@@ -1806,7 +1777,7 @@ impl SessionServiceImpl {
             return Err(RemoteOperationFailure::Unavailable { subject });
         };
         let local_node_id = self.inner.consensus.local_node_id();
-        if !node.is_assigned_to(local_node_id) {
+        if !node.placement.is_assigned_to(local_node_id) {
             return Err(RemoteOperationFailure::Rejected { subject });
         }
         Ok(node)
@@ -1854,7 +1825,7 @@ impl SessionServiceImpl {
         };
         let key = parsed.to_key_fragment();
         let local_node_id = self.inner.consensus.local_node_id();
-        let local_record = if lookup_node.is_assigned_to(local_node_id) {
+        let local_record = if lookup_node.placement.is_assigned_to(local_node_id) {
             Some(
                 self.inner
                     .runtime
@@ -1871,12 +1842,12 @@ impl SessionServiceImpl {
             Some(Ok(record)) => Ok(record),
             Some(Err(local_error)) => {
                 let mut targets = Vec::new();
-                if let Some(owner) = lookup_node.execution_node()
+                if let Some(owner) = lookup_node.placed().execution_node()
                     && owner != local_node_id
                 {
                     targets.push(owner.clone());
                 }
-                for assigned in &lookup_node.single_unit().assigned_nodes {
+                for assigned in &lookup_node.placement.single_unit().assigned_nodes {
                     if assigned != local_node_id && !targets.contains(assigned) {
                         targets.push(assigned.clone());
                     }
@@ -1890,10 +1861,10 @@ impl SessionServiceImpl {
             }
             None => {
                 let mut targets = Vec::new();
-                if let Some(owner) = lookup_node.execution_node() {
+                if let Some(owner) = lookup_node.placed().execution_node() {
                     targets.push(owner.clone());
                 }
-                for assigned in &lookup_node.single_unit().assigned_nodes {
+                for assigned in &lookup_node.placement.single_unit().assigned_nodes {
                     if !targets.contains(assigned) {
                         targets.push(assigned.clone());
                     }
@@ -2377,16 +2348,15 @@ impl SessionServiceImpl {
     ) -> error_stack::Result<Option<LookupTarget>, ObservationError> {
         let name = name.into();
         let schedule = self.inner.consensus.current_schedule().await;
-        let Some(domain_schedule) = schedule.domain(domain) else {
+        let Some(scheduled) = schedule.domain(domain) else {
             return Ok(None);
         };
-        let Some(lookup_node) = domain_schedule
-            .nodes
-            .get(&NodeRef::new(ModelKind::Lookup, name.clone()))
+        let domain_schedule = &scheduled.schedule;
+        let Some(lookup_node) = scheduled.node(&NodeRef::new(ModelKind::Lookup, name.clone()))
         else {
             return Ok(None);
         };
-        let Model::Lookup(lookup) = lookup_node.config.as_ref() else {
+        let Model::Lookup(lookup) = lookup_node.node.config.as_ref() else {
             return Err(Report::new(ObservationError::LookupModelKind {
                 domain: domain.clone(),
             }));
@@ -2435,7 +2405,7 @@ impl SessionServiceImpl {
         };
         Ok(Some(LookupTarget {
             lookup: lookup.clone(),
-            node: lookup_node.clone(),
+            node: lookup_node.cloned(),
             key_ty: field.ty.clone(),
         }))
     }
@@ -2444,47 +2414,37 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         name: impl Into<ModelName>,
-    ) -> error_stack::Result<Option<(CreateIngestor, ScheduledNode)>, ObservationError> {
-        let name = name.into();
-        let schedule = self.inner.consensus.current_schedule().await;
-        let Some(domain_schedule) = schedule.domain(domain) else {
+    ) -> error_stack::Result<Option<(CreateIngestor, NodeSchedule)>, ObservationError> {
+        let scheduled = self
+            .scheduled_model_node(domain, ModelKind::Ingestor, name)
+            .await;
+        let Some(ingestor_node) = scheduled else {
             return Ok(None);
         };
-        let Some(ingestor_node) = domain_schedule
-            .nodes
-            .get(&NodeRef::new(ModelKind::Ingestor, name))
-        else {
-            return Ok(None);
-        };
-        let Model::Ingestor(ingestor) = ingestor_node.config.as_ref() else {
+        let Model::Ingestor(ingestor) = ingestor_node.node.config.as_ref() else {
             return Err(Report::new(ObservationError::IngestorModelKind {
                 domain: domain.clone(),
             }));
         };
-        Ok(Some((ingestor.clone(), ingestor_node.clone())))
+        Ok(Some((ingestor.clone(), ingestor_node)))
     }
 
     pub(in crate::application) async fn emitter_target_from_schedule(
         &self,
         domain: &DomainName,
         name: impl Into<ModelName>,
-    ) -> error_stack::Result<Option<(nervix_models::CreateEmitter, ScheduledNode)>, ObservationError>
+    ) -> error_stack::Result<Option<(nervix_models::CreateEmitter, NodeSchedule)>, ObservationError>
     {
-        let name = name.into();
-        let schedule = self.inner.consensus.current_schedule().await;
-        let Some(domain_schedule) = schedule.domain(domain) else {
+        let scheduled = self
+            .scheduled_model_node(domain, ModelKind::Emitter, name)
+            .await;
+        let Some(scheduled) = scheduled else {
             return Ok(None);
         };
-        let Some(node) = domain_schedule
-            .nodes
-            .get(&NodeRef::new(ModelKind::Emitter, name))
-        else {
+        let Model::Emitter(emitter) = scheduled.node.config.as_ref() else {
             return Ok(None);
         };
-        let Model::Emitter(emitter) = node.config.as_ref() else {
-            return Ok(None);
-        };
-        Ok(Some((emitter.clone(), node.clone())))
+        Ok(Some((emitter.clone(), scheduled)))
     }
 }
 
@@ -2571,7 +2531,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn lookup_schedule_errors_identify_missing_dependencies() {
         use nervix_models::{
-            CodecWireFormat, CreateCodec, CreateSchema, DomainSchedule, SchemaField,
+            CodecWireFormat, CreateCodec, CreateSchema, ScheduledDomain, SchemaField,
             SchemaFingerprint,
         };
 
@@ -2605,7 +2565,7 @@ mod tests {
             fields: Vec::new(),
         };
         let fingerprint = SchemaFingerprint::from_digest([1; 32]);
-        let mut nodes = vec![ScheduledNode::new(
+        let mut nodes = vec![NodeSchedule::new(
             Model::Lookup(lookup.clone()),
             fingerprint,
         )];
@@ -2619,13 +2579,12 @@ mod tests {
             service
                 .inner
                 .consensus
-                .replace_domain_schedule(
-                    inputs,
-                    Some(DomainSchedule::new(
+                .change_domain_schedule(
+                    inputs.placement_change(Some(&ScheduledDomain::new(
                         domain.clone(),
                         nodes.clone(),
                         Vec::new(),
-                    )),
+                    ))),
                     None,
                 )
                 .await
@@ -2639,14 +2598,14 @@ mod tests {
                     assert!(
                         matches!(error.current_context(), ObservationError::MissingCodec { lookup: actual, codec: missing, .. } if actual == &lookup.name && missing == &codec.name)
                     );
-                    nodes.push(ScheduledNode::new(Model::Codec(codec.clone()), fingerprint));
+                    nodes.push(NodeSchedule::new(Model::Codec(codec.clone()), fingerprint));
                 }
                 1 => {
                     let error = result.err().expect("the schema is missing");
                     assert!(
                         matches!(error.current_context(), ObservationError::MissingSchema { schema: missing, .. } if missing == &schema.name)
                     );
-                    nodes.push(ScheduledNode::new(
+                    nodes.push(NodeSchedule::new(
                         Model::Schema(schema.clone()),
                         fingerprint,
                     ));
@@ -2662,7 +2621,7 @@ mod tests {
                         optional: false,
                         sensitive: false,
                     });
-                    nodes[2] = ScheduledNode::new(Model::Schema(schema.clone()), fingerprint);
+                    nodes[2] = NodeSchedule::new(Model::Schema(schema.clone()), fingerprint);
                 }
                 _ => {
                     let target = result

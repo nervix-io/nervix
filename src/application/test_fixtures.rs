@@ -29,8 +29,8 @@ use nervix_models::{
     CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig, DomainName,
     DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity, IngestorEntity,
     KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeEndpoint,
-    NodeParametrization, NodeRef, NodeServiceUrl, PlacementGroupSchedule, ProcessorInputs,
-    ProcessorOutputs, ScheduledNode, SchemaFingerprint, SyslogCollectorEmitter, SyslogEmitter,
+    NodeParametrization, NodeRef, NodeSchedule, NodeServiceUrl, PlacementGroup, ProcessorInputs,
+    ProcessorOutputs, SchemaFingerprint, SyslogCollectorEmitter, SyslogEmitter,
     TransactionLifecycle, TransactionPosition, WasmProcessorLimits,
 };
 use nervix_primitives::{
@@ -589,8 +589,8 @@ pub(in crate::application) fn node_named(raw: &str) -> ClusterNodeName {
 pub(in crate::application) fn scheduled_node(
     identifier_raw: &str,
     kind: ModelKind,
-) -> ScheduledNode {
-    ScheduledNode::new(
+) -> NodeSchedule {
+    NodeSchedule::new(
         model_of_kind(identifier_raw, kind),
         SchemaFingerprint::from_digest([1; 32]),
     )
@@ -604,9 +604,9 @@ pub(in crate::application) fn scheduled_node_on(
     identifier_raw: &str,
     kind: ModelKind,
     node: &str,
-) -> ScheduledNode {
+) -> NodeSchedule {
     let node = ClusterNodeName::parse(node).expect("valid name");
-    ScheduledNode::new(
+    NodeSchedule::new(
         model_of_kind(identifier_raw, kind),
         SchemaFingerprint::from_digest([1; 32]),
     )
@@ -617,16 +617,12 @@ pub(in crate::application) fn placement_member(identifier_raw: &str, kind: Model
     NodeRef::new(kind, named::<ModelName>(identifier_raw))
 }
 
-pub(in crate::application) fn placement_group(
-    members: Vec<NodeRef>,
-    primary_node: &ClusterNodeName,
-) -> PlacementGroupSchedule {
-    PlacementGroupSchedule {
+pub(in crate::application) fn placement_group(members: Vec<NodeRef>) -> PlacementGroup {
+    PlacementGroup {
         members: members
             .into_iter()
             .map(|node| nervix_models::NodeUnitRef::new(node, nervix_models::Unit::SINGLE))
             .collect(),
-        primary_node: Some(primary_node.clone()),
     }
 }
 

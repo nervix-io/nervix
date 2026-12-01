@@ -22,7 +22,7 @@ use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
-    CommandExecution, ConsensusError, DomainMutationLease, DomainPlanningInputs,
+    CommandExecution, ConsensusError, DomainChange, DomainMutationLease,
     TransactionScheduleEligibility,
 };
 use nervix_interconnect::{
@@ -30,8 +30,9 @@ use nervix_interconnect::{
     StoppingNodeUnmoved,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, DomainName, NodeUnitRef, PlacementGroupSchedule,
-    QuiesceLevel, ScheduledNode, StopCut, StopCutReason, Unit,
+    ClusterNodeIdentity, ClusterNodeName, DomainName, DomainPlacement, NodePlacement, NodeUnitRef,
+    PlacementGroup, QuiesceLevel, ScheduledDomain, ScheduledNode, ScheduledUnit, StopCut,
+    StopCutReason, Unit,
 };
 use nervix_primitives::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
@@ -46,7 +47,7 @@ use super::{
         AssignmentRelocation, DrainMove, PlannedOwnershipHandoff, format_planned_ownership_move,
         mark_complete_ownership_transitions, planned_ownership_moves,
     },
-    placement_groups::{PlacementGroupAssignments, PlacementGroupIndex},
+    placement_groups::PlacementGroupIndex,
     schedule_planning::{
         DomainSchedulePlanningSnapshot, PreparedDomainSchedule, SchedulePlanningStale,
     },
@@ -64,13 +65,12 @@ pub use settings::{ReplicaCount, SchedulingSettings};
 /// A retained exact-unit component stays put only while every member still agrees on a live owner.
 fn common_live_group_primary(
     members: &[NodeUnitRef],
-    nodes: &[&ScheduledNode],
+    placement: &DomainPlacement,
     live_nodes: &BTreeSet<ClusterNodeName>,
 ) -> Option<ClusterNodeName> {
     let units = members
         .iter()
-        .zip(nodes)
-        .map(|(member, node)| node.unit(member.unit))
+        .map(|member| placement.unit(member))
         .collect::<Option<Vec<_>>>()?;
     let primary = units.first()?.primary_node.as_ref()?;
     if live_nodes.contains(primary)
@@ -82,6 +82,13 @@ fn common_live_group_primary(
     } else {
         None
     }
+}
+
+/// One unit of a scheduled node, with the placement a move of it rewrites.
+struct MovableUnit<'a> {
+    node: &'a ScheduledNode,
+    placement: &'a mut NodePlacement,
+    unit: Unit,
 }
 
 /// The least time a stopping node waits for the release of the cordon its own drain set. It is what
@@ -553,13 +560,14 @@ impl ShutdownLeaderRequests {
 }
 
 /// The schedule change one model mutation makes: what the domain is scheduled as now, what it
-/// would be scheduled as, and how many runtime nodes that move relocates.
+/// would be scheduled as, how many runtime nodes that move relocates, and the change consensus
+/// makes of it.
 #[derive(Default)]
 pub(in crate::application) struct ScheduleTransition {
-    pub(in crate::application) expected_schedule: Option<nervix_models::DomainSchedule>,
-    pub(in crate::application) prepared_schedule: Option<nervix_models::DomainSchedule>,
+    pub(in crate::application) expected_schedule: Option<ScheduledDomain>,
+    pub(in crate::application) prepared_schedule: Option<ScheduledDomain>,
     pub(in crate::application) planned_relocations: usize,
-    pub(in crate::application) inputs: Option<DomainPlanningInputs>,
+    pub(in crate::application) change: Option<DomainChange>,
     pub(in crate::application) planning: Option<DomainSchedulePlanningSnapshot>,
     pub(in crate::application) transaction_eligibility: Option<TransactionScheduleEligibility>,
 }
@@ -595,23 +603,25 @@ impl SessionServiceImpl {
             relocations,
             ..
         } = planning
-            .prepare(&inputs, domain, graph, inputs.schedule())
+            .prepare(&inputs, domain, graph, inputs.scheduled())
             .change_context(SchedulePublicationError::InvalidInputs {
                 domain: domain.clone(),
             })?;
-        self.validate_domain_planning_inputs(&inputs)
-            .await
-            .change_context(SchedulePublicationError::InvalidInputs {
-                domain: domain.clone(),
-            })?;
-        planning.validate_eligibility(self).await.change_context(
-            SchedulePublicationError::IneligiblePlacement {
+        let change = inputs.model_change(schedule.as_ref());
+        self.validate_domain_reads(&change.reads).change_context(
+            SchedulePublicationError::InvalidInputs {
                 domain: domain.clone(),
             },
         )?;
+        planning
+            .validate_eligibility(self, change.reads.nodes())
+            .await
+            .change_context(SchedulePublicationError::IneligiblePlacement {
+                domain: domain.clone(),
+            })?;
         self.inner
             .consensus
-            .replace_domain_schedule(inputs, schedule, mutation)
+            .change_domain_schedule(change, mutation)
             .await
             .change_context(SchedulePublicationError::Replace {
                 domain: domain.clone(),
@@ -627,13 +637,13 @@ impl SessionServiceImpl {
     #[cfg(test)]
     pub(in crate::application) async fn prepare_domain_schedule(
         &self,
-        inputs: DomainPlanningInputs,
+        inputs: nervix_consensus::DomainPlanningInputs,
         graph: Option<ActiveGraph>,
     ) -> error_stack::Result<PreparedDomainSchedule, crate::registry::RegistryError> {
         let snapshot = self
             .capture_domain_schedule_planning_snapshot(&inputs)
             .await;
-        snapshot.prepare(&inputs, inputs.domain(), graph, inputs.schedule())
+        snapshot.prepare(&inputs, inputs.domain(), graph, inputs.scheduled())
     }
 
     pub(in crate::application) async fn drop_node(
@@ -717,7 +727,7 @@ impl SessionServiceImpl {
                 cluster_nodes,
                 usize::try_from(self.cluster_parameters().replica_count())
                     .assured("the committed count fits a supported target"),
-                inputs.schedule(),
+                inputs.scheduled(),
                 self.inner.runtime.scheduler_mode(),
                 planning.records(),
             );
@@ -727,7 +737,7 @@ impl SessionServiceImpl {
                 cluster_nodes,
                 usize::try_from(self.cluster_parameters().replica_count())
                     .assured("the committed count fits a supported target"),
-                inputs.schedule(),
+                inputs.scheduled(),
                 planning.records(),
             );
             let mut schedule = match schedule {
@@ -736,14 +746,22 @@ impl SessionServiceImpl {
                     return command_error(format!("cannot resolve domain '{domain}': {error:#}"));
                 }
             };
-            Self::merge_existing_schedule_data(&mut schedule, inputs.schedule(), preservable_nodes);
-            if let Err(error) = self.validate_domain_planning_inputs(&inputs).await {
+            Self::merge_existing_schedule_data(
+                &mut schedule,
+                inputs.scheduled(),
+                preservable_nodes,
+            );
+            let change = inputs.placement_change(Some(&schedule));
+            if let Err(error) = self.validate_domain_reads(&change.reads) {
                 return command_error(format!(
                     "dropped node '{node_id}', but could not replan domain '{}': {error}",
                     domain.as_str()
                 ));
             }
-            if let Err(error) = planning.validate_eligibility(self).await {
+            if let Err(error) = planning
+                .validate_eligibility(self, change.reads.nodes())
+                .await
+            {
                 return command_error(format!(
                     "dropped node '{node_id}', but could not replan domain '{}': {error}",
                     domain.as_str()
@@ -752,7 +770,7 @@ impl SessionServiceImpl {
             if let Err(error) = self
                 .inner
                 .consensus
-                .replace_domain_schedule(inputs, Some(schedule), None)
+                .change_domain_schedule(change, None)
                 .await
             {
                 return command_error(format!(
@@ -907,8 +925,8 @@ impl SessionServiceImpl {
         let total = initial_schedule
             .domains
             .values()
-            .flat_map(|schedule| schedule.nodes.values())
-            .map(|node| node.units_executing_on(&node_id).len())
+            .flat_map(ScheduledDomain::nodes)
+            .map(|placed| placed.units_executing_on(&node_id).len())
             .sum::<usize>();
         let mut moved = 0usize;
         let mut outcomes = Vec::new();
@@ -1008,7 +1026,7 @@ impl SessionServiceImpl {
                     &replacement_nodes,
                     usize::try_from(self.cluster_parameters().replica_count())
                         .assured("the committed count fits a supported target"),
-                    inputs.schedule(),
+                    inputs.scheduled(),
                     self.inner.runtime.scheduler_mode(),
                     planning.records(),
                 );
@@ -1018,7 +1036,7 @@ impl SessionServiceImpl {
                     &replacement_nodes,
                     usize::try_from(self.cluster_parameters().replica_count())
                         .assured("the committed count fits a supported target"),
-                    inputs.schedule(),
+                    inputs.scheduled(),
                     planning.records(),
                 );
                 let desired = match desired {
@@ -1033,8 +1051,9 @@ impl SessionServiceImpl {
                         break;
                     }
                 };
-                let Some(current_domain) = inputs.schedule() else {
-                    if let Err(error) = self.validate_domain_planning_inputs(&inputs).await {
+                let Some(current_domain) = inputs.scheduled() else {
+                    let change = inputs.placement_change(Some(&desired));
+                    if let Err(error) = self.validate_domain_reads(&change.reads) {
                         unmoved.record(StoppingNodeUnmoved::CouldHaveMoved);
                         failed_domains.insert(domain.clone());
                         outcomes.push(format!(
@@ -1044,7 +1063,10 @@ impl SessionServiceImpl {
                         handled_this_iteration = true;
                         break;
                     }
-                    if let Err(error) = planning.validate_eligibility(self).await {
+                    if let Err(error) = planning
+                        .validate_eligibility(self, change.reads.nodes())
+                        .await
+                    {
                         if eligibility_replans.take(&error) {
                             outcomes.push(format!(
                                 "- domain={domain} owner={node_id}: scheduling eligibility \
@@ -1065,7 +1087,7 @@ impl SessionServiceImpl {
                     if let Err(error) = self
                         .inner
                         .consensus
-                        .replace_domain_schedule(inputs, Some(desired), domain_mutation.as_ref())
+                        .change_domain_schedule(change, domain_mutation.as_ref())
                         .await
                     {
                         let message = ConsensusError::report_message(&error);
@@ -1143,7 +1165,8 @@ impl SessionServiceImpl {
                 let unit_key = (domain.clone(), drain_move.label.clone());
                 mark_complete_ownership_transitions(Some(current_domain), &mut next);
                 let planned_moves = planned_ownership_moves(Some(current_domain), Some(&next));
-                if let Err(error) = self.validate_domain_planning_inputs(&inputs).await {
+                let change = inputs.placement_change(Some(&next));
+                if let Err(error) = self.validate_domain_reads(&change.reads) {
                     unmoved.record(StoppingNodeUnmoved::CouldHaveMoved);
                     failed_units.insert(unit_key);
                     outcomes.push(format!(
@@ -1153,7 +1176,10 @@ impl SessionServiceImpl {
                     handled_this_iteration = true;
                     break;
                 }
-                if let Err(error) = planning.validate_eligibility(self).await {
+                if let Err(error) = planning
+                    .validate_eligibility(self, change.reads.nodes())
+                    .await
+                {
                     if eligibility_replans.take(&error) {
                         outcomes.push(format!(
                             "- {} owner={node_id}: scheduling eligibility changed while it was \
@@ -1244,7 +1270,7 @@ impl SessionServiceImpl {
                 if let Err(error) = self
                     .inner
                     .consensus
-                    .replace_domain_schedule(inputs, Some(next), domain_mutation.as_ref())
+                    .change_domain_schedule(change, domain_mutation.as_ref())
                     .await
                 {
                     let message = ConsensusError::report_message(&error);
@@ -1978,14 +2004,14 @@ impl SessionServiceImpl {
 
     #[cfg(test)]
     fn move_next_scheduled_node_for_drain(
-        schedule: &mut nervix_models::DomainSchedule,
-        desired: &nervix_models::DomainSchedule,
+        scheduled: &mut ScheduledDomain,
+        desired: &ScheduledDomain,
         node_id: &ClusterNodeName,
         live_nodes: &BTreeSet<ClusterNodeName>,
         targets: &UnitTargets,
     ) -> Option<DrainMove> {
         Self::move_next_scheduled_node_for_drain_excluding(
-            schedule,
+            scheduled,
             desired,
             node_id,
             live_nodes,
@@ -2023,8 +2049,8 @@ impl SessionServiceImpl {
     }
 
     fn move_next_scheduled_node_for_drain_excluding(
-        schedule: &mut nervix_models::DomainSchedule,
-        desired: &nervix_models::DomainSchedule,
+        scheduled: &mut ScheduledDomain,
+        desired: &ScheduledDomain,
         node_id: &ClusterNodeName,
         live_nodes: &BTreeSet<ClusterNodeName>,
         targets: &UnitTargets,
@@ -2032,8 +2058,7 @@ impl SessionServiceImpl {
         // node and a bracketed member list for a placement group, so this stays a string set.
         excluded: &BTreeSet<String>,
     ) -> Option<DrainMove> {
-        let current_groups = PlacementGroupIndex::new(&schedule.placement_groups);
-        let mut groups = desired.placement_groups.iter().collect::<Vec<_>>();
+        let mut groups = desired.schedule.placement_groups.iter().collect::<Vec<_>>();
         groups.sort_by(|left, right| {
             left.members
                 .first()
@@ -2062,15 +2087,14 @@ impl SessionServiceImpl {
                 continue;
             }
             let needs_relocation = group.members.iter().any(|member| {
-                schedule.nodes.get(&member.node).is_some_and(|node| {
-                    node.unit(member.unit)
-                        .is_some_and(|unit| unit.is_assigned_to(node_id))
-                })
+                scheduled
+                    .placement
+                    .unit(member)
+                    .is_some_and(|unit| unit.is_assigned_to(node_id))
             });
             if needs_relocation {
-                let current_group_index = current_groups.index_of(&group.members);
                 return Self::relocate_placement_group_assignment(
-                    PlacementGroupAssignments::new(schedule, current_group_index),
+                    scheduled,
                     desired,
                     group,
                     node_id,
@@ -2082,34 +2106,36 @@ impl SessionServiceImpl {
         }
 
         let grouped_members = desired
+            .schedule
             .placement_groups
             .iter()
             .flat_map(|group| group.members.iter().cloned())
             .collect::<HashSet<_>>();
-        let mut node_indices = (0..schedule.nodes.len()).collect::<Vec<_>>();
-        node_indices.sort_by(|left, right| {
-            let left = &schedule.nodes[*left];
-            let right = &schedule.nodes[*right];
-            left.kind()
+        let mut identities = scheduled.schedule.nodes.keys().cloned().collect::<Vec<_>>();
+        identities.sort_by(|left, right| {
+            left.kind
                 .as_ref()
-                .cmp(right.kind().as_ref())
+                .cmp(right.kind.as_ref())
                 .then_with(|| left.identifier.cmp(&right.identifier))
         });
-        for node_index in node_indices {
-            let node = &schedule.nodes[node_index];
-            let Some(desired_node) = desired.nodes.get(&node.identity()) else {
+        for identity in identities {
+            let Some(placed) = scheduled.node(&identity) else {
                 continue;
             };
+            if !desired.schedule.nodes.contains_key(&identity) {
+                continue;
+            }
             // Each unit the drained node runs moves on its own, in unit order.
-            for unit in node.units_executing_on(node_id) {
-                if grouped_members.contains(&NodeUnitRef::new(node.identity(), unit)) {
+            for unit in placed.units_executing_on(node_id) {
+                let member = NodeUnitRef::new(identity.clone(), unit);
+                if grouped_members.contains(&member) {
                     continue;
                 }
-                let label = Self::scheduled_unit_label(node, unit);
+                let label = Self::scheduled_unit_label(placed.node, unit);
                 if excluded.contains(&label) {
                     continue;
                 }
-                let Some(desired_unit) = desired_node.unit(unit) else {
+                let Some(desired_unit) = desired.placement.unit(&member) else {
                     continue;
                 };
                 if desired_unit.assigned_nodes.is_empty()
@@ -2121,15 +2147,25 @@ impl SessionServiceImpl {
                     continue;
                 }
 
-                let node = &mut schedule.nodes[node_index];
-                let unit_targets = targets.of_node(&node.identity());
+                let placement = scheduled
+                    .placement
+                    .of_mut(&identity)
+                    .verified("the unit was read from the placement of this same node");
+                let node = scheduled
+                    .schedule
+                    .nodes
+                    .get(&identity)
+                    .verified("the identity was read from these same nodes");
                 return Self::relocate_scheduled_unit_assignment(
-                    node,
-                    unit,
-                    desired_node,
+                    MovableUnit {
+                        node,
+                        placement,
+                        unit,
+                    },
+                    Some(desired_unit),
                     node_id,
                     live_nodes,
-                    unit_targets,
+                    targets.of_node(&identity),
                     AssignmentRelocation::Planned,
                 );
             }
@@ -2149,9 +2185,9 @@ impl SessionServiceImpl {
     }
 
     fn relocate_placement_group_assignment(
-        mut current: PlacementGroupAssignments<'_>,
-        desired: &nervix_models::DomainSchedule,
-        group: &PlacementGroupSchedule,
+        current: &mut ScheduledDomain,
+        desired: &ScheduledDomain,
+        group: &PlacementGroup,
         unavailable_node_id: &ClusterNodeName,
         live_nodes: &BTreeSet<ClusterNodeName>,
         target_nodes: &BTreeSet<ClusterNodeName>,
@@ -2160,24 +2196,17 @@ impl SessionServiceImpl {
         let current_nodes = group
             .members
             .iter()
-            .map(|member| current.nodes().get(&member.node))
-            .collect::<Option<Vec<_>>>()?;
-        let desired_nodes = group
-            .members
-            .iter()
-            .map(|member| desired.nodes.get(&member.node))
+            .map(|member| current.schedule.nodes.get(&member.node))
             .collect::<Option<Vec<_>>>()?;
         let current_units = group
             .members
             .iter()
-            .zip(&current_nodes)
-            .map(|(member, node)| node.unit(member.unit))
+            .map(|member| current.placement.unit(member))
             .collect::<Option<Vec<_>>>()?;
         let desired_units = group
             .members
             .iter()
-            .zip(&desired_nodes)
-            .map(|(member, node)| node.unit(member.unit))
+            .map(|member| desired.placement.unit(member))
             .collect::<Option<Vec<_>>>()?;
         let current_primary = current_units.first()?.primary_node.clone();
         let preserved = current_primary
@@ -2191,9 +2220,9 @@ impl SessionServiceImpl {
                     })
             })
             .cloned();
-        let desired_target = group
-            .primary_node
-            .as_ref()
+        let desired_target = desired
+            .placement
+            .group_primary(group)
             .filter(|node| target_nodes.contains(*node))
             .cloned()
             .or_else(|| {
@@ -2289,22 +2318,22 @@ impl SessionServiceImpl {
             transition,
         } in updates
         {
-            let node = current
-                .nodes_mut()
-                .get_mut(&member.node)
-                .verified("every group member was resolved above");
+            let placement = current
+                .placement
+                .of_mut(&member.node)
+                .verified("every group unit was resolved above");
             if let Some(transition) = transition {
-                node.units
+                placement
+                    .units
                     .get_mut(&member.unit)
                     .verified("the group unit was resolved above")
                     .ownership_transition = Some(transition);
                 if relocation.replaces_owner_state() {
-                    node.begin_wasm_unit_state_generation(member.unit);
+                    placement.begin_wasm_unit_state_generation(member.unit);
                 }
             }
-            node.place_unit(member.unit, Some(target.clone()), assigned_nodes);
+            placement.place_unit(member.unit, Some(target.clone()), assigned_nodes);
         }
-        current.place_primary(target.clone());
 
         let fallback_node = if primary_changed && promoted_replica.is_none() {
             Some(target)
@@ -2321,22 +2350,25 @@ impl SessionServiceImpl {
         })
     }
 
-    /// Moves `unit` of `node` off `unavailable_node_id`, towards where `desired_node` places the
-    /// same unit, and reports the move. A unit not assigned to that node is left alone.
+    /// Moves `movable` off `unavailable_node_id`, towards where `desired_unit` is placed, and
+    /// reports the move. A unit not assigned to that node is left alone.
     fn relocate_scheduled_unit_assignment(
-        node: &mut ScheduledNode,
-        unit: Unit,
-        desired_node: &ScheduledNode,
+        movable: MovableUnit<'_>,
+        desired_unit: Option<&ScheduledUnit>,
         unavailable_node_id: &ClusterNodeName,
         live_nodes: &BTreeSet<ClusterNodeName>,
         target_nodes: &BTreeSet<ClusterNodeName>,
         relocation: AssignmentRelocation,
     ) -> Option<DrainMove> {
-        let current = node.unit(unit)?.clone();
+        let MovableUnit {
+            node,
+            placement,
+            unit,
+        } = movable;
+        let current = placement.unit(unit)?.clone();
         if !current.is_assigned_to(unavailable_node_id) {
             return None;
         }
-        let desired_unit = desired_node.unit(unit);
 
         let label = Self::scheduled_unit_label(node, unit);
         let current_primary = current.primary_node.clone();
@@ -2433,12 +2465,12 @@ impl SessionServiceImpl {
         }
 
         if relocation.replaces_owner_state() && ownership_transition.is_some() {
-            node.begin_wasm_unit_state_generation(unit);
+            placement.begin_wasm_unit_state_generation(unit);
         }
-        let scheduled = node
+        let scheduled = placement
             .units
             .get_mut(&unit)
-            .verified("the unit was read from this same node above");
+            .verified("the unit was read from this same placement above");
         if let Some(ownership_transition) = ownership_transition {
             scheduled.ownership_transition = Some(ownership_transition);
         }
@@ -2458,8 +2490,8 @@ impl SessionServiceImpl {
     }
 
     pub(in crate::application) fn failover_unavailable_scheduled_nodes(
-        schedule: &mut nervix_models::DomainSchedule,
-        desired: Option<&nervix_models::DomainSchedule>,
+        scheduled: &mut ScheduledDomain,
+        desired: Option<&ScheduledDomain>,
         live_nodes: &BTreeSet<ClusterNodeName>,
         targets: &UnitTargets,
     ) -> Vec<DrainMove> {
@@ -2470,18 +2502,15 @@ impl SessionServiceImpl {
         }
 
         let generated_desired = desired.is_none().then(|| {
-            let mut generated = schedule.clone();
-            for node in generated.nodes.values_mut() {
-                let node_targets = targets.of_node(&node.identity());
-                for unit in node.units.values_mut() {
+            let mut generated = scheduled.clone();
+            for (identity, placement) in generated.placement.nodes_mut() {
+                let node_targets = targets.of_node(identity);
+                for unit in placement.units.values_mut() {
                     let replica_slots = unit.assigned_nodes.len().max(1);
                     unit.assigned_nodes =
                         node_targets.iter().take(replica_slots).cloned().collect();
                     unit.primary_node = unit.assigned_nodes.first().cloned();
                 }
-            }
-            for group in &mut generated.placement_groups {
-                group.primary_node = target_nodes.first().cloned();
             }
             generated
         });
@@ -2489,57 +2518,43 @@ impl SessionServiceImpl {
             .or(generated_desired.as_ref())
             .verified("the generated schedule is built exactly when no desired schedule was given");
 
-        let groups = schedule.placement_groups.clone();
-        let desired_groups = PlacementGroupIndex::new(&desired.placement_groups);
+        let groups = scheduled.schedule.placement_groups.clone();
+        let desired_groups = PlacementGroupIndex::new(&desired.schedule.placement_groups);
         let mut grouped_members = HashSet::default();
-        for (group_index, group) in groups.into_iter().enumerate() {
+        for group in groups {
             grouped_members.extend(group.members.iter().cloned());
-            let current_nodes = group
+            let group_is_scheduled = group
                 .members
                 .iter()
-                .map(|member| schedule.nodes.get(&member.node))
-                .collect::<Option<Vec<_>>>();
-            let Some(current_nodes) = current_nodes else {
-                continue;
-            };
-            let has_unavailable_assignment =
-                group
-                    .members
-                    .iter()
-                    .zip(&current_nodes)
-                    .any(|(member, node)| {
-                        node.unit(member.unit)
-                            .verified("the placement group names a scheduled unit")
-                            .assigned_nodes
-                            .iter()
-                            .any(|node_id| !live_nodes.contains(node_id))
-                    });
-            if !has_unavailable_assignment {
+                .all(|member| scheduled.schedule.nodes.contains_key(&member.node));
+            if !group_is_scheduled {
                 continue;
             }
-            let unavailable_node_id = if let Some(node_id) = group.primary_node.as_ref()
-                && !live_nodes.contains(node_id)
-            {
-                Some(node_id.clone())
-            } else {
-                group
-                    .members
+            let mut unavailable_assignment = None;
+            for member in &group.members {
+                let unit = scheduled
+                    .placement
+                    .unit(member)
+                    .verified("the placement group names a scheduled unit");
+                unavailable_assignment = unit
+                    .assigned_nodes
                     .iter()
-                    .zip(&current_nodes)
-                    .flat_map(|(member, node)| {
-                        node.unit(member.unit)
-                            .into_iter()
-                            .flat_map(|unit| &unit.assigned_nodes)
-                    })
                     .find(|node_id| !live_nodes.contains(*node_id))
-                    .cloned()
-            };
-            let Some(unavailable_node_id) = unavailable_node_id else {
+                    .cloned();
+                if unavailable_assignment.is_some() {
+                    break;
+                }
+            }
+            let Some(unavailable_assignment) = unavailable_assignment else {
                 continue;
+            };
+            let unavailable_node_id = match scheduled.placement.group_primary(&group) {
+                Some(primary) if !live_nodes.contains(primary) => primary.clone(),
+                Some(_) | None => unavailable_assignment,
             };
             let desired_group = desired_groups.find(&group.members).unwrap_or(&group);
             if let Some(failover_move) = Self::relocate_placement_group_assignment(
-                PlacementGroupAssignments::new(schedule, Some(group_index)),
+                scheduled,
                 desired,
                 desired_group,
                 &unavailable_node_id,
@@ -2551,17 +2566,25 @@ impl SessionServiceImpl {
             }
         }
 
-        for node in schedule.nodes.values_mut() {
-            let Some(desired_node) = desired.nodes.get(&node.identity()) else {
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = scheduled;
+        for (identity, node) in &schedule.nodes {
+            if !desired.schedule.nodes.contains_key(identity) {
+                continue;
+            }
+            let Some(node_placement) = placement.of_mut(identity) else {
                 continue;
             };
             // Each unit fails over on its own: only the units an unavailable node held move.
-            let units = node.units.keys().copied().collect::<Vec<_>>();
+            let units = node_placement.units.keys().copied().collect::<Vec<_>>();
             for unit in units {
-                if grouped_members.contains(&NodeUnitRef::new(node.identity(), unit)) {
+                let member = NodeUnitRef::new(identity.clone(), unit);
+                if grouped_members.contains(&member) {
                     continue;
                 }
-                let unavailable_node_ids = match node.unit(unit) {
+                let unavailable_node_ids = match node_placement.unit(unit) {
                     Some(scheduled) => scheduled
                         .assigned_nodes
                         .iter()
@@ -2570,12 +2593,15 @@ impl SessionServiceImpl {
                         .collect::<Vec<_>>(),
                     None => Vec::new(),
                 };
-                let unit_targets = targets.of_node(&node.identity());
+                let unit_targets = targets.of_node(identity);
                 for unavailable_node_id in unavailable_node_ids {
                     if let Some(failover_move) = Self::relocate_scheduled_unit_assignment(
-                        node,
-                        unit,
-                        desired_node,
+                        MovableUnit {
+                            node,
+                            placement: &mut *node_placement,
+                            unit,
+                        },
+                        desired.placement.unit(&member),
                         &unavailable_node_id,
                         live_nodes,
                         unit_targets,
@@ -2591,105 +2617,106 @@ impl SessionServiceImpl {
     }
 
     pub(in crate::application) fn merge_existing_schedule_data(
-        schedule: &mut nervix_models::DomainSchedule,
-        existing: Option<&nervix_models::DomainSchedule>,
+        scheduled: &mut ScheduledDomain,
+        existing: Option<&ScheduledDomain>,
         live_node_ids: &[ClusterNodeName],
     ) {
-        assign_server_listener_nodes(schedule, live_node_ids);
+        assign_server_listener_nodes(scheduled, live_node_ids);
         let Some(existing) = existing else {
             return;
         };
         let live_node_ids = live_node_ids.iter().cloned().collect::<BTreeSet<_>>();
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = scheduled;
 
-        for node in schedule.nodes.values_mut() {
-            if let Some(existing_node) = existing.nodes.get(&node.identity()) {
-                node.continue_wasm_state_generations_of(existing_node);
+        for (identity, node) in &schedule.nodes {
+            let Some(existing_node) = existing.schedule.nodes.get(identity) else {
+                continue;
+            };
+            let Some(rebound) = node.rebinds_wasm_module_of(existing_node) else {
+                continue;
+            };
+            if let Some(node_placement) = placement.of_mut(identity) {
+                node_placement
+                    .continue_wasm_state_generations_of(existing.placement.of(identity), rebound);
             }
         }
 
         let mut grouped_members = HashSet::default();
-        for group_index in 0..schedule.placement_groups.len() {
-            let members = schedule.placement_groups[group_index].members.clone();
+        for group in &schedule.placement_groups {
+            let members = &group.members;
             grouped_members.extend(members.iter().cloned());
-            let existing_nodes = members
-                .iter()
-                .map(|member| existing.nodes.get(&member.node))
-                .collect::<Option<Vec<_>>>();
-            let common_primary = match existing_nodes.as_ref() {
-                Some(nodes) => common_live_group_primary(&members, nodes, &live_node_ids),
-                None => None,
-            };
-            if let (Some(existing_nodes), Some(primary)) = (existing_nodes, common_primary) {
-                for (member, existing_node) in members.iter().zip(existing_nodes) {
-                    let Some(existing_unit) = existing_node.unit(member.unit) else {
-                        continue;
-                    };
-                    let Some(node) = schedule.nodes.get_mut(&member.node) else {
-                        continue;
-                    };
-                    let Some(desired_unit) = node.unit(member.unit) else {
-                        continue;
-                    };
-                    let slots = existing_unit
-                        .assigned_nodes
-                        .len()
-                        .max(desired_unit.assigned_nodes.len())
-                        .max(1);
-                    let mut assigned_nodes = vec![primary.clone()];
-                    for assigned in existing_unit
-                        .assigned_nodes
-                        .iter()
-                        .chain(&desired_unit.assigned_nodes)
-                    {
-                        if live_node_ids.contains(assigned) && !assigned_nodes.contains(assigned) {
-                            assigned_nodes.push(assigned.clone());
-                        }
-                    }
-                    assigned_nodes.truncate(slots);
-                    node.place_unit(member.unit, Some(primary.clone()), assigned_nodes);
-                }
-            }
-            schedule.placement_groups[group_index].primary_node = match members.first() {
-                Some(member) => {
-                    let placement = schedule
-                        .nodes
-                        .get(&member.node)
-                        .and_then(|node| node.unit(member.unit));
-                    placement.and_then(|unit| unit.primary_node.clone())
-                }
-                None => None,
-            };
-        }
-
-        for node in schedule.nodes.values_mut() {
-            let Some(existing_node) = existing.nodes.get(&node.identity()) else {
+            let Some(primary) =
+                common_live_group_primary(members, &existing.placement, &live_node_ids)
+            else {
                 continue;
             };
+            for member in members {
+                let Some(existing_unit) = existing.placement.unit(member) else {
+                    continue;
+                };
+                let Some(desired_unit) = placement.unit_mut(member) else {
+                    continue;
+                };
+                let slots = existing_unit
+                    .assigned_nodes
+                    .len()
+                    .max(desired_unit.assigned_nodes.len())
+                    .max(1);
+                let mut assigned_nodes = vec![primary.clone()];
+                for assigned in existing_unit
+                    .assigned_nodes
+                    .iter()
+                    .chain(&desired_unit.assigned_nodes)
+                {
+                    if live_node_ids.contains(assigned) && !assigned_nodes.contains(assigned) {
+                        assigned_nodes.push(assigned.clone());
+                    }
+                }
+                assigned_nodes.truncate(slots);
+                desired_unit.primary_node = Some(primary.clone());
+                desired_unit.assigned_nodes = assigned_nodes;
+            }
+        }
+
+        for (identity, node) in &schedule.nodes {
+            if !existing.schedule.nodes.contains_key(identity) {
+                continue;
+            }
             if Self::scheduled_node_should_follow_desired_assignment(node) {
                 continue;
             }
-            let desired_node = node.clone();
-            let units = node.units.keys().copied().collect::<Vec<_>>();
-            for unit in units {
-                if grouped_members.contains(&NodeUnitRef::new(node.identity(), unit)) {
+            let Some(node_placement) = placement.of_mut(identity) else {
+                continue;
+            };
+            let existing_placement = existing.placement.of(identity);
+            let desired_placement = node_placement.clone();
+            for unit in desired_placement.units.keys() {
+                if grouped_members.contains(&NodeUnitRef::new(identity.clone(), *unit)) {
                     continue;
                 }
+                let Some(existing_unit) = existing_placement.unit(*unit) else {
+                    continue;
+                };
                 Self::keep_existing_unit_assignment(
-                    node,
-                    unit,
-                    &desired_node,
-                    existing_node,
+                    MovableUnit {
+                        node,
+                        placement: &mut *node_placement,
+                        unit: *unit,
+                    },
+                    desired_placement.unit(*unit),
+                    existing_unit,
                     &live_node_ids,
                 );
             }
         }
 
-        for node in schedule.nodes.values_mut() {
-            let Some(existing_node) = existing.nodes.get(&node.identity()) else {
-                continue;
-            };
-            for (unit, scheduled) in node.units.iter_mut() {
-                let Some(existing_unit) = existing_node.unit(*unit) else {
+        for (identity, node_placement) in placement.nodes_mut() {
+            let existing_placement = existing.placement.of(identity);
+            for (unit, scheduled) in &mut node_placement.units {
+                let Some(existing_unit) = existing_placement.unit(*unit) else {
                     continue;
                 };
                 if scheduled.primary_node == existing_unit.primary_node {
@@ -2699,20 +2726,20 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Keeps where the committed schedule already placed `unit` of `node` while every node it is
-    /// assigned to is live, and otherwise moves it off each unavailable node towards where
-    /// `desired_node` places it. A unit the committed schedule does not have follows the desired
-    /// placement.
+    /// Keeps where `existing_unit`, the committed placement of `movable`, already placed it while
+    /// every node it is assigned to is live, and otherwise moves it off each unavailable node
+    /// towards where `desired_unit` is placed.
     fn keep_existing_unit_assignment(
-        node: &mut ScheduledNode,
-        unit: Unit,
-        desired_node: &ScheduledNode,
-        existing_node: &ScheduledNode,
+        movable: MovableUnit<'_>,
+        desired_unit: Option<&ScheduledUnit>,
+        existing_unit: &ScheduledUnit,
         live_node_ids: &BTreeSet<ClusterNodeName>,
     ) {
-        let Some(existing_unit) = existing_node.unit(unit) else {
-            return;
-        };
+        let MovableUnit {
+            node,
+            placement,
+            unit,
+        } = movable;
         if existing_unit.assigned_nodes.is_empty() {
             return;
         }
@@ -2722,11 +2749,11 @@ impl SessionServiceImpl {
             .iter()
             .all(|node_id| live_node_ids.contains(node_id));
         if every_assigned_node_is_live {
-            node.place_unit(unit, existing_primary_node, existing_assigned_nodes);
+            placement.place_unit(unit, existing_primary_node, existing_assigned_nodes);
             return;
         }
 
-        let target_nodes = match desired_node.unit(unit) {
+        let target_nodes = match desired_unit {
             Some(desired_unit) => desired_unit
                 .assigned_nodes
                 .iter()
@@ -2735,7 +2762,7 @@ impl SessionServiceImpl {
                 .collect::<BTreeSet<_>>(),
             None => BTreeSet::new(),
         };
-        let (desired_primary_node, desired_assigned_nodes) = match desired_node.unit(unit) {
+        let (desired_primary_node, desired_assigned_nodes) = match desired_unit {
             Some(desired_unit) => (
                 desired_unit.primary_node.clone(),
                 desired_unit.assigned_nodes.clone(),
@@ -2747,13 +2774,16 @@ impl SessionServiceImpl {
             .filter(|node_id| !live_node_ids.contains(*node_id))
             .cloned()
             .collect::<Vec<_>>();
-        node.place_unit(unit, existing_primary_node, existing_assigned_nodes);
+        placement.place_unit(unit, existing_primary_node, existing_assigned_nodes);
         let mut relocated = false;
         for unavailable_node_id in unavailable_nodes {
             if Self::relocate_scheduled_unit_assignment(
-                node,
-                unit,
-                desired_node,
+                MovableUnit {
+                    node,
+                    placement: &mut *placement,
+                    unit,
+                },
+                desired_unit,
                 &unavailable_node_id,
                 live_node_ids,
                 &target_nodes,
@@ -2765,12 +2795,12 @@ impl SessionServiceImpl {
             }
         }
         if !relocated {
-            node.place_unit(unit, desired_primary_node, desired_assigned_nodes);
+            placement.place_unit(unit, desired_primary_node, desired_assigned_nodes);
         }
     }
 
     fn scheduled_node_should_follow_desired_assignment(node: &ScheduledNode) -> bool {
-        node.config.executes_on_every_cluster_node()
+        node.executes_on_every_cluster_node()
     }
 }
 

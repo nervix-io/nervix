@@ -1,0 +1,1008 @@
+//! What refuses a change of a domain's schedule, and what leaves it be.
+//!
+//! Layer: test harness.
+//! - **Owns.** Owner checks of the records one change writes and of every input that refuses it.
+//! - **Depends on.** The state machine's apply and the schedule records.
+//! - **Must not know.** Planning, placement decisions or how a node applies what was written.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::{NonZeroU64, NonZeroUsize},
+};
+
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
+use nervix_models::{
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, ClusterParameterChange,
+    ClusterParameterUpdates, CodecName, CreateRelay, DomainConfig, DomainName, DomainPace,
+    DomainStartPoint, DomainState, DomainStatus, DomainWrites, EndpointIngestMode, EndpointName,
+    EntityLabels, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity,
+    IngestorInput, Model, ModelKind, ModelName, ModelsWrite, NodeLoss, NodeRef, NodeSchedule,
+    NodeUnitRef, OwnershipTransition, PlacementGroup, RecordGeneration, RelayName,
+    RelayParametrization, ResourceName, ScheduledDomain, SchemaFingerprint, SchemaName, Timestamp,
+    TransportIngestorInput, Unit, UnitWrite,
+};
+
+use super::{DomainChange, DomainPlanningInputs, DomainReadConflict};
+use crate::{
+    ConsensusCommand, ConsensusConflict, ConsensusResponse, StateMachineData,
+    apply_consensus_command, schedule_records::DomainWriteError,
+};
+
+/// The nodes of the test cluster. The domain runs on the first two.
+const NODES: [&str; 4] = ["node-1", "node-2", "node-3", "node-4"];
+
+fn tenant() -> DomainName {
+    DomainName::parse("tenant").assured("the test domain is an identifier-shaped literal")
+}
+
+fn node(raw: &str) -> ClusterNodeName {
+    ClusterNodeName::parse(raw).assured("the test node name is a valid literal")
+}
+
+/// The relay `raw`, owned by `owner` and replicated to `replicas`.
+fn relay(raw: &str, owner: &str, replicas: &[&str]) -> NodeSchedule {
+    let model = Model::Relay(CreateRelay {
+        labels: EntityLabels::default(),
+        name: RelayName::parse(raw).assured("the test relay is an identifier-shaped literal"),
+        schema: SchemaName::parse("event").assured("the test schema is a valid literal"),
+        buffer: NonZeroUsize::MIN,
+        parametrization: RelayParametrization::Unparametrized,
+        materialized_state: None,
+    });
+    let mut assigned = vec![node(owner)];
+    for replica in replicas {
+        assigned.push(node(replica));
+    }
+    NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+        .placed_on(Some(node(owner)), assigned)
+}
+
+/// The ingestor `raw` with one instance on each of `owners`.
+fn instanced_ingestor(raw: &str, owners: &[&str]) -> NodeSchedule {
+    let mut values = Arbitrary::new(&[], Domain::Vocabulary);
+    let model = values
+        .model_of(ModelVariant::Ingestor)
+        .try_map_resource_versions(|_, _| Ok::<_, ()>(1_u64))
+        .assured("the fixture pins its resources");
+    let Model::Ingestor(mut ingestor) = model else {
+        unreachable!("the requested fixture is an ingestor")
+    };
+    ingestor.name = nervix_models::IngestorName::parse(raw)
+        .assured("the test ingestor is an identifier-shaped literal");
+    let mut units = Vec::new();
+    for index in 0_u64.. {
+        if units.len() == owners.len() {
+            break;
+        }
+        units.push(Unit::try_instance(index).assured("a small instance index fits its unit"));
+    }
+    let mut scheduled = NodeSchedule::new(
+        Model::Ingestor(ingestor),
+        SchemaFingerprint::from_digest([1; 32]),
+    )
+    .with_units(&units);
+    for (unit, owner) in units.into_iter().zip(owners) {
+        scheduled
+            .placement
+            .place_unit(unit, Some(node(owner)), vec![node(owner)]);
+    }
+    scheduled
+}
+
+/// The HTTP endpoint ingestor `raw`, which listens on every one of `nodes`.
+fn listener(raw: &str, nodes: &[&str]) -> NodeSchedule {
+    let mut scheduled = instanced_ingestor(raw, &[nodes[0]]);
+    let Model::Ingestor(ingestor) = scheduled.node.config.as_mut() else {
+        unreachable!("the requested fixture is an ingestor")
+    };
+    ingestor.input = IngestorInput::Transport(TransportIngestorInput {
+        source: IngestorEntity::Http(HttpIngestor::Endpoint(HttpEndpointIngestor {
+            endpoint: EndpointName::parse("orders").assured("the test endpoint is a valid literal"),
+            mode: EndpointIngestMode::NoAck,
+            quiesce: IngestQuiesceMode::Reject {
+                retry_after: "1s".to_string(),
+            },
+        })),
+        codec: CodecName::parse("json").assured("the test codec is a valid literal"),
+    });
+    let model = scheduled.node.config.as_ref().clone();
+    NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32])).placed_on(
+        Some(node(nodes[0])),
+        nodes.iter().map(|raw| node(raw)).collect(),
+    )
+}
+
+fn relay_unit(raw: &str) -> NodeUnitRef {
+    let name = ModelName::parse(raw).assured("the test relay is an identifier-shaped literal");
+    NodeUnitRef::new(NodeRef::new(ModelKind::Relay, name), Unit::SINGLE)
+}
+
+fn scheduled(nodes: impl IntoIterator<Item = NodeSchedule>) -> ScheduledDomain {
+    ScheduledDomain::new(tenant(), nodes, Vec::new())
+}
+
+/// The cluster's members, the given ones of them its voters.
+fn set_membership(state: &mut StateMachineData, voters: &[&str], members: &[&str]) {
+    let mut addresses = BTreeMap::new();
+    for member in members {
+        let address = crate::Node::new(format!("https://{member}.invalid"));
+        addresses.insert(node(member), address);
+    }
+    let voters = voters.iter().map(|voter| node(voter)).collect();
+    let membership = openraft::Membership::new(vec![voters], addresses)
+        .assured("every voter is a member of the test cluster");
+    state.last_membership =
+        nervix_primitives::sync::Arc::new(openraft::StoredMembership::new(None, membership));
+}
+
+/// `member`'s committed record as its run `incarnation` announced it.
+fn announce(state: &mut StateMachineData, member: &str, incarnation: u64) {
+    let mut committed = Arbitrary::new(&[], Domain::Vocabulary).committed_node_record();
+    committed.record.claim.identity =
+        ClusterNodeIdentity::new(node(member), ClusterNodeIncarnation::new(incarnation));
+    state.node_records.insert(node(member), committed);
+}
+
+fn lose(state: &mut StateMachineData, member: &str) {
+    state.node_losses.insert(
+        node(member),
+        NodeLoss {
+            incarnation: ClusterNodeIncarnation::new(1),
+            since: Timestamp::from_unix_nanos(1),
+            term: 1,
+        },
+    );
+}
+
+fn cordon(state: &mut StateMachineData, member: &str) {
+    let cordoned = apply_consensus_command(
+        state,
+        &ConsensusCommand::SetNodeCordoned {
+            node_id: node(member),
+            cordoned: true,
+        },
+    );
+    assert_eq!(cordoned.response, ConsensusResponse::Applied);
+}
+
+/// The test cluster with its domain running and `nodes` scheduled in it.
+fn cluster(nodes: impl IntoIterator<Item = NodeSchedule>) -> StateMachineData {
+    let mut state = StateMachineData::default();
+    let seeded = apply_consensus_command(
+        &mut state,
+        &ConsensusCommand::SeedClusterParameters {
+            values: Box::default(),
+        },
+    );
+    assert_eq!(seeded.response, ConsensusResponse::Applied);
+    set_membership(&mut state, &NODES, &NODES);
+    for member in NODES {
+        announce(&mut state, member, 1);
+    }
+    state.domains.insert(
+        tenant(),
+        DomainState {
+            labels: EntityLabels::default(),
+            id: tenant(),
+            config: DomainConfig {
+                pace: DomainPace::Unpaced,
+            },
+            status: DomainStatus::Running,
+            start_version: 1,
+            last_start: DomainStartPoint::Resume,
+            clock: None,
+            stop: None,
+        },
+    );
+    state.schedule_domain(&tenant(), Some(&scheduled(nodes)));
+    state
+}
+
+fn inputs(state: &StateMachineData) -> DomainPlanningInputs {
+    state.domain_planning_inputs(&tenant())
+}
+
+fn commit(state: &mut StateMachineData, change: &DomainChange) -> ConsensusResponse {
+    apply_consensus_command(
+        state,
+        &ConsensusCommand::ChangeDomainSchedule {
+            change: Box::new(change.clone()),
+            mutation: None,
+        },
+    )
+    .response
+}
+
+fn read_conflict(response: &ConsensusResponse) -> &DomainReadConflict {
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainReads { cause }) = response else {
+        panic!("the change is refused by what it read: {response:?}");
+    };
+    cause
+}
+
+fn generation(state: &StateMachineData, unit: &NodeUnitRef) -> RecordGeneration {
+    state
+        .schedule
+        .unit(&tenant(), unit)
+        .verified("the domain schedules this unit")
+        .generation
+}
+
+/// The change that moves the relay `raw` to `owner`, planned from `state`.
+fn relocation(state: &StateMachineData, raw: &str, owner: &str) -> DomainChange {
+    let inputs = inputs(state);
+    let mut after = inputs
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    let moved = after
+        .placement
+        .unit_mut(&relay_unit(raw))
+        .verified("the test domain schedules this relay");
+    moved.primary_node = Some(node(owner));
+    moved.assigned_nodes = vec![node(owner)];
+    inputs.placement_change(Some(&after))
+}
+
+/// The change that edits the labels of every Model of the domain, planned from `state`.
+fn label_edit(state: &StateMachineData) -> DomainChange {
+    let inputs = inputs(state);
+    let mut after = inputs
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    for scheduled in after.schedule.nodes.values_mut() {
+        *scheduled.config.labels_mut() =
+            serde_json::from_value(serde_json::json!({ "owner": "platform" }))
+                .assured("the label is one valid key");
+    }
+    inputs.model_change(Some(&after))
+}
+
+/// One thing that happens in the cluster while a change is in flight.
+struct Event {
+    name: &'static str,
+    happen: fn(&mut StateMachineData),
+}
+
+/// Everything that can happen to the nodes and the units a change of the relay `events` between
+/// `node-1` and `node-2` does not use.
+const UNINVOLVED: [Event; 8] = [
+    Event {
+        name: "another node was cordoned",
+        happen: |state| cordon(state, "node-3"),
+    },
+    Event {
+        name: "another node restarted",
+        happen: |state| announce(state, "node-3", 2),
+    },
+    Event {
+        name: "another node's run was lost",
+        happen: |state| lose(state, "node-3"),
+    },
+    Event {
+        name: "a node joined",
+        happen: |state| {
+            let joined = ["node-1", "node-2", "node-3", "node-4", "node-5"];
+            set_membership(state, &joined, &joined);
+            announce(state, "node-5", 1);
+        },
+    },
+    Event {
+        name: "a node left",
+        happen: |state| {
+            let left = ["node-1", "node-2", "node-3"];
+            set_membership(state, &left, &left);
+        },
+    },
+    Event {
+        name: "another node lost its vote",
+        happen: |state| {
+            set_membership(state, &["node-1", "node-2", "node-4"], &NODES);
+        },
+    },
+    Event {
+        name: "another unit moved",
+        happen: |state| {
+            let moved = relocation(state, "audit", "node-4");
+            assert_eq!(commit(state, &moved), ConsensusResponse::Applied);
+        },
+    },
+    Event {
+        name: "the domain declared a resource",
+        happen: |state| {
+            let table = ResourceName::parse("table").assured("the resource is a valid literal");
+            state
+                .resources
+                .ensure_catalog(&tenant(), &table, &EntityLabels::default());
+        },
+    },
+];
+
+#[test]
+fn a_move_commits_while_what_it_does_not_use_changes() {
+    for event in UNINVOLVED {
+        let mut state = cluster([
+            relay("events", "node-1", &[]),
+            relay("audit", "node-3", &[]),
+        ]);
+        let events = relay_unit("events");
+        let moved = relocation(&state, "events", "node-2");
+        (event.happen)(&mut state);
+        let before = generation(&state, &events);
+
+        assert_eq!(
+            commit(&mut state, &moved),
+            ConsensusResponse::Applied,
+            "{}",
+            event.name
+        );
+
+        let record = state
+            .schedule
+            .unit(&tenant(), &events)
+            .verified("the moved unit stays scheduled");
+        assert_eq!(record.generation, before.next(), "{}", event.name);
+        assert_eq!(record.actual.primary_node, Some(node("node-2")));
+    }
+}
+
+#[test]
+fn a_move_is_refused_once_what_it_read_changed() {
+    struct Refusal {
+        event: Event,
+        conflict: DomainReadConflict,
+    }
+
+    let refusals = [
+        Refusal {
+            event: Event {
+                name: "its destination was cordoned",
+                happen: |state| cordon(state, "node-2"),
+            },
+            conflict: DomainReadConflict::Eligibility {
+                domain: tenant(),
+                node: node("node-2"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its destination restarted",
+                happen: |state| announce(state, "node-2", 2),
+            },
+            conflict: DomainReadConflict::Eligibility {
+                domain: tenant(),
+                node: node("node-2"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its source restarted",
+                happen: |state| announce(state, "node-1", 2),
+            },
+            conflict: DomainReadConflict::Eligibility {
+                domain: tenant(),
+                node: node("node-1"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its source's run was lost",
+                happen: |state| lose(state, "node-1"),
+            },
+            conflict: DomainReadConflict::Eligibility {
+                domain: tenant(),
+                node: node("node-1"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its replica was cordoned",
+                happen: |state| cordon(state, "node-4"),
+            },
+            conflict: DomainReadConflict::Eligibility {
+                domain: tenant(),
+                node: node("node-4"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its destination left the cluster",
+                happen: |state| {
+                    let left = ["node-1", "node-3", "node-4"];
+                    set_membership(state, &left, &left);
+                },
+            },
+            conflict: DomainReadConflict::Membership {
+                domain: tenant(),
+                node: node("node-2"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its destination lost its vote",
+                happen: |state| {
+                    set_membership(state, &["node-1", "node-3", "node-4"], &NODES);
+                },
+            },
+            conflict: DomainReadConflict::Voters {
+                domain: tenant(),
+                node: node("node-2"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its unit moved",
+                happen: |state| {
+                    let moved = relocation(state, "events", "node-3");
+                    assert_eq!(commit(state, &moved), ConsensusResponse::Applied);
+                },
+            },
+            conflict: DomainReadConflict::Unit {
+                domain: tenant(),
+                unit: relay_unit("events"),
+            },
+        },
+        Refusal {
+            event: Event {
+                name: "its Models changed",
+                happen: |state| {
+                    let edited = label_edit(state);
+                    assert_eq!(commit(state, &edited), ConsensusResponse::Applied);
+                },
+            },
+            conflict: DomainReadConflict::Schedule(tenant()),
+        },
+        Refusal {
+            event: Event {
+                name: "its domain was paused",
+                happen: |state| {
+                    let paused = apply_consensus_command(
+                        state,
+                        &ConsensusCommand::PauseDomain {
+                            domain_id: tenant(),
+                            mutation: None,
+                        },
+                    );
+                    assert_eq!(paused.response, ConsensusResponse::Applied);
+                },
+            },
+            conflict: DomainReadConflict::Domain(tenant()),
+        },
+        Refusal {
+            event: Event {
+                name: "the cluster parameters changed",
+                happen: change_parameters,
+            },
+            conflict: DomainReadConflict::Parameters(tenant()),
+        },
+    ];
+    for Refusal { event, conflict } in refusals {
+        let mut state = cluster([
+            relay("events", "node-1", &["node-4"]),
+            relay("audit", "node-3", &[]),
+        ]);
+        let moved = relocation(&state, "events", "node-2");
+        (event.happen)(&mut state);
+        let before = state.clone();
+
+        let response = commit(&mut state, &moved);
+
+        assert_eq!(read_conflict(&response), &conflict, "{}", event.name);
+        assert_eq!(state, before, "{}", event.name);
+    }
+}
+
+/// Gives the cluster another revision of its parameters, as `ALTER CLUSTER SET` commits one.
+fn change_parameters(state: &mut StateMachineData) {
+    let record = state
+        .parameters
+        .as_mut()
+        .verified("the test cluster seeded its parameters");
+    record.revision = record
+        .revision
+        .checked_add(1)
+        .assured("a test changes the parameters a few times");
+    let update =
+        ClusterParameterUpdates::try_from(vec![ClusterParameterChange::EntityLabelsMaxCount(7)])
+            .assured("the update names one declared parameter");
+    record.values = record
+        .values
+        .changed(&update)
+        .assured("the count is within the declared range");
+}
+
+#[test]
+fn a_model_change_is_refused_once_the_resources_it_read_changed() {
+    let mut state = cluster([relay("events", "node-1", &[])]);
+    let edited = label_edit(&state);
+    let table = ResourceName::parse("table").assured("the resource is a valid literal");
+    state
+        .resources
+        .ensure_catalog(&tenant(), &table, &EntityLabels::default());
+
+    let response = commit(&mut state, &edited);
+
+    assert_eq!(
+        read_conflict(&response),
+        &DomainReadConflict::Resources(tenant())
+    );
+}
+
+#[test]
+fn two_changes_of_different_units_commit_from_one_capture() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let events = relocation(&state, "events", "node-2");
+    let audit = relocation(&state, "audit", "node-4");
+
+    assert_eq!(commit(&mut state, &events), ConsensusResponse::Applied);
+    assert_eq!(commit(&mut state, &audit), ConsensusResponse::Applied);
+
+    let placement = inputs(&state);
+    let placement = placement
+        .placement()
+        .verified("the test domain is scheduled");
+    for (unit, owner) in [("events", "node-2"), ("audit", "node-4")] {
+        assert_eq!(
+            placement.group_primary(&PlacementGroup {
+                members: vec![relay_unit(unit)],
+            }),
+            Some(&node(owner))
+        );
+    }
+}
+
+#[test]
+fn a_label_edit_writes_the_models_and_no_unit() {
+    let mut state = cluster([
+        relay("events", "node-1", &["node-4"]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let before = state.clone();
+    let edited = label_edit(&state);
+    assert!(edited.writes.units.is_empty());
+    assert!(edited.reads.nodes().next().is_none());
+    // No node the domain runs on has to be there for an edit that moves nothing.
+    for member in NODES {
+        lose(&mut state, member);
+    }
+
+    assert_eq!(commit(&mut state, &edited), ConsensusResponse::Applied);
+
+    for unit in ["events", "audit"] {
+        let unit = relay_unit(unit);
+        assert_eq!(
+            state.schedule.unit(&tenant(), &unit),
+            before.schedule.unit(&tenant(), &unit)
+        );
+    }
+    let models = |state: &StateMachineData| {
+        state
+            .schedule
+            .models_generation(&tenant())
+            .verified("the test domain has Models")
+    };
+    assert_eq!(models(&state), models(&before).next());
+}
+
+#[test]
+fn a_move_of_a_hard_group_reads_every_member() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-1", &[]),
+        relay("alone", "node-3", &[]),
+    ]);
+    let mut grouped = inputs(&state)
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    grouped.schedule.placement_groups.push(PlacementGroup {
+        members: vec![relay_unit("events"), relay_unit("audit")],
+    });
+    state.schedule_domain(&tenant(), Some(&grouped));
+
+    let moved = relocation(&state, "events", "node-2");
+    let other = relocation(&state, "audit", "node-3");
+    assert_eq!(commit(&mut state, &other), ConsensusResponse::Applied);
+
+    let response = commit(&mut state, &moved);
+    assert_eq!(
+        read_conflict(&response),
+        &DomainReadConflict::Unit {
+            domain: tenant(),
+            unit: relay_unit("audit"),
+        }
+    );
+}
+
+#[test]
+fn a_move_of_one_instance_reads_every_instance_of_its_ingestor() {
+    let mut state = cluster([instanced_ingestor("intake", &["node-1", "node-2"])]);
+    let ingestor = NodeRef::new(
+        ModelKind::Ingestor,
+        ModelName::parse("intake").assured("the test ingestor is a valid literal"),
+    );
+    let first = NodeUnitRef::new(ingestor.clone(), Unit::FIRST_INSTANCE);
+    let second = NodeUnitRef::new(
+        ingestor,
+        Unit::try_instance(1).assured("a small instance index fits its unit"),
+    );
+    let captured = inputs(&state);
+    let moved = |unit: &NodeUnitRef, owner: &str| {
+        let mut after = captured
+            .scheduled()
+            .verified("the test domain is scheduled")
+            .clone();
+        let placed = after
+            .placement
+            .unit_mut(unit)
+            .verified("the test ingestor runs this instance");
+        placed.primary_node = Some(node(owner));
+        placed.assigned_nodes = vec![node(owner)];
+        captured.placement_change(Some(&after))
+    };
+    let first_moved = moved(&first, "node-3");
+    let second_moved = moved(&second, "node-4");
+    assert_eq!(
+        commit(&mut state, &second_moved),
+        ConsensusResponse::Applied
+    );
+
+    let response = commit(&mut state, &first_moved);
+    assert_eq!(
+        read_conflict(&response),
+        &DomainReadConflict::Unit {
+            domain: tenant(),
+            unit: second,
+        }
+    );
+}
+
+#[test]
+fn a_unit_that_keeps_its_owner_reads_the_nodes_its_replicas_leave_and_take() {
+    let state = cluster([relay("events", "node-1", &["node-2", "node-3"])]);
+    let captured = inputs(&state);
+    let mut after = captured
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    after
+        .placement
+        .unit_mut(&relay_unit("events"))
+        .verified("the test domain schedules this relay")
+        .assigned_nodes = vec![node("node-1"), node("node-3"), node("node-4")];
+
+    let change = captured.placement_change(Some(&after));
+
+    assert_eq!(
+        change.reads.nodes().collect::<Vec<_>>(),
+        [&node("node-2"), &node("node-4")],
+        "node-1 keeps the unit and node-3 its replica"
+    );
+}
+
+#[test]
+fn a_listener_that_leaves_a_node_reads_that_node_alone() {
+    let mut state = cluster([listener("intake", &["node-1", "node-2", "node-3"])]);
+    let captured = inputs(&state);
+    let ingestor = NodeRef::new(
+        ModelKind::Ingestor,
+        ModelName::parse("intake").assured("the test ingestor is a valid literal"),
+    );
+    let mut after = captured
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    let placed = after
+        .placement
+        .unit_mut(&NodeUnitRef::new(ingestor, Unit::SINGLE))
+        .verified("the test domain schedules this listener");
+    placed.primary_node = Some(node("node-2"));
+    placed.assigned_nodes = vec![node("node-2"), node("node-3")];
+
+    let change = captured.placement_change(Some(&after));
+
+    assert_eq!(
+        change.reads.nodes().collect::<Vec<_>>(),
+        [&node("node-1")],
+        "the listener hands nothing to the nodes it stays on"
+    );
+    announce(&mut state, "node-3", 2);
+    cordon(&mut state, "node-2");
+    assert_eq!(commit(&mut state, &change), ConsensusResponse::Applied);
+}
+
+#[test]
+fn another_guest_state_lifetime_reads_the_unit_and_no_node() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let captured = inputs(&state);
+    let mut after = captured
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    after
+        .placement
+        .unit_mut(&relay_unit("events"))
+        .verified("the test domain schedules this relay")
+        .ownership_transition = Some(recorded_transition());
+    let recorded = captured.guest_state_change(&after);
+    cordon(&mut state, "node-1");
+    announce(&mut state, "node-1", 2);
+    let moved = relocation(&state, "audit", "node-2");
+    assert_eq!(commit(&mut state, &moved), ConsensusResponse::Applied);
+
+    assert_eq!(commit(&mut state, &recorded), ConsensusResponse::Applied);
+
+    let repeated = commit(&mut state, &recorded);
+    assert_eq!(
+        read_conflict(&repeated),
+        &DomainReadConflict::Unit {
+            domain: tenant(),
+            unit: relay_unit("events"),
+        }
+    );
+}
+
+/// An ownership move of a unit that stays where it is, as a unit record keeps it.
+fn recorded_transition() -> OwnershipTransition {
+    OwnershipTransition {
+        id: "recorded".to_owned(),
+        source: node("node-1"),
+        destination: node("node-1"),
+        state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Complete,
+        resets: Vec::new(),
+    }
+}
+
+#[test]
+fn a_change_answered_by_owners_reads_the_runs_that_answered() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let captured = inputs(&state);
+    let after = captured
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone()
+        .with_partition_epochs(BTreeMap::new());
+    let answered = captured.placement_change_answered_by(Some(&after), [&relay_unit("audit")]);
+    let mut uninvolved = state.clone();
+    announce(&mut uninvolved, "node-1", 2);
+    assert_eq!(
+        commit(&mut uninvolved, &answered),
+        ConsensusResponse::Applied
+    );
+
+    announce(&mut state, "node-3", 2);
+    let response = commit(&mut state, &answered);
+    assert_eq!(
+        read_conflict(&response),
+        &DomainReadConflict::Eligibility {
+            domain: tenant(),
+            node: node("node-3"),
+        }
+    );
+}
+
+#[test]
+fn a_start_reads_every_unit_and_the_nodes_that_keep_them() {
+    let state = cluster([
+        relay("events", "node-1", &["node-4"]),
+        relay("audit", "node-2", &[]),
+    ]);
+    let reads = inputs(&state).start_reads(None);
+
+    let refused = |happen: fn(&mut StateMachineData)| {
+        let mut state = state.clone();
+        happen(&mut state);
+        match state.validate_domain_reads(&reads) {
+            Ok(()) => None,
+            Err(conflict) => Some(conflict.current_context().clone()),
+        }
+    };
+
+    assert_eq!(refused(|state| cordon(state, "node-3")), None);
+    assert_eq!(refused(|state| announce(state, "node-3", 2)), None);
+    for involved in ["node-1", "node-2", "node-4"] {
+        let mut state = state.clone();
+        announce(&mut state, involved, 2);
+        let conflict = state
+            .validate_domain_reads(&reads)
+            .expect_err("the start reads every node that keeps a unit");
+        assert_eq!(
+            conflict.current_context(),
+            &DomainReadConflict::Eligibility {
+                domain: tenant(),
+                node: node(involved),
+            }
+        );
+    }
+    assert_eq!(
+        refused(|state| {
+            let moved = relocation(state, "audit", "node-3");
+            assert_eq!(commit(state, &moved), ConsensusResponse::Applied);
+        }),
+        Some(DomainReadConflict::Unit {
+            domain: tenant(),
+            unit: relay_unit("audit"),
+        })
+    );
+}
+
+#[test]
+fn a_change_that_writes_a_unit_it_did_not_read_is_refused() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let mut moved = relocation(&state, "events", "node-2");
+    let unread = relocation(&state, "audit", "node-4");
+    moved.writes.units.extend(unread.writes.units);
+    let before = state.clone();
+
+    let response = commit(&mut state, &moved);
+
+    assert_eq!(
+        read_conflict(&response),
+        &DomainReadConflict::Unit {
+            domain: tenant(),
+            unit: relay_unit("audit"),
+        }
+    );
+    assert_eq!(state, before);
+}
+
+#[test]
+fn writes_no_plan_could_make_are_refused_whole() {
+    let mut state = cluster([relay("events", "node-1", &[])]);
+    let before = state.clone();
+    let captured = inputs(&state);
+    let placed = captured
+        .placement()
+        .and_then(|placement| placement.unit(&relay_unit("events")))
+        .verified("the test domain schedules this relay")
+        .clone();
+
+    let unscheduled = DomainChange {
+        reads: captured.planning_reads(),
+        writes: DomainWrites {
+            models: ModelsWrite::Keep,
+            units: BTreeMap::from([(relay_unit("missing"), UnitWrite::Place(placed))]),
+        },
+    };
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        commit(&mut state, &unscheduled)
+    else {
+        panic!("a unit of a node the Models do not schedule cannot be placed");
+    };
+    assert_eq!(
+        cause,
+        DomainWriteError::UnscheduledNode {
+            domain: tenant(),
+            node: relay_unit("missing").node,
+        }
+    );
+
+    let another = DomainName::parse("another").assured("the test domain is a valid literal");
+    let foreign = ScheduledDomain::new(another.clone(), [], Vec::new());
+    let misplaced = DomainChange {
+        reads: captured.planning_reads(),
+        writes: DomainWrites {
+            models: ModelsWrite::Replace(Box::new(foreign.schedule)),
+            units: BTreeMap::new(),
+        },
+    };
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        commit(&mut state, &misplaced)
+    else {
+        panic!("a change of one domain cannot write another's Models");
+    };
+    assert_eq!(
+        cause,
+        DomainWriteError::AnotherDomain {
+            domain: tenant(),
+            written: another,
+        }
+    );
+
+    let abandoned = DomainChange {
+        reads: captured.planning_reads(),
+        writes: DomainWrites {
+            models: ModelsWrite::Clear,
+            units: BTreeMap::new(),
+        },
+    };
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { .. }) =
+        commit(&mut state, &abandoned)
+    else {
+        panic!("Models cannot go while a unit they schedule stays");
+    };
+    assert_eq!(state, before);
+}
+
+#[test]
+fn a_cleared_domain_keeps_counting_the_writes_of_its_models() {
+    let mut state = cluster([relay("events", "node-1", &[])]);
+    let moved = relocation(&state, "events", "node-2");
+    let created = scheduled([relay("events", "node-1", &[])]);
+
+    state.schedule_domain(&tenant(), None);
+    assert!(state.schedule.scheduled(&tenant()).is_none());
+    state.schedule_domain(&tenant(), Some(&created));
+
+    assert_eq!(
+        generation(&state, &relay_unit("events")),
+        RecordGeneration::new(NonZeroU64::MIN),
+        "a unit scheduled anew is a new record"
+    );
+    let response = commit(&mut state, &moved);
+    assert_eq!(
+        read_conflict(&response),
+        &DomainReadConflict::Schedule(tenant()),
+        "a plan of the dropped Models never applies to the Models that replaced them"
+    );
+}
+
+#[test]
+fn a_committed_change_is_the_change_its_writes_describe() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let captured = inputs(&state);
+    let mut after = captured
+        .scheduled()
+        .verified("the test domain is scheduled")
+        .clone();
+    after = ScheduledDomain::new(
+        tenant(),
+        [
+            relay("events", "node-2", &["node-1"]),
+            relay("alerts", "node-4", &[]),
+        ],
+        after.schedule.placement_groups,
+    );
+    let change = captured.model_change(Some(&after));
+    assert_eq!(
+        change.writes.units.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            relay_unit("events"),
+            relay_unit("audit"),
+            relay_unit("alerts"),
+        ])
+    );
+    let expected = captured.clone().after_writes(&change.writes);
+    let replaced = state.schedule.replaced_by(&tenant(), &change.writes);
+
+    assert_eq!(commit(&mut state, &change), ConsensusResponse::Applied);
+
+    assert_eq!(state.schedule.scheduled(&tenant()), Some(after));
+    assert_eq!(
+        inputs(&state),
+        expected,
+        "a plan of several steps reads what its earlier steps will have written"
+    );
+
+    let rollback = DomainChange {
+        reads: inputs(&state).rollback_reads(&replaced),
+        writes: replaced,
+    };
+    assert_eq!(commit(&mut state, &rollback), ConsensusResponse::Applied);
+    assert_eq!(
+        state.schedule.scheduled(&tenant()).as_ref(),
+        captured.scheduled()
+    );
+}

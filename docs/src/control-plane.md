@@ -436,10 +436,11 @@ alone never establishes convergence; the expected uniform configuration must be 
 for the quorum and status contract.
 
 An automatic schedule candidate carries the leader identity and term under which it was computed,
-plus the full applied control-plane revision of its inputs. Publication succeeds only during the
-same leader tenure and while that applied revision and the expected current domain schedule still
-match. Any intervening membership, cordon, domain, configuration, or schedule command therefore
-invalidates the candidate and makes the scheduler compute again from a coherent current view.
+and [what it depends on](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on):
+the domain, its Models, the units it moves and the nodes they leave and take. Publication succeeds
+only during the same leader tenure and while all of that is as it was read. A change of one of those
+inputs invalidates the candidate and makes the scheduler compute again from a coherent current view.
+A change of anything else, such as a restart of a node the candidate does not use, leaves it valid.
 
 ## Placement Activation
 
@@ -649,10 +650,12 @@ runs these steps:
    authority of a paced domain, and resolves the start point and paced mapping
    ([Domain Clock](domain-clock.md)).
 4. **Commit.** One consensus command starts the domain under the command's exact mutation lease. It
-   checks the restore gate, the licensing gate and the captured planning inputs again, marks the
+   checks the restore gate, the licensing gate and [what the start depends
+   on](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on) again, marks the
    domain running at its next start version with the resolved start, and records its own applied
-   revision in the command's execution. When the planning inputs changed meanwhile, the refusal is
-   typed and `START` goes back to its checks and placement.
+   revision in the command's execution. When one of those inputs changed meanwhile, the refusal is
+   typed and `START` goes back to its checks and placement. A change of a node that keeps no unit of
+   the domain and will not own its clock changes none of them.
 5. **Readiness.** It waits until every live node runs the domain at that revision. A failure to
    reconcile the runtime right after the commit is reported to the attached sessions as a
    control-plane notice. A node that is not ready by the readiness deadline keeps it waiting: the
@@ -893,8 +896,9 @@ it. A leader whose lease lapsed cannot confirm it, and refuses a new write befor
 a refusal leaves the domain on its previous schedule without failing the relocation. The relocation
 releases its hold and answers `OutcomeUnknown` with cause `LeadershipLost`, and its execution stays
 applying. The leader that resumes it, or a repetition under the same execution reference, plans the
-unit again from the schedule committed by then. Any other refusal of the write, such as a schedule
-that changed since planning, fails the relocation.
+unit again from the schedule committed by then. Any other refusal of the write fails the relocation:
+the Models, one of the units it moves, or a node those units leave or take changed since planning. A
+cordon, a join, a restart or a new record of any other node refuses no relocation.
 
 `RELOCATE` is immediate, non-transaction content, like `CORDON`, `UNCORDON`, `DRAIN`, and
 `DROP NODE`, because its plan depends on live cluster state that a queued transaction cannot pin.
@@ -1032,7 +1036,8 @@ no other grace. A voter that never returns is recorded lost when the timeout end
 loss still makes progress.
 
 Forced recovery stages the destination's checkpoint inventory under the destination process
-incarnation and the complete target-schedule fingerprint. Applying staged checkpoints accepts only
+incarnation and the fingerprint of the unit's target ownership, which covers the domain's Models and
+that unit's committed record. Applying staged checkpoints accepts only
 that exact preparation. A relay that only forwards records owns zero durable checkpoints. Its
 committed move can install with an empty inventory if a restart leaves its preparation absent or
 bound to the earlier process. A stateful move with missing or mismatched preparation fails and
@@ -1049,7 +1054,7 @@ commit fence also triggers discard. If publication returns an uncertain result, 
 change while the proposal was pending, staging stays available for the schedule that may have
 committed. A destination records the rejected round before discarding its unit's staged state, so a
 delayed prepare cannot recreate it. A repeated discard matches the same transition, destination
-incarnation and schedule fingerprint, preserving newer preparations and activated state.
+incarnation and ownership fingerprint, preserving newer preparations and activated state.
 
 A forced recovery of a WASM processor also starts a new guest-state generation for every branch, in
 the schedule publication that names the new owner, and that schedule is the one the recovery
@@ -1070,8 +1075,8 @@ The surviving leader reconciles preparations after it orders all inherited sched
 a committed consensus barrier. A destination preserves a preparation when its exact transition is
 the committed owner change, regardless of coordinator or participant restart, so normal schedule
 application can activate it. It also preserves uncommitted work from the same leader process while
-the domain's committed schedule is still the base the move was planned against and still assigns
-the moved unit to its source, because that leader can still commit the move. A participant's
+the domain's committed Models and the unit's record are still the base the move was planned against
+and still assign the moved unit to its source, because that leader can still commit the move. A participant's
 restart, which also ends the gate the participant held, and the end of the hold's lease do not
 remove such a preparation: when the move commits, the destination activates the copy it kept, and
 the coordinator's own cleanup removes the preparations of a move it does not commit. A participant

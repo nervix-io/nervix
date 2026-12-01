@@ -784,28 +784,4 @@ mod tests {
         }
         assert!(!current.reuses_prepared_revision(None));
     }
-
-    #[test]
-    fn unit_generations_leave_the_processor_program_definition_unchanged() {
-        let nodes = crate::registry::test_fixtures::unplaced_schedule(vec![
-            crate::registry::test_fixtures::wasm_processor("filter", "incoming", "outgoing"),
-        ]);
-        let mut changed = nodes.clone();
-        changed
-            .values_mut()
-            .find(|node| node.kind() == ModelKind::WasmProcessor)
-            .assured("the fixture contains a WASM processor")
-            .begin_wasm_state_generation();
-
-        let current = parametrized_node_specs_from_scheduled_nodes(&nodes);
-        let current = current
-            .processor(ModelKind::WasmProcessor, &named("filter"))
-            .assured("the scheduled WASM processor has a plan");
-        let changed = parametrized_node_specs_from_scheduled_nodes(&changed);
-        let changed = changed
-            .processor(ModelKind::WasmProcessor, &named("filter"))
-            .assured("the changed WASM processor has a plan");
-
-        assert!(changed.reuses_prepared_revision(Some(current)));
-    }
 }

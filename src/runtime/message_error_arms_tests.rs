@@ -86,7 +86,7 @@ impl Route {
         let mut nodes = ScheduledNodes::default();
         for model in models {
             let scheduled = scheduled_model(model);
-            nodes.insert(scheduled.identity(), scheduled);
+            nodes.insert(scheduled.identity(), scheduled.node);
         }
         let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
             .assured("the fixture's surfaces resolve");

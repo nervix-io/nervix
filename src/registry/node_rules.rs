@@ -26,7 +26,7 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, CreatePlacement, DomainName, DomainSchedule,
     DomainStatus, ModelIndex, ModelKind, NodePolicy, NodeRef, NodeRuleScope, NodeUnitRef,
-    PlacementName, PlacementRule,
+    PlacementName, PlacementRule, ScheduledDomain,
 };
 use petgraph::{graph::DiGraph, prelude::NodeIndex};
 
@@ -425,18 +425,19 @@ impl NodeRules {
         unmet
     }
 
-    /// Judges every unit of `schedule` that a winning `REQUIRE` rule constrains. `matches` are the
+    /// Judges every unit of `scheduled` that a winning `REQUIRE` rule constrains. `matches` are the
     /// rules evaluated over the records of the live nodes, and `candidates` are the nodes that can
     /// take new work now. A unit of a hard colocation group waits while no candidate admits every
     /// member of its group. A stopped domain's unit runs nowhere, so one stored on a live node its
     /// rules do not admit violates them only while a candidate could take it, and waits otherwise.
     pub(in crate::registry) fn judge(
         &self,
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
         matches: &NodeRuleMatches,
         candidates: &BTreeSet<ClusterNodeName>,
         activity: ScheduleActivity,
     ) -> Vec<UnitRuleReport> {
+        let schedule = &scheduled.schedule;
         let mut groups = HashMap::<NodeUnitRef, usize>::default();
         for (index, group) in schedule.placement_groups.iter().enumerate() {
             for member in &group.members {
@@ -452,9 +453,9 @@ impl NodeRules {
             let Some(admitted) = self.admitted(matches, &identity) else {
                 continue;
             };
-            for (unit, scheduled) in &node.units {
+            for (unit, placed) in &scheduled.placement.of(&identity).units {
                 let member = NodeUnitRef::new(identity.clone(), *unit);
-                let owner = scheduled.execution_node().cloned();
+                let owner = placed.execution_node().cloned();
                 let live_owner = owner
                     .as_ref()
                     .filter(|owner| matches.nodes.contains(*owner));
@@ -769,13 +770,13 @@ impl crate::registry::graph::ActiveGraph {
         !self.placement.node_rules().is_empty()
     }
 
-    /// Judges `schedule` against this graph's node rules, evaluated over `live_records`, the
+    /// Judges `scheduled` against this graph's node rules, evaluated over `live_records`, the
     /// committed records of the live nodes; `candidates` are the nodes that can take new work, and
-    /// `activity` whether the schedule's units execute where it assigns them.
+    /// `activity` whether the units execute where they are assigned.
     pub(crate) fn judge_node_rules(
         &self,
         domain: &DomainName,
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
         live_records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
         candidates: &BTreeSet<ClusterNodeName>,
         activity: ScheduleActivity,
@@ -785,7 +786,7 @@ impl crate::registry::graph::ActiveGraph {
             return Ok(NodeRuleJudgement::default());
         }
         let matches = rules.evaluate(domain, live_records)?;
-        let units = rules.judge(schedule, &matches, candidates, activity);
+        let units = rules.judge(scheduled, &matches, candidates, activity);
         let mut by_unit = BTreeMap::new();
         for (index, report) in units.iter().enumerate() {
             by_unit.insert(report.unit.clone(), index);

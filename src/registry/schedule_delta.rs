@@ -17,7 +17,8 @@ use std::collections::BTreeSet;
 
 use nervix_models::{
     DomainSchedule, DynamicModelUpdate, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
-    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledNode, WasmStateResetPhase,
+    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain, ScheduledNode,
+    WasmStateResetPhase,
 };
 use sorted_vec::SortedSet;
 
@@ -86,21 +87,21 @@ pub(crate) enum ScheduleDelta {
 
 impl ScheduleDelta {
     pub(crate) fn between(
-        existing: Option<&DomainSchedule>,
-        desired: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
+        desired: Option<&ScheduledDomain>,
     ) -> Self {
         match (existing, desired) {
             (Some(existing), Some(desired)) => Self::classify(existing, desired),
             (None, None) => Self::Unchanged,
             (Some(existing), None) => {
-                if Self::has_executable_nodes(existing) {
+                if Self::has_executable_nodes(&existing.schedule) {
                     Self::Rebuild
                 } else {
                     Self::Dynamic(Vec::new())
                 }
             }
             (None, Some(desired)) => {
-                if Self::has_executable_nodes(desired) {
+                if Self::has_executable_nodes(&desired.schedule) {
                     Self::Rebuild
                 } else {
                     Self::Dynamic(Vec::new())
@@ -127,10 +128,18 @@ impl ScheduleDelta {
             .any(|node| is_schedulable_model(node.config.as_ref()))
     }
 
-    pub(crate) fn classify(existing: &DomainSchedule, desired: &DomainSchedule) -> Self {
+    pub(crate) fn classify(existing: &ScheduledDomain, desired: &ScheduledDomain) -> Self {
         if existing == desired {
             return Self::Unchanged;
         }
+        let ScheduledDomain {
+            schedule: existing,
+            placement: existing_placement,
+        } = existing;
+        let ScheduledDomain {
+            schedule: desired,
+            placement: desired_placement,
+        } = desired;
         if existing.domain != desired.domain {
             return Self::Rebuild;
         }
@@ -171,20 +180,21 @@ impl ScheduleDelta {
             }
             let repartitions = moving.contains(identity);
             let retires = retiring.contains(identity);
-            for (unit, placement) in &desired_node.units {
-                if existing_node.units.get(unit).is_none_or(|existing| {
-                    existing.primary_node != placement.primary_node
-                        || existing.assigned_nodes != placement.assigned_nodes
-                }) {
+            let existing_units = &existing_placement.of(identity).units;
+            let desired_units = &desired_placement.of(identity).units;
+            for (unit, desired) in desired_units {
+                if existing_units
+                    .get(unit)
+                    .is_none_or(|existing| !existing.has_same_assignment_as(desired))
+                {
                     reassignments.push(NodeUnitRef::new(desired_node.identity(), *unit));
                 }
             }
             if !repartitions
                 && !retires
-                && existing_node
-                    .units
+                && existing_units
                     .keys()
-                    .any(|unit| !desired_node.units.contains_key(unit))
+                    .any(|unit| !desired_units.contains_key(unit))
             {
                 return Self::Rebuild;
             }
@@ -203,9 +213,8 @@ impl ScheduleDelta {
                 .change_aspects_against(&desired_node.config);
             let level = aspects.quiesce_level();
             let mut resets = Vec::new();
-            for (unit, desired) in &desired_node.units {
-                if existing_node
-                    .units
+            for (unit, desired) in desired_units {
+                if existing_units
                     .get(unit)
                     .is_some_and(|existing| existing.wasm_state_reset != desired.wasm_state_reset)
                     && let Some(reset) = &desired.wasm_state_reset
@@ -222,8 +231,8 @@ impl ScheduleDelta {
             }
             // A coordinated reset replaces its selected branch tasks inside their unit supervisor.
             // Binding changes and forced recovery still replace the complete processor.
-            let generations_changed = desired_node.units.iter().any(|(unit, desired)| {
-                existing_node.units.get(unit).is_some_and(|existing| {
+            let generations_changed = desired_units.iter().any(|(unit, desired)| {
+                existing_units.get(unit).is_some_and(|existing| {
                     existing.wasm_state_generations != desired.wasm_state_generations
                         && !Self::is_coordinated_wasm_reset(existing, desired)
                 })
@@ -497,12 +506,12 @@ mod tests {
     use nervix_models::{
         AckMode, BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, CreateEmitter,
         CreateIngestor, CreateJunction, CreatePlacement, CreateRelay, CreateVhost,
-        CreateWasmProcessor, DomainName, DomainSchedule, DynamicModelUpdate, EmitterEntity,
-        EndpointIngestMode, Expression, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor,
-        HttpIngestor, IngestorEntity, Literal, Model, ModelKind, NodeParametrization, NodeRef,
-        NodeUnitRef, PlacementPolicy, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-        QuiesceLevel, RelayParametrization, ResolvedParametrization, RetryPolicy,
-        RouteConstruction, RouteParametrization, ScheduledNode, SchemaFingerprint,
+        CreateWasmProcessor, DomainName, DynamicModelUpdate, EmitterEntity, EndpointIngestMode,
+        Expression, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
+        IngestorEntity, Literal, Model, ModelKind, NodeParametrization, NodePlacement, NodeRef,
+        NodeSchedule, NodeUnitRef, PlacementPolicy, ProcessorInputs, ProcessorOutput,
+        ProcessorOutputs, QuiesceLevel, RelayParametrization, ResolvedParametrization, RetryPolicy,
+        RouteConstruction, RouteParametrization, ScheduledDomain, SchemaFingerprint,
         VhostTlsResource, WasmProcessorLimits, WasmStateResetScope, ZeroMqEmitter,
         ZeroMqPushEmitter,
     };
@@ -518,20 +527,39 @@ mod tests {
         N::try_from(raw).expect("valid name")
     }
 
-    fn push_scheduled(schedule: &mut DomainSchedule, node: ScheduledNode) {
-        schedule.nodes.insert(node.identity(), node);
+    fn push_scheduled(scheduled: &mut ScheduledDomain, node: NodeSchedule) {
+        scheduled.placement.place(node.identity(), node.placement);
+        scheduled
+            .schedule
+            .nodes
+            .insert(node.node.identity(), node.node);
     }
 
-    fn first_scheduled(schedule: DomainSchedule) -> ScheduledNode {
-        schedule
-            .nodes
-            .into_values()
+    fn first_scheduled(scheduled: ScheduledDomain) -> NodeSchedule {
+        scheduled
+            .nodes()
             .next()
             .expect("fixture schedule must contain a node")
+            .cloned()
     }
 
-    fn placement_node(policy: PlacementPolicy) -> ScheduledNode {
-        ScheduledNode::new(
+    /// Where the units of the domain's first node run, to place them elsewhere.
+    fn first_placement(scheduled: &mut ScheduledDomain) -> &mut NodePlacement {
+        let first = scheduled.schedule.nodes[0].identity();
+        scheduled
+            .placement
+            .of_mut(&first)
+            .expect("the fixture's first node has units")
+    }
+
+    /// Places every unit of the domain's first node on `owner` alone.
+    fn move_first(scheduled: &mut ScheduledDomain, owner: &str) {
+        let owner = ClusterNodeName::parse(owner).expect("valid name");
+        first_placement(scheduled).place_every_unit(Some(owner.clone()), vec![owner]);
+    }
+
+    fn placement_node(policy: PlacementPolicy) -> NodeSchedule {
+        NodeSchedule::new(
             Model::Placement(
                 CreatePlacement::new(
                     named("keep_local"),
@@ -546,11 +574,11 @@ mod tests {
         )
     }
 
-    fn schedule(capacity: NonZeroUsize) -> DomainSchedule {
-        DomainSchedule::new(
+    fn schedule(capacity: NonZeroUsize) -> ScheduledDomain {
+        ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
             vec![
-                ScheduledNode::new(
+                NodeSchedule::new(
                     Model::Relay(CreateRelay {
                         labels: Default::default(),
                         name: named("events"),
@@ -571,11 +599,11 @@ mod tests {
         )
     }
 
-    fn ingestor_schedule(endpoint: &str) -> DomainSchedule {
-        DomainSchedule::new(
+    fn ingestor_schedule(endpoint: &str) -> ScheduledDomain {
+        ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
             vec![
-                ScheduledNode::new(
+                NodeSchedule::new(
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
                         name: named("event_source"),
@@ -617,11 +645,11 @@ mod tests {
         )
     }
 
-    fn wasm_processor_schedule(owner: &str) -> DomainSchedule {
-        DomainSchedule::new(
+    fn wasm_processor_schedule(owner: &str) -> ScheduledDomain {
+        ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
             vec![
-                ScheduledNode::new(
+                NodeSchedule::new(
                     Model::WasmProcessor(CreateWasmProcessor {
                         labels: Default::default(),
                         name: named("counting_guest"),
@@ -674,7 +702,7 @@ mod tests {
 
     #[test]
     fn control_plane_only_schedule_appearance_and_disappearance_are_dynamic() {
-        let control_plane_only = DomainSchedule::new(
+        let control_plane_only = ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
             vec![placement_node(PlacementPolicy::PreferColocation)],
             Vec::new(),
@@ -718,7 +746,7 @@ mod tests {
     }
 
     /// The relay schedule with the endpoint ingestor of [`ingestor_schedule`] beside it.
-    fn relay_and_ingestor_schedule(capacity: NonZeroUsize) -> DomainSchedule {
+    fn relay_and_ingestor_schedule(capacity: NonZeroUsize) -> ScheduledDomain {
         let mut schedule = schedule(capacity);
         push_scheduled(&mut schedule, first_scheduled(ingestor_schedule("intake")));
         schedule
@@ -751,10 +779,10 @@ mod tests {
 
     #[test]
     fn a_tls_version_change_is_a_dynamic_listener_refresh_while_another_bundle_rebuilds() {
-        fn vhost_schedule(resource: &str, version: u64) -> DomainSchedule {
-            DomainSchedule::new(
+        fn vhost_schedule(resource: &str, version: u64) -> ScheduledDomain {
+            ScheduledDomain::new(
                 DomainName::parse("testing").expect("valid domain"),
-                vec![ScheduledNode::new(
+                vec![NodeSchedule::new(
                     Model::Vhost(CreateVhost {
                         labels: Default::default(),
                         name: named("edge"),
@@ -790,7 +818,7 @@ mod tests {
     fn schema_and_schedule_residue_changes_rebuild() {
         let existing = schedule(nonzero!(1usize));
         let mut schema_change = schedule(nonzero!(1usize));
-        let Model::Relay(relay) = schema_change.nodes[0].config.as_mut() else {
+        let Model::Relay(relay) = schema_change.schedule.nodes[0].config.as_mut() else {
             panic!("test node should contain a relay");
         };
         relay.schema = named("event_v2");
@@ -800,7 +828,8 @@ mod tests {
         );
 
         let mut fingerprint_change = schedule(nonzero!(1usize));
-        fingerprint_change.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+        fingerprint_change.schedule.nodes[0].schema_fingerprint =
+            SchemaFingerprint::from_digest([2; 32]);
         assert_eq!(
             ScheduleDelta::classify(&existing, &fingerprint_change),
             ScheduleDelta::Rebuild
@@ -825,10 +854,10 @@ mod tests {
             filter_where: None,
             materialized_state: Vec::new(),
         };
-        let existing = DomainSchedule::new(
+        let existing = ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
             vec![
-                ScheduledNode::new(
+                NodeSchedule::new(
                     Model::Junction(junction.clone()),
                     SchemaFingerprint::from_digest([1; 32]),
                 )
@@ -843,7 +872,7 @@ mod tests {
         let mut dynamic_config = junction;
         dynamic_config.filter_where = Some(Expression::Literal(Literal::Bool(true)));
         let mut desired = existing.clone();
-        *desired.nodes[0].config = Model::Junction(dynamic_config);
+        *desired.schedule.nodes[0].config = Model::Junction(dynamic_config);
         assert_eq!(
             ScheduleDelta::classify(&existing, &desired),
             ScheduleDelta::Dynamic(vec![DynamicModelUpdate::Processor {
@@ -853,7 +882,7 @@ mod tests {
         );
 
         let mut structural = existing.clone();
-        let Model::Junction(config) = structural.nodes[0].config.as_mut() else {
+        let Model::Junction(config) = structural.schedule.nodes[0].config.as_mut() else {
             panic!("test node should contain a junction");
         };
         config.mode = AckMode::Detached;
@@ -874,11 +903,8 @@ mod tests {
     fn ingestor_changes_swap_even_when_schedule_placement_residue_changes() {
         let existing = ingestor_schedule("ingress_a");
         let mut desired = ingestor_schedule("ingress_b");
-        desired.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
-        desired.nodes[0].single_unit_mut().primary_node =
-            Some(ClusterNodeName::parse("node-2").expect("valid name"));
-        desired.nodes[0].single_unit_mut().assigned_nodes =
-            vec![ClusterNodeName::parse("node-2").expect("valid name")];
+        desired.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+        move_first(&mut desired, "node-2");
 
         let ScheduleDelta::EntitySwap {
             entities,
@@ -937,10 +963,10 @@ mod tests {
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
         };
-        let existing = DomainSchedule::new(
+        let existing = ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
             vec![
-                ScheduledNode::new(
+                NodeSchedule::new(
                     Model::Emitter(emitter.clone()),
                     SchemaFingerprint::from_digest([1; 32]),
                 )
@@ -956,7 +982,7 @@ mod tests {
         let mut dynamic_emitter = emitter.clone();
         dynamic_emitter.flush_policy = FlushPolicy::Immediate;
         let mut dynamic = existing.clone();
-        *dynamic.nodes[0].config = Model::Emitter(dynamic_emitter.clone());
+        *dynamic.schedule.nodes[0].config = Model::Emitter(dynamic_emitter.clone());
         assert_eq!(
             ScheduleDelta::classify(&existing, &dynamic),
             ScheduleDelta::Dynamic(vec![DynamicModelUpdate::Emitter {
@@ -981,8 +1007,8 @@ mod tests {
             },
         )));
         let mut swapped = existing.clone();
-        *swapped.nodes[0].config = Model::Emitter(swapped_emitter);
-        swapped.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+        *swapped.schedule.nodes[0].config = Model::Emitter(swapped_emitter);
+        swapped.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
         assert_eq!(
             ScheduleDelta::classify(&existing, &swapped),
             ScheduleDelta::EntitySwap {
@@ -1000,10 +1026,7 @@ mod tests {
     fn owner_change_alone_reassigns_without_a_rebuild() {
         let existing = ingestor_schedule("ingress_a");
         let mut desired = ingestor_schedule("ingress_a");
-        desired.nodes[0].single_unit_mut().primary_node =
-            Some(ClusterNodeName::parse("node-2").expect("valid name"));
-        desired.nodes[0].single_unit_mut().assigned_nodes =
-            vec![ClusterNodeName::parse("node-2").expect("valid name")];
+        move_first(&mut desired, "node-2");
 
         assert_eq!(
             ScheduleDelta::classify(&existing, &desired),
@@ -1025,7 +1048,9 @@ mod tests {
     fn replica_set_change_alone_reassigns_without_a_rebuild() {
         let existing = ingestor_schedule("ingress_a");
         let mut desired = ingestor_schedule("ingress_a");
-        desired.nodes[0].single_unit_mut().assigned_nodes = vec![
+        first_placement(&mut desired)
+            .single_unit_mut()
+            .assigned_nodes = vec![
             ClusterNodeName::parse("node-1").expect("valid name"),
             ClusterNodeName::parse("node-3").expect("valid name"),
         ];
@@ -1050,10 +1075,7 @@ mod tests {
     fn adding_a_placement_only_applies_the_assignments_it_changes() {
         let existing = ingestor_schedule("ingress_a");
         let mut desired = ingestor_schedule("ingress_a");
-        desired.nodes[0].single_unit_mut().primary_node =
-            Some(ClusterNodeName::parse("node-2").expect("valid name"));
-        desired.nodes[0].single_unit_mut().assigned_nodes =
-            vec![ClusterNodeName::parse("node-2").expect("valid name")];
+        move_first(&mut desired, "node-2");
         push_scheduled(
             &mut desired,
             placement_node(PlacementPolicy::RequireColocation),
@@ -1083,10 +1105,7 @@ mod tests {
             placement_node(PlacementPolicy::PreferColocation),
         );
         let mut desired = ingestor_schedule("ingress_a");
-        desired.nodes[0].single_unit_mut().primary_node =
-            Some(ClusterNodeName::parse("node-2").expect("valid name"));
-        desired.nodes[0].single_unit_mut().assigned_nodes =
-            vec![ClusterNodeName::parse("node-2").expect("valid name")];
+        move_first(&mut desired, "node-2");
         push_scheduled(
             &mut desired,
             placement_node(PlacementPolicy::RequireColocation),
@@ -1116,12 +1135,9 @@ mod tests {
             first_scheduled(ingestor_schedule("ingress_a")),
         );
         let mut desired = schedule(nonzero!(5usize));
-        let mut moved_ingestor = first_scheduled(ingestor_schedule("ingress_a"));
-        moved_ingestor.single_unit_mut().primary_node =
-            Some(ClusterNodeName::parse("node-3").expect("valid name"));
-        moved_ingestor.single_unit_mut().assigned_nodes =
-            vec![ClusterNodeName::parse("node-3").expect("valid name")];
-        push_scheduled(&mut desired, moved_ingestor);
+        let mut moved = ingestor_schedule("ingress_a");
+        move_first(&mut moved, "node-3");
+        push_scheduled(&mut desired, first_scheduled(moved));
 
         assert_eq!(
             ScheduleDelta::classify(&existing, &desired),
@@ -1146,9 +1162,10 @@ mod tests {
     fn a_guest_state_lifetime_change_swaps_the_processor_where_it_keeps_executing() {
         let existing = wasm_processor_schedule("node-1");
         let mut every_branch = wasm_processor_schedule("node-1");
-        every_branch.nodes[0].begin_wasm_state_generation();
+        first_placement(&mut every_branch).begin_wasm_state_generation();
         let mut one_branch = wasm_processor_schedule("node-1");
-        one_branch.nodes[0].begin_wasm_branch_state_generation(BranchKeyFingerprint::new([3; 32]));
+        first_placement(&mut one_branch)
+            .begin_wasm_branch_state_generation(BranchKeyFingerprint::new([3; 32]), None);
         let swap = ScheduleDelta::EntitySwap {
             entities: vec![wasm_processor_ref()],
             reassignments: Vec::new(),
@@ -1166,18 +1183,17 @@ mod tests {
     #[test]
     fn a_partition_guest_state_lifetime_change_swaps_without_a_single_unit() {
         let mut existing = wasm_processor_schedule("node-1");
-        let single = existing.nodes[0]
-            .units
-            .shift_remove(&nervix_models::Unit::SINGLE)
+        let units = &mut first_placement(&mut existing).units;
+        let single = units
+            .remove(&nervix_models::Unit::SINGLE)
             .expect("the fixture starts with one unit");
-        existing.nodes[0]
-            .units
-            .insert(nervix_models::Unit::partition(0), single.clone());
-        existing.nodes[0]
-            .units
-            .insert(nervix_models::Unit::partition(1), single);
+        units.insert(nervix_models::Unit::partition(0), single.clone());
+        units.insert(nervix_models::Unit::partition(1), single);
         let mut desired = existing.clone();
-        desired.nodes[0].units[&nervix_models::Unit::partition(1)]
+        first_placement(&mut desired)
+            .units
+            .get_mut(&nervix_models::Unit::partition(1))
+            .expect("the fixture schedules both partitions")
             .wasm_state_generations
             .as_mut()
             .expect("the processor has guest-state generations")
@@ -1199,12 +1215,13 @@ mod tests {
         let mut publishing = existing.clone();
         let request = CommandExecutionReference::parse("reset-counting-guest")
             .expect("the reset reference must be valid");
-        assert!(publishing.nodes[0].begin_wasm_state_reset(
+        assert!(first_placement(&mut publishing).begin_wasm_state_reset(
             request.clone(),
             WasmStateResetScope::Unparametrized,
             nervix_models::WasmStateResetReason::Operator,
+            None,
         ));
-        let publishing_reset = publishing.nodes[0]
+        let publishing_reset = first_placement(&mut publishing)
             .wasm_state_reset()
             .expect("the reset was published")
             .clone();
@@ -1218,8 +1235,8 @@ mod tests {
         );
 
         let mut ready = publishing.clone();
-        assert!(ready.nodes[0].complete_wasm_state_reset(&request));
-        let ready_reset = ready.nodes[0]
+        assert!(first_placement(&mut ready).complete_wasm_state_reset(&request));
+        let ready_reset = first_placement(&mut ready)
             .wasm_state_reset()
             .expect("the reset became ready")
             .clone();
@@ -1236,7 +1253,7 @@ mod tests {
     fn an_owner_replacement_with_a_new_guest_state_lifetime_swaps_and_reassigns() {
         let existing = wasm_processor_schedule("node-1");
         let mut desired = wasm_processor_schedule("node-2");
-        desired.nodes[0].begin_wasm_state_generation();
+        first_placement(&mut desired).begin_wasm_state_generation();
 
         assert_eq!(
             ScheduleDelta::classify(&existing, &desired),
@@ -1253,7 +1270,7 @@ mod tests {
 
     /// One branch of eight partitions with a materialized relay, which keeps state per key, and a
     /// plain relay beside it, both placed on one node, in partition epoch two.
-    fn repartitioned_schedule(transition: bool) -> DomainSchedule {
+    fn repartitioned_schedule(transition: bool) -> ScheduledDomain {
         let parametrizer = || named::<nervix_models::ParametrizerName>("by_tenant");
         let partitions = |count: u16| {
             nervix_models::ResolvedParametrizerPartitions::Direct(
@@ -1267,7 +1284,7 @@ mod tests {
         };
         let node = || ClusterNodeName::parse("node-1").expect("valid name");
         let relay = |name: &str, materialized: bool| {
-            ScheduledNode::new(
+            NodeSchedule::new(
                 Model::Relay(CreateRelay {
                     labels: Default::default(),
                     name: named(name),
@@ -1293,7 +1310,7 @@ mod tests {
                 previous: partitions(4),
             }),
         };
-        DomainSchedule::new(
+        ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
             vec![relay("profiles", true), relay("events", false)],
             Vec::new(),
@@ -1314,7 +1331,10 @@ mod tests {
                 ),
             }])
         );
-        assert!(!ScheduleDelta::changes_a_partition_count(&moving, &retired));
+        assert!(!ScheduleDelta::changes_a_partition_count(
+            &moving.schedule,
+            &retired.schedule
+        ));
     }
 
     #[test]
@@ -1324,27 +1344,26 @@ mod tests {
                 .map(nervix_models::Unit::partition)
                 .collect::<Vec<_>>()
         };
-        let with_profile_units = |schedule: DomainSchedule, count: u16| {
-            let mut schedule = schedule;
-            let node = schedule
-                .nodes
-                .get_mut(&NodeRef::new(
-                    ModelKind::Relay,
-                    named::<nervix_models::ModelName>("profiles"),
-                ))
+        let with_profile_units = |mut scheduled: ScheduledDomain, count: u16| {
+            let profiles = NodeRef::new(
+                ModelKind::Relay,
+                named::<nervix_models::ModelName>("profiles"),
+            );
+            let node = scheduled
+                .take_node(&profiles)
                 .expect("the fixture schedules the materialized relay");
             let local = ClusterNodeName::parse("node-1").expect("valid name");
-            *node = node
-                .clone()
+            let node = node
                 .with_units(&units(count))
                 .placed_on(Some(local.clone()), vec![local]);
-            schedule
+            push_scheduled(&mut scheduled, node);
+            scheduled
         };
         // Under the previous count of eight, units 4 to 7 hold the keys the count of four places
         // elsewhere until the transition retires.
         let shrinking = |transition: bool| {
             let mut schedule = repartitioned_schedule(transition);
-            let mut epochs = schedule.partition_epochs.clone();
+            let mut epochs = schedule.schedule.partition_epochs.clone();
             for epoch in epochs.values_mut() {
                 epoch.partitions =
                     nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(4u16));
@@ -1383,7 +1402,10 @@ mod tests {
             named::<nervix_models::ParametrizerName>("by_tenant"),
             next,
         )]));
-        assert!(ScheduleDelta::changes_a_partition_count(&settled, &changed));
+        assert!(ScheduleDelta::changes_a_partition_count(
+            &settled.schedule,
+            &changed.schedule
+        ));
         let ScheduleDelta::EntitySwap { entities, .. } =
             ScheduleDelta::classify(&settled, &changed)
         else {

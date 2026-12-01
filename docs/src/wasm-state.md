@@ -142,7 +142,7 @@ instance uses to execute belongs to that instance.
 | State | Where it lives | Survives |
 | --- | --- | --- |
 | Guest computation state, the bytes `nervix_dump_state` returns | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it |
-| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed domain schedule | Everything consensus survives |
+| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
 | Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |

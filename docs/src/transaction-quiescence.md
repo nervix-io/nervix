@@ -281,8 +281,11 @@ it does not promise that no other command will change those inputs after inspect
 
 The captured schedule eligibility records every live voter incarnation and the destination
 candidates after applying termination and consensus cordons. A cordoned voter's terminating
-advertisement changes neither set; its loss or restart changes the live identity set and makes
-the plan stale. The committed topology fence separately rejects changed membership or cordons.
+advertisement changes neither set. A preview is current for all of it. A commit depends on less:
+the incarnation, membership, vote, cordon, loss verdict and committed record of [the nodes its
+changes place units on or move them
+from](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on), so a restart or a
+cordon of any other node leaves an admitted commit to apply.
 
 `COMMIT` can name the expected preview. Before engaging a gate or applying an effect, admission
 checks its position and captured inputs. A stale expected preview is refused with both expected

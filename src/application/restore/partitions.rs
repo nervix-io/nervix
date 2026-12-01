@@ -25,8 +25,7 @@ use indexmap::IndexMap;
 use nervix_backup::{BranchLifecycleRecord, DescribedRuntimeState};
 use nervix_execution::{CpuClass, Executor, MemoryClass};
 use nervix_models::{
-    BranchKeyFingerprint, DomainSchedule, ModelKind, NodeRef, ScheduledNode, SchemaFingerprint,
-    Unit,
+    BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, ScheduledDomain, SchemaFingerprint, Unit,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -109,7 +108,7 @@ impl<'a> PerKeySection<'a> {
 /// cut, and the copy in the key's own unit is the newer one, since the released copy stopped
 /// changing when it was released: that copy is the one restored.
 pub(in crate::application) struct RestoredPartitions<'a> {
-    schedule: &'a DomainSchedule,
+    scheduled: &'a ScheduledDomain,
     /// Every key whose state the archive holds in the unit the restored count places it in.
     #[cfg_attr(
         nervix_lint,
@@ -137,13 +136,14 @@ pub(super) struct RestoredHolderRank {
 }
 
 pub(super) fn holder_rank(
-    node: &ScheduledNode,
+    node: PlacedNode<'_>,
     unit: Unit,
     key: &BranchKeyFingerprint,
     origin: Option<nervix_models::InheritedPartitionOrigin>,
 ) -> RestoredHolderRank {
     let own = node.unit_of_key(Some(key), origin) == Some(unit);
     let direct = node
+        .node
         .resolved_parametrization
         .as_ref()
         .and_then(|parametrization| parametrization.partitions())
@@ -156,9 +156,9 @@ pub(super) fn holder_rank(
 }
 
 impl<'a> RestoredPartitions<'a> {
-    /// The placement of `states`, one domain's archived state, under `schedule`.
+    /// The placement of `states`, one domain's archived state, under `scheduled`.
     pub(in crate::application) fn of(
-        schedule: &'a DomainSchedule,
+        scheduled: &'a ScheduledDomain,
         states: &[DescribedRuntimeState],
     ) -> Result<Self, Report<RestoredPartitionError>> {
         let mut placed = HashMap::<EntityKey, RestoredKeyHolder>::new();
@@ -166,13 +166,13 @@ impl<'a> RestoredPartitions<'a> {
             let Some(section) = PerKeySection::of(state) else {
                 continue;
             };
-            let Some(node) = schedule.nodes.get(&section.entity) else {
+            let Some(node) = scheduled.node(&section.entity) else {
                 continue;
             };
             let Some(key) = section.key else {
                 continue;
             };
-            if node.partition_parametrizer().is_none() {
+            if node.node.partition_parametrizer().is_none() {
                 continue;
             }
             let identity = EntityKey {
@@ -203,14 +203,14 @@ impl<'a> RestoredPartitions<'a> {
                 entity: key.entity.identifier.clone(),
             }));
         }
-        Ok(Self { schedule, placed })
+        Ok(Self { scheduled, placed })
     }
 
     /// The restored node of `entity` when a branch's partitions divide it, so the units its state
     /// was archived in give way to the units the restored count places its keys in.
-    pub(in crate::application) fn divided(&self, entity: &NodeRef) -> Option<&'a ScheduledNode> {
-        let node = self.schedule.nodes.get(entity)?;
-        node.partition_parametrizer()?;
+    pub(in crate::application) fn divided(&self, entity: &NodeRef) -> Option<PlacedNode<'a>> {
+        let node = self.scheduled.node(entity)?;
+        node.node.partition_parametrizer()?;
         Some(node)
     }
 
@@ -241,7 +241,7 @@ impl<'a> RestoredPartitions<'a> {
         node.unit_of_key(key, origin).or_else(|| {
             // An inherited epoch may still hold a direct key which has not reappeared yet.
             // Its captured unit is authoritative until demand supplies its external coordinate.
-            (key.is_some() && origin.is_none() && node.units.contains_key(&archived))
+            (key.is_some() && origin.is_none() && node.placement.unit(archived).is_some())
                 .then_some(archived)
         })
     }
@@ -304,7 +304,7 @@ impl RegroupedLifecycle {
     /// runs as one admitted job off the async workers, bounded by the entries the archive holds.
     pub(in crate::application) async fn regroup(
         executor: &Executor,
-        node: &ScheduledNode,
+        node: PlacedNode<'_>,
         lifecycles: Vec<BranchLifecycleRecord>,
     ) -> Result<Vec<Self>, Report<RestoredPartitionError>> {
         let Some(first) = lifecycles.first() else {
@@ -312,10 +312,11 @@ impl RegroupedLifecycle {
         };
         let entity = first.entity.clone();
         let schema = first.schema;
-        let node = node.clone();
+        let node = node.cloned();
         let charge = executor.charge_nothing(MemoryClass::Bulk);
         executor
             .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
+                let node = node.placed();
                 let mut revision = 0_u64;
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
                 let mut selected = IndexMap::<BranchKeyFingerprint, PlacedEntry>::new();
@@ -342,7 +343,7 @@ impl RegroupedLifecycle {
                             .unit_of_key(Some(&fingerprint), key.inherited_origin())
                             .or_else(|| {
                                 (key.inherited_origin().is_none()
-                                    && node.units.contains_key(&lifecycle.unit))
+                                    && node.placement.unit(lifecycle.unit).is_some())
                                 .then_some(lifecycle.unit)
                             })
                         else {
@@ -359,7 +360,7 @@ impl RegroupedLifecycle {
                             in_own_unit: unit == lifecycle.unit,
                             unit,
                             origin_rank: holder_rank(
-                                &node,
+                                node,
                                 lifecycle.unit,
                                 &fingerprint,
                                 key.inherited_origin(),
@@ -410,8 +411,8 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_backup::{BranchLifecycleEntry, StateField, StateValue};
     use nervix_models::{
-        CreateRelay, CreateSchema, DomainName, Model, ModelName, ParametrizerName, RelayName,
-        RelayParametrization, ResolvedParametrization, SchemaName, Timestamp,
+        CreateRelay, CreateSchema, DomainName, Model, ModelName, NodeSchedule, ParametrizerName,
+        RelayName, RelayParametrization, ResolvedParametrization, SchemaName, Timestamp,
     };
 
     use super::*;
@@ -421,7 +422,7 @@ mod tests {
         ParametrizerName::parse("by_tenant").assured("the test branch name is valid")
     }
 
-    fn relay_node(count: u16) -> ScheduledNode {
+    fn relay_node(count: u16) -> NodeSchedule {
         let relay = CreateRelay {
             labels: Default::default(),
             name: RelayName::parse("events").assured("the test relay name is valid"),
@@ -438,7 +439,7 @@ mod tests {
         let partitions = nervix_models::ResolvedParametrizerPartitions::Direct(
             NonZeroU16::new(count).assured("test counts are positive"),
         );
-        ScheduledNode::new(Model::Relay(relay), SchemaFingerprint::from_digest([3; 32]))
+        NodeSchedule::new(Model::Relay(relay), SchemaFingerprint::from_digest([3; 32]))
             .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
                 parametrizer(),
                 key_schema,
@@ -446,8 +447,8 @@ mod tests {
             )))
     }
 
-    fn schedule(count: u16) -> DomainSchedule {
-        DomainSchedule::new(
+    fn schedule(count: u16) -> ScheduledDomain {
+        ScheduledDomain::new(
             DomainName::parse("payments").assured("the test domain name is valid"),
             [relay_node(count)],
             Vec::new(),
@@ -468,9 +469,9 @@ mod tests {
         BranchKeyFingerprint::new(digest)
     }
 
-    fn placement(schedule: &DomainSchedule) -> RestoredPartitions<'_> {
+    fn placement(schedule: &ScheduledDomain) -> RestoredPartitions<'_> {
         RestoredPartitions {
-            schedule,
+            scheduled: schedule,
             placed: HashMap::default(),
         }
     }
@@ -586,11 +587,12 @@ mod tests {
         }
     }
 
-    fn unit_of(node: &ScheduledNode, name: &str) -> Unit {
+    fn unit_of(node: &NodeSchedule, name: &str) -> Unit {
         let key = BranchKey::from_remote_key(remote_branch_key(&tenant(name)))
             .assured("the test key is a valid branch key")
             .assured("the test key is concrete");
-        node.unit_of_branch(Some(&key.fingerprint()))
+        node.placed()
+            .unit_of_branch(Some(&key.fingerprint()))
             .assured("every key lands in a unit of the restored count")
     }
 
@@ -615,7 +617,7 @@ mod tests {
             ),
         ];
         let tenants = ["eta", "omega", "beta", "lambda", "xi", "kappa"];
-        let regrouped = RegroupedLifecycle::regroup(&executor, &node, archived)
+        let regrouped = RegroupedLifecycle::regroup(&executor, node.placed(), archived)
             .await
             .assured("the archived lifecycles regroup");
         let mut restored = 0;
@@ -657,7 +659,7 @@ mod tests {
             lifecycle(other, 7, vec![entry("beta", 900, 3)]),
             lifecycle(own, 9, vec![entry("beta", 500, 4)]),
         ];
-        let regrouped = RegroupedLifecycle::regroup(&executor, &node, archived)
+        let regrouped = RegroupedLifecycle::regroup(&executor, node.placed(), archived)
             .await
             .assured("the archived lifecycles regroup");
         assert_eq!(regrouped.len(), 1);

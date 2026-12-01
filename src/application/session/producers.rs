@@ -448,7 +448,7 @@ impl SessionProducers {
                 ),
             ));
         }
-        let Some(owner) = scheduled.execution_node().cloned() else {
+        let Some(owner) = scheduled.placed().execution_node().cloned() else {
             return Err(OpenRefusal::new(
                 ClientProducerRefusal::EndpointUnavailable,
                 format!(

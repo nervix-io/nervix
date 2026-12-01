@@ -11,8 +11,8 @@
 )]
 
 use nervix_models::{
-    DomainSchedule, DomainStartPoint, DomainStatus, DomainTimeRate, IngestorEntity, IngestorInput,
-    IngestorInstances, KafkaIngestor, Model, NodeUnitRef, Statement,
+    DomainStartPoint, DomainStatus, DomainTimeRate, IngestorEntity, IngestorInput,
+    IngestorInstances, KafkaIngestor, Model, NodeUnitRef, ScheduledDomain, Statement,
 };
 
 use super::{entity_swap_restore::EntitySwapJournal, *};
@@ -24,7 +24,7 @@ struct Fixture {
     runtime: Runtime,
     states: Vec<KafkaOffsetStateOriginator>,
     domain: DomainName,
-    schedule: DomainSchedule,
+    schedule: ScheduledDomain,
     _directory: tempfile::TempDir,
 }
 
@@ -84,7 +84,7 @@ impl Fixture {
                 .assured("models without resource references need no resolution");
             nodes.push(scheduled_model(model));
         }
-        let schedule = DomainSchedule::new(domain.clone(), nodes, Vec::new());
+        let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
         runtime
             .rebuild_domain_from_schedule(&node, &domain, Some(schedule.clone()), false)
             .await
@@ -157,11 +157,10 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     let retired = &fixture.states[2];
     let retired_unit = NodeUnitRef::new(unit_ref.entity.node.clone(), retired.placement().unit);
     let mut desired = fixture.schedule.clone();
-    let scheduled_source = desired
-        .nodes
-        .get_mut(&unit_ref.entity.node)
+    let mut scheduled_source = desired
+        .take_node(&unit_ref.entity.node)
         .assured("the fixture schedules the source");
-    let Model::Ingestor(ingestor) = scheduled_source.config.as_mut() else {
+    let Model::Ingestor(ingestor) = scheduled_source.node.config.as_mut() else {
         panic!("the source is an ingestor");
     };
     let IngestorInput::Transport(input) = &mut ingestor.input else {
@@ -172,13 +171,22 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     };
     kafka.instances = IngestorInstances::Count(nonzero_ext::nonzero!(2u64));
     let units = scheduled_source
+        .placement
         .units
         .keys()
         .copied()
         .filter(|unit| *unit != retired_unit.unit)
         .collect::<Vec<_>>();
-    *scheduled_source = scheduled_source.clone().with_units(&units);
-    let revision = ExecutionRevision::from_schedule(&desired)
+    let scheduled_source = scheduled_source.with_units(&units);
+    desired
+        .placement
+        .place(scheduled_source.identity(), scheduled_source.placement);
+    desired
+        .schedule
+        .nodes
+        .insert(scheduled_source.node.identity(), scheduled_source.node);
+    let source_unit = NodeUnitRef::new(unit_ref.entity.node.clone(), unit_ref.unit);
+    let revision = ExecutionRevision::from_scheduled(&desired)
         .assured("the smaller layout has a complete execution plan");
     // The fixture starts with a passive graph, so give the removed unit its live checkpoint task.
     let retired_writer = runtime
@@ -196,7 +204,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
             .or_default()
             .checkpoints
             .push(retired_writer);
-        execution.revision.ownership_handoff_fingerprint
+        execution.revision.ownership_fingerprint(&source_unit)
     };
 
     // This retained unit still owns partition 0 after the regroup. The prepared checkpoint
@@ -227,7 +235,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         entity: &unit_ref.entity,
         unit: unit_ref.unit,
         base_schedule_fingerprint: base,
-        target_schedule_fingerprint: revision.ownership_handoff_fingerprint,
+        target_schedule_fingerprint: revision.ownership_fingerprint(&source_unit),
     };
     let checkpoints = vec![(placement.clone(), snapshot)];
     runtime
@@ -248,7 +256,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
             destination_incarnation: incarnation,
             unit: unit_ref.unit,
             base_schedule_fingerprint: base,
-            target_schedule_fingerprint: revision.ownership_handoff_fingerprint,
+            target_schedule_fingerprint: revision.ownership_fingerprint(&source_unit),
             activation_authorization:
                 OwnershipHandoffActivationAuthorization::AuthorizedByPreparation,
             activation: watch::channel(OwnershipHandoffActivation::Prepared).0,

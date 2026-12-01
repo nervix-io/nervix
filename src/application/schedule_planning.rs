@@ -19,9 +19,10 @@ use std::collections::BTreeSet;
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_consensus::{
-    DomainPlanningInputs, ScheduleTopologyInputs, TransactionScheduleEligibility,
+    DomainPlanningInputs, DomainReadConflict, DomainReads, ScheduleTopologyInputs,
+    TransactionScheduleEligibility,
 };
-use nervix_models::{ClusterNodeIdentity, ClusterNodeName, DomainName, DomainSchedule};
+use nervix_models::{ClusterNodeIdentity, ClusterNodeName, DomainName, ScheduledDomain};
 use sorted_vec::SortedSet;
 use thiserror::Error;
 
@@ -38,7 +39,7 @@ use crate::{
 /// A domain schedule computed from a candidate graph, with how many runtime nodes it moves off
 /// the node that owns them today.
 pub(in crate::application) struct PreparedDomainSchedule {
-    pub(in crate::application) schedule: Option<DomainSchedule>,
+    pub(in crate::application) schedule: Option<ScheduledDomain>,
     pub(in crate::application) relocations: usize,
     pub(in crate::application) inputs: DomainPlanningInputs,
     pub(in crate::application) planning: DomainSchedulePlanningSnapshot,
@@ -46,18 +47,12 @@ pub(in crate::application) struct PreparedDomainSchedule {
 
 #[derive(Debug, Error)]
 pub(in crate::application) enum SchedulePlanningStale {
-    #[error("domain '{}' configuration changed", .domain.as_str())]
-    Domain { domain: DomainName },
-    #[error("domain '{}' resource inputs changed", .domain.as_str())]
-    Resources { domain: DomainName },
-    #[error("domain '{}' schedule changed", .domain.as_str())]
-    Schedule { domain: DomainName },
-    #[error("domain '{}' scheduling topology changed", .domain.as_str())]
-    Topology { domain: DomainName },
+    /// Something committed that the plan read changed.
+    #[error("{0}")]
+    Read(DomainReadConflict),
+    /// This node's own evidence about a run the plan uses changed.
     #[error("domain '{}' scheduling eligibility changed while the plan was pending", .domain.as_str())]
     Eligibility { domain: DomainName },
-    #[error("domain '{}' cluster parameters changed", .domain.as_str())]
-    Parameters { domain: DomainName },
 }
 
 #[derive(Clone, Copy)]
@@ -145,7 +140,7 @@ impl DomainSchedulePlanningSnapshot {
         inputs: &DomainPlanningInputs,
         domain: &DomainName,
         graph: Option<ActiveGraph>,
-        current: Option<&DomainSchedule>,
+        current: Option<&ScheduledDomain>,
     ) -> Result<PreparedDomainSchedule, Report<RegistryError>> {
         self.prepare_observed(inputs, domain, graph, current, None)
     }
@@ -155,7 +150,7 @@ impl DomainSchedulePlanningSnapshot {
         inputs: &DomainPlanningInputs,
         domain: &DomainName,
         graph: Option<ActiveGraph>,
-        current: Option<&DomainSchedule>,
+        current: Option<&ScheduledDomain>,
         observed: Option<&nervix_models::PartitionTopology>,
     ) -> Result<PreparedDomainSchedule, Report<RegistryError>> {
         self.prepare_partition_topology(inputs, domain, graph, current, observed, None)
@@ -168,7 +163,7 @@ impl DomainSchedulePlanningSnapshot {
         inputs: &DomainPlanningInputs,
         domain: &DomainName,
         graph: Option<ActiveGraph>,
-        current: Option<&DomainSchedule>,
+        current: Option<&ScheduledDomain>,
         snapshot: Option<&nervix_models::PartitionTopologySnapshot>,
     ) -> Result<PreparedDomainSchedule, Report<RegistryError>> {
         self.prepare_partition_topology(
@@ -186,14 +181,14 @@ impl DomainSchedulePlanningSnapshot {
         inputs: &DomainPlanningInputs,
         domain: &DomainName,
         graph: Option<ActiveGraph>,
-        current: Option<&DomainSchedule>,
+        current: Option<&ScheduledDomain>,
         observed: Option<&nervix_models::PartitionTopology>,
         restored: Option<&nervix_models::PartitionTopologySnapshot>,
     ) -> Result<PreparedDomainSchedule, Report<RegistryError>> {
         let empty = nervix_models::PartitionTopology::default();
         let topology = match (observed, current) {
             (Some(topology), _) => topology,
-            (None, Some(schedule)) => &schedule.partition_topology,
+            (None, Some(current)) => &current.schedule.partition_topology,
             (None, None) => &empty,
         };
         let schedule = match graph {
@@ -286,32 +281,28 @@ impl DomainSchedulePlanningSnapshot {
         self.mode.as_str()
     }
 
-    pub(in crate::application) fn transaction_eligibility(&self) -> TransactionScheduleEligibility {
-        TransactionScheduleEligibility::new(
-            self.domain.clone(),
-            self.topology.voters().to_vec(),
-            self.live_identities.iter().cloned().collect(),
-            self.placement_candidate_identities
-                .iter()
-                .cloned()
-                .collect(),
-        )
-    }
-
-    /// Recheck this node's own evidence about the runs this plan counts on, which no committed
-    /// fence covers: that each still answers as it did and whether it began terminating.
-    /// A captured cordon already excludes its node from placement; observing that same live
-    /// incarnation terminate does not change a destination the plan could use. The node's live
-    /// identity remains fenced because it may still own the state being handed over.
-    pub(in crate::application) async fn validate_eligibility(
+    /// Recheck this node's own evidence about the runs of `nodes`, the nodes a change made from this
+    /// plan uses, which no committed fence covers: that each still answers as it did and whether it
+    /// began terminating. A captured cordon already excludes its node from placement; observing
+    /// that same live incarnation terminate does not change a destination the plan could use. The
+    /// node's live identity remains fenced because it may still own the state being handed over. A
+    /// run of a node the change uses for nothing decides nothing about it.
+    pub(in crate::application) async fn validate_eligibility<'a>(
         &self,
         service: &SessionServiceImpl,
+        nodes: impl IntoIterator<Item = &'a ClusterNodeName>,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
+        let nodes = nodes.into_iter().cloned().collect::<BTreeSet<_>>();
         let evidence = service.inner.cluster.run_evidence().await;
         let member_runs = MemberRuns::of(&self.topology, &evidence);
-        if self.live_identities != member_runs.voter_identities()
-            || self.placement_candidate_identities != member_runs.open_identities()
-        {
+        let current = member_runs.eligibility(self.domain.clone(), nodes.iter().cloned());
+        let planned = TransactionScheduleEligibility::of_nodes(
+            self.domain.clone(),
+            nodes,
+            &self.live_identities,
+            &self.placement_candidate_identities,
+        );
+        if planned != current {
             return Err(Report::new(SchedulePlanningStale::Eligibility {
                 domain: self.domain.clone(),
             }));
@@ -326,19 +317,9 @@ impl SessionServiceImpl {
         expected: &TransactionScheduleEligibility,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
         let member_runs = self.member_runs().await;
-        let expected_live = expected
-            .live_identities()
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let expected_candidates = expected
-            .placement_candidate_identities()
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if member_runs.voter_identities() != expected_live
-            || member_runs.open_identities() != expected_candidates
-        {
+        let current =
+            member_runs.eligibility(expected.domain().clone(), expected.nodes().iter().cloned());
+        if current != *expected {
             return Err(Report::new(SchedulePlanningStale::Eligibility {
                 domain: expected.domain().clone(),
             }));
@@ -346,41 +327,20 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    pub(in crate::application) async fn validate_domain_planning_inputs(
+    /// Whether everything a change read is as the change read it, in this node's applied state.
+    /// Consensus decides it again where the change applies; asked here first, a change that could
+    /// only be refused is never proposed.
+    pub(in crate::application) fn validate_domain_reads(
         &self,
-        expected: &DomainPlanningInputs,
+        reads: &DomainReads,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        let current = self
-            .inner
+        self.inner
             .consensus
-            .domain_planning_inputs(expected.domain())
-            .await;
-        if current.state() != expected.state() {
-            return Err(Report::new(SchedulePlanningStale::Domain {
-                domain: expected.domain().clone(),
-            }));
-        }
-        if current.resources() != expected.resources() {
-            return Err(Report::new(SchedulePlanningStale::Resources {
-                domain: expected.domain().clone(),
-            }));
-        }
-        if current.schedule() != expected.schedule() {
-            return Err(Report::new(SchedulePlanningStale::Schedule {
-                domain: expected.domain().clone(),
-            }));
-        }
-        if current.topology() != expected.topology() {
-            return Err(Report::new(SchedulePlanningStale::Topology {
-                domain: expected.domain().clone(),
-            }));
-        }
-        if current.parameters() != expected.parameters() {
-            return Err(Report::new(SchedulePlanningStale::Parameters {
-                domain: expected.domain().clone(),
-            }));
-        }
-        Ok(())
+            .validate_domain_reads(reads)
+            .map_err(|error| {
+                let conflict = error.current_context().clone();
+                error.change_context(SchedulePlanningStale::Read(conflict))
+            })
     }
 
     pub(in crate::application) async fn capture_domain_schedule_planning_snapshot(
@@ -452,16 +412,16 @@ impl SessionServiceImpl {
         records: &std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         candidates: &BTreeSet<ClusterNodeName>,
     ) -> NodeRuleBreaches {
-        let (Some(graph), Some(schedule)) = (
+        let (Some(graph), Some(scheduled)) = (
             self.inner.registry.active_graph(inputs.domain()),
-            inputs.schedule(),
+            inputs.scheduled(),
         ) else {
             return NodeRuleBreaches::default();
         };
         // Only an executing domain's change is judged against them.
         match graph.judge_node_rules(
             inputs.domain(),
-            schedule,
+            scheduled,
             records,
             candidates,
             crate::registry::ScheduleActivity::Executing,
@@ -484,7 +444,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_models::{DomainName, DomainSchedule, DomainStatus, ResourceName};
+    use nervix_consensus::{DomainReadConflict, TransactionScheduleEligibility};
+    use nervix_models::{DomainName, DomainStatus, ResourceName, ScheduledDomain};
     use nervix_recovery::Discarded as _;
 
     use super::SchedulePlanningStale;
@@ -564,11 +525,11 @@ mod tests {
                      inputs",
                 );
             let error = service
-                .validate_domain_planning_inputs(&captured)
-                .await
+                .validate_domain_reads(&captured.planning_reads())
                 .expect_err("a changed committed parameter record invalidates preflight");
             assert!(matches!(
-                error.current_context(), SchedulePlanningStale::Parameters { domain: changed }
+                error.current_context(),
+                SchedulePlanningStale::Read(DomainReadConflict::Parameters(changed))
                     if changed == &domain
             ));
             let current = service
@@ -577,8 +538,7 @@ mod tests {
                 .domain_planning_inputs(&domain)
                 .await;
             service
-                .validate_domain_planning_inputs(&current)
-                .await
+                .validate_domain_reads(&current.planning_reads())
                 .assured(
                     "no fixture mutation occurs between the current capture and this validation",
                 );
@@ -618,7 +578,12 @@ mod tests {
         let planning = service
             .capture_domain_schedule_planning_snapshot(&inputs)
             .await;
-        let eligibility = planning.transaction_eligibility();
+        let eligibility = TransactionScheduleEligibility::of_nodes(
+            domain.clone(),
+            [local_node.clone()],
+            planning.live_identities(),
+            planning.placement_candidate_identities(),
+        );
         assert!(planning.cluster_nodes().is_empty());
         assert!(planning.placement_candidate_identities().is_empty());
         assert_eq!(planning.live_identities().len(), 1);
@@ -629,15 +594,14 @@ mod tests {
             .await;
         assert_eq!(
             current.terminating_node_ids(),
-            &BTreeSet::from([local_node])
+            &BTreeSet::from([local_node.clone()])
         );
 
         service
-            .validate_domain_planning_inputs(&inputs)
-            .await
+            .validate_domain_reads(&inputs.start_reads(Some(&local_node)))
             .assured("the terminating advertisement does not change consensus inputs");
         planning
-            .validate_eligibility(&service)
+            .validate_eligibility(&service, [&local_node])
             .await
             .assured("a cordoned former owner was already excluded from placement");
         service
@@ -676,13 +640,12 @@ mod tests {
             .await
             .assured("the single-node test consensus accepts the domain update");
         let error = service
-            .validate_domain_planning_inputs(&captured)
-            .await
+            .validate_domain_reads(&captured.planning_reads())
             .err()
             .assured("the domain status changed after the planning inputs were captured");
         assert!(matches!(
             error.current_context(),
-            SchedulePlanningStale::Domain { .. }
+            SchedulePlanningStale::Read(DomainReadConflict::Domain(_))
         ));
 
         let captured = service
@@ -698,13 +661,12 @@ mod tests {
             .await
             .assured("the single-node test consensus accepts the resource catalog");
         let error = service
-            .validate_domain_planning_inputs(&captured)
-            .await
+            .validate_domain_reads(&captured.planning_reads())
             .err()
             .assured("a resource catalog was added after the planning inputs were captured");
         assert!(matches!(
             error.current_context(),
-            SchedulePlanningStale::Resources { .. }
+            SchedulePlanningStale::Read(DomainReadConflict::Resources(_))
         ));
 
         let captured = service
@@ -715,21 +677,23 @@ mod tests {
         service
             .inner
             .consensus
-            .replace_domain_schedule(
-                captured.clone(),
-                Some(DomainSchedule::new(domain.clone(), [], Vec::new())),
+            .change_domain_schedule(
+                captured.placement_change(Some(&ScheduledDomain::new(
+                    domain.clone(),
+                    [],
+                    Vec::new(),
+                ))),
                 None,
             )
             .await
             .assured("the single-node test consensus accepts the schedule");
         let error = service
-            .validate_domain_planning_inputs(&captured)
-            .await
+            .validate_domain_reads(&captured.planning_reads())
             .err()
-            .assured("the schedule was replaced after the planning inputs were captured");
+            .assured("the Models were replaced after the planning inputs were captured");
         assert!(matches!(
             error.current_context(),
-            SchedulePlanningStale::Schedule { .. }
+            SchedulePlanningStale::Read(DomainReadConflict::Schedule(_))
         ));
 
         let captured = service
@@ -741,24 +705,26 @@ mod tests {
         service
             .inner
             .consensus
-            .set_node_cordoned(local_node, true)
+            .set_node_cordoned(local_node.clone(), true)
             .await
             .assured("the single-node test consensus accepts the cordon");
         let error = service
-            .validate_domain_planning_inputs(&captured)
-            .await
+            .validate_domain_reads(&captured.start_reads(Some(&local_node)))
             .err()
-            .assured("the voter was cordoned after the planning inputs were captured");
+            .assured("the node was cordoned after the planning inputs were captured");
         assert!(matches!(
             error.current_context(),
-            SchedulePlanningStale::Topology { .. }
+            SchedulePlanningStale::Read(DomainReadConflict::Eligibility { node, .. })
+                if node == &local_node
         ));
+        service
+            .validate_domain_reads(&captured.planning_reads())
+            .assured("a plan that uses no node leaves the cordon be");
 
-        let local_node = service.inner.consensus.local_node_id().clone();
         service
             .inner
             .consensus
-            .set_node_cordoned(local_node, false)
+            .set_node_cordoned(local_node.clone(), false)
             .await
             .assured("the fixture restores placement eligibility before testing termination");
 
@@ -771,8 +737,12 @@ mod tests {
             .capture_domain_schedule_planning_snapshot(&inputs)
             .await;
         service.inner.cluster.mark_local_terminating().await;
+        planning
+            .validate_eligibility(&service, [])
+            .await
+            .assured("a change that uses no node leaves the termination be");
         let error = planning
-            .validate_eligibility(&service)
+            .validate_eligibility(&service, [&local_node])
             .await
             .err()
             .assured("the process began terminating after eligibility was captured");

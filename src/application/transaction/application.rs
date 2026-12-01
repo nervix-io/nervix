@@ -247,7 +247,9 @@ impl SessionServiceImpl {
         transaction: &ReplicatedTransaction,
         applying: &TransactionApplyingStep,
     ) -> TransactionApplicationOutcome {
-        let Some(TransactionStepEffect::ReplaceDomainSchedule { .. }) = &applying.effect else {
+        let (Some(TransactionStepEffect::ChangeDomainSchedule { .. }), Some(replaced)) =
+            (&applying.effect, &applying.replaced)
+        else {
             return TransactionApplicationOutcome::Applied;
         };
         let planned = applying.result.impact.planned();
@@ -274,7 +276,7 @@ impl SessionServiceImpl {
         let inputs = Box::pin(self.inner.consensus.domain_planning_inputs(domain)).await;
         TransactionApplicationOutcome::RolledBack {
             error: format!("{error}; the model batch was rolled back"),
-            inputs: Box::new(inputs),
+            reads: Box::new(inputs.rollback_reads(replaced)),
         }
     }
 

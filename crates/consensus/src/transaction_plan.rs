@@ -13,7 +13,7 @@
     )
 )]
 
-use std::io;
+use std::{collections::BTreeSet, io};
 
 use error_stack::Report;
 use fjall::Keyspace;
@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    DomainPlanningInputs, PlanningInputSet, TransactionStepEffect, durable_batch::DurableBatch,
-    records::Records,
+    DomainChange, DomainPlanningInputs, DomainReads, PlanningInputSet, TransactionStepEffect,
+    durable_batch::DurableBatch, records::Records,
 };
 
 #[cfg_attr(
@@ -51,29 +51,43 @@ const COMMIT_PLAN_HEADER_TAG: u8 = b'P';
 )]
 const COMMIT_PLAN_STEP_TAG: u8 = b'p';
 
-/// Volatile node liveness and incarnation inputs consumed by the admitted schedule decisions.
+/// Volatile node liveness and incarnation inputs consumed by the admitted schedule decisions: the
+/// runs, among the nodes those decisions use, that kept their work and that took new work.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct TransactionScheduleEligibility {
     domain: DomainName,
-    voters: PlanningInputSet<ClusterNodeName>,
+    /// The nodes the decisions use, whose runs are the only ones that count.
+    nodes: PlanningInputSet<ClusterNodeName>,
     live_identities: PlanningInputSet<ClusterNodeIdentity>,
     placement_candidate_identities: PlanningInputSet<ClusterNodeIdentity>,
 }
 
 impl TransactionScheduleEligibility {
-    pub fn new(
+    /// What `live_identities` and `placement_candidate_identities` say about `nodes`.
+    pub fn of_nodes<'a>(
         domain: DomainName,
-        voters: Vec<ClusterNodeName>,
-        live_identities: Vec<ClusterNodeIdentity>,
-        placement_candidate_identities: Vec<ClusterNodeIdentity>,
+        nodes: impl IntoIterator<Item = ClusterNodeName>,
+        live_identities: impl IntoIterator<Item = &'a ClusterNodeIdentity>,
+        placement_candidate_identities: impl IntoIterator<Item = &'a ClusterNodeIdentity>,
     ) -> Self {
+        let nodes = nodes.into_iter().collect::<BTreeSet<_>>();
+        let live_identities = live_identities
+            .into_iter()
+            .filter(|identity| nodes.contains(identity.node_id()))
+            .cloned()
+            .collect();
+        let placement_candidate_identities = placement_candidate_identities
+            .into_iter()
+            .filter(|identity| nodes.contains(identity.node_id()))
+            .cloned()
+            .collect();
         Self {
             domain,
-            voters: voters.into_iter().collect(),
-            live_identities: live_identities.into_iter().collect(),
-            placement_candidate_identities: placement_candidate_identities.into_iter().collect(),
+            nodes: nodes.into_iter().collect(),
+            live_identities,
+            placement_candidate_identities,
         }
     }
 
@@ -81,8 +95,9 @@ impl TransactionScheduleEligibility {
         &self.domain
     }
 
-    pub fn voters(&self) -> &[ClusterNodeName] {
-        self.voters.as_slice()
+    /// The nodes the decisions use.
+    pub fn nodes(&self) -> &[ClusterNodeName] {
+        self.nodes.as_slice()
     }
 
     pub fn live_identities(&self) -> &[ClusterNodeIdentity] {
@@ -94,48 +109,84 @@ impl TransactionScheduleEligibility {
     }
 }
 
-/// The complete decision and captured inputs proposed at commit admission.
+/// The complete decision proposed at commit admission, with what each of its steps depends on.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct TransactionCommitAdmissionPlan {
     decision: TransactionCommitPlan,
-    inputs: Vec<DomainPlanningInputs>,
+    /// What each step depends on, with the domain as the steps before it leave it.
+    reads: Vec<DomainReads>,
     eligibility: TransactionScheduleEligibility,
 }
 
 impl TransactionCommitAdmissionPlan {
-    pub fn capture(
+    /// The plan of `decision`, decided from `inputs` while the runs of `live_identities` kept their
+    /// work and those of `placement_candidate_identities` took new work.
+    pub fn capture<'a>(
         decision: TransactionCommitPlan,
-        first_inputs: DomainPlanningInputs,
-        eligibility: TransactionScheduleEligibility,
-    ) -> error_stack::Result<Self, TransactionCommitPlanBuildError> {
-        if first_inputs.domain() != eligibility.domain() {
-            return Err(Report::new(TransactionCommitPlanBuildError::DomainMismatch));
+        inputs: DomainPlanningInputs,
+        live_identities: impl IntoIterator<Item = &'a ClusterNodeIdentity>,
+        placement_candidate_identities: impl IntoIterator<Item = &'a ClusterNodeIdentity>,
+    ) -> Self {
+        let domain = inputs.domain().clone();
+        let reads = Self::step_reads(&decision, inputs);
+        let mut nodes = BTreeSet::new();
+        for step in &reads {
+            nodes.extend(step.nodes().cloned());
         }
-        let mut expected = first_inputs;
-        let mut inputs = Vec::with_capacity(decision.steps.len());
-        for step in &decision.steps {
-            inputs.push(expected.clone());
-            expected = Self::after_step(expected, step);
-        }
-        Ok(Self {
+        let eligibility = TransactionScheduleEligibility::of_nodes(
+            domain,
+            nodes,
+            live_identities,
+            placement_candidate_identities,
+        );
+        Self {
             decision,
-            inputs,
+            reads,
             eligibility,
-        })
+        }
     }
 
     pub fn decision(&self) -> &TransactionCommitPlan {
         &self.decision
     }
 
-    pub fn inputs(&self) -> &[DomainPlanningInputs] {
-        &self.inputs
+    /// What each step depends on, in step order.
+    pub fn reads(&self) -> &[DomainReads] {
+        &self.reads
     }
 
     pub fn eligibility(&self) -> &TransactionScheduleEligibility {
         &self.eligibility
+    }
+
+    /// What each step of `decision` depends on when it is decided from `inputs`.
+    fn step_reads(
+        decision: &TransactionCommitPlan,
+        inputs: DomainPlanningInputs,
+    ) -> Vec<DomainReads> {
+        let mut expected = inputs;
+        let mut reads = Vec::with_capacity(decision.steps.len());
+        for step in &decision.steps {
+            reads.push(Self::reads_of(&expected, step));
+            expected = Self::after_step(expected, step);
+        }
+        reads
+    }
+
+    /// What each step of this plan's decision depends on when it is decided from `inputs`.
+    pub(crate) fn reads_from(&self, inputs: DomainPlanningInputs) -> Vec<DomainReads> {
+        Self::step_reads(&self.decision, inputs)
+    }
+
+    fn reads_of(inputs: &DomainPlanningInputs, step: &TransactionCommitPlanStep) -> DomainReads {
+        match &step.kind {
+            TransactionCommitStepKind::Models { writes, .. } => inputs.model_reads(writes),
+            TransactionCommitStepKind::CreateResource { .. }
+            | TransactionCommitStepKind::EditResourceLabels { .. } => inputs.catalog_reads(),
+            TransactionCommitStepKind::ResetWasmState { units, .. } => inputs.reset_reads(units),
+        }
     }
 
     fn after_step(
@@ -143,9 +194,7 @@ impl TransactionCommitAdmissionPlan {
         step: &TransactionCommitPlanStep,
     ) -> DomainPlanningInputs {
         match &step.kind {
-            TransactionCommitStepKind::Models { schedule, .. } => {
-                inputs.after_schedule(schedule.as_deref().cloned())
-            }
+            TransactionCommitStepKind::Models { writes, .. } => inputs.after_writes(writes),
             TransactionCommitStepKind::CreateResource {
                 resource,
                 labels,
@@ -160,41 +209,24 @@ impl TransactionCommitAdmissionPlan {
             TransactionCommitStepKind::EditResourceLabels { resource, labels } => {
                 inputs.after_resource_catalog(resource.clone(), labels.clone())
             }
-            TransactionCommitStepKind::ResetWasmState { schedule, .. } => {
-                inputs.after_schedule(Some((**schedule).clone()))
+            TransactionCommitStepKind::ResetWasmState { units, .. } => {
+                inputs.after_guest_state_reset(units)
             }
         }
     }
-
-    pub(crate) fn is_consistent(&self) -> bool {
-        let Some(first_inputs) = self.inputs.first().cloned() else {
-            return self.decision.steps.is_empty();
-        };
-        Self::capture(
-            self.decision.clone(),
-            first_inputs,
-            self.eligibility.clone(),
-        )
-        .is_ok_and(|rebuilt| rebuilt == *self)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum TransactionCommitPlanBuildError {
-    #[error("transaction plan inputs and schedule eligibility belong to different domains")]
-    DomainMismatch,
 }
 
 /// One recovered step with every value execution may consume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrozenTransactionCommitStep {
     pub decision: TransactionCommitPlanStep,
-    pub inputs: DomainPlanningInputs,
+    pub reads: DomainReads,
     pub eligibility: TransactionScheduleEligibility,
 }
 
 impl FrozenTransactionCommitStep {
-    fn effect_inputs(&self) -> DomainPlanningInputs {
+    /// What the step's effect depends on, once the step's own pause took effect.
+    fn effect_reads(&self) -> DomainReads {
         if matches!(
             &self.decision.kind,
             TransactionCommitStepKind::Models { .. }
@@ -206,9 +238,23 @@ impl FrozenTransactionCommitStep {
             .level()
             .requires_domain_pause()
         {
-            self.inputs.clone().after_domain_pause()
+            self.reads.clone().after_domain_pause()
         } else {
-            self.inputs.clone()
+            self.reads.clone()
+        }
+    }
+
+    /// The change a model step makes of the domain's schedule, before the step's own pause. Absent
+    /// for every other step.
+    pub fn change(&self) -> Option<DomainChange> {
+        match &self.decision.kind {
+            TransactionCommitStepKind::Models { writes, .. } => Some(DomainChange {
+                reads: self.reads.clone(),
+                writes: (**writes).clone(),
+            }),
+            TransactionCommitStepKind::CreateResource { .. }
+            | TransactionCommitStepKind::EditResourceLabels { .. }
+            | TransactionCommitStepKind::ResetWasmState { .. } => None,
         }
     }
 
@@ -220,15 +266,12 @@ impl FrozenTransactionCommitStep {
         if !success {
             return effect.is_none();
         }
-        let expected_inputs = self.effect_inputs();
+        let expected_reads = self.effect_reads();
         match (&self.decision.kind, effect) {
             (
-                TransactionCommitStepKind::Models { schedule, .. },
-                Some(TransactionStepEffect::ReplaceDomainSchedule {
-                    inputs,
-                    schedule: applied,
-                }),
-            ) => **inputs == expected_inputs && applied.as_deref() == schedule.as_deref(),
+                TransactionCommitStepKind::Models { writes, .. },
+                Some(TransactionStepEffect::ChangeDomainSchedule { change }),
+            ) => change.reads == expected_reads && change.writes == **writes,
             (
                 TransactionCommitStepKind::CreateResource {
                     resource,
@@ -236,37 +279,27 @@ impl FrozenTransactionCommitStep {
                     already_existed: false,
                 },
                 Some(TransactionStepEffect::CreateResourceCatalog {
-                    inputs,
+                    reads,
                     identifier,
                     labels: applied,
                 }),
-            ) => **inputs == expected_inputs && identifier == resource && applied == labels,
+            ) => **reads == expected_reads && identifier == resource && applied == labels,
             (
                 TransactionCommitStepKind::EditResourceLabels { resource, labels },
                 Some(TransactionStepEffect::EditResourceLabels {
-                    inputs,
+                    reads,
                     identifier,
                     labels: applied,
                 }),
-            ) => **inputs == expected_inputs && identifier == resource && applied == labels,
+            ) => **reads == expected_reads && identifier == resource && applied == labels,
             (
-                TransactionCommitStepKind::ResetWasmState {
-                    reset,
-                    request,
-                    schedule,
-                },
+                TransactionCommitStepKind::ResetWasmState { reset, request, .. },
                 Some(TransactionStepEffect::ResetWasmState {
-                    inputs,
+                    reads,
                     reset: applied_reset,
                     request: applied_request,
-                    schedule: applied_schedule,
                 }),
-            ) => {
-                **inputs == expected_inputs
-                    && reset == applied_reset
-                    && request == applied_request
-                    && schedule == applied_schedule
-            }
+            ) => **reads == expected_reads && reset == applied_reset && request == applied_request,
             (TransactionCommitStepKind::Models { transitions, .. }, None) => transitions.is_empty(),
             (
                 TransactionCommitStepKind::CreateResource {
@@ -310,7 +343,7 @@ struct TransactionCommitPlanRecordHeader {
 )]
 struct TransactionCommitPlanRecordStep {
     decision: TransactionCommitPlanStep,
-    inputs: DomainPlanningInputs,
+    reads: DomainReads,
 }
 
 impl crate::records::StoredUnder<String> for TransactionCommitPlanRecordHeader {
@@ -361,14 +394,11 @@ impl TransactionCommitPlanRecords {
         plan: &TransactionCommitAdmissionPlan,
     ) -> error_stack::Result<(), TransactionCommitPlanStoreError> {
         let decision = plan.decision();
-        if decision.steps.len() != plan.inputs().len() {
-            return Err(Report::new(TransactionCommitPlanStoreError::InputCount {
+        if decision.steps.len() != plan.reads().len() {
+            return Err(Report::new(TransactionCommitPlanStoreError::ReadCount {
                 steps: decision.steps.len(),
-                inputs: plan.inputs().len(),
+                reads: plan.reads().len(),
             }));
-        }
-        if !plan.is_consistent() {
-            return Err(Report::new(TransactionCommitPlanStoreError::InvalidPlan));
         }
         let transaction_id = &decision.preview.transaction_id;
         let header = TransactionCommitPlanRecordHeader {
@@ -385,11 +415,11 @@ impl TransactionCommitPlanRecords {
                 TransactionCommitPlanStoreError::ConflictingPlan,
             ));
         }
-        for (index, (decision, inputs)) in decision.steps.iter().zip(plan.inputs()).enumerate() {
+        for (index, (decision, reads)) in decision.steps.iter().zip(plan.reads()).enumerate() {
             let key = TransactionCommitPlanStepKey::new(transaction_id, index);
             let step = TransactionCommitPlanRecordStep {
                 decision: decision.clone(),
-                inputs: inputs.clone(),
+                reads: reads.clone(),
             };
             if self
                 .steps
@@ -403,16 +433,16 @@ impl TransactionCommitPlanRecords {
         }
 
         self.headers.insert(transaction_id.clone(), header);
-        for (index, (decision, inputs)) in decision
+        for (index, (decision, reads)) in decision
             .steps
             .iter()
             .cloned()
-            .zip(plan.inputs().iter().cloned())
+            .zip(plan.reads().iter().cloned())
             .enumerate()
         {
             self.steps.insert(
                 TransactionCommitPlanStepKey::new(transaction_id, index),
-                TransactionCommitPlanRecordStep { decision, inputs },
+                TransactionCommitPlanRecordStep { decision, reads },
             );
         }
         Ok(())
@@ -427,21 +457,21 @@ impl TransactionCommitPlanRecords {
             eligibility: plan.eligibility().clone(),
         };
         if self.headers.get(transaction_id) != Some(&header)
-            || decision.steps.len() != plan.inputs().len()
+            || decision.steps.len() != plan.reads().len()
         {
             return false;
         }
         decision
             .steps
             .iter()
-            .zip(plan.inputs())
+            .zip(plan.reads())
             .enumerate()
-            .all(|(index, (decision, inputs))| {
+            .all(|(index, (decision, reads))| {
                 self.steps
                     .get(&TransactionCommitPlanStepKey::new(transaction_id, index))
                     == Some(&TransactionCommitPlanRecordStep {
                         decision: decision.clone(),
-                        inputs: inputs.clone(),
+                        reads: reads.clone(),
                     })
             })
     }
@@ -466,7 +496,7 @@ impl TransactionCommitPlanRecords {
             .ok_or_else(|| Report::new(TransactionCommitPlanReadError::MissingStep { index }))?;
         Ok(FrozenTransactionCommitStep {
             decision: step.decision.clone(),
-            inputs: step.inputs.clone(),
+            reads: step.reads.clone(),
             eligibility: header.eligibility.clone(),
         })
     }
@@ -480,10 +510,8 @@ impl TransactionCommitPlanRecords {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TransactionCommitPlanStoreError {
-    #[error("transaction commit plan has {steps} step(s) and {inputs} captured input set(s)")]
-    InputCount { steps: usize, inputs: usize },
-    #[error("transaction commit plan inputs do not follow its admitted decisions")]
-    InvalidPlan,
+    #[error("transaction commit plan has {steps} step(s) and {reads} captured read set(s)")]
+    ReadCount { steps: usize, reads: usize },
     #[error("transaction commit plan conflicts with retained plan content")]
     ConflictingPlan,
 }
@@ -502,15 +530,8 @@ pub(crate) fn test_admission_plan(
     domain: &DomainName,
     decision: TransactionCommitPlan,
 ) -> TransactionCommitAdmissionPlan {
-    let input = state.domain_planning_inputs(domain);
-    let eligibility = TransactionScheduleEligibility::new(
-        domain.clone(),
-        input.topology().voters().to_vec(),
-        Vec::new(),
-        Vec::new(),
-    );
-    TransactionCommitAdmissionPlan::capture(decision, input, eligibility)
-        .assured("the test plan can advance from its captured domain inputs")
+    let inputs = state.domain_planning_inputs(domain);
+    TransactionCommitAdmissionPlan::capture(decision, inputs, [], [])
 }
 
 #[cfg(test)]
@@ -521,12 +542,7 @@ pub(crate) fn assert_count_archives(count: usize) {
     let header = TransactionCommitPlanRecordHeader {
         preview: crate::transaction::test_commit_plan("count-transaction", 1).preview,
         step_count: count,
-        eligibility: TransactionScheduleEligibility::new(
-            domain,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ),
+        eligibility: TransactionScheduleEligibility::of_nodes(domain, [], [], []),
     };
     assert_round_trip(&header);
 }
@@ -589,12 +605,11 @@ mod tests {
                 .assured("the test resource is an identifier-shaped literal"),
             already_existed: false,
         };
-        let conflicting = TransactionCommitAdmissionPlan::capture(
+        let conflicting = test_admission_plan(
+            &StateMachineData::default(),
+            plan.eligibility.domain(),
             conflicting.decision,
-            plan.inputs[0].clone(),
-            plan.eligibility.clone(),
-        )
-        .assured("the conflicting decision has a structurally valid input sequence");
+        );
         let preceding = records.clone();
         let Err(error) = records.insert(&conflicting) else {
             panic!("the retained address must reject different plan content");

@@ -931,8 +931,10 @@ renew no lease. The preparation deadline separately bounds engagement, drain and
 A domain schedule's planning snapshot keeps its captured committed topology, its cordons and loss
 verdicts included, with two distinct identity sets: the current runs of the voters that are not lost,
 and eligible placement destinations. Termination of an already cordoned voter leaves both sets
-unchanged; losing or restarting that voter changes the first set and invalidates the plan. Schedule and transaction publication validate the composed
-destination set and retain the independent consensus topology fence.
+unchanged; losing or restarting a voter changes the first set and invalidates a plan whose change
+places a unit on that node or moves one from it, and no other plan. Schedule and transaction
+publication compare both sets for the nodes the change uses, and retain the independent consensus
+fence of [what the change depends on](./consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on).
 The snapshot also retains the terminating live voters independently for destination diagnostics.
 After membership and liveness, relocation reports that process state before a committed cordon.
 Its terminating set is a captured diagnostic fact, while publication continues to fence the

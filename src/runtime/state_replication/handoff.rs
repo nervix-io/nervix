@@ -194,8 +194,8 @@ impl Runtime {
     /// Reconciles destination preparations against one applied schedule under the current leader
     /// process. An exact committed transition always wins. An uncommitted preparation remains while
     /// its move can still be committed: the leader process that prepared it still reconciles, and
-    /// the domain's committed schedule is still the base it was planned against, with the moved
-    /// unit still on its source. A participant's restart and the end of the hold do not end it,
+    /// the domain's committed Models and the moved unit are still the base it was planned against,
+    /// with that unit still on its source. A participant's restart and the end of the hold do not end it,
     /// because neither stops that leader from committing the move, and the coordinator discards
     /// the preparations of a move it does not commit itself.
     pub(crate) fn reconcile_prepared_ownership_handoffs(
@@ -213,7 +213,9 @@ impl Runtime {
         for (entity, prepared) in preparations {
             let committed_or_pending =
                 if let Some(change) = revision_plan.domains.get(&entity.entity.domain) {
-                    let schedule_fingerprint = change.revision.ownership_handoff_fingerprint;
+                    let schedule_fingerprint = change.revision.ownership_fingerprint(
+                        &NodeUnitRef::new(entity.entity.node.clone(), entity.unit),
+                    );
                     let scheduled = change.revision.nodes.get(&entity.entity.node);
                     let committed = scheduled.is_some_and(|scheduled| {
                         prepared.belongs_to_committed_transition(scheduled, schedule_fingerprint)

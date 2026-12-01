@@ -17,10 +17,10 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
-    CreateSchema, DomainNodeRef, DomainSchedule, DomainStatus, MaterializedRelayState, ModelKind,
-    ModelName, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    CreateSchema, DomainNodeRef, DomainStatus, MaterializedRelayState, ModelKind, ModelName,
+    NodeRef, NodeSchedule, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
-    ResolvedParametrization, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName,
+    ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
     SettingDefinition as _, Timestamp,
 };
 use nervix_primitives::{
@@ -44,18 +44,13 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
-fn execution_node(domain: &DomainName, node: &ScheduledNode) -> ExecutionNode {
-    let schedule = DomainSchedule::new(domain.clone(), vec![node.clone()], Vec::new());
-    ExecutionNode::from_scheduled(node, &schedule)
-}
-
 struct EmptyRelayHandoffFixture {
     domain: DomainName,
     source: ClusterNodeName,
     destination: ClusterNodeName,
     entity: NodeRef,
-    base_schedule: DomainSchedule,
-    target_schedule: DomainSchedule,
+    base_schedule: ScheduledDomain,
+    target_schedule: ScheduledDomain,
     base_schedule_fingerprint: [u8; 32],
     target_schedule_fingerprint: [u8; 32],
     operation_id: String,
@@ -69,7 +64,7 @@ impl EmptyRelayHandoffFixture {
         let identifier = named::<ModelName>("moving_relay");
         let entity = NodeRef::new(ModelKind::Relay, identifier.clone());
         let schema = SchemaName::from(&identifier);
-        let schema_node = ScheduledNode::new(
+        let schema_node = NodeSchedule::new(
             nervix_models::Model::Schema(CreateSchema {
                 labels: Default::default(),
                 name: schema.clone(),
@@ -77,7 +72,7 @@ impl EmptyRelayHandoffFixture {
             }),
             SchemaFingerprint::from_digest([1; 32]),
         );
-        let relay = ScheduledNode::new(
+        let relay = NodeSchedule::new(
             nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: RelayName::from(&identifier),
@@ -90,13 +85,13 @@ impl EmptyRelayHandoffFixture {
         )
         .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
         .placed_on(Some(source.clone()), vec![source.clone()]);
-        let base_schedule = DomainSchedule::new(
+        let base_schedule = ScheduledDomain::new(
             domain.clone(),
             vec![schema_node.clone(), relay.clone()],
             Vec::new(),
         );
         let mut moved = relay.placed_on(Some(destination.clone()), vec![destination.clone()]);
-        moved.single_unit_mut().ownership_transition = Some(OwnershipTransition {
+        moved.placement.single_unit_mut().ownership_transition = Some(OwnershipTransition {
             id: operation_id.to_string(),
             source: source.clone(),
             destination: destination.clone(),
@@ -104,12 +99,9 @@ impl EmptyRelayHandoffFixture {
             resets: Vec::new(),
         });
         let target_schedule =
-            DomainSchedule::new(domain.clone(), vec![schema_node, moved], Vec::new());
-        let base_schedule_fingerprint = ExecutionRevision::ownership_fingerprint(&base_schedule)
-            .expect("base schedule should have a fingerprint");
-        let target_schedule_fingerprint =
-            ExecutionRevision::ownership_fingerprint(&target_schedule)
-                .expect("target schedule should have a fingerprint");
+            ScheduledDomain::new(domain.clone(), vec![schema_node, moved], Vec::new());
+        let base_schedule_fingerprint = single_unit_ownership(&base_schedule, &entity);
+        let target_schedule_fingerprint = single_unit_ownership(&target_schedule, &entity);
         Self {
             domain,
             source,
@@ -123,7 +115,7 @@ impl EmptyRelayHandoffFixture {
         }
     }
 
-    async fn rebuild_destination(&self, runtime: &Runtime, schedule: DomainSchedule) {
+    async fn rebuild_destination(&self, runtime: &Runtime, schedule: ScheduledDomain) {
         let mut domain_state = unpaced_domain_state(self.domain.as_str());
         domain_state.status = DomainStatus::Stopped;
         runtime.sync_domains(&BTreeMap::from([(self.domain.clone(), domain_state)]));
@@ -479,7 +471,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     let mut state = unpaced_domain_state(domain.as_str());
     state.status = DomainStatus::Stopped;
     runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
-    let mut nodes = vec![ScheduledNode::new(
+    let mut nodes = vec![NodeSchedule::new(
         nervix_models::Model::Schema(CreateSchema {
             labels: Default::default(),
             name: named("counted_event"),
@@ -489,7 +481,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     )];
     for name in ["counted_input", "counted_output"] {
         nodes.push(
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
                     name: named(name),
@@ -509,11 +501,10 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
             Some(source.clone()),
             vec![source.clone(), destination.clone()],
         );
-    let entity = NodeRef::new(ModelKind::WasmProcessor, processor.identifier.clone());
+    let entity = processor.identity();
     nodes.push(processor);
-    let schedule = DomainSchedule::new(domain.clone(), nodes, Vec::new());
-    let fingerprint = ExecutionRevision::ownership_fingerprint(&schedule)
-        .expect("the recovery schedule should have a fingerprint");
+    let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+    let fingerprint = single_unit_ownership(&schedule, &entity);
     runtime
         .rebuild_domain_from_schedule(&destination, &domain, Some(schedule), false)
         .await
@@ -647,7 +638,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
         payload: payload.clone(),
     };
     let schema = SchemaName::from(&identifier);
-    let schema_node = ScheduledNode::new(
+    let schema_node = NodeSchedule::new(
         nervix_models::Model::Schema(CreateSchema {
             labels: Default::default(),
             name: schema.clone(),
@@ -660,7 +651,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
         }),
         SchemaFingerprint::from_digest([1; 32]),
     );
-    let mut scheduled = ScheduledNode::new(
+    let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
             name: RelayName::from(&identifier),
@@ -673,20 +664,19 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
     )
     .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
     .placed_on(Some(destination.clone()), vec![destination.clone()]);
-    scheduled.single_unit_mut().ownership_transition = Some(OwnershipTransition {
+    scheduled.placement.single_unit_mut().ownership_transition = Some(OwnershipTransition {
         id: operation_id.to_string(),
         source: source.clone(),
         destination: destination.clone(),
         state_recovery: OwnershipStateRecoveryOutcome::Unverified,
         resets: Vec::new(),
     });
-    let initial_schedule = DomainSchedule::new(
+    let initial_schedule = ScheduledDomain::new(
         domain.clone(),
         vec![schema_node.clone(), scheduled.clone()],
         Vec::new(),
     );
-    let initial_fingerprint = ExecutionRevision::ownership_fingerprint(&initial_schedule)
-        .expect("initial schedule should have a recovery fingerprint");
+    let initial_fingerprint = single_unit_ownership(&initial_schedule, &scheduled.identity());
     let entity = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, identifier.clone());
 
     {
@@ -740,7 +730,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
         let mut domain_state = unpaced_domain_state(domain.as_str());
         domain_state.status = DomainStatus::Stopped;
         runtime.sync_domains(&BTreeMap::from([(domain.clone(), domain_state)]));
-        let unrelated_schema = ScheduledNode::new(
+        let unrelated_schema = NodeSchedule::new(
             nervix_models::Model::Schema(CreateSchema {
                 labels: Default::default(),
                 name: named("unrelated_event"),
@@ -753,14 +743,16 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
             }),
             SchemaFingerprint::from_digest([1; 32]),
         );
-        let rebuilt_schedule = DomainSchedule::new(
+        let rebuilt_schedule = ScheduledDomain::new(
             domain.clone(),
             vec![schema_node, scheduled, unrelated_schema],
             Vec::new(),
         );
-        let rebuilt_fingerprint = ExecutionRevision::ownership_fingerprint(&rebuilt_schedule)
-            .expect("rebuilt schedule should have a recovery fingerprint");
-        assert_ne!(initial_fingerprint, rebuilt_fingerprint);
+        assert_ne!(
+            initial_fingerprint,
+            single_unit_ownership(&rebuilt_schedule, &entity.node),
+            "changed Models fence every unit of their domain"
+        );
         runtime
             .rebuild_domain_from_schedule(
                 &destination,
@@ -792,16 +784,15 @@ async fn forced_recovery_reopens_a_stateless_relay_after_destination_restart() {
     let fixture = EmptyRelayHandoffFixture::new("recover-stateless-relay");
     let mut schedule = fixture.target_schedule.clone();
     schedule
-        .nodes
-        .get_mut(&fixture.entity)
+        .placement
+        .of_mut(&fixture.entity)
         .expect("the target schedule includes the moved relay")
         .single_unit_mut()
         .ownership_transition
         .as_mut()
         .expect("the relay has a committed owner change")
         .state_recovery = OwnershipStateRecoveryOutcome::Unverified;
-    let fingerprint = ExecutionRevision::ownership_fingerprint(&schedule)
-        .expect("the committed schedule has a recovery fingerprint");
+    let fingerprint = single_unit_ownership(&schedule, &fixture.entity);
 
     let dir = tempdir().expect("temporary runtime state directory should open");
     let prepared_incarnation = {
@@ -869,7 +860,20 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
     store
         .persist_latest_snapshot(&placement, 6, &payload)
         .expect("current checkpoint should persist");
-    let mut scheduled = ScheduledNode::new(
+    let schema_node = NodeSchedule::new(
+        nervix_models::Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: SchemaName::from(&identifier),
+            fields: vec![SchemaField {
+                name: named("order_id"),
+                ty: ParseAsType::I64,
+                optional: false,
+                sensitive: false,
+            }],
+        }),
+        SchemaFingerprint::from_digest([1; 32]),
+    );
+    let mut scheduled = NodeSchedule::new(
         nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),
             name: RelayName::from(&identifier),
@@ -882,7 +886,7 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
     )
     .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
     .placed_on(Some(destination.clone()), vec![destination.clone()]);
-    scheduled.single_unit_mut().ownership_transition = Some(OwnershipTransition {
+    scheduled.placement.single_unit_mut().ownership_transition = Some(OwnershipTransition {
         id: "forced-reset".to_string(),
         source,
         destination: destination.clone(),
@@ -890,15 +894,19 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
         resets: Vec::new(),
     });
 
-    let incomplete = runtime
-        .activate_prepared_forced_ownership_recovery_state(
-            &domain,
-            &execution_node(&domain, &scheduled),
+    let activate = |scheduled: &NodeSchedule| {
+        let nodes = vec![schema_node.clone(), scheduled.clone()];
+        let revision = test_execution_revision(&domain, nodes);
+        runtime.activate_prepared_forced_ownership_recovery_state(
+            &revision,
+            &revision.nodes[&scheduled.identity()],
             &destination,
-            [9; 32],
             false,
         )
-        .expect_err("a reset without its state-component outcome should fail");
+    };
+
+    let incomplete =
+        activate(&scheduled).expect_err("a reset without its state-component outcome should fail");
     assert!(matches!(
         incomplete.current_context(),
         RuntimePersistenceError::InvalidForcedRecoveryDecision
@@ -913,6 +921,7 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
     );
 
     scheduled
+        .placement
         .single_unit_mut()
         .ownership_transition
         .as_mut()
@@ -922,15 +931,7 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
             component: OwnershipStateComponent::MaterializedRelay,
             cause: OwnershipStateResetCause::MissingCheckpoint,
         });
-    runtime
-        .activate_prepared_forced_ownership_recovery_state(
-            &domain,
-            &execution_node(&domain, &scheduled),
-            &destination,
-            [9; 32],
-            false,
-        )
-        .expect("a complete reset decision should recreate state");
+    activate(&scheduled).expect("a complete reset decision should recreate state");
     assert!(
         store
             .latest_snapshot(&placement)
@@ -2353,10 +2354,10 @@ fn reinstalling_schema_fingerprints_never_exposes_a_node_without_one() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let identifier = named::<ModelName>("moving_state");
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Relay(nervix_models::CreateRelay {
                     labels: Default::default(),
                     name: nervix_models::RelayName::from(&identifier.clone()),
@@ -2419,7 +2420,7 @@ fn schema_fingerprints_reuse_unaffected_state_and_isolate_changed_state() {
     let domain = domain("default");
     let identifier = named::<ModelName>("dedup_orders");
     let schedule = |fingerprint| {
-        DomainSchedule::new(
+        ScheduledDomain::new(
             domain.clone(),
             vec![deduplicator_node(&identifier, fingerprint)],
             Vec::new(),
@@ -2516,15 +2517,15 @@ fn graph_and_schedule_key_materialized_relay_state_alike() {
     ];
     let unscheduled = models
         .into_iter()
-        .map(|model| ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32])));
-    let graph = ActiveGraph::from_scheduled_models(&DomainSchedule::new(
+        .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32])));
+    let graph = ActiveGraph::from_scheduled_models(&ScheduledDomain::new(
         domain.clone(),
         unscheduled,
         Vec::new(),
     ))
     .expect("a schema and the relay it lays out form a valid graph");
     let nodes = graph.unplaced_schedule_nodes();
-    let schedule = DomainSchedule::new(domain.clone(), nodes.clone(), Vec::new());
+    let schedule = ScheduledDomain::new(domain.clone(), nodes.clone(), Vec::new());
     let placement = || {
         runtime
             .state_placement(
@@ -2554,7 +2555,7 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
     let domain = domain("default");
     let schema = named::<SchemaName>("event");
     let scheduled = |fingerprint: u8| {
-        let mut nodes = vec![ScheduledNode::new(
+        let mut nodes = vec![NodeSchedule::new(
             nervix_models::Model::Schema(CreateSchema {
                 labels: Default::default(),
                 name: schema.clone(),
@@ -2568,7 +2569,7 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
             SchemaFingerprint::from_digest([fingerprint; 32]),
         )];
         for relay in ["replaced", "kept"] {
-            let mut node = ScheduledNode::new(
+            let mut node = NodeSchedule::new(
                 nervix_models::Model::Relay(CreateRelay {
                     labels: Default::default(),
                     name: named(relay),
@@ -2579,12 +2580,12 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
                 }),
                 SchemaFingerprint::from_digest([fingerprint; 32]),
             );
-            node.resolved_parametrization = Some(ResolvedParametrization::unparametrized());
+            node.node.resolved_parametrization = Some(ResolvedParametrization::unparametrized());
             nodes.push(node);
         }
         nodes
     };
-    runtime.install_schedule_state_identities(&DomainSchedule::new(
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
         domain.clone(),
         scheduled(1),
         Vec::new(),
@@ -2666,7 +2667,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
     assert_eq!(
         lifecycle.state,
         RuntimeState::BranchLru {
-            schema: node.schema_fingerprint
+            schema: node.node.schema_fingerprint
         }
     );
     let ungenerated = place(RuntimeStateKind::WasmProcessor)
@@ -2676,7 +2677,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         StateIdentityError::GenerationUnpublished { .. }
     ));
 
-    runtime.install_schedule_state_identities(&DomainSchedule::new(
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
         domain.clone(),
         vec![node.clone()],
         Vec::new(),
@@ -2686,7 +2687,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
     assert_eq!(
         guest.state,
         RuntimeState::WasmProcessor {
-            schema: node.schema_fingerprint,
+            schema: node.node.schema_fingerprint,
             generation: nervix_models::WasmStateGeneration::FIRST,
         }
     );
@@ -2701,7 +2702,7 @@ fn a_schema_change_leaves_only_schema_bound_checkpoints_stale() {
     let domain = domain("default");
     let identifier = named::<ModelName>("dedup_orders");
     let schedule = |fingerprint| {
-        DomainSchedule::new(
+        ScheduledDomain::new(
             domain.clone(),
             vec![deduplicator_node(&identifier, fingerprint)],
             Vec::new(),
@@ -2735,8 +2736,8 @@ fn a_schema_change_leaves_only_schema_bound_checkpoints_stale() {
     assert!(runtime.runtime_state_placement_is_current(&metrics));
 }
 
-fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> ScheduledNode {
-    ScheduledNode::new(
+fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> NodeSchedule {
+    NodeSchedule::new(
         nervix_models::Model::Deduplicator(nervix_models::CreateDeduplicator {
             labels: Default::default(),
             name: nervix_models::DeduplicatorName::from(identifier),
@@ -2762,8 +2763,8 @@ pub(super) fn unchanged_schema_fingerprint() -> SchemaFingerprint {
     SchemaFingerprint::from_digest([7; 32])
 }
 
-fn wasm_processor_node() -> ScheduledNode {
-    ScheduledNode::new(
+fn wasm_processor_node() -> NodeSchedule {
+    NodeSchedule::new(
         nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
             labels: Default::default(),
             name: named("counting_guest"),
@@ -2814,8 +2815,8 @@ fn only_the_committed_generation_of_each_branch_is_current() {
     let acme = string_branch_key("tenant", "acme");
     let beta = string_branch_key("tenant", "beta");
     let mut node = wasm_processor_node();
-    let install = |node: &ScheduledNode| {
-        runtime.install_schedule_state_identities(&DomainSchedule::new(
+    let install = |node: &NodeSchedule| {
+        runtime.install_schedule_state_identities(&ScheduledDomain::new(
             domain.clone(),
             vec![node.clone()],
             Vec::new(),
@@ -2832,7 +2833,8 @@ fn only_the_committed_generation_of_each_branch_is_current() {
         .as_ref()
         .expect("the acme branch is concrete")
         .fingerprint();
-    node.begin_wasm_branch_state_generation(acme_fingerprint);
+    node.placement
+        .begin_wasm_branch_state_generation(acme_fingerprint, None);
     install(&node);
     let second_acme = guest_state_placement(&runtime, &domain, acme.clone());
     assert_ne!(second_acme, first_acme);
@@ -2844,7 +2846,7 @@ fn only_the_committed_generation_of_each_branch_is_current() {
     );
     assert!(runtime.runtime_state_placement_is_current(&first_beta));
 
-    node.begin_wasm_state_generation();
+    node.placement.begin_wasm_state_generation();
     install(&node);
     install(&node);
     let third_acme = guest_state_placement(&runtime, &domain, acme);
@@ -2864,7 +2866,7 @@ fn a_checkpoint_of_a_replaced_generation_is_refused_before_it_is_published() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let mut node = wasm_processor_node();
-    runtime.install_schedule_state_identities(&DomainSchedule::new(
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
         domain.clone(),
         vec![node.clone()],
         Vec::new(),
@@ -2880,8 +2882,12 @@ fn a_checkpoint_of_a_replaced_generation_is_refused_before_it_is_published() {
         WasmCheckpointBoundary::LocalStorage
     );
 
-    node.begin_wasm_state_generation();
-    runtime.install_schedule_state_identities(&DomainSchedule::new(domain, vec![node], Vec::new()));
+    node.placement.begin_wasm_state_generation();
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
+        domain,
+        vec![node],
+        Vec::new(),
+    ));
 
     let refused = runtime
         .wasm_checkpoint_boundary(&state)

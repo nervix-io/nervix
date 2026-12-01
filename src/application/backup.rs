@@ -58,8 +58,9 @@ use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_models::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupDomainSummary,
     BackupQuiesceCounters, BackupResources, BackupScope, ClusterNodeName,
-    CommandExecutionReference, CoordinationIdentity, DomainName, DomainSchedule, DomainStatus,
-    IngestorName, ModelKind, NodeRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName, Timestamp,
+    CommandExecutionReference, CoordinationIdentity, DomainName, DomainStatus, IngestorName,
+    ModelKind, NodeRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName, ScheduledDomain,
+    Timestamp,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -806,20 +807,21 @@ impl SessionServiceImpl {
     async fn read_backup_quiesce_counters(
         &self,
         domain: &DomainName,
-        schedule: Option<&nervix_models::DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
     ) -> error_stack::Result<BackupQuiesceCounters, BackupError> {
         let mut totals = BackupQuiesceCounters::default();
-        let Some(schedule) = schedule else {
+        let Some(scheduled) = scheduled else {
             return Ok(totals);
         };
-        for (reference, node) in &schedule.nodes {
-            if reference.kind != ModelKind::Ingestor {
+        for placed in scheduled.nodes() {
+            if placed.node.kind() != ModelKind::Ingestor {
                 continue;
             }
-            let name = IngestorName::from(&reference.identifier);
-            for unit in node.units.keys() {
+            let name = IngestorName::from(&placed.node.identifier);
+            let ingestor = placed.cloned();
+            for unit in ingestor.placement.units.keys() {
                 let (summary, _) = self
-                    .ingestor_summary(domain, &name, node, *unit)
+                    .ingestor_summary(domain, &name, &ingestor, *unit)
                     .await
                     .map_err(|error| {
                         error.change_context(BackupError::CaptureDomain {
@@ -867,9 +869,9 @@ impl SessionServiceImpl {
     async fn refuse_unreached_quiesced_cut(
         &self,
         domain: &DomainName,
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
     ) -> error_stack::Result<(), BackupError> {
-        let reach = CutReach::of(schedule);
+        let reach = CutReach::of(scheduled);
         if let Some(entity) = reach.unplaced_state() {
             return Err(Report::new(BackupError::state_unplaced(domain, entity)));
         }

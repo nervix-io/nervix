@@ -22,17 +22,17 @@ use nervix_models::{
     CreateDeduplicator, CreateEmitter, CreateIngestor, CreateJunction, CreateParametrizer,
     CreatePlacement, CreateReingestor, CreateRelay, CreateSchema, CreateSignalingProtocol,
     CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DeduplicatorName,
-    DomainName, DomainSchedule, EmitterEntity, EmitterName, EndpointName, ErrorArms, Expression,
-    FieldName, FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, IngestorEntity,
-    Inheritance, JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter,
+    DomainName, EmitterEntity, EmitterName, EndpointName, ErrorArms, Expression, FieldName,
+    FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, IngestorEntity, Inheritance,
+    JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter,
     KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor,
     KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind, ModelName,
-    NodeParametrization, NodeRef, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
-    ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
-    RetryPolicy, RouteParametrization, ScheduledNode, ScheduledNodes, SchemaField,
-    SchemaFingerprint, SchemaName, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, VhostName, WindowBound, WindowProcessorName, WireSchemaField,
-    WireSchemaName,
+    NodeParametrization, NodePlacement, NodeRef, NodeSchedule, ParametrizerName, ParseAsType,
+    PlacementPolicy, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
+    RelayParametrization, ResolvedParametrization, RetryPolicy, RouteParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
+    SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName, WindowBound,
+    WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -66,9 +66,10 @@ pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
 
 /// Schedules `models` unplaced, resolving each relay's parametrization against the branch and
 /// schema Models among them as registry validation would.
-pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledNodes {
+/// The domain `sales` of `models`, its units placed on no node.
+pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDomain {
     let index = models.iter().cloned().collect::<ModelIndex>();
-    let mut nodes = ScheduledNodes::default();
+    let mut nodes = Vec::new();
     for model in models {
         let parametrization = if let Model::Relay(relay) = &model {
             let resolved = match relay.parametrization.parametrizer() {
@@ -91,24 +92,27 @@ pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledNod
         } else {
             None
         };
-        let node = ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32]))
+        let node = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
             .with_resolved_parametrization(parametrization);
-        nodes.insert(node.identity(), node);
+        nodes.push(node);
     }
-    nodes
+    ScheduledDomain::new(named("sales"), nodes, Vec::new())
 }
 
 /// Plans the ingestors and reingestors of `models` as the installed schedule would.
 pub(in crate::registry) fn planned_entrypoints(
     models: Vec<Model>,
 ) -> error_stack::Result<EntrypointPlans, EntrypointPlanError> {
-    let domain = named::<DomainName>("sales");
-    let nodes = unplaced_schedule(models);
-    let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+    let ScheduledDomain {
+        schedule,
+        placement,
+    } = unplaced_schedule(models);
+    let activation = DomainActivationPlan::from_scheduled_nodes(&schedule.domain, &schedule.nodes)
         .expect("the fixture surfaces resolve");
     EntrypointPlans::from_scheduled_nodes(
-        &domain,
-        &nodes,
+        &schedule.domain,
+        &schedule.nodes,
+        &placement,
         &activation,
         &nervix_models::PartitionTopology::default(),
         &std::collections::BTreeMap::new(),
@@ -929,16 +933,17 @@ pub(in crate::registry) fn signaling_protocol(
     }
 }
 
-pub(in crate::registry) fn scheduled_node<'a>(
-    schedule: &'a DomainSchedule,
+/// Where the units of a node the domain schedules run.
+pub(in crate::registry) fn node_placement<'a>(
+    scheduled: &'a ScheduledDomain,
     kind: ModelKind,
     identifier: &str,
-) -> &'a ScheduledNode {
+) -> &'a NodePlacement {
     let identity = NodeRef::new(kind, named::<ModelName>(identifier));
-    schedule
-        .nodes
-        .get(&identity)
-        .unwrap_or_else(|| panic!("missing scheduled node {kind:?}:{identifier}"))
+    let Some(placed) = scheduled.node(&identity) else {
+        panic!("missing scheduled node {kind:?}:{identifier}");
+    };
+    placed.placement
 }
 
 pub(in crate::registry) fn full_graph_batch() -> Vec<Model> {

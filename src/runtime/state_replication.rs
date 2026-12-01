@@ -875,7 +875,7 @@ impl Runtime {
         let scheduled = self
             .forced_recovery_node_until(
                 &request.domain,
-                entity,
+                &NodeUnitRef::new(entity.clone(), unit),
                 request.base_schedule_fingerprint,
                 deadline,
             )
@@ -1289,9 +1289,12 @@ impl Runtime {
             })
     }
 
+    /// Confirms that the local schedule still holds the domain's Models and `unit`, or every unit of
+    /// its ingestor, exactly as the coordinator read them. A change of another unit leaves it be.
     fn verify_local_handoff_schedule(
         &self,
         domain: &DomainName,
+        unit: &NodeUnitRef,
         expected: [u8; 32],
     ) -> OwnershipHandoffResult<()> {
         let execution = self.inner.executions.get(domain).ok_or_else(|| {
@@ -1300,8 +1303,7 @@ impl Runtime {
                 domain.as_str()
             ))
         })?;
-        let actual = execution.revision.ownership_handoff_fingerprint;
-        if actual != expected {
+        if execution.revision.ownership_fingerprint(unit) != expected {
             return Err(OwnershipHandoffError::schedule(format!(
                 "domain '{}' schedule changed during ownership handoff",
                 domain.as_str()
@@ -1419,10 +1421,11 @@ impl Runtime {
         } = request;
         let domain = &domain;
         let entity = &entity;
+        let member = NodeUnitRef::new(entity.clone(), unit);
         if !self.entity_gate_operation_owns_unit(
             &coordination,
             domain,
-            &NodeUnitRef::new(entity.clone(), unit),
+            &member,
             EntityGatePurpose::OwnershipHandoff,
         ) {
             return Err(OwnershipHandoffError::participant(format!(
@@ -1432,7 +1435,7 @@ impl Runtime {
                 entity.identifier.as_str()
             )));
         }
-        self.verify_local_handoff_schedule(domain, base_schedule_fingerprint)?;
+        self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
         let mut decoded = self
             .decode_ownership_handoff_input(domain, entity, unit, &source, input)
             .await?;
@@ -1606,20 +1609,18 @@ impl Runtime {
 
     pub(super) fn activate_prepared_ownership_handoff_state(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         for (unit, placement) in &node.units {
             if placement.assigned_nodes.contains(local_node_id) {
                 self.activate_prepared_ownership_handoff_unit(
-                    domain,
+                    revision,
                     node,
                     *unit,
                     local_node_id,
-                    schedule_fingerprint,
                     instantiate_now && placement.primary_node.as_ref() == Some(local_node_id),
                 )?;
             }
@@ -1629,14 +1630,13 @@ impl Runtime {
 
     fn activate_prepared_ownership_handoff_unit(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         unit: nervix_models::Unit,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
-        let entity = DomainNodeRef::node_in(domain.clone(), node.kind(), node.identifier.clone());
+        let entity = node.identity().in_domain(&revision.domain);
         let key = DomainNodeUnitRef::new(entity.clone(), unit);
         let Some(prepared) = self
             .inner
@@ -1653,6 +1653,8 @@ impl Runtime {
         {
             return Ok(());
         }
+        let schedule_fingerprint =
+            revision.ownership_fingerprint(&NodeUnitRef::new(node.identity(), unit));
         if prepared.target_schedule_fingerprint != schedule_fingerprint {
             return Ok(());
         }
@@ -1736,20 +1738,18 @@ impl Runtime {
 
     pub(super) fn activate_prepared_forced_ownership_recovery_state(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         for (unit, placement) in &node.units {
             if placement.primary_node.as_ref() == Some(local_node_id) {
                 self.activate_prepared_forced_ownership_recovery_unit(
-                    domain,
+                    revision,
                     node,
                     *unit,
                     local_node_id,
-                    schedule_fingerprint,
                     instantiate_now,
                 )?;
             }
@@ -1759,11 +1759,10 @@ impl Runtime {
 
     fn activate_prepared_forced_ownership_recovery_unit(
         &self,
-        domain: &DomainName,
+        revision: &ExecutionRevision,
         node: &ExecutionNode,
         unit: nervix_models::Unit,
         local_node_id: &ClusterNodeName,
-        schedule_fingerprint: [u8; 32],
         instantiate_now: bool,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let scheduled = &node.units[&unit];
@@ -1778,8 +1777,10 @@ impl Runtime {
         else {
             return Ok(());
         };
-        let entity = DomainNodeRef::node_in(domain.clone(), node.kind(), node.identifier.clone());
+        let entity = node.identity().in_domain(&revision.domain);
         let key = DomainNodeUnitRef::new(entity.clone(), unit);
+        let schedule_fingerprint =
+            revision.ownership_fingerprint(&NodeUnitRef::new(node.identity(), unit));
         let dispatcher = self.inner.remote_dispatcher.load();
         let Some(dispatcher) = dispatcher.as_deref() else {
             return Err(Report::new(RuntimePersistenceError::MissingNodeIncarnation));

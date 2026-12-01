@@ -19,8 +19,8 @@ use arrow_array::Array;
 use nervix_interconnect::{EntityGatePurpose, RelayPayload, RelayPayloadKind};
 use nervix_models::{
     AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay,
-    CreateSchema, DomainName, DomainSchedule, ModelKind, ModelName, NodeRef, ParseAsType,
-    RelayName, RelayParametrization, RemoteAckRegistration, SchemaName, Timestamp,
+    CreateSchema, DomainName, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
+    RelayParametrization, RemoteAckRegistration, ScheduledDomain, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, watch},
@@ -835,7 +835,7 @@ async fn execution_builder_uses_direct_fanout_for_unparametrized_relay() {
         .rebuild_domain_from_schedule(
             &ClusterNodeName::parse("node-1").expect("valid name"),
             &domain,
-            Some(DomainSchedule::new(
+            Some(ScheduledDomain::new(
                 domain.clone(),
                 vec![
                     scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -891,7 +891,7 @@ async fn inbound_subscription_wait_does_not_hold_domain_execution() {
         .rebuild_domain_from_schedule(
             &ClusterNodeName::parse("node-1").expect("valid name"),
             &domain,
-            Some(DomainSchedule::new(
+            Some(ScheduledDomain::new(
                 domain.clone(),
                 vec![
                     scheduled_model(nervix_models::Model::Schema(CreateSchema {

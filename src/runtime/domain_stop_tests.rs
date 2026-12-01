@@ -17,9 +17,9 @@ use std::collections::BTreeMap;
 use nervix_interconnect::domain_stop::StopReportAnswer;
 use nervix_models::{
     AckMode, ClusterNodeName, ClusterSchedule, CommandExecutionReference, CreateJunction,
-    CreateRelay, CreateSchema, DomainSchedule, DomainStatus, DomainStop, DomainStopCause,
-    DomainStopEnding, DomainStopping, NodeParametrization, OperatorStopRequest, ParseAsType,
-    ProcessorInputs, ProcessorOutputs, RelayName, RelayParametrization, SchemaField, SchemaName,
+    CreateRelay, CreateSchema, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
+    DomainStopping, NodeParametrization, OperatorStopRequest, ParseAsType, ProcessorInputs,
+    ProcessorOutputs, RelayName, RelayParametrization, ScheduledDomain, SchemaField, SchemaName,
     StopEnding, StopRequestId, Timestamp,
 };
 use nonzero_ext::nonzero;
@@ -36,7 +36,7 @@ fn state(status: DomainStatus, stop: Option<DomainStop>) -> DomainState {
     state
 }
 
-fn relay(name: &str, schema: &SchemaName) -> nervix_models::ScheduledNode {
+fn relay(name: &str, schema: &SchemaName) -> nervix_models::NodeSchedule {
     scheduled_model(nervix_models::Model::Relay(CreateRelay {
         labels: Default::default(),
         name: named::<RelayName>(name),
@@ -57,7 +57,7 @@ fn schedule() -> ClusterSchedule {
         interval: "1h".to_string(),
         max_batch_size: "1MiB".to_string(),
     });
-    ClusterSchedule::from_iter([DomainSchedule::new(
+    ClusterSchedule::from_iter([ScheduledDomain::new(
         domain(DOMAIN),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {

@@ -15,10 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    DomainSchedule, OwnershipMoveImpact, OwnershipStateRecoveryOutcome, OwnershipTransition,
-    TransactionCommitPlan, TransactionCommitPlanStep, TransactionCommitStepKind,
-    TransactionEntityGatePlan, TransactionModelTransition, TransactionOperationNumber,
-    TransactionPreviewIdentity,
+    DomainWrites, NodeUnitRef, OwnershipMoveImpact, OwnershipStateRecoveryOutcome,
+    OwnershipTransition, ScheduledDomain, TransactionCommitPlan, TransactionCommitPlanStep,
+    TransactionCommitStepKind, TransactionEntityGatePlan, TransactionModelTransition,
+    TransactionOperationNumber, TransactionPreviewIdentity,
 };
 
 use super::{PlannedTransaction, PlannedTransactionStepKind};
@@ -67,13 +67,16 @@ impl PlannedTransactionStepKind {
                     .planned
                     .as_ref()
                     .verified("a complete commit plan cannot contain an incomplete model run");
+                let committed = Self::committed_schedule(
+                    plan.schedule.clone(),
+                    ownership_moves,
+                    ownership_transition_id,
+                );
+                let writes =
+                    DomainWrites::between(plan.expected_schedule.as_ref(), committed.as_ref());
                 TransactionCommitStepKind::Models {
                     transitions: planned.model_transitions(),
-                    schedule: Self::committed_schedule(
-                        plan.schedule.clone(),
-                        ownership_moves,
-                        ownership_transition_id,
-                    ),
+                    writes: Box::new(writes),
                     no_op_operations: plan.no_op_operations.iter().copied().collect(),
                     model_gate: plan.model_gate.commit_gate_plan(),
                     ownership_gate: plan.ownership_gate.commit_gate_plan(),
@@ -97,35 +100,34 @@ impl PlannedTransactionStepKind {
             Self::ResetWasmState {
                 reset,
                 request,
-                schedule,
+                units,
             } => TransactionCommitStepKind::ResetWasmState {
                 reset: reset.clone(),
                 request: request.clone(),
-                schedule: schedule.clone(),
+                units: units.clone(),
             },
         }
     }
 
+    /// `schedule` with the ownership transition of every unit it moves.
     fn committed_schedule(
-        schedule: Option<DomainSchedule>,
+        schedule: Option<ScheduledDomain>,
         ownership_moves: &[OwnershipMoveImpact],
         transition_id: Option<&str>,
-    ) -> Option<Box<DomainSchedule>> {
+    ) -> Option<ScheduledDomain> {
         let mut schedule = schedule?;
         if ownership_moves.is_empty() {
-            return Some(Box::new(schedule));
+            return Some(schedule);
         }
         let transition_id = transition_id.verified(
             "commit preparation assigns one transition id to every step with ownership moves",
         );
         for moved in ownership_moves {
-            let node = schedule
-                .nodes
-                .get_mut(&moved.node.node)
-                .verified("an admitted ownership move names a node in its exact target schedule");
-            let unit = node.units.get_mut(&moved.unit).verified(
-                "an admitted ownership move names a unit of its node in its exact target schedule",
-            );
+            let unit = NodeUnitRef::new(moved.node.node.clone(), moved.unit);
+            let unit = schedule
+                .placement
+                .unit_mut(&unit)
+                .verified("an admitted ownership move names a unit of its exact target schedule");
             unit.ownership_transition = Some(OwnershipTransition {
                 id: transition_id.to_string(),
                 source: moved.source.clone(),
@@ -134,7 +136,7 @@ impl PlannedTransactionStepKind {
                 resets: Vec::new(),
             });
         }
-        Some(Box::new(schedule))
+        Some(schedule)
     }
 }
 

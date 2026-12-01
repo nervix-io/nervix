@@ -47,10 +47,9 @@ use nervix_backup::DescribedRuntimeState;
 use nervix_consensus::{CommandExecution, RestoreExecution};
 use nervix_models::{
     ClusterSchedule, CommandExecutionReference, DomainName, DomainStatus, DomainStopCause,
-    LicensingStopReason, ModelKind, NodeRef, Restore, RestoreArchive, RestoreLifecycle,
+    LicensingStopReason, ModelKind, NodeRef, PlacedNode, Restore, RestoreArchive, RestoreLifecycle,
     RestoreMode, RestoreReport, RestoreScope, RestoreState, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RestoredUsers, ScheduledNode, SchemaFingerprint, Timestamp,
-    Unit, UserName,
+    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
 };
 use tracing::info;
 
@@ -721,9 +720,10 @@ fn restore_state_warnings(
                     Some(descriptor.schema),
                 ),
             };
+            let reference = NodeRef::new(kind, entity.clone());
             let node = schedule
                 .domain(&domain.target)
-                .and_then(|scheduled| scheduled.nodes.get(&NodeRef::new(kind, entity.clone())));
+                .and_then(|scheduled| scheduled.node(&reference));
             let published_schema = restored_state_schema(node, unit);
             let mut reason = state_skip_reason(schema, published_schema);
             if let DescribedRuntimeState::Window { descriptor, .. } = archived
@@ -752,12 +752,12 @@ fn restore_state_warnings(
 
 /// The schema fingerprint under which the restored schedule installs state archived for `node` in
 /// `unit`: none when it installs no state archived there.
-fn restored_state_schema(node: Option<&ScheduledNode>, unit: Unit) -> Option<SchemaFingerprint> {
-    let node = node?;
+fn restored_state_schema(node: Option<PlacedNode<'_>>, unit: Unit) -> Option<SchemaFingerprint> {
+    let PlacedNode { node, placement } = node?;
     // A branch's partitions place an archived key's state in the unit the restored count gives the
     // key, whichever unit archived it, so such state is restored even from a unit the restored
     // schedule no longer holds.
-    if node.units.contains_key(&unit) || node.partition_parametrizer().is_some() {
+    if placement.unit(unit).is_some() || node.partition_parametrizer().is_some() {
         return Some(node.schema_fingerprint);
     }
     None
@@ -923,13 +923,13 @@ mod backup_state_warning_tests {
         assert_eq!(state_skip_reason(None, Some(published)), None);
     }
 
-    fn relay(partitions: Option<u16>) -> ScheduledNode {
+    fn relay(partitions: Option<u16>) -> nervix_models::NodeSchedule {
         use std::num::{NonZeroU16, NonZeroUsize};
 
         use meticulous::{OptionExt as _, ResultExt as _};
         use nervix_models::{
-            CreateRelay, CreateSchema, Model, ParametrizerName, RelayName, RelayParametrization,
-            ResolvedParametrization, SchemaName,
+            CreateRelay, CreateSchema, Model, NodeSchedule, ParametrizerName, RelayName,
+            RelayParametrization, ResolvedParametrization, SchemaName,
         };
 
         let parametrizer =
@@ -942,7 +942,7 @@ mod backup_state_warning_tests {
             parametrization: RelayParametrization::parametrized_by(parametrizer.clone()),
             materialized_state: None,
         };
-        let node = ScheduledNode::new(Model::Relay(relay), SchemaFingerprint::from_digest([3; 32]));
+        let node = NodeSchedule::new(Model::Relay(relay), SchemaFingerprint::from_digest([3; 32]));
         let Some(count) = partitions else {
             return node;
         };
@@ -966,19 +966,19 @@ mod backup_state_warning_tests {
         let partitioned = relay(Some(4));
         // The restored schedule places no unit 6 of four partitions: the archived state of a key a
         // shrink had not moved yet still lies there, and the restore places it in the key's unit.
-        assert!(!partitioned.units.contains_key(&Unit::partition(6)));
+        assert!(partitioned.placement.unit(Unit::partition(6)).is_none());
         assert_eq!(
-            restored_state_schema(Some(&partitioned), Unit::partition(6)),
-            Some(partitioned.schema_fingerprint)
+            restored_state_schema(Some(partitioned.placed()), Unit::partition(6)),
+            Some(partitioned.node.schema_fingerprint)
         );
     }
 
     #[test]
     fn state_of_a_unit_the_restored_schedule_lacks_is_skipped_when_no_partitions_divide_it() {
         let undivided = relay(None);
-        assert!(!undivided.units.contains_key(&Unit::partition(6)));
+        assert!(undivided.placement.unit(Unit::partition(6)).is_none());
         assert_eq!(
-            restored_state_schema(Some(&undivided), Unit::partition(6)),
+            restored_state_schema(Some(undivided.placed()), Unit::partition(6)),
             None
         );
         assert_eq!(restored_state_schema(None, Unit::SINGLE), None);

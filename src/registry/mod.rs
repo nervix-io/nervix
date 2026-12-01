@@ -37,6 +37,7 @@ mod mutation;
 mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
+mod ownership_fingerprint;
 mod partition_epochs;
 mod partition_topology;
 mod placement;
@@ -112,6 +113,8 @@ pub(crate) use node_rules::{
     NodeRuleBreaches, NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts,
     ScheduleActivity, UnitRuleState,
 };
+pub(in crate::registry) use ownership_fingerprint::OwnedModelsFingerprint;
+pub(crate) use ownership_fingerprint::OwnershipFingerprints;
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,
     decide as decide_partition_topology, source_specs as partition_source_specs,

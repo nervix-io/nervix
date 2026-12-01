@@ -116,7 +116,7 @@ Feature: START placement when the cluster changes under it
       "tenant":"acme" | "transaction_id":"txn-2"
       """
 
-  Scenario: START looks again when the cluster changes after its move began, then moves the unit with its state
+  Scenario: START looks again when its destination changes after its move began, then moves the unit with its state
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And node-2 starts with node-tags = zone=eu
     And the production sticky scheduler is configured
@@ -197,11 +197,15 @@ Feature: START placement when the cluster changes under it
     Then START placement on node "node-1" reaches its move boundary
     When these Plexus commands are executed on the active session
       """
-      CORDON NODE node-3;
+      CORDON NODE node-2;
       """
     And START placement on node "node-1" leaves its move boundary
     Then START placement on node "node-1" reaches its deferral boundary
-    When START placement on node "node-1" leaves its deferral boundary
+    When these Plexus commands are executed on the active session
+      """
+      UNCORDON NODE node-2;
+      """
+    And START placement on node "node-1" leaves its deferral boundary
     Then within "60s" the background Plexus execution reaches a successful outcome
     And within "10s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" owner "node-2"
     When http payload is posted to node "node-1" with host "moving-{{test_id}}.example.com" path "/moving"
@@ -307,11 +311,15 @@ Feature: START placement when the cluster changes under it
     Then START placement on node "node-1" reaches its publication boundary
     When these Plexus commands are executed on the active session
       """
-      CORDON NODE node-3;
+      CORDON NODE node-2;
       """
     And START placement on node "node-1" leaves its publication boundary
     Then START placement on node "node-1" reaches its deferral boundary
-    When START placement on node "node-1" leaves its deferral boundary
+    When these Plexus commands are executed on the active session
+      """
+      UNCORDON NODE node-2;
+      """
+    And START placement on node "node-1" leaves its deferral boundary
     Then within "60s" the background Plexus execution reaches a successful outcome
     And within "10s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" owner "node-2"
     When http payload is posted to node "node-1" with host "publication-{{test_id}}.example.com" path "/publication"

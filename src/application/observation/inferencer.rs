@@ -87,7 +87,7 @@ impl SessionServiceImpl {
             }
         };
         if let Some(node) = &described.scheduled {
-            let consistent = matches!(node.config.as_ref(), Model::Inferencer(model) if model == &described.config);
+            let consistent = matches!(node.node.config.as_ref(), Model::Inferencer(model) if model == &described.config);
             if !consistent {
                 return command_error(format!(
                     "{:#}",
@@ -101,8 +101,8 @@ impl SessionServiceImpl {
         let bytes_per_branch = InferencerStatePlan::bytes_from_validated(&described.config.state);
         let mut units = Vec::new();
         if let Some(node) = &described.scheduled {
-            let expected = state_identity(node);
-            for (unit, placement) in &node.units {
+            let expected = state_identity(&node.node);
+            for (unit, placement) in &node.placement.units {
                 consume_budget().await;
                 let owner = placement.execution_node().cloned();
                 let replicas = placement.replica_nodes().into_iter().cloned().collect();
@@ -189,15 +189,16 @@ impl SessionServiceImpl {
             ModelKind::Inferencer,
             request.name.clone(),
         );
-        if !node.unit_executes_on(request.unit, self.inner.consensus.local_node_id())
-            || state_identity(&node) != request.state
+        let local_node_id = self.inner.consensus.local_node_id();
+        if !node.placed().unit_executes_on(request.unit, local_node_id)
+            || state_identity(&node.node) != request.state
         {
             return Err(RemoteOperationFailure::Rejected { subject });
         }
-        let Model::Inferencer(model) = node.config.as_ref() else {
+        let Model::Inferencer(model) = node.node.config.as_ref() else {
             return Err(RemoteOperationFailure::Rejected { subject });
         };
-        let Some(unit) = node.units.get(&request.unit) else {
+        let Some(unit) = node.placement.unit(request.unit) else {
             return Err(RemoteOperationFailure::Rejected { subject });
         };
         let bytes = InferencerStatePlan::bytes_from_validated(&model.state);

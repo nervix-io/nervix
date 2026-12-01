@@ -15,7 +15,7 @@
 
 use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::DescribeIngestorRequest as RemoteDescribeIngestorRequest;
-use nervix_models::{DomainName, IngestorName, ModelKind, ModelName, NodeRef, ScheduledNode};
+use nervix_models::{DomainName, IngestorName, ModelKind, ModelName, NodeRef, NodeSchedule};
 
 use super::{
     super::{
@@ -33,15 +33,15 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
-        ingestor_node: &ScheduledNode,
+        ingestor_node: &NodeSchedule,
         unit: nervix_models::Unit,
     ) -> error_stack::Result<(RuntimeIngestorDescribe, Vec<String>), ObservationError> {
-        let nervix_models::Model::Ingestor(config) = ingestor_node.config.as_ref() else {
+        let nervix_models::Model::Ingestor(config) = ingestor_node.node.config.as_ref() else {
             unreachable!("ingestor inspection was resolved as an ingestor");
         };
         let ingestor_kind = config.input.entity_kind();
         let local_node_id = self.inner.consensus.local_node_id();
-        if ingestor_node.unit_executes_on(unit, local_node_id) {
+        if ingestor_node.placed().unit_executes_on(unit, local_node_id) {
             let summary = self
                 .inner
                 .runtime
@@ -57,6 +57,7 @@ impl SessionServiceImpl {
             return Ok((summary, metrics));
         }
         let Some(owner) = ingestor_node
+            .placement
             .unit(unit)
             .and_then(|placement| placement.execution_node())
         else {
