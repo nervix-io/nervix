@@ -802,7 +802,7 @@ coordinator process cannot replay it. Engagement binds the identity to one domai
 affected-entity set, and purpose; a retry succeeds only for the same identity and the complete
 scope.
 
-No deadline ends the hold of a planned move once its coordinator took it up, as [The Hold Of A
+No deadline ends the hold of a planned move once its participant drained, as [The Hold Of A
 Planned Move](control-plane.md#the-hold-of-a-planned-move) defines. A hold a terminating leader
 engaged on its peers can therefore outlive that leader's process. The leader that follows it, or the
 process that resumes its leadership after a quick restart, ends it: each peer lets its part of the

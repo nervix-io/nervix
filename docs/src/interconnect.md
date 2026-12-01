@@ -407,9 +407,9 @@ failures keep their existing classification.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
 leading. The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
-follows up ends by itself. The coordinator's drain-status query takes the hold up, after which no
-deadline ends it: the coordinator's queries racing that deadline either keep the hold or are refused,
-never both. A release names the revision at which what became of the move is settled, or none when
+follows up, or one that never drains, ends by itself. The drain-status query that finds the receiver
+drained publishes its capture freeze and takes the hold up, after which no deadline ends it: such a
+query racing that deadline either keeps the hold or is refused, never both. A release names the revision at which what became of the move is settled, or none when
 nothing was proposed under the hold. Without one the hold ends at once. With one it ends once the
 receiver has applied that revision and runs every held unit where the committed schedule places it: at
 once when it already does, and otherwise in the background of the receiver, which answers the release

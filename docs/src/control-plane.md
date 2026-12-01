@@ -863,8 +863,8 @@ drain budget. Any other planned move waits for its activation one entity gate de
 commit, whatever its earlier phases took. A fence or drain timeout releases the old graph without
 writing the candidate schedule.
 
-The hold lasts for as long as the move needs it, and no deadline ends it once the coordinator took
-it up. [The Hold Of A Planned Move](#the-hold-of-a-planned-move) defines who ends it and when.
+The hold lasts for as long as the move needs it, and no deadline ends it once its participant
+drained. [The Hold Of A Planned Move](#the-hold-of-a-planned-move) defines who ends it and when.
 
 If activation fails after a schedule commit, because a participant cannot apply the committed
 revision or the destination does not confirm activation, the command answers with that failure,
@@ -1126,10 +1126,10 @@ A move's source gives its state away when it is captured, and its destination st
 capture once the move is committed. The hold keeps the source from running past the capture and the
 producers from reaching the source, so it lasts for as long as the move needs it and no length of
 time ends it. Each participant's hold begins with the preparation deadline, so an engagement that
-reaches a participant after its coordinator gave the move up ends by itself. The coordinator's first
-drain reading takes the hold up, and from then on no deadline ends it. A participant lets only the
-node it sees leading engage or take up such a hold, because only the leader coordinates planned
-moves.
+reaches a participant after its coordinator gave the move up, or that never drains, ends by itself.
+The drain reading that finds the participant drained freezes its state for capture and takes the hold
+up, and from then on no deadline ends it. A participant lets only the node it sees leading engage or
+take up such a hold, because only the leader coordinates planned moves.
 
 A hold ends in one of two ways:
 

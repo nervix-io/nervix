@@ -435,9 +435,9 @@ fn read_ownership_drain(
     )
 }
 
-/// The coordinator of a planned move takes its hold up with its first drain reading, and from then
-/// on no deadline ends it, however long the move takes. Its release ends the hold and the task that
-/// waits for its end.
+/// The coordinator of a planned move takes its hold up once it reads it drained, and from then on no
+/// deadline ends it, however long the move takes. Its release ends the hold and the task that waits
+/// for its end.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_planned_moves_hold_outlasts_its_deadline_once_its_coordinator_takes_it_up() {
     let runtime = Runtime::default();

@@ -2780,8 +2780,8 @@ reports `DomainAlterError::EntityQuiesceTimeout` and releases the held scope. In
 units remain available to continue, and a subsequent attempt can retry the stalled unit. A gate
 that expires during engagement reports `EntityGateOperationError::EngagementExpired` and releases
 its partial intake and relay holds. The preparation deadline bounds engagement, drain and capture
-independently of how long the hold lasts. A drain query that finds the hold ended, because its
-deadline passed before its coordinator took it up, reports `EntityGateOperationError::LeaseEnded`. A
+independently of how long the hold lasts. A drain query that finds a drained hold ended, because its
+deadline passed before the hold was taken up, reports `EntityGateOperationError::LeaseEnded`. A
 participant that does not see the coordinator leading refuses both the engagement and the drain
 query, naming the coordination identity. A typed reply timeout, or a transport failure that broke the
 request's stream, can retry the same engagement identity and scope within that budget; rejection and

@@ -214,8 +214,8 @@ enum EntityGateLeaseState {
     /// The hold lasts until this instant, unless the coordinator of a planned move takes it up
     /// first.
     Runs { until: Instant },
-    /// The coordinator of a planned move took the hold up, so it lasts until its coordinator, or
-    /// the coordinator that succeeds it, ends it, however long the move takes.
+    /// The coordinator of a planned move found the hold drained and took it up, so it lasts until
+    /// its coordinator, or the coordinator that succeeds it, ends it, however long the move takes.
     TakenUp,
     /// The end of the hold was asked for, and it lasts until this node runs what is committed of
     /// the move it was taken up for. No coordinator takes it up again.
@@ -237,7 +237,8 @@ impl EntityGateOperation {
         }
     }
 
-    /// Takes the hold up for the coordinator of its planned move: from now on no deadline ends it.
+    /// Takes the hold up for the coordinator of its planned move, whose state may be captured from
+    /// now on: no deadline ends it any more.
     ///
     /// Answers whether the coordinator has the hold. One that ended, or whose end was asked for, is
     /// never taken up, so a coordinator that races the deadline of a hold it did not take up yet
@@ -1573,17 +1574,20 @@ impl Runtime {
         // Keep the exact operation registered while publishing its freeze. Its release cannot
         // remove the hold between this drained observation and capture readiness.
         let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
-            if !operation.take_up() {
-                return Err(Report::new(EntityGateOperationError::LeaseEnded {
-                    coordination: coordination.clone(),
-                }));
-            }
-            self.freeze_drained_ownership_handoff(
+            let status = self.freeze_drained_ownership_handoff(
                 coordination,
                 &scope.domain,
                 &scope.relays,
                 &scope.targets,
-            )
+            );
+            // The state may be captured from here on, so no deadline ends the hold any more. A hold
+            // whose end won against this reading lifts its freeze with its release.
+            if status.is_drained() && !operation.take_up() {
+                return Err(Report::new(EntityGateOperationError::LeaseEnded {
+                    coordination: coordination.clone(),
+                }));
+            }
+            status
         } else {
             self.entity_drain_status(&scope.domain, &scope.relays, &scope.targets, scope.purpose)
         };

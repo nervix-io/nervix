@@ -473,7 +473,7 @@ impl SessionServiceImpl {
         targets: &EntityGateTargets,
         purpose: EntityGatePurpose,
     ) -> Result<EntityDrainStatusEnvelope, RemoteOperationFailure> {
-        // Reading the drain of a planned move takes its hold up, after which no deadline ends the
+        // A drained reading takes the hold of a planned move up, after which no deadline ends the
         // hold, so only the node that leads may read it.
         if purpose == EntityGatePurpose::OwnershipHandoff {
             self.require_leading_coordinator(coordination, domain)?;

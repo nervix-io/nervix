@@ -30,6 +30,7 @@ use nervix_primitives::{
     sync::Arc,
     time::{Instant, sleep, timeout},
 };
+use nervix_recovery::Discarded as _;
 
 use super::super::{
     entity_gate::{ClusterEntityGateScope, EntityGateParticipants, HoldSettlement},
@@ -233,7 +234,7 @@ impl HeldJunction {
         } = self;
         drop(service);
         drop(registry);
-        std::fs::remove_dir_all(path).assured("the throwaway test database is removed");
+        std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
     }
 }
 
