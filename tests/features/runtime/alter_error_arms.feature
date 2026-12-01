@@ -84,6 +84,18 @@ Feature: Altering error arms
       """
       <alter> ADD ON LIMIT ERROR DROP AT 5;
       """
+    And these Plexus statements fail with "<kind> 'handling' route '<route>' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 2: SET leaves required field 'reason' of schema 'failure' unset"
+      """
+      <alter> ADD ON LIMIT ERROR SEND TO stored SET id = input.id AT 2;
+      """
+    And these Plexus statements fail with "<kind> 'handling' route '<route>' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 3: SET leaves required field 'id' of schema 'failure' unset"
+      """
+      <alter> REPLACE ON ERROR 3 ON ANY ERROR SEND TO stored SET reason = error.class;
+      """
+    And these Plexus statements fail with "<kind> 'handling' route '<route>' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
+      """
+      <alter> SET ON ANY ERROR SEND TO stored SET id = input.id;
+      """
     And these Plexus statements are executed
       """
       <alter> REPLACE ON ERROR 3 ON EVALUATION ERROR WHERE input.handling = 'stored'
@@ -176,17 +188,17 @@ Feature: Altering error arms
       """
 
     Examples:
-      | kind         | cluster_size | create                                                                                                                                                                                                                                   | tail                 | alter                                             | describe                       |
-      | junction     | 1            | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |                      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
-      | junction     | 3            | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |                      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
-      | deduplicator | 1            | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |                      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
-      | deduplicator | 3            | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |                      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
-      | reorderer    | 1            | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |                      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
-      | reorderer    | 3            | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |                      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
-      | reingestor   | 1            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |                      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
-      | reingestor   | 3            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |                      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
-      | emitter      | 1            | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE | ON GENERAL ERROR LOG | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
-      | emitter      | 3            | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE | ON GENERAL ERROR LOG | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
+      | kind         | cluster_size | route    | create                                                                                                                                                                                                                                   | tail                 | alter                                             | describe                       |
+      | junction     | 1            | ratios   | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |                      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
+      | junction     | 3            | ratios   | CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                                                |                      | ALTER JUNCTION handling ALTER ROUTE TO ratios     | DESCRIBE JUNCTION handling     |
+      | deduplicator | 1            | ratios   | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |                      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
+      | deduplicator | 3            | ratios   | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                       |                      | ALTER DEDUPLICATOR handling ALTER ROUTE TO ratios | DESCRIBE DEDUPLICATOR handling |
+      | reorderer    | 1            | ratios   | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |                      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
+      | reorderer    | 3            | ratios   | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms UNPARAMETRIZED TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE                                                                                    |                      | ALTER REORDERER handling ALTER ROUTE TO ratios    | DESCRIBE REORDERER handling    |
+      | reingestor   | 1            | ratios   | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |                      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
+      | reingestor   | 3            | ratios   | CREATE REINGESTOR handling FROM readings TO ratios INHERIT id SET ratio = 10 / input.divisor UNPARAMETRIZED FLUSH IMMEDIATE                                                                                                              |                      | ALTER REINGESTOR handling ALTER ROUTE TO ratios   | DESCRIBE REINGESTOR handling   |
+      | emitter      | 1            | readings | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE | ON GENERAL ERROR LOG | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
+      | emitter      | 3            | readings | CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id SET ratio = 10 / input.divisor BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE | ON GENERAL ERROR LOG | ALTER CLIENT CONSUMER EMITTER handling            | DESCRIBE EMITTER handling      |
 
   @error_arms @alter_error_arms
   Scenario Outline: The arms of a running ingestor are altered by position
@@ -273,6 +285,17 @@ Feature: Altering error arms
       ALTER HTTP ENDPOINT INGESTOR handling
         ALTER ROUTE TO ratios SET ON REJECTED ERROR DROP ON CODEC ERROR LOG;
       """
+    And these Plexus statements fail with "ingestor 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 4: SET leaves required field 'reason' of schema 'failure' unset"
+      """
+      ALTER HTTP ENDPOINT INGESTOR handling
+        ALTER ROUTE TO ratios ADD ON LIMIT ERROR SEND TO stored SET id = input.id;
+      """
+    And these Plexus statements fail with "ingestor 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 2: SET leaves required field 'id' of schema 'failure' unset"
+      """
+      ALTER HTTP ENDPOINT INGESTOR handling
+        ALTER ROUTE TO ratios REPLACE ON ERROR 2 ON EVALUATION ERROR WHERE input.handling = 'stored'
+          SEND TO stored SET reason = error.class;
+      """
     And these Plexus statements are executed
       """
       ALTER HTTP ENDPOINT INGESTOR handling
@@ -351,7 +374,16 @@ Feature: Altering error arms
       """
       ALTER GENERATOR handling ALTER ROUTE TO ratios ADD ON REJECTED ERROR DROP;
       """
-    And these Plexus commands are executed on the active session
+    And these Plexus commands fail on the active session
+      """
+      ALTER GENERATOR handling ALTER ROUTE TO ratios REPLACE ON ERROR 1 ON EVALUATION ERROR
+        SEND TO stored SET id = relay_state.sources.id;
+      """
+    Then the last command error contains
+      """
+      generator 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset
+      """
+    When these Plexus commands are executed on the active session
       """
       ALTER GENERATOR handling ALTER ROUTE TO ratios SET ON FAILED ERROR DROP ON EVALUATION ERROR LOG;
       """
