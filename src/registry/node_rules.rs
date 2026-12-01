@@ -624,14 +624,18 @@ pub(crate) struct NodeRuleJudgement {
     plans: Vec<NodeRulePlan>,
     matches: NodeRuleMatches,
     candidates: BTreeSet<ClusterNodeName>,
+    /// The evaluated nodes each constrained runtime node may run on.
+    admitted: BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>,
 }
 
-/// The units a judgement finds breaking a node rule, so that a later plan refuses only a breach
-/// it introduces itself, never one a cluster change left behind.
+/// How a committed schedule stands against its node rules, so that a later plan refuses only a
+/// breach it introduces itself, never one a cluster change left behind, and depends only on where
+/// the units are that it constrains otherwise.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NodeRuleBreaches {
+pub(crate) struct StandingNodeRules {
     violating: BTreeSet<NodeUnitRef>,
     waiting: BTreeSet<NodeUnitRef>,
+    admitted: BTreeMap<NodeRef, BTreeSet<ClusterNodeName>>,
 }
 
 impl NodeRuleJudgement {
@@ -678,21 +682,41 @@ impl NodeRuleJudgement {
         Some(matches.contains(node))
     }
 
-    /// The units breaking a rule now.
-    pub(crate) fn breaches(&self) -> NodeRuleBreaches {
-        let mut breaches = NodeRuleBreaches::default();
+    /// How the judged schedule stands against the rules now.
+    pub(crate) fn standing(&self) -> StandingNodeRules {
+        let mut standing = StandingNodeRules {
+            admitted: self.admitted.clone(),
+            ..StandingNodeRules::default()
+        };
         for report in &self.units {
             match &report.state {
                 UnitRuleState::Violates(_) => {
-                    breaches.violating.insert(report.unit.clone());
+                    standing.violating.insert(report.unit.clone());
                 }
                 UnitRuleState::WaitingFor(_) => {
-                    breaches.waiting.insert(report.unit.clone());
+                    standing.waiting.insert(report.unit.clone());
                 }
                 UnitRuleState::Satisfied | UnitRuleState::Unplaced => {}
             }
         }
-        breaches
+        standing
+    }
+
+    /// The judged units whose rules admit other nodes than they did when the schedule stood as
+    /// `standing`. This judgement holds only while each of them is where it found it; any other
+    /// unit meets the rules it met before, wherever it goes.
+    pub(crate) fn units_constrained_otherwise(
+        &self,
+        standing: &StandingNodeRules,
+    ) -> BTreeSet<NodeUnitRef> {
+        let mut constrained = BTreeSet::new();
+        for report in &self.units {
+            let node = &report.unit.node;
+            if self.admitted.get(node) != standing.admitted.get(node) {
+                constrained.insert(report.unit.clone());
+            }
+        }
+        constrained
     }
 
     /// The first breach of this judgement that `standing` does not already hold, as the refusal
@@ -700,7 +724,7 @@ impl NodeRuleJudgement {
     pub(crate) fn new_breach(
         &self,
         domain: &DomainName,
-        standing: &NodeRuleBreaches,
+        standing: &StandingNodeRules,
     ) -> Option<Report<RegistryError>> {
         for report in &self.units {
             match &report.state {
@@ -788,8 +812,13 @@ impl crate::registry::graph::ActiveGraph {
         let matches = rules.evaluate(domain, live_records)?;
         let units = rules.judge(scheduled, &matches, candidates, activity);
         let mut by_unit = BTreeMap::new();
+        let mut admitted = BTreeMap::new();
         for (index, report) in units.iter().enumerate() {
             by_unit.insert(report.unit.clone(), index);
+            let node = &report.unit.node;
+            if let Some(nodes) = rules.admitted(&matches, node) {
+                admitted.insert(node.clone(), nodes);
+            }
         }
         Ok(NodeRuleJudgement {
             units,
@@ -797,6 +826,7 @@ impl crate::registry::graph::ActiveGraph {
             plans: rules.plans(),
             matches,
             candidates: candidates.clone(),
+            admitted,
         })
     }
 }

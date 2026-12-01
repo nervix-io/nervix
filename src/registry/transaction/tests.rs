@@ -108,6 +108,7 @@ pub(super) fn preserve_schedule(
     Ok(TransactionScheduleDecision {
         schedule: current.cloned(),
         ownership_moves: CanonicalImpactSet::default(),
+        depends_on: ChangeDependencies::default(),
     })
 }
 
@@ -625,6 +626,7 @@ fn ownership_moves_raise_a_running_step_to_entity_pause() {
                     destination: destination.clone(),
                     attribution: attribution.clone(),
                 }]),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -653,6 +655,14 @@ fn stopped_schedule_move_keeps_the_execution_gate_without_reporting_a_pause() {
         .assured("the source node fixture is an identifier-shaped literal");
     let destination = ClusterNodeName::parse("node-b")
         .assured("the destination node fixture is an identifier-shaped literal");
+    let depends_on = ChangeDependencies {
+        units: BTreeSet::from([NodeUnitRef::new(
+            node_ref(ModelKind::Junction, "judged"),
+            nervix_models::Unit::SINGLE,
+        )]),
+        runs: BTreeSet::from([source.clone(), destination.clone()]),
+    };
+    let decided = depends_on.clone();
     let statement = Statement::AlterRelay(AlterRelay {
         relay: named("events"),
         operations: vec![AlterRelayOperation::SetCapacity {
@@ -687,6 +697,7 @@ fn stopped_schedule_move_keeps_the_execution_gate_without_reporting_a_pause() {
                     destination: destination.clone(),
                     attribution: attribution.clone(),
                 }]),
+                depends_on: decided.clone(),
             })
         },
     )
@@ -707,9 +718,18 @@ fn stopped_schedule_move_keeps_the_execution_gate_without_reporting_a_pause() {
     let ownership_transition_ids =
         BTreeMap::from([(step.impact.operations().first(), "transition-1".to_string())]);
     let commit = plan.commit_plan("tx".to_string(), &ownership_transition_ids);
-    let TransactionCommitStepKind::Models { writes, .. } = &commit.steps[0].kind else {
+    let TransactionCommitStepKind::Models {
+        writes,
+        depends_on: frozen,
+        ..
+    } = &commit.steps[0].kind
+    else {
         unreachable!("the relay alteration commits one model step");
     };
+    assert_eq!(
+        frozen, &depends_on,
+        "the admitted step freezes what its decision depends on besides its writes"
+    );
     let moved = nervix_models::NodeUnitRef::new(expected_moved, nervix_models::Unit::SINGLE);
     let Some(nervix_models::UnitWrite::Place(placed)) = writes.units.get(&moved) else {
         unreachable!("the scheduled relay alteration places the unit it moves");
@@ -960,6 +980,7 @@ fn entity_pause_report_and_execution_share_the_exact_affected_graph() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -1094,6 +1115,7 @@ fn schedule_reassignment_raises_a_dynamic_change_to_an_entity_pause() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -1155,6 +1177,7 @@ fn schedule_rebuild_raises_entity_creation_to_a_domain_pause() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -1224,6 +1247,7 @@ fn drop_recreate_retains_both_sides_of_a_rewired_graph() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )

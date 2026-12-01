@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
 use nonzero_ext::nonzero;
@@ -6,11 +8,12 @@ use crate::{
     AckMode, BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
     CreateIngestor, CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule,
     DomainWrites, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor,
-    HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, NodeParametrization, NodeSchedule,
-    OwnershipStateComponent, PlacementGroup, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-    RelayParametrization, ResolvedParametrization, ScheduledDomain, ScheduledNode,
-    SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor, Unit, UnitRecord,
-    WasmStateResetReason, WasmStateResetScope,
+    HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind, ModelsWrite,
+    NodeParametrization, NodeRef, NodeSchedule, OwnershipStateComponent, PlacementGroup,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization,
+    ResolvedParametrization, ScheduledDomain, ScheduledNode, SchemaFingerprint, SyslogIngestMode,
+    SyslogIngestor, SyslogListenerIngestor, Unit, UnitRecord, UnitWrite, WasmStateResetReason,
+    WasmStateResetScope,
 };
 
 #[test]
@@ -221,7 +224,201 @@ fn bolero_domain_writes_turn_one_domain_into_another_and_name_nothing_else() {
                     }
                 }
             }
+
+            let replaced = replaced_by(&writes, before.as_ref());
+            let undone = writes
+                .undoing(&replaced, after.as_ref())
+                .assured("nothing was written since");
+            assert_eq!(undone.applied_to(after.as_ref()), before);
+            assert_undone_beside_a_later_move(&mut arbitrary, &writes, &replaced, after);
         });
+}
+
+/// The writes that put back every record `writes` change, as `before` holds it.
+fn replaced_by(writes: &DomainWrites, before: Option<&ScheduledDomain>) -> DomainWrites {
+    let models = match (&writes.models, before) {
+        (ModelsWrite::Keep, _) => ModelsWrite::Keep,
+        (ModelsWrite::Replace(_) | ModelsWrite::Clear, Some(before)) => {
+            ModelsWrite::Replace(Box::new(before.schedule.clone()))
+        }
+        (ModelsWrite::Replace(_) | ModelsWrite::Clear, None) => ModelsWrite::Clear,
+    };
+    let mut units = BTreeMap::new();
+    for unit in writes.units.keys() {
+        let placed = before.and_then(|before| before.placement.unit(unit));
+        let write = match placed {
+            Some(placed) => UnitWrite::Place(placed.clone()),
+            None => UnitWrite::Remove,
+        };
+        units.insert(unit.clone(), write);
+    }
+    DomainWrites { models, units }
+}
+
+/// Moves one unit of the domain `writes` left as `after`, and undoes the writes behind that move:
+/// the move of a unit they left alone stays, what they created goes, and they cannot be undone once
+/// a unit they changed is elsewhere. No unit of a node the undone Models drop is left behind.
+fn assert_undone_beside_a_later_move(
+    arbitrary: &mut Arbitrary<'_>,
+    writes: &DomainWrites,
+    replaced: &DomainWrites,
+    after: Option<ScheduledDomain>,
+) {
+    let Some(mut later) = after else {
+        return;
+    };
+    let units = later
+        .placement
+        .units()
+        .map(|(unit, _)| unit)
+        .collect::<Vec<_>>();
+    let Some(count) = std::num::NonZeroUsize::new(units.len()) else {
+        return;
+    };
+    let moved = &units[arbitrary.entropy().index(count)];
+    let placed = later
+        .placement
+        .unit_mut(moved)
+        .verified("the unit was listed by the same placement");
+    let elsewhere = Some(named("node-d"));
+    if placed.primary_node == elsewhere {
+        return;
+    }
+    placed.primary_node = elsewhere;
+
+    let undone = writes.undoing(replaced, Some(&later));
+
+    let put_back = replaced.units.get(moved);
+    if let Some(UnitWrite::Place(_)) = put_back {
+        assert_eq!(undone, None, "undoing would lose the move of {moved:?}");
+        return;
+    }
+    let undone = undone.assured("the writes changed no unit that moved since");
+    let Some(left) = undone.applied_to(Some(&later)) else {
+        return;
+    };
+    for (unit, _) in left.placement.units() {
+        assert!(left.schedule.nodes.contains_key(&unit.node), "{unit:?}");
+    }
+    let expected = match put_back {
+        Some(_) => None,
+        None => later.placement.unit(moved),
+    };
+    assert_eq!(left.placement.unit(moved), expected, "{moved:?}");
+}
+
+#[test]
+fn undoing_a_change_of_the_models_keeps_what_another_change_wrote() {
+    let put_back = ScheduledDomain::new(
+        domain("alpha"),
+        vec![
+            placed_relay("orders", "node-a", &["node-a"]),
+            placed_relay("payments", "node-a", &["node-a"]),
+            placed_relay("refunds", "node-a", &["node-a"]),
+        ],
+        Vec::new(),
+    )
+    .schedule;
+    let relay = |raw: &str| NodeRef::new(ModelKind::Relay, named::<crate::ModelName>(raw));
+    let with_buffer = |schedule: &DomainSchedule, raw: &str, buffer: usize| {
+        let mut changed = schedule.clone();
+        let node = changed
+            .nodes
+            .get_mut(&relay(raw))
+            .verified("the fixture declares this relay");
+        let Model::Relay(model) = node.config.as_mut() else {
+            unreachable!("the fixture declares relays alone");
+        };
+        model.buffer =
+            std::num::NonZeroUsize::new(buffer).verified("the fixture buffers hold records");
+        changed
+    };
+    // The write alters `orders`, drops `payments` and creates `returns`.
+    let mut written = with_buffer(&put_back, "orders", 5);
+    written.nodes.shift_remove(&relay("payments"));
+    let created = placed_relay("returns", "node-a", &["node-a"]).node;
+    written.nodes.insert(created.identity(), created);
+    // Since then another change resolved `orders` and `refunds`, and observed the partitions.
+    let mut current = written.clone();
+    for raw in ["orders", "refunds"] {
+        current
+            .nodes
+            .get_mut(&relay(raw))
+            .verified("the write kept this relay")
+            .resolved_parametrization = Some(crate::ResolvedParametrization::unparametrized());
+    }
+    current.partition_topology.suspended.insert(named("intake"));
+
+    let undone = current
+        .undoing(&written, &put_back)
+        .assured("nothing the write changed was written since");
+
+    let mut expected = put_back.clone();
+    for raw in ["orders", "refunds"] {
+        expected
+            .nodes
+            .get_mut(&relay(raw))
+            .verified("the fixture declares this relay")
+            .resolved_parametrization = Some(crate::ResolvedParametrization::unparametrized());
+    }
+    expected
+        .partition_topology
+        .suspended
+        .insert(named("intake"));
+    assert_eq!(undone, expected);
+    assert_eq!(
+        undone.nodes.keys().collect::<Vec<_>>(),
+        expected.nodes.keys().collect::<Vec<_>>(),
+        "a node the write dropped returns where it stood"
+    );
+
+    let altered_again = with_buffer(&current, "orders", 6);
+    assert_eq!(altered_again.undoing(&written, &put_back), None);
+    let mut created_again = current;
+    let payments = placed_relay("payments", "node-a", &["node-a"]).node;
+    created_again.nodes.insert(payments.identity(), payments);
+    assert_eq!(created_again.undoing(&written, &put_back), None);
+}
+
+#[test]
+fn a_node_is_defined_otherwise_by_anything_but_its_labels() {
+    let before = ScheduledDomain::new(
+        domain("alpha"),
+        vec![
+            placed_relay("labelled", "node-a", &["node-a"]),
+            placed_relay("resolved", "node-a", &["node-a"]),
+            placed_relay("dropped", "node-a", &["node-a"]),
+        ],
+        Vec::new(),
+    )
+    .schedule;
+    let relay = |raw: &str| NodeRef::new(ModelKind::Relay, named::<crate::ModelName>(raw));
+    let mut after = before.clone();
+    let labelled = after
+        .nodes
+        .get_mut(&relay("labelled"))
+        .verified("the fixture declares this relay");
+    *labelled.config.labels_mut() =
+        serde_json::from_value(serde_json::json!({ "owner": "platform" }))
+            .assured("the label is one valid key");
+    after
+        .nodes
+        .get_mut(&relay("resolved"))
+        .verified("the fixture declares this relay")
+        .resolved_parametrization = Some(crate::ResolvedParametrization::unparametrized());
+    after.nodes.shift_remove(&relay("dropped"));
+    let created = placed_relay("created", "node-a", &["node-a"]).node;
+    after.nodes.insert(created.identity(), created);
+
+    assert_eq!(
+        before
+            .nodes_defined_otherwise_than(&after)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [relay("created"), relay("dropped"), relay("resolved")]
+    );
+    assert!(before.nodes_defined_otherwise_than(&before).is_empty());
 }
 
 /// A branch's partition count of one to sixteen partitions, the boundaries included.

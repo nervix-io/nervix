@@ -19,21 +19,25 @@ use std::collections::BTreeSet;
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_consensus::{
-    DomainPlanningInputs, DomainReadConflict, DomainReads, ScheduleTopologyInputs,
-    TransactionScheduleEligibility,
+    CountedNodes, DomainChange, DomainPlanningInputs, DomainReadConflict, DomainReads,
+    ScheduleTopologyInputs, TransactionScheduleEligibility,
 };
-use nervix_models::{ClusterNodeIdentity, ClusterNodeName, DomainName, ScheduledDomain};
+use nervix_models::{
+    ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, ScheduledDomain,
+};
 use sorted_vec::SortedSet;
 use thiserror::Error;
 
 use super::{
     member_runs::MemberRuns,
-    ownership_handoff::{planned_relocation_count, prefer_former_owners_as_replicas},
+    ownership_handoff::{
+        planned_handoff_dependencies, planned_relocation_count, prefer_former_owners_as_replicas,
+    },
     session_service::SessionServiceImpl,
 };
 use crate::{
     cluster::RunEvidence,
-    registry::{ActiveGraph, NodeRuleBreaches, RegistryError},
+    registry::{ActiveGraph, RegistryError, StandingNodeRules},
 };
 
 /// A domain schedule computed from a candidate graph, with how many runtime nodes it moves off
@@ -41,8 +45,18 @@ use crate::{
 pub(in crate::application) struct PreparedDomainSchedule {
     pub(in crate::application) schedule: Option<ScheduledDomain>,
     pub(in crate::application) relocations: usize,
+    /// What the schedule depends on besides the records that installing it writes.
+    pub(in crate::application) depends_on: ChangeDependencies,
     pub(in crate::application) inputs: DomainPlanningInputs,
     pub(in crate::application) planning: DomainSchedulePlanningSnapshot,
+}
+
+impl PreparedDomainSchedule {
+    /// The change of the Models that installs this schedule.
+    pub(in crate::application) fn model_change(&self) -> DomainChange {
+        let change = self.inputs.model_change(self.schedule.as_ref());
+        self.inputs.depending_on(change, &self.depends_on)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -103,9 +117,9 @@ pub(in crate::application) struct DomainSchedulePlanningSnapshot {
     /// Whether the domain executes, so that a change its running units would break is refused
     /// rather than planned.
     executing: bool,
-    /// The units already breaking a node rule under the committed graph and schedule, which a
-    /// change neither causes nor is refused for.
-    standing_breaches: NodeRuleBreaches,
+    /// How the committed schedule stands against the node rules of the committed graph: a breach it
+    /// already holds refuses no change, which did not cause it.
+    standing_rules: StandingNodeRules,
 }
 
 /// Where a domain's units can run, as the committed topology and the member runs placement counts
@@ -191,6 +205,7 @@ impl DomainSchedulePlanningSnapshot {
             (None, Some(current)) => &current.schedule.partition_topology,
             (None, None) => &empty,
         };
+        let mut judged = BTreeSet::new();
         let schedule = match graph {
             Some(graph) => {
                 let mut schedule = graph.schedule_for_domain_with_topology(
@@ -221,18 +236,22 @@ impl DomainSchedulePlanningSnapshot {
                         &candidates,
                         crate::registry::ScheduleActivity::Executing,
                     )?;
-                    if let Some(refusal) = judgement.new_breach(domain, &self.standing_breaches) {
+                    if let Some(refusal) = judgement.new_breach(domain, &self.standing_rules) {
                         return Err(refusal);
                     }
+                    judged = judgement.units_constrained_otherwise(&self.standing_rules);
                 }
                 Some(schedule)
             }
             None => None,
         };
         let relocations = planned_relocation_count(current, schedule.as_ref());
+        let mut depends_on = planned_handoff_dependencies(current, schedule.as_ref());
+        depends_on.units.extend(judged);
         Ok(PreparedDomainSchedule {
             schedule,
             relocations,
+            depends_on,
             inputs: inputs.clone(),
             planning: self.clone(),
         })
@@ -282,20 +301,20 @@ impl DomainSchedulePlanningSnapshot {
     }
 
     /// Recheck this node's own evidence about the runs of `nodes`, the nodes a change made from this
-    /// plan uses, which no committed fence covers: that each still answers as it did and whether it
-    /// began terminating. A captured cordon already excludes its node from placement; observing
-    /// that same live incarnation terminate does not change a destination the plan could use. The
-    /// node's live identity remains fenced because it may still own the state being handed over. A
-    /// run of a node the change uses for nothing decides nothing about it.
-    pub(in crate::application) async fn validate_eligibility<'a>(
+    /// plan counts on, which no committed fence covers: that each still answers as it did and, for a
+    /// node the change uses, whether it began terminating. A captured cordon already excludes its
+    /// node from placement; observing that same live incarnation terminate does not change a
+    /// destination the plan could use. The node's live identity remains fenced because it may still
+    /// own the state being handed over. A run of a node the change counts on for nothing decides
+    /// nothing about it.
+    pub(in crate::application) async fn validate_eligibility(
         &self,
         service: &SessionServiceImpl,
-        nodes: impl IntoIterator<Item = &'a ClusterNodeName>,
+        nodes: CountedNodes,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        let nodes = nodes.into_iter().cloned().collect::<BTreeSet<_>>();
         let evidence = service.inner.cluster.run_evidence().await;
         let member_runs = MemberRuns::of(&self.topology, &evidence);
-        let current = member_runs.eligibility(self.domain.clone(), nodes.iter().cloned());
+        let current = member_runs.eligibility(self.domain.clone(), nodes.clone());
         let planned = TransactionScheduleEligibility::of_nodes(
             self.domain.clone(),
             nodes,
@@ -317,8 +336,7 @@ impl SessionServiceImpl {
         expected: &TransactionScheduleEligibility,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
         let member_runs = self.member_runs().await;
-        let current =
-            member_runs.eligibility(expected.domain().clone(), expected.nodes().iter().cloned());
+        let current = member_runs.eligibility(expected.domain().clone(), expected.nodes().clone());
         if current != *expected {
             return Err(Report::new(SchedulePlanningStale::Eligibility {
                 domain: expected.domain().clone(),
@@ -366,11 +384,8 @@ impl SessionServiceImpl {
         let executing = inputs
             .state()
             .is_some_and(|state| !matches!(state.status, nervix_models::DomainStatus::Stopped));
-        let standing_breaches = self.standing_node_rule_breaches(
-            inputs,
-            &records,
-            &cluster_nodes.iter().cloned().collect(),
-        );
+        let standing_rules =
+            self.standing_node_rules(inputs, &records, &cluster_nodes.iter().cloned().collect());
         DomainSchedulePlanningSnapshot {
             domain: inputs.domain().clone(),
             topology: inputs.topology().clone(),
@@ -384,7 +399,7 @@ impl SessionServiceImpl {
                 .assured("the committed count fits a supported target"),
             mode,
             executing,
-            standing_breaches,
+            standing_rules,
         }
     }
 
@@ -403,20 +418,20 @@ impl SessionServiceImpl {
         (view.records, view.cluster_nodes.iter().cloned().collect())
     }
 
-    /// The units the committed schedule already places against a node rule of the committed
-    /// graph. A domain without a schedule, or whose rules cannot be evaluated, has none, so any
-    /// breach a change would bring is refused.
-    fn standing_node_rule_breaches(
+    /// How the committed schedule stands against the node rules of the committed graph. A domain
+    /// without a schedule, or whose rules cannot be evaluated, stands against none, so any breach a
+    /// change would bring is refused.
+    fn standing_node_rules(
         &self,
         inputs: &DomainPlanningInputs,
         records: &std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         candidates: &BTreeSet<ClusterNodeName>,
-    ) -> NodeRuleBreaches {
+    ) -> StandingNodeRules {
         let (Some(graph), Some(scheduled)) = (
             self.inner.registry.active_graph(inputs.domain()),
             inputs.scheduled(),
         ) else {
-            return NodeRuleBreaches::default();
+            return StandingNodeRules::default();
         };
         // Only an executing domain's change is judged against them.
         match graph.judge_node_rules(
@@ -426,14 +441,14 @@ impl SessionServiceImpl {
             candidates,
             crate::registry::ScheduleActivity::Executing,
         ) {
-            Ok(judgement) => judgement.breaches(),
+            Ok(judgement) => judgement.standing(),
             Err(error) => {
                 tracing::warn!(
                     domain = inputs.domain().as_str(),
                     error = %format_args!("{error:#}"),
                     "could not judge the committed schedule against its node rules"
                 );
-                NodeRuleBreaches::default()
+                StandingNodeRules::default()
             }
         }
     }
@@ -444,7 +459,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_consensus::{DomainReadConflict, TransactionScheduleEligibility};
+    use nervix_consensus::{CountedNodes, DomainReadConflict, TransactionScheduleEligibility};
     use nervix_models::{DomainName, DomainStatus, ResourceName, ScheduledDomain};
     use nervix_recovery::Discarded as _;
 
@@ -580,7 +595,7 @@ mod tests {
             .await;
         let eligibility = TransactionScheduleEligibility::of_nodes(
             domain.clone(),
-            [local_node.clone()],
+            CountedNodes::used([local_node.clone()]),
             planning.live_identities(),
             planning.placement_candidate_identities(),
         );
@@ -601,7 +616,7 @@ mod tests {
             .validate_domain_reads(&inputs.start_reads(Some(&local_node)))
             .assured("the terminating advertisement does not change consensus inputs");
         planning
-            .validate_eligibility(&service, [&local_node])
+            .validate_eligibility(&service, CountedNodes::used([local_node.clone()]))
             .await
             .assured("a cordoned former owner was already excluded from placement");
         service
@@ -738,11 +753,11 @@ mod tests {
             .await;
         service.inner.cluster.mark_local_terminating().await;
         planning
-            .validate_eligibility(&service, [])
+            .validate_eligibility(&service, CountedNodes::default())
             .await
             .assured("a change that uses no node leaves the termination be");
         let error = planning
-            .validate_eligibility(&service, [&local_node])
+            .validate_eligibility(&service, CountedNodes::used([local_node.clone()]))
             .await
             .err()
             .assured("the process began terminating after eligibility was captured");

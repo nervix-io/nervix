@@ -31,9 +31,10 @@ use nervix_interconnect::{
     WasmStateResetRuntimeResponse as RemoteWasmStateResetRuntimeResponse, WasmStateResetTarget,
 };
 use nervix_models::{
-    ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus, ModelKind, ModelName,
-    NodeRef, RelayName, ResetWasmState, ResolvedParametrization, ResolvedStateBranchSelection,
-    ScheduledDomain, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
+    ChangeDependencies, ClusterNodeName, CommandExecutionReference, DomainName, DomainStatus,
+    ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, ResetWasmState, ResolvedParametrization,
+    ResolvedStateBranchSelection, ScheduledDomain, WasmStateResetPhase, WasmStateResetReason,
+    WasmStateResetScope,
 };
 #[cfg(feature = "testing")]
 use nervix_recovery::NoReceiver as _;
@@ -465,6 +466,9 @@ impl SessionServiceImpl {
                 processor: processor.clone(),
             })?;
 
+        #[cfg(feature = "testing")]
+        self.inner.runtime.pause_entity_gate_if_armed(domain).await;
+
         // Engagement publishes a branch-selective gate and waits for every dispatch permit that
         // entered that scope before publication. The processor command then drains its accepted
         // mailbox before replacing selected branch tasks, so waiting on domain-wide counters here
@@ -775,12 +779,19 @@ impl SessionServiceImpl {
                     observed: nervix_consensus::LeadershipObservation::NoLeader,
                 }))
             } else {
+                // The reset can only be activated by the runs that hold its gate, and it is the only
+                // one its processor has in progress.
+                let units = plan.scheduled.placement.of(&plan.entity).units.keys();
+                let held = ChangeDependencies {
+                    units: units
+                        .map(|unit| NodeUnitRef::new(plan.entity.clone(), *unit))
+                        .collect(),
+                    runs: gate.nodes().into_iter().collect(),
+                };
+                let reset = plan.inputs.guest_state_change(&plan.scheduled);
                 self.inner
                     .consensus
-                    .change_domain_schedule(
-                        plan.inputs.guest_state_change(&plan.scheduled),
-                        mutation,
-                    )
+                    .change_domain_schedule(plan.inputs.depending_on(reset, &held), mutation)
                     .await
             };
             if let Err(error) = publication {

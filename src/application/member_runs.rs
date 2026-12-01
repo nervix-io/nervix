@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_consensus::{ScheduleTopologyInputs, TransactionScheduleEligibility};
+use nervix_consensus::{CountedNodes, ScheduleTopologyInputs, TransactionScheduleEligibility};
 use nervix_interconnect::RunStanding;
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CommittedNodeRecord, DomainName,
@@ -168,14 +168,14 @@ impl MemberRuns {
             .collect()
     }
 
-    /// What these runs say about `nodes`: which of them keep their work, and which take new work.
-    /// A change made while they counted may still be made while they say the same about the nodes
-    /// it uses. Anything else that changed, such as a cordoned run that began to terminate, changes
-    /// no plan.
+    /// What these runs say about `nodes`: which of them keep their work, and which of those a change
+    /// uses take new work. A change made while they counted may still be made while they say the
+    /// same about the nodes it counts on. Anything else that changed, such as a cordoned run that
+    /// began to terminate, changes no plan.
     pub(in crate::application) fn eligibility(
         &self,
         domain: DomainName,
-        nodes: impl IntoIterator<Item = ClusterNodeName>,
+        nodes: CountedNodes,
     ) -> TransactionScheduleEligibility {
         TransactionScheduleEligibility::of_nodes(
             domain,
@@ -437,7 +437,10 @@ mod tests {
     /// What `runs` say about `nodes`.
     fn eligibility_of(runs: &MemberRuns, nodes: &[&str]) -> TransactionScheduleEligibility {
         let domain = "orders".parse().assured("the test names a valid domain");
-        runs.eligibility(domain, nodes.iter().map(|name| node(name)))
+        runs.eligibility(
+            domain,
+            CountedNodes::used(nodes.iter().map(|name| node(name))),
+        )
     }
 
     #[test]

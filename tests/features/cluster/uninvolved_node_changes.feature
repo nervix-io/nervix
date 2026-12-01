@@ -1,8 +1,9 @@
 Feature: A change in flight is refused only by the nodes it uses
 
   # The graph of every scenario runs on node-1, or between node-1 and node-2. Nothing of it runs on
-  # node-3 but the HTTP listener every node runs, which no change here moves, so node-3 decides
-  # nothing about the change in flight while it restarts.
+  # node-3 but the HTTP listener every node runs, which no change here moves. node-3 therefore
+  # decides nothing about the change in flight while it restarts, unless the change has to hold back
+  # what that listener writes.
   Background:
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And node-2 starts with node-tags = zone=eu
@@ -109,6 +110,41 @@ Feature: A change in flight is refused only by the nodes it uses
     And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/uninvolved"
       """
       {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/uninvolved"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":21}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/uninvolved"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":11}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "transaction_id":"txn-2"
+      "tenant":"acme" | "transaction_id":"txn-2"
+      """
+
+  # The reingestor reads the relay the HTTP listener of every node writes to, so every node holds the
+  # gate of its move, and a node that restarts no longer does.
+  @ownership-state-handoff
+  Scenario: A restart of a node that holds a relocation's gate refuses the relocation
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE REINGESTOR route_by_tenant ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When node "node-3" is stopped
+    And node "node-3" is started
+    Then node "node-1" eventually reports interconnect to "node-3" as "connected"
+    And within "60s" node "node-1" eventually describes the current run of node "node-3" as recorded
+    When the ownership handoff commit pause for domain "{{domain}}" is released
+    Then the background Plexus execution fails with "run of node 'node-3' changed: the change counts on it"
+    And within "30s" node "node-1" eventually reports scheduled "reingestor" "route_by_tenant" owner "node-1"
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/uninvolved"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/uninvolved"
       """

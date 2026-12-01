@@ -1303,7 +1303,7 @@ impl Runtime {
                 domain.as_str()
             ))
         })?;
-        if execution.revision.ownership_fingerprint(unit) != expected {
+        if execution.revision.ownership_base(unit) != expected {
             return Err(OwnershipHandoffError::schedule(format!(
                 "domain '{}' schedule changed during ownership handoff",
                 domain.as_str()
@@ -1654,7 +1654,7 @@ impl Runtime {
             return Ok(());
         }
         let schedule_fingerprint =
-            revision.ownership_fingerprint(&NodeUnitRef::new(node.identity(), unit));
+            revision.ownership_target(&NodeUnitRef::new(node.identity(), unit));
         if prepared.target_schedule_fingerprint != schedule_fingerprint {
             return Ok(());
         }
@@ -1780,7 +1780,7 @@ impl Runtime {
         let entity = node.identity().in_domain(&revision.domain);
         let key = DomainNodeUnitRef::new(entity.clone(), unit);
         let schedule_fingerprint =
-            revision.ownership_fingerprint(&NodeUnitRef::new(node.identity(), unit));
+            revision.ownership_target(&NodeUnitRef::new(node.identity(), unit));
         let dispatcher = self.inner.remote_dispatcher.load();
         let Some(dispatcher) = dispatcher.as_deref() else {
             return Err(Report::new(RuntimePersistenceError::MissingNodeIncarnation));

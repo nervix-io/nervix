@@ -17,17 +17,17 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, AffectedTopology,
-    AttributedGateBoundary, AttributedImpactNode, CanonicalImpactSet, CommandExecutionReference,
-    ConfigurationImpact, ConfigurationTransition, DomainName, DomainSchedule,
-    DomainState as ControlDomainState, DomainStatus, DynamicModelUpdate, EntityLabelLimits,
-    EntityLabelTarget, EntityLabels, ExecutionStepImpactReport, ForceFlushImpact,
-    ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEffects, ImpactNodeCoverage,
-    ImpactPlanningBasis, ImpactReportCompleteness, ImpactReportError, ImpactTopology,
-    ImpactTopologyEdge, ModelChangeAspect, ModelIndex, MutateEntityLabels, NodeRef, NodeUnitRef,
-    OperationImpactReason, OperationImpactReport, OwnershipMoveImpact, ParametrizerName,
-    ParametrizerPartitions, PauseRequirement, PlannedExecutionStepImpact, QuiesceLevel,
-    QuiesceSubgraph, RebuildImpact, RebuildReason, RequestedResourceVersion, ResetWasmState,
-    ResolvedParametrizerPartitions, ResourceBindingImpact, ResourceCatalogAction,
+    AttributedGateBoundary, AttributedImpactNode, CanonicalImpactSet, ChangeDependencies,
+    CommandExecutionReference, ConfigurationImpact, ConfigurationTransition, DomainName,
+    DomainSchedule, DomainState as ControlDomainState, DomainStatus, DynamicModelUpdate,
+    EntityLabelLimits, EntityLabelTarget, EntityLabels, ExecutionStepImpactReport,
+    ForceFlushImpact, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEffects,
+    ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness, ImpactReportError,
+    ImpactTopology, ImpactTopologyEdge, ModelChangeAspect, ModelIndex, MutateEntityLabels, NodeRef,
+    NodeUnitRef, OperationImpactReason, OperationImpactReport, OwnershipMoveImpact,
+    ParametrizerName, ParametrizerPartitions, PauseRequirement, PlannedExecutionStepImpact,
+    QuiesceLevel, QuiesceSubgraph, RebuildImpact, RebuildReason, RequestedResourceVersion,
+    ResetWasmState, ResolvedParametrizerPartitions, ResourceBindingImpact, ResourceCatalogAction,
     ResourceCatalogImpact, ResourceName, ResourceUploads, ResourceVersionResolutionError,
     ScheduledDomain, StateBranchSelectionError, StateResetImpact, Statement,
     TransactionCommitPlanStep, TransactionCommitStepKind, TransactionImpactReport,
@@ -69,6 +69,8 @@ pub(crate) struct TransactionPlanningSnapshot {
 pub(crate) struct TransactionScheduleDecision {
     pub(crate) schedule: Option<ScheduledDomain>,
     pub(crate) ownership_moves: CanonicalImpactSet<OwnershipMoveImpact>,
+    /// What the decision depends on besides the units it places.
+    pub(crate) depends_on: ChangeDependencies,
 }
 
 /// One atomic execution step and the exact decision commit must consume for it.
@@ -106,6 +108,8 @@ pub(crate) struct PlannedModelTransactionStep {
     pub(crate) planned: Option<PlannedMutations>,
     pub(crate) expected_schedule: Option<ScheduledDomain>,
     pub(crate) schedule: Option<ScheduledDomain>,
+    /// What the step depends on besides what it writes.
+    pub(crate) depends_on: ChangeDependencies,
     pub(crate) no_op_operations: BTreeSet<TransactionOperationNumber>,
     pub(crate) model_gate: EntityGatePlan,
     pub(crate) ownership_gate: EntityGatePlan,
@@ -419,6 +423,7 @@ impl Registry {
             TransactionCommitStepKind::Models {
                 transitions,
                 writes,
+                depends_on,
                 no_op_operations,
                 model_gate,
                 ownership_gate,
@@ -437,6 +442,7 @@ impl Registry {
                         planned: Some(planned),
                         expected_schedule,
                         schedule,
+                        depends_on,
                         no_op_operations: no_op_operations.into_iter().collect(),
                         model_gate: EntityGatePlan::from_commit_plan(model_gate),
                         ownership_gate: EntityGatePlan::from_commit_plan(ownership_gate),
@@ -929,6 +935,7 @@ impl Registry {
         let TransactionScheduleDecision {
             schedule: next_schedule,
             ownership_moves,
+            depends_on,
         } = decision;
         let schedule_delta =
             ScheduleDelta::between(expected_schedule.as_ref(), next_schedule.as_ref());
@@ -990,6 +997,7 @@ impl Registry {
                         planned,
                         expected_schedule,
                         schedule: next_schedule.clone(),
+                        depends_on,
                         no_op_operations,
                         model_gate: completed.model_gate,
                         ownership_gate: completed.ownership_gate,
@@ -1107,6 +1115,7 @@ where
                         placement: current.placement.clone(),
                     }),
                     ownership_moves: CanonicalImpactSet::default(),
+                    depends_on: ChangeDependencies::default(),
                 },
                 planned.quiesce().level(),
             ));
@@ -1125,6 +1134,7 @@ where
         TransactionScheduleDecision {
             schedule: current_schedule,
             ownership_moves: CanonicalImpactSet::default(),
+            depends_on: ChangeDependencies::default(),
         },
         QuiesceLevel::Dynamic,
     ))

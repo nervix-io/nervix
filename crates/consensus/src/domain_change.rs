@@ -20,10 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
 use nervix_models::{
-    ClusterNodeName, ClusterParameterRecord, CommittedNodeRecord, DomainName, DomainPlacement,
-    DomainSchedule, DomainState, DomainStatus, DomainWrites, EntityLabels, ModelKind, ModelsWrite,
-    NodeRef, NodeUnitRef, PlacementGroup, RecordGeneration, ResourceName, ScheduledDomain,
-    ScheduledNode, UnitWrite,
+    ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, ClusterParameterRecord,
+    CommittedNodeRecord, DomainName, DomainPlacement, DomainSchedule, DomainState, DomainStatus,
+    DomainWrites, EntityLabels, ModelKind, ModelsWrite, NodeRef, NodeUnitRef, PlacementGroup,
+    RecordGeneration, ResourceName, ScheduledDomain, ScheduledNode, UnitWrite,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,8 @@ struct CapturedGenerations {
 /// Domain-owned authoritative inputs captured together for one plan.
 ///
 /// A plan reads them, and states what its change depends on with [`Self::placement_change`],
-/// [`Self::model_change`] or [`Self::guest_state_change`]. The replicated apply boundary compares
+/// [`Self::model_change`] or [`Self::guest_state_change`], and with [`Self::depending_on`] for what
+/// it depends on besides what it writes. The replicated apply boundary compares
 /// only that, record by record: there is deliberately no Raft log revision, so a write that changes
 /// nothing a change read cannot make it stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +189,31 @@ impl ScheduleTopologyInputs {
     }
 }
 
+/// What a change read of the run of one cluster node it counts on until it commits.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+struct RunReading {
+    member: bool,
+    /// Whether the run its record names is recorded lost.
+    lost: bool,
+    /// The run its record names, absent for a node without a record.
+    run: Option<ClusterNodeIncarnation>,
+}
+
+impl From<&NodeReading> for RunReading {
+    fn from(reading: &NodeReading) -> Self {
+        Self {
+            member: reading.member,
+            lost: reading.lost,
+            run: reading
+                .record
+                .as_ref()
+                .map(|record| record.record.identity().incarnation()),
+        }
+    }
+}
+
 /// What one change of a domain depends on. The change is refused once any of it changed, and for
 /// nothing else.
 #[derive(
@@ -204,10 +230,63 @@ pub struct DomainReads {
     units: BTreeMap<NodeUnitRef, RecordGeneration>,
     /// The nodes the change places units on or moves them from.
     nodes: BTreeMap<ClusterNodeName, NodeReading>,
+    /// Every other node whose run the change counts on until it commits.
+    runs: BTreeMap<ClusterNodeName, RunReading>,
     /// The domain's resource catalog, for a change that read it.
     resources: Option<DomainResourcePlanningInputs>,
     /// The cluster parameters, for a change that read them.
     parameters: Option<ClusterParameterRecord>,
+}
+
+/// The nodes whose runs a decision counts on.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct CountedNodes {
+    /// The nodes it places units on or moves them from, each counted on to keep its work, or to take
+    /// new work.
+    used: BTreeSet<ClusterNodeName>,
+    /// Every other node it counts on to keep its run.
+    runs: BTreeSet<ClusterNodeName>,
+}
+
+impl CountedNodes {
+    /// Every node one of `reads` names.
+    pub fn of<'a>(reads: impl IntoIterator<Item = &'a DomainReads>) -> Self {
+        let mut counted = Self::default();
+        for reads in reads {
+            counted.used.extend(reads.nodes.keys().cloned());
+            counted.runs.extend(reads.runs.keys().cloned());
+        }
+        counted
+    }
+
+    /// `used` as nodes a decision places units on or moves them from.
+    pub fn used(used: impl IntoIterator<Item = ClusterNodeName>) -> Self {
+        Self {
+            used: used.into_iter().collect(),
+            runs: BTreeSet::new(),
+        }
+    }
+
+    /// Whether the decision places units on `node` or moves them from it.
+    pub fn uses(&self, node: &ClusterNodeName) -> bool {
+        self.used.contains(node)
+    }
+
+    /// Whether the decision counts on the run of `node`.
+    pub fn counts_run_of(&self, node: &ClusterNodeName) -> bool {
+        self.used.contains(node) || self.runs.contains(node)
+    }
 }
 
 /// Which input of a change was changed after the change read it.
@@ -252,6 +331,11 @@ pub enum DomainReadConflict {
     },
     #[error("domain '{domain}' node eligibility changed: node '{node}' is used by the change")]
     Eligibility {
+        domain: DomainName,
+        node: ClusterNodeName,
+    },
+    #[error("domain '{domain}' run of node '{node}' changed: the change counts on it")]
+    Run {
         domain: DomainName,
         node: ClusterNodeName,
     },
@@ -300,9 +384,21 @@ impl DomainReads {
         self.resources.as_ref()
     }
 
+    /// The nodes whose runs the change counts on.
+    pub fn counted_nodes(&self) -> CountedNodes {
+        CountedNodes::of([self])
+    }
+
     /// The nodes the change places units on or moves them from.
-    pub fn nodes(&self) -> impl Iterator<Item = &ClusterNodeName> {
+    #[cfg(test)]
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = &ClusterNodeName> {
         self.nodes.keys()
+    }
+
+    /// Every other node whose run the change counts on until it commits.
+    #[cfg(test)]
+    pub(crate) fn runs(&self) -> impl Iterator<Item = &ClusterNodeName> {
+        self.runs.keys()
     }
 
     /// These reads once the change's own plan paused its domain.
@@ -363,6 +459,15 @@ impl DomainReads {
                 });
             }
         }
+        let runs = self.runs.keys().chain(current.runs.keys());
+        for node in runs {
+            if current.runs.get(node) != self.runs.get(node) {
+                return Some(DomainReadConflict::Run {
+                    domain: domain.clone(),
+                    node: node.clone(),
+                });
+            }
+        }
         if current.parameters != self.parameters {
             return Some(DomainReadConflict::Parameters(domain.clone()));
         }
@@ -379,37 +484,55 @@ impl DomainPlanningInputs {
             models: self.generations.models,
             units: BTreeMap::new(),
             nodes: BTreeMap::new(),
+            runs: BTreeMap::new(),
             resources: None,
             parameters: None,
         }
     }
 
     /// The generation of every unit `writes` depend on: each unit they change that the domain
-    /// already schedules, and every unit that runs with a unit they move. An ingestor's units run
-    /// with one another, since a move of one carries the state of the whole ingestor, and so do the
-    /// members of a hard colocation group, which stay on one node.
+    /// already schedules, every unit that runs with a unit they move, and every unit whose node or
+    /// whose hard colocation group they define otherwise. An ingestor's units run with one another,
+    /// since a move of one carries the state of the whole ingestor, and so do the members of a hard
+    /// colocation group, which stay on one node.
     fn written_units(&self, writes: &DomainWrites) -> BTreeMap<NodeUnitRef, RecordGeneration> {
         let mut moved = BTreeSet::new();
+        let mut moved_ingestors = BTreeSet::new();
         for (unit, write) in &writes.units {
             if self.moves(unit, write) {
                 moved.insert(unit);
+                if unit.node.kind == ModelKind::Ingestor {
+                    moved_ingestors.insert(&unit.node);
+                }
             }
         }
+        let redefined = self.redefined_nodes(writes);
         let mut read = writes.units.keys().collect::<BTreeSet<_>>();
         for unit in self.generations.units.keys() {
-            let runs_with_moved = unit.node.kind == ModelKind::Ingestor
-                && moved.iter().any(|moved| moved.node == unit.node);
-            if runs_with_moved {
+            if moved_ingestors.contains(&unit.node) || redefined.contains(&unit.node) {
                 read.insert(unit);
             }
         }
-        for group in self.placement_groups(writes) {
-            if group.members.iter().any(|member| moved.contains(member)) {
-                read.extend(&group.members);
+        for group in self.redefined_groups(writes) {
+            read.extend(&group.members);
+        }
+        if let Some(schedule) = self.schedule() {
+            for group in &schedule.placement_groups {
+                if group.members.iter().any(|member| moved.contains(member)) {
+                    read.extend(&group.members);
+                }
             }
         }
+        self.read_generations(read)
+    }
+
+    /// The generation of each of `units` that the domain schedules.
+    fn read_generations<'a>(
+        &self,
+        units: impl IntoIterator<Item = &'a NodeUnitRef>,
+    ) -> BTreeMap<NodeUnitRef, RecordGeneration> {
         let mut generations = BTreeMap::new();
-        for unit in read {
+        for unit in units {
             if let Some(generation) = self.unit_generation(unit) {
                 generations.insert(unit.clone(), generation);
             }
@@ -417,19 +540,37 @@ impl DomainPlanningInputs {
         generations
     }
 
-    /// Every hard colocation group of the domain before `writes` and after them.
-    fn placement_groups<'a>(
-        &'a self,
-        writes: &'a DomainWrites,
-    ) -> impl Iterator<Item = &'a PlacementGroup> {
-        let replaced = match &writes.models {
-            ModelsWrite::Replace(schedule) => Some(schedule.as_ref()),
-            ModelsWrite::Keep | ModelsWrite::Clear => None,
+    /// Every node `writes` define otherwise, created and dropped ones included.
+    fn redefined_nodes<'a>(&'a self, writes: &'a DomainWrites) -> BTreeSet<&'a NodeRef> {
+        match (&writes.models, self.schedule()) {
+            (ModelsWrite::Keep, _) | (ModelsWrite::Clear, None) => BTreeSet::new(),
+            (ModelsWrite::Replace(after), Some(before)) => {
+                before.nodes_defined_otherwise_than(after)
+            }
+            (ModelsWrite::Replace(after), None) => after.nodes.keys().collect(),
+            (ModelsWrite::Clear, Some(before)) => before.nodes.keys().collect(),
+        }
+    }
+
+    /// Every hard colocation group `writes` form: one the domain has after them and did not have,
+    /// as the same units, before.
+    fn redefined_groups<'a>(&'a self, writes: &'a DomainWrites) -> Vec<&'a PlacementGroup> {
+        let ModelsWrite::Replace(after) = &writes.models else {
+            return Vec::new();
         };
-        self.schedule()
-            .into_iter()
-            .chain(replaced)
-            .flat_map(|schedule| &schedule.placement_groups)
+        let mut kept = BTreeSet::new();
+        if let Some(before) = self.schedule() {
+            for group in &before.placement_groups {
+                kept.insert(&group.members);
+            }
+        }
+        let mut formed = Vec::new();
+        for group in &after.placement_groups {
+            if !kept.contains(&group.members) {
+                formed.push(group);
+            }
+        }
+        formed
     }
 
     /// Whether `write` leaves `unit` running on other nodes than it runs on.
@@ -516,11 +657,20 @@ impl DomainPlanningInputs {
     }
 
     /// What `writes` planned from the domain's Models and resources depend on.
-    pub(crate) fn model_reads(&self, writes: &DomainWrites) -> DomainReads {
+    fn model_reads(&self, writes: &DomainWrites) -> DomainReads {
         DomainReads {
             resources: Some(self.resources.clone()),
             ..self.placement_reads(writes)
         }
+    }
+
+    /// What a step that makes `writes` of the domain's Models depends on, beside `dependencies`.
+    pub(crate) fn model_step_reads(
+        &self,
+        writes: &DomainWrites,
+        dependencies: &ChangeDependencies,
+    ) -> DomainReads {
+        self.reads_depending_on(self.model_reads(writes), dependencies)
     }
 
     /// The change that places the domain's units as `after` does, planned from the Models, the
@@ -533,27 +683,45 @@ impl DomainPlanningInputs {
         }
     }
 
-    /// The change [`Self::placement_change`] makes, decided also from what the nodes that own the
-    /// units of `answered` reported about them: it depends on where those units are and on the runs
-    /// that own them.
-    pub fn placement_change_answered_by<'a>(
-        &self,
-        after: Option<&ScheduledDomain>,
-        answered: impl IntoIterator<Item = &'a NodeUnitRef>,
-    ) -> DomainChange {
-        let mut change = self.placement_change(after);
-        let mut owners = BTreeSet::new();
-        for unit in answered {
-            if let Some(generation) = self.unit_generation(unit) {
-                change.reads.units.insert(unit.clone(), generation);
-            }
-            let placed = self.placement().and_then(|placement| placement.unit(unit));
+    /// What a decision made from what the nodes that own `units` reported about them depends on:
+    /// where those units are, and the runs that own them.
+    pub fn answered_by(&self, units: impl IntoIterator<Item = NodeUnitRef>) -> ChangeDependencies {
+        let mut answered = ChangeDependencies::default();
+        for unit in units {
+            let placed = self.placement().and_then(|placement| placement.unit(&unit));
             if let Some(placed) = placed {
-                owners.extend(placed.primary_node.iter().cloned());
+                answered.runs.extend(placed.primary_node.iter().cloned());
+            }
+            answered.units.insert(unit);
+        }
+        answered
+    }
+
+    /// `change`, which these inputs planned, as a change that depends on `dependencies` too.
+    pub fn depending_on(
+        &self,
+        mut change: DomainChange,
+        dependencies: &ChangeDependencies,
+    ) -> DomainChange {
+        change.reads = self.reads_depending_on(change.reads, dependencies);
+        change
+    }
+
+    fn reads_depending_on(
+        &self,
+        mut reads: DomainReads,
+        dependencies: &ChangeDependencies,
+    ) -> DomainReads {
+        reads
+            .units
+            .extend(self.read_generations(&dependencies.units));
+        for node in &dependencies.runs {
+            if !reads.nodes.contains_key(node) {
+                let reading = RunReading::from(&self.topology.reading_of(node));
+                reads.runs.insert(node.clone(), reading);
             }
         }
-        change.reads.nodes.extend(self.node_readings(owners));
-        change
+        reads
     }
 
     /// The change that gives the domain the Models and the placement of `after`, planned from
@@ -578,21 +746,42 @@ impl DomainPlanningInputs {
         }
     }
 
-    /// What putting back what an applied step replaced depends on: the domain as the step left it.
-    pub fn rollback_reads(&self, replaced: &DomainWrites) -> DomainReads {
-        self.placement_reads(replaced)
+    /// The change that undoes an applied step which made `written` in place of `replaced`, keeping
+    /// whatever else was written of the domain since. Absent once something the step wrote was
+    /// written otherwise, which undoing it would lose.
+    pub(crate) fn rollback(
+        &self,
+        written: &DomainWrites,
+        replaced: &DomainWrites,
+    ) -> Option<DomainChange> {
+        let undone = written.undoing(replaced, self.scheduled())?;
+        Some(DomainChange {
+            reads: self.placement_reads(&undone),
+            writes: undone,
+        })
     }
 
-    /// What a step that resets the guest state of `units` depends on.
+    /// What undoing an applied step that made `written` in place of `replaced` depends on, absent
+    /// once something the step wrote was written otherwise.
+    pub fn rollback_reads(
+        &self,
+        written: &DomainWrites,
+        replaced: &DomainWrites,
+    ) -> Option<DomainReads> {
+        Some(self.rollback(written, replaced)?.reads)
+    }
+
+    /// What a step that resets the guest state of `units` depends on: every unit of their nodes,
+    /// since a reset waits for no other reset of its node.
     pub(crate) fn reset_reads(&self, units: &[NodeUnitRef]) -> DomainReads {
-        let mut read = BTreeMap::new();
-        for unit in units {
-            if let Some(generation) = self.unit_generation(unit) {
-                read.insert(unit.clone(), generation);
-            }
-        }
+        let nodes = units.iter().map(|unit| &unit.node).collect::<BTreeSet<_>>();
+        let read = self
+            .generations
+            .units
+            .keys()
+            .filter(|unit| nodes.contains(&unit.node));
         DomainReads {
-            units: read,
+            units: self.read_generations(read),
             ..self.domain_reads()
         }
     }
@@ -711,12 +900,17 @@ impl StateMachineData {
         for node in reads.nodes.keys() {
             nodes.insert(node.clone(), self.node_reading(node));
         }
+        let mut runs = BTreeMap::new();
+        for node in reads.runs.keys() {
+            runs.insert(node.clone(), RunReading::from(&self.node_reading(node)));
+        }
         DomainReads {
             domain: domain.clone(),
             state: self.planned_domain_state(domain).map(Box::new),
             models: self.schedule.models_generation(domain),
             units,
             nodes,
+            runs,
             resources: match &reads.resources {
                 Some(_) => Some(self.domain_resource_planning_inputs(domain)),
                 None => None,

@@ -45,8 +45,8 @@ apply anything. The revision holds:
   unit-keyed placement, ownership transitions, and applicable state generations;
 - activation, resource, entrypoint, emitter, processor, and message-error plans from that same
   schedule; and
-- the fingerprint of the domain's Models as owners execute them, from which each unit's own
-  ownership fingerprint is computed.
+- the fingerprints of the domain's Models as owners execute them, whole and of each node's
+  definition, from which the fingerprints of each unit's ownership are computed.
 
 The placement of each scheduled node maps its `Unit` identities, `Single`, `Partition(p)` or
 `Instance(i)`, to where they run. Planning takes the Models and that placement as two separate
@@ -90,10 +90,11 @@ also carries its predecessor digest, so an incremental application is attempted 
 currently installed revision is the predecessor it was planned against. Application plans each
 domain's change from the schedule that domain's execution runs ([Installation And
 Publication](#installation-and-publication)), and schedule application installs every domain
-execution a node runs, so the two match. The handoff fingerprint
-has a separate purpose: ownership preparation and activation must agree on the exact committed
-schedule, including its assignments and state generations. Planning preserves its established
-encoding and does not substitute the source digest for it.
+execution a node runs, so the two match. The ownership fingerprints
+have a separate purpose: the preparation of a unit's move must be planned against the exact
+committed Models and the unit's exact record, and its activation must find the unit's record and its
+node's definition exactly as the move committed them. Planning does not substitute the source digest
+for either.
 
 Entity labels remain in the authoritative Model index and committed schedule. Execution planning
 projects configuration without labels before constructing typed plans or computing source,
@@ -667,10 +668,13 @@ checkpoint on restart. A spread ingestor instead captures the metrics of its exa
 including the physical-node contributions retained through ownership handoff.
 Remote relay-consumer edges are derived from the same planned nodes and inputs as local tasks.
 
-Planned handoff prepares a unit's state against that unit's exact ownership fingerprint, which
-covers the domain's Models and the unit's committed placement and guest-state generations. A
-committed change of another unit therefore leaves the preparation valid. An ingestor's units hand
-over one state, so each carries the fingerprint of all of them. Reassignment
+Planned handoff prepares a unit's state between two fingerprints of that unit's ownership. Its base,
+which the move is planned against, covers the domain's Models and the unit's committed placement and
+guest-state generations. Its target, which the move commits, covers the definition of the unit's
+node, with the external partitions an ingestor's units deal among themselves, and the same of the
+unit. A committed change of another unit therefore leaves the preparation valid, and so does a
+definition of another node that commits behind the move before the destination installs either. An
+ingestor's units hand over one state, so each carries the fingerprints of all of them. Reassignment
 then activates prepared state under the desired plan, fences the previous owner, and starts or
 retains only the tasks that should execute here. A crash or disconnected owner follows the
 control plane's failover and state-recovery rules; in-flight batches and ACKs do not survive it.

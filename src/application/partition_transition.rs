@@ -378,9 +378,10 @@ impl SessionServiceImpl {
                 };
                 // Every unit's owner answered that it holds no key outside its partition. Where the
                 // units are and which runs own them is part of that answer.
-                let answered = Self::keyed_units(scheduled, branch);
+                let answered = inputs.answered_by(Self::keyed_units(scheduled, branch));
                 let retired = scheduled.with_partition_transition_retired(branch);
-                let change = inputs.placement_change_answered_by(Some(&retired), &answered);
+                let planned = inputs.placement_change(Some(&retired));
+                let change = inputs.depending_on(planned, &answered);
                 match self
                     .inner
                     .consensus

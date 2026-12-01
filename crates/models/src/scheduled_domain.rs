@@ -479,6 +479,33 @@ pub struct DomainWrites {
     pub units: BTreeMap<NodeUnitRef, UnitWrite>,
 }
 
+/// What a decision depends on besides the records its change writes.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct ChangeDependencies {
+    /// Units the decision read and leaves alone: one it judged against a node rule where it is, one
+    /// whose owner answered a question it was decided from, or one whose processor it resets.
+    #[rkyv(with = rkyv::with::AsVec)]
+    pub units: BTreeSet<NodeUnitRef>,
+    /// Nodes whose runs the decision counts on until its change commits: one that holds a gate for
+    /// it, holds state captured or prepared for it, or answered a question it was decided from.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::identity(node, reason = "the cluster nodes whose runs the decision counts on")
+    )]
+    pub runs: BTreeSet<ClusterNodeName>,
+}
+
 impl DomainWrites {
     /// The writes that turn `before` into `after`, either of which is absent for a domain without
     /// Models.
@@ -538,8 +565,78 @@ impl DomainWrites {
         })
     }
 
+    /// The writes that undo these in `current` and keep whatever else was written of the domain
+    /// since. `replaced` puts back what these replaced. What these created goes with whatever
+    /// became of it. Absent once something these changed or removed was written otherwise, which
+    /// undoing them would lose.
+    pub fn undoing(&self, replaced: &Self, current: Option<&ScheduledDomain>) -> Option<Self> {
+        let models = self
+            .models
+            .undoing(&replaced.models, current.map(|current| &current.schedule))?;
+        let mut units = BTreeMap::new();
+        if let Some(current) = current {
+            for (unit, _) in current.placement.units() {
+                if models.drops(&unit.node) {
+                    units.insert(unit, UnitWrite::Remove);
+                }
+            }
+        }
+        for (unit, put_back) in &replaced.units {
+            let placed = current.and_then(|current| current.placement.unit(unit));
+            let written = match self.units.get(unit)? {
+                UnitWrite::Place(written) => Some(written),
+                UnitWrite::Remove => None,
+            };
+            if let UnitWrite::Place(_) = put_back
+                && placed != written
+            {
+                return None;
+            }
+            units.insert(unit.clone(), put_back.clone());
+        }
+        Some(Self { models, units })
+    }
+
     /// Whether these writes leave the domain exactly as it is.
     pub fn is_empty(&self) -> bool {
         matches!(self.models, ModelsWrite::Keep) && self.units.is_empty()
+    }
+}
+
+impl ModelsWrite {
+    /// Whether this write leaves a domain that schedules `node` without it.
+    fn drops(&self, node: &NodeRef) -> bool {
+        match self {
+            Self::Keep => false,
+            Self::Replace(schedule) => !schedule.nodes.contains_key(node),
+            Self::Clear => true,
+        }
+    }
+
+    /// The write that undoes this one in `current`, the Models the domain has now, as
+    /// [`DomainWrites::undoing`] undoes a change.
+    fn undoing(&self, replaced: &Self, current: Option<&DomainSchedule>) -> Option<Self> {
+        match (self, replaced) {
+            (Self::Keep, _) => Some(Self::Keep),
+            (Self::Replace(written), Self::Replace(put_back)) => {
+                let undone = current?.undoing(written, put_back)?;
+                Some(Self::Replace(Box::new(undone)))
+            }
+            // This write created the domain's Models, which go unless a node was created since.
+            (Self::Replace(written), Self::Keep | Self::Clear) => {
+                if let Some(current) = current {
+                    for node in current.nodes.keys() {
+                        if !written.nodes.contains_key(node) {
+                            return None;
+                        }
+                    }
+                }
+                Some(Self::Clear)
+            }
+            (Self::Clear, _) => match current {
+                Some(_) => None,
+                None => Some(replaced.clone()),
+            },
+        }
     }
 }

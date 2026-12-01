@@ -26,11 +26,11 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    CanonicalPlexusError, DomainName, DomainStatus, DropReport, ExecutionStepImpactReport,
-    ImpactDiagnosticKind, ModelKind, ModelName, NodeRef, OperationImpactReason,
-    OperationImpactReport, PauseRequirement, QuiesceLevel, RequestedResourceVersion,
-    ResourceBindingImpact, ScheduledDomain, Statement, TransactionOperation,
-    TransactionOperationNumber, TransactionStatus,
+    CanonicalPlexusError, ChangeDependencies, DomainName, DomainStatus, DropReport,
+    ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind, ModelName, NodeRef,
+    OperationImpactReason, OperationImpactReport, PauseRequirement, QuiesceLevel,
+    RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
+    TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use tracing::{error, info, warn};
@@ -62,6 +62,7 @@ struct TransactionModelDecision {
     schedule: Option<ScheduledDomain>,
     classified_level: QuiesceLevel,
     planned_relocations: usize,
+    depends_on: ChangeDependencies,
     model_gate: EntityGatePlan,
     ownership_gate: EntityGatePlan,
 }
@@ -1082,6 +1083,7 @@ impl SessionServiceImpl {
                         schedule: plan.schedule.clone(),
                         classified_level: step.impact.planned().pause.level(),
                         planned_relocations: step.impact.planned().effects.ownership_moves.len(),
+                        depends_on: plan.depends_on.clone(),
                         model_gate: plan.model_gate.clone(),
                         ownership_gate: plan.ownership_gate.clone(),
                     })
@@ -1269,7 +1271,8 @@ impl SessionServiceImpl {
                                     prepared_schedule,
                                 );
                             }
-                            Some(plan.inputs.model_change(prepared_schedule.as_ref()))
+                            let change = plan.inputs.model_change(prepared_schedule.as_ref());
+                            Some(plan.inputs.depending_on(change, &decision.depends_on))
                         }
                         (None, None) => None,
                     };
@@ -1324,7 +1327,7 @@ impl SessionServiceImpl {
                 }
                 ScheduleTransition {
                     expected_schedule: prepared.inputs.scheduled().cloned(),
-                    change: Some(prepared.inputs.model_change(prepared.schedule.as_ref())),
+                    change: Some(prepared.model_change()),
                     prepared_schedule: prepared.schedule,
                     planned_relocations: prepared.relocations,
                     planning: Some(prepared.planning),
@@ -1352,7 +1355,7 @@ impl SessionServiceImpl {
             if !is_noop
                 && let (Some(planning), Some(change)) = (planning.as_ref(), change.as_ref())
                 && let Err(error) = planning
-                    .validate_eligibility(self, change.reads.nodes())
+                    .validate_eligibility(self, change.reads.counted_nodes())
                     .await
             {
                 let message = error.to_string();

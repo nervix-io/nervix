@@ -29,9 +29,11 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use super::{
-    command_result::CommandResult, model_mutation::command_error,
-    ownership_handoff::mark_complete_ownership_transitions,
-    schedule_planning::DomainSchedulePlanningSnapshot, session_service::SessionServiceImpl,
+    command_result::CommandResult,
+    model_mutation::command_error,
+    ownership_handoff::{mark_complete_ownership_transitions, planned_move_change},
+    schedule_planning::DomainSchedulePlanningSnapshot,
+    session_service::SessionServiceImpl,
 };
 use crate::registry::{ActiveGraph, ScheduleActivity, UnitRuleState};
 
@@ -262,7 +264,7 @@ impl SessionServiceImpl {
             return Ok(StartPlacementMove::Unchanged);
         }
         mark_complete_ownership_transitions(Some(current), &mut planned);
-        let change = inputs.placement_change(Some(&planned));
+        let change = planned_move_change(inputs, &planned);
         let handoff = match self
             .begin_planned_ownership_handoff(domain, Some(current), Some(&planned))
             .await
@@ -282,7 +284,7 @@ impl SessionServiceImpl {
         let validated = match self.validate_domain_reads(&change.reads) {
             Ok(()) => {
                 planning
-                    .validate_eligibility(self, change.reads.nodes())
+                    .validate_eligibility(self, change.reads.counted_nodes())
                     .await
             }
             Err(error) => Err(error),

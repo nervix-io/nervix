@@ -77,6 +77,7 @@ impl PlannedTransactionStepKind {
                 TransactionCommitStepKind::Models {
                     transitions: planned.model_transitions(),
                     writes: Box::new(writes),
+                    depends_on: plan.depends_on.clone(),
                     no_op_operations: plan.no_op_operations.iter().copied().collect(),
                     model_gate: plan.model_gate.commit_gate_plan(),
                     ownership_gate: plan.ownership_gate.commit_gate_plan(),

@@ -241,7 +241,7 @@ impl Runtime {
         let ingestor = NodeRef::new(placement.kind, placement.identifier.clone());
         let ownership = execution
             .revision
-            .ownership_fingerprint(&NodeUnitRef::new(ingestor.clone(), placement.unit));
+            .ownership_base(&NodeUnitRef::new(ingestor.clone(), placement.unit));
         if execution.start_version != request.generation
             || ownership != request.ownership_fingerprint
         {
@@ -572,7 +572,7 @@ impl Runtime {
             generation,
             ownership_fingerprint: execution
                 .revision
-                .ownership_fingerprint(&NodeUnitRef::new(ingestor, placement.unit)),
+                .ownership_base(&NodeUnitRef::new(ingestor, placement.unit)),
             action,
         };
         drop(execution);

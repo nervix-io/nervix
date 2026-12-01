@@ -45,12 +45,10 @@ use super::{
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
         AssignmentRelocation, DrainMove, PlannedOwnershipHandoff, format_planned_ownership_move,
-        mark_complete_ownership_transitions, planned_ownership_moves,
+        mark_complete_ownership_transitions, planned_move_change, planned_ownership_moves,
     },
     placement_groups::PlacementGroupIndex,
-    schedule_planning::{
-        DomainSchedulePlanningSnapshot, PreparedDomainSchedule, SchedulePlanningStale,
-    },
+    schedule_planning::{DomainSchedulePlanningSnapshot, SchedulePlanningStale},
     session_service::SessionServiceImpl,
     shutdown::{ShutdownDeadline, ShutdownMoveOutcome, ShutdownPhaseOutcome},
 };
@@ -598,23 +596,19 @@ impl SessionServiceImpl {
         let planning = self
             .capture_domain_schedule_planning_snapshot(&inputs)
             .await;
-        let PreparedDomainSchedule {
-            schedule,
-            relocations,
-            ..
-        } = planning
+        let prepared = planning
             .prepare(&inputs, domain, graph, inputs.scheduled())
             .change_context(SchedulePublicationError::InvalidInputs {
                 domain: domain.clone(),
             })?;
-        let change = inputs.model_change(schedule.as_ref());
+        let change = prepared.model_change();
         self.validate_domain_reads(&change.reads).change_context(
             SchedulePublicationError::InvalidInputs {
                 domain: domain.clone(),
             },
         )?;
         planning
-            .validate_eligibility(self, change.reads.nodes())
+            .validate_eligibility(self, change.reads.counted_nodes())
             .await
             .change_context(SchedulePublicationError::IneligiblePlacement {
                 domain: domain.clone(),
@@ -631,7 +625,7 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
             },
         )?;
-        Ok(relocations)
+        Ok(prepared.relocations)
     }
 
     #[cfg(test)]
@@ -639,7 +633,10 @@ impl SessionServiceImpl {
         &self,
         inputs: nervix_consensus::DomainPlanningInputs,
         graph: Option<ActiveGraph>,
-    ) -> error_stack::Result<PreparedDomainSchedule, crate::registry::RegistryError> {
+    ) -> error_stack::Result<
+        super::schedule_planning::PreparedDomainSchedule,
+        crate::registry::RegistryError,
+    > {
         let snapshot = self
             .capture_domain_schedule_planning_snapshot(&inputs)
             .await;
@@ -759,7 +756,7 @@ impl SessionServiceImpl {
                 ));
             }
             if let Err(error) = planning
-                .validate_eligibility(self, change.reads.nodes())
+                .validate_eligibility(self, change.reads.counted_nodes())
                 .await
             {
                 return command_error(format!(
@@ -1064,7 +1061,7 @@ impl SessionServiceImpl {
                         break;
                     }
                     if let Err(error) = planning
-                        .validate_eligibility(self, change.reads.nodes())
+                        .validate_eligibility(self, change.reads.counted_nodes())
                         .await
                     {
                         if eligibility_replans.take(&error) {
@@ -1165,7 +1162,7 @@ impl SessionServiceImpl {
                 let unit_key = (domain.clone(), drain_move.label.clone());
                 mark_complete_ownership_transitions(Some(current_domain), &mut next);
                 let planned_moves = planned_ownership_moves(Some(current_domain), Some(&next));
-                let change = inputs.placement_change(Some(&next));
+                let change = planned_move_change(&inputs, &next);
                 if let Err(error) = self.validate_domain_reads(&change.reads) {
                     unmoved.record(StoppingNodeUnmoved::CouldHaveMoved);
                     failed_units.insert(unit_key);
@@ -1177,7 +1174,7 @@ impl SessionServiceImpl {
                     break;
                 }
                 if let Err(error) = planning
-                    .validate_eligibility(self, change.reads.nodes())
+                    .validate_eligibility(self, change.reads.counted_nodes())
                     .await
                 {
                     if eligibility_replans.take(&error) {

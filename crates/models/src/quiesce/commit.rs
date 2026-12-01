@@ -14,7 +14,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{ExecutionStepImpactReport, TransactionOperationNumber, TransactionPreviewIdentity};
-use crate::{DomainWrites, Model, NodeUnitRef, RelayName, ResourceName};
+use crate::{ChangeDependencies, DomainWrites, Model, NodeUnitRef, RelayName, ResourceName};
 
 /// One exact Model transition captured by commit admission.
 #[derive(
@@ -51,6 +51,8 @@ pub enum TransactionCommitStepKind {
         transitions: Vec<TransactionModelTransition>,
         /// What the step writes of the domain's schedule.
         writes: Box<DomainWrites>,
+        /// What the step depends on besides what it writes.
+        depends_on: ChangeDependencies,
         no_op_operations: Vec<TransactionOperationNumber>,
         model_gate: TransactionEntityGatePlan,
         ownership_gate: TransactionEntityGatePlan,

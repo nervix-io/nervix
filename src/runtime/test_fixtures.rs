@@ -1331,11 +1331,18 @@ pub(super) fn install_test_domain_execution(
     );
 }
 
-/// What a preparation of the single unit of `node` is fenced by in `scheduled`.
-pub(super) fn single_unit_ownership(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
+/// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
+pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
         .assured("the fixture schedule has ownership fingerprints")
-        .unit(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+        .base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
+/// What a handoff of the single unit of `node` that commits `scheduled` leaves committed.
+pub(super) fn single_unit_target(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .target(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
 }
 
 pub(super) fn test_execution_revision(

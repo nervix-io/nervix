@@ -87,10 +87,11 @@ impl SessionServiceImpl {
             // work was being prepared elsewhere keeps that work.
             let evidence = self.inner.cluster.run_evidence().await;
             let current = MemberRuns::of(inputs.committed.topology(), &evidence);
+            let counted = change.reads.counted_nodes();
             let planned = inputs
                 .member_runs
-                .eligibility(domain.clone(), change.reads.nodes().cloned());
-            let found = current.eligibility(domain.clone(), change.reads.nodes().cloned());
+                .eligibility(domain.clone(), counted.clone());
+            let found = current.eligibility(domain.clone(), counted);
             (found != planned).then_some("the member runs placement counts on changed")
         };
         if let Some(reason) = unpublished_reason {

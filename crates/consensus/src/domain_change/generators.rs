@@ -19,7 +19,9 @@ use nervix_models::{
     ResourceId, ResourceName,
 };
 
-use super::{CapturedGenerations, DomainChange, DomainPlanningInputs, DomainReads, NodeReading};
+use super::{
+    CapturedGenerations, DomainChange, DomainPlanningInputs, DomainReads, NodeReading, RunReading,
+};
 use crate::{
     DomainResourcePlanningInputs,
     storage::generators::{optional, schedule_topology_inputs},
@@ -99,8 +101,16 @@ fn node_reading(arbitrary: &mut Arbitrary<'_>) -> NodeReading {
     }
 }
 
-/// What a change of `domain` read: the domain's state, its Models, up to three of its units and of
-/// the cluster's nodes, its resources and the cluster parameters, each read or not.
+fn run_reading(arbitrary: &mut Arbitrary<'_>) -> RunReading {
+    RunReading {
+        member: arbitrary.entropy().flag(),
+        lost: arbitrary.entropy().flag(),
+        run: optional(arbitrary, Arbitrary::incarnation),
+    }
+}
+
+/// What a change of `domain` read: the domain's state, its Models, up to three of its units, of the
+/// cluster's nodes and of their runs, its resources and the cluster parameters, each read or not.
 pub(crate) fn domain_reads(arbitrary: &mut Arbitrary<'_>, domain: DomainName) -> DomainReads {
     let state = optional(arbitrary, |arbitrary| {
         Box::new(arbitrary.domain_state_of(domain.clone()))
@@ -116,6 +126,10 @@ pub(crate) fn domain_reads(arbitrary: &mut Arbitrary<'_>, domain: DomainName) ->
     for node in arbitrary.records(Arbitrary::rule_name::<ClusterNodeName>) {
         nodes.insert(node, node_reading(arbitrary));
     }
+    let mut runs = BTreeMap::new();
+    for node in arbitrary.records(Arbitrary::rule_name::<ClusterNodeName>) {
+        runs.insert(node, run_reading(arbitrary));
+    }
     let resources = optional(arbitrary, |arbitrary| resource_inputs(arbitrary, &domain));
     let parameters = optional(arbitrary, Arbitrary::cluster_parameter_record);
     DomainReads {
@@ -124,6 +138,7 @@ pub(crate) fn domain_reads(arbitrary: &mut Arbitrary<'_>, domain: DomainName) ->
         models,
         units: units.into_iter().collect(),
         nodes,
+        runs,
         resources,
         parameters,
     }

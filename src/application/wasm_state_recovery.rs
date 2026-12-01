@@ -23,9 +23,9 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     CommandExecutionReference, DomainName, DomainStatus, ModelKind, ModelName, NodeRef,
-    ScheduledDomain, Unit, WasmRejectedStatePolicy, WasmSavedStateRejection, WasmStateGeneration,
-    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetReason,
-    WasmStateResetScope,
+    NodeUnitRef, ScheduledDomain, Unit, WasmRejectedStatePolicy, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use tracing::info;
 
@@ -433,9 +433,12 @@ impl SessionServiceImpl {
         let WasmStateRecoveryAdmission::Admitted(_) = &admission else {
             return Ok(admission);
         };
+        // The owner whose run refused its saved state asked for this recovery.
+        let asked = inputs.answered_by([NodeUnitRef::new(entity.clone(), unit)]);
+        let recovery = inputs.guest_state_change(&scheduled);
         self.inner
             .consensus
-            .change_domain_schedule(inputs.guest_state_change(&scheduled), None)
+            .change_domain_schedule(inputs.depending_on(recovery, &asked), None)
             .await
             .change_context_lazy(record)?;
         info!(

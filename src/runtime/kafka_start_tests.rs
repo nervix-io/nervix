@@ -204,7 +204,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
             .or_default()
             .checkpoints
             .push(retired_writer);
-        execution.revision.ownership_fingerprint(&source_unit)
+        execution.revision.ownership_base(&source_unit)
     };
 
     // This retained unit still owns partition 0 after the regroup. The prepared checkpoint
@@ -235,7 +235,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         entity: &unit_ref.entity,
         unit: unit_ref.unit,
         base_schedule_fingerprint: base,
-        target_schedule_fingerprint: revision.ownership_fingerprint(&source_unit),
+        target_schedule_fingerprint: revision.ownership_target(&source_unit),
     };
     let checkpoints = vec![(placement.clone(), snapshot)];
     runtime
@@ -256,7 +256,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
             destination_incarnation: incarnation,
             unit: unit_ref.unit,
             base_schedule_fingerprint: base,
-            target_schedule_fingerprint: revision.ownership_fingerprint(&source_unit),
+            target_schedule_fingerprint: revision.ownership_target(&source_unit),
             activation_authorization:
                 OwnershipHandoffActivationAuthorization::AuthorizedByPreparation,
             activation: watch::channel(OwnershipHandoffActivation::Prepared).0,

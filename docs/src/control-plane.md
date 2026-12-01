@@ -897,8 +897,9 @@ a refusal leaves the domain on its previous schedule without failing the relocat
 releases its hold and answers `OutcomeUnknown` with cause `LeadershipLost`, and its execution stays
 applying. The leader that resumes it, or a repetition under the same execution reference, plans the
 unit again from the schedule committed by then. Any other refusal of the write fails the relocation:
-the Models, one of the units it moves, or a node those units leave or take changed since planning. A
-cordon, a join, a restart or a new record of any other node refuses no relocation.
+the Models, one of the units it moves, or a node those units leave or take changed since planning, or
+a node its hold holds something on restarted. A cordon, a join, a restart or a new record of any other
+node refuses no relocation.
 
 `RELOCATE` is immediate, non-transaction content, like `CORDON`, `UNCORDON`, `DRAIN`, and
 `DROP NODE`, because its plan depends on live cluster state that a queued transaction cannot pin.
@@ -1036,9 +1037,9 @@ no other grace. A voter that never returns is recorded lost when the timeout end
 loss still makes progress.
 
 Forced recovery stages the destination's checkpoint inventory under the destination process
-incarnation and the fingerprint of the unit's target ownership, which covers the domain's Models and
-that unit's committed record. Applying staged checkpoints accepts only
-that exact preparation. A relay that only forwards records owns zero durable checkpoints. Its
+incarnation and the fingerprint of the unit's target ownership, which covers the definition of the
+unit's node and the record of the unit as the recovery commits it. Applying staged checkpoints accepts
+only that exact preparation. A relay that only forwards records owns zero durable checkpoints. Its
 committed move can install with an empty inventory if a restart leaves its preparation absent or
 bound to the earlier process. A stateful move with missing or mismatched preparation fails and
 leaves every saved checkpoint unchanged unless the schedule authorizes a reset of every component.
@@ -1115,6 +1116,8 @@ of every live node has installed the resulting certificates, and fails with the 
 when one cannot. A batch that did not pause is then rolled back, and the command waits until every
 listener presents the restored certificates before it reports the failure. A paused batch has
 already resumed by then, so it keeps its committed models like any other failure after activation.
+So does a transaction's batch when something it changed was written again after it, such as by an
+observed partition topology, because rolling it back would lose that write.
 During a replicated transaction commit, the new schedule and transaction progress become visible in
 one Raft operation. The leader rolls back an unpublished local registry candidate, and
 every node synchronizes its registry cache from the committed schedule across leadership changes.

@@ -326,6 +326,7 @@ pub(crate) fn test_schedule_step(writes: &DomainWrites) -> TransactionCommitStep
     TransactionCommitStepKind::Models {
         transitions: Vec::new(),
         writes: Box::new(writes.clone()),
+        depends_on: nervix_models::ChangeDependencies::default(),
         no_op_operations: Vec::new(),
         model_gate: no_gate(),
         ownership_gate: no_gate(),
@@ -1434,8 +1435,9 @@ pub enum TransactionApplicationOutcome {
     /// leaves no model change behind.
     RolledBack {
         error: String,
-        /// The domain as the failed step left it. The rollback conflicts when these no longer
-        /// describe the domain, so it never discards a change made after the step.
+        /// What undoing the failed step was decided from. The rollback conflicts when these no
+        /// longer describe the domain, or when what the step wrote was written again, so it never
+        /// discards a change made after the step.
         reads: Box<DomainReads>,
     },
 }

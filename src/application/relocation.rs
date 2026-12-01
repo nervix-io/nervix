@@ -29,7 +29,7 @@ use super::{
     },
     domain_lifecycle::DomainAlterError,
     model_mutation::{command_error, command_ok, quiesce_level_message},
-    ownership_handoff::mark_complete_ownership_transitions,
+    ownership_handoff::{mark_complete_ownership_transitions, planned_move_change},
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
@@ -239,7 +239,7 @@ impl SessionServiceImpl {
             .pause_relocation_publication_if_armed(domain)
             .await;
         mark_complete_ownership_transitions(plan.inputs.scheduled(), &mut planned_schedule);
-        let change = plan.inputs.placement_change(Some(&planned_schedule));
+        let change = planned_move_change(&plan.inputs, &planned_schedule);
         if let Err(error) = self.validate_domain_reads(&change.reads) {
             return command_error(format!(
                 "failed to commit the relocation onto node '{}' for domain '{}': {error}",
@@ -249,7 +249,7 @@ impl SessionServiceImpl {
         }
         if let Err(error) = plan
             .planning
-            .validate_eligibility(self, change.reads.nodes())
+            .validate_eligibility(self, change.reads.counted_nodes())
             .await
         {
             return command_error(format!(

@@ -25,6 +25,7 @@ use std::{
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_consensus::{DomainChange, DomainPlanningInputs};
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
@@ -37,8 +38,8 @@ use nervix_interconnect::{
     Transport,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName, NodePlacement,
-    NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
+    NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode,
     Unit,
 };
@@ -89,8 +90,8 @@ impl HandoffFingerprints {
         planned: &ScheduledDomain,
         moves: &[PlannedOwnershipMove],
     ) -> OwnershipHandoffResult<Self> {
-        let base = ownership_fingerprints(current)?;
-        let target = ownership_fingerprints(planned)?;
+        let current = ownership_fingerprints(current)?;
+        let planned = ownership_fingerprints(planned)?;
         let mut units = BTreeMap::new();
         for moved in moves {
             let mut read = vec![NodeUnitRef::new(moved.entity.clone(), moved.unit)];
@@ -104,8 +105,8 @@ impl HandoffFingerprints {
             }
             for unit in read {
                 let fingerprints = UnitHandoffFingerprints {
-                    base: base.unit(&unit),
-                    target: target.unit(&unit),
+                    base: current.base(&unit),
+                    target: planned.target(&unit),
                 };
                 units.insert(unit, fingerprints);
             }
@@ -404,7 +405,7 @@ impl PlannedOwnershipMove {
         target_fingerprint: [u8; 32],
     ) -> bool {
         let moved = NodeUnitRef::new(self.entity.clone(), self.unit);
-        if fingerprints.unit(&moved) != target_fingerprint {
+        if fingerprints.target(&moved) != target_fingerprint {
             return false;
         }
         let Some(unit) = scheduled.placement.unit(&moved) else {
@@ -1043,6 +1044,53 @@ pub(in crate::application) fn planned_relocation_count(
     planned_ownership_moves(current, planned).len()
 }
 
+/// The gate that holds what the moves from `current` to `planned` hand over.
+fn ownership_handoff_gate(
+    current: &ScheduledDomain,
+    planned: &ScheduledDomain,
+    moves: &[PlannedOwnershipMove],
+) -> EntityGatePlan {
+    let moved = moves
+        .iter()
+        .map(|moved| NodeUnitRef::new(moved.entity.clone(), moved.unit));
+    EntityGatePlan::for_ownership_handoff(Some(current), Some(planned), moved)
+}
+
+/// What a schedule that moves units as `planned` does from `current` depends on besides the units
+/// it moves: the run of every node the handoff's gate holds something on. A run that ends takes the
+/// gate and the state captured or prepared under it along.
+pub(in crate::application) fn planned_handoff_dependencies(
+    current: Option<&ScheduledDomain>,
+    planned: Option<&ScheduledDomain>,
+) -> ChangeDependencies {
+    let moves = planned_ownership_moves(current, planned);
+    let mut dependencies = ChangeDependencies::default();
+    if moves.is_empty() {
+        return dependencies;
+    }
+    if let (Some(current), Some(planned)) = (current, planned) {
+        let gate = ownership_handoff_gate(current, planned, &moves);
+        dependencies.runs = ownership_handoff_gate_participants(
+            current,
+            planned,
+            &gate.affected_entities(),
+            gate.relays(),
+        );
+    }
+    dependencies
+}
+
+/// The change that moves units as `planned` does from where `inputs` found them, behind a planned
+/// handoff of what they hold.
+pub(in crate::application) fn planned_move_change(
+    inputs: &DomainPlanningInputs,
+    planned: &ScheduledDomain,
+) -> DomainChange {
+    let change = inputs.placement_change(Some(planned));
+    let handoff = planned_handoff_dependencies(inputs.scheduled(), Some(planned));
+    inputs.depending_on(change, &handoff)
+}
+
 impl SessionServiceImpl {
     async fn discard_forced_recovery_on_destination(
         &self,
@@ -1396,13 +1444,7 @@ impl SessionServiceImpl {
         let gate_plan = match gate {
             Some(gate) => gate,
             None => {
-                computed_gate = crate::registry::EntityGatePlan::for_ownership_handoff(
-                    Some(current),
-                    Some(planned),
-                    moves.iter().map(|moved| {
-                        nervix_models::NodeUnitRef::new(moved.entity.clone(), moved.unit)
-                    }),
-                );
+                computed_gate = ownership_handoff_gate(current, planned, &moves);
                 &computed_gate
             }
         };
@@ -1890,7 +1932,7 @@ impl SessionServiceImpl {
                 ))
             })?;
             let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
-            if ownership_fingerprints(current)?.unit(&moved) != request.base_schedule_fingerprint {
+            if ownership_fingerprints(current)?.base(&moved) != request.base_schedule_fingerprint {
                 return Err(OwnershipHandoffError::schedule(format!(
                     "domain '{}' changed the ownership of {} '{}'{} before ownership handoff \
                      publication",
@@ -2519,8 +2561,8 @@ impl SessionServiceImpl {
                     ))
                 })?;
                 let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
-                let fingerprint = ownership_fingerprints(current)?.unit(&moved);
-                if fingerprint == request.target_schedule_fingerprint {
+                let fingerprints = ownership_fingerprints(current)?;
+                if fingerprints.target(&moved) == request.target_schedule_fingerprint {
                     let node = current.node(&request.entity).ok_or_else(|| {
                         OwnershipHandoffError::schedule(format!(
                             "{} '{}' is absent from the ownership handoff target schedule",
@@ -2543,7 +2585,7 @@ impl SessionServiceImpl {
                     }
                     break;
                 }
-                if fingerprint != request.base_schedule_fingerprint {
+                if fingerprints.base(&moved) != request.base_schedule_fingerprint {
                     return Err(OwnershipHandoffError::schedule(format!(
                         "domain '{}' advanced to another ownership of {} '{}'{} before ownership \
                          handoff activation",

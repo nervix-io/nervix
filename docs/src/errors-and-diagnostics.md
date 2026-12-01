@@ -2773,14 +2773,14 @@ drain report with its kind, name, former owner and typed entity-gate cause, incl
 and work counts when quiescence timed out. Exhausting the remaining unit budget is reported as a
 failed drain instead of waiting for the sender's outer timeout.
 
-Schedule eligibility compares, for the nodes a change places units on or moves them from, the live
-voter identities and the placement candidates after the captured cordons and terminating flags are
-applied. A cordoned former owner's later terminating
-advertisement is an unchanged planning input. A changed live incarnation or eligible destination
-among those nodes still reports `SchedulePlanningStale::Eligibility`. What changed in the committed
-inputs is a typed `DomainReadConflict`, which names the domain's configuration, resources, Models or
-parameters, the unit, or the node, and which the replicated apply and
-`SchedulePlanningStale::Read` both carry.
+Schedule eligibility compares the live voter identities of the nodes a change counts on, and, for
+the nodes it places units on or moves them from, the placement candidates after the captured cordons
+and terminating flags are applied. A cordoned former owner's later terminating advertisement is an
+unchanged planning input. A changed live incarnation or eligible destination among those nodes still
+reports `SchedulePlanningStale::Eligibility`. What changed in the committed inputs is a typed
+`DomainReadConflict`, which names the domain's configuration, resources, Models or parameters, the
+unit, the node the change uses, or the node whose run it counts on, and which the replicated apply
+and `SchedulePlanningStale::Read` both carry.
 
 Relocation validates membership and liveness, then reports a captured terminating incarnation as
 `RelocationError::DestinationTerminating`, then a committed cordon as `DestinationCordoned`.

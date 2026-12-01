@@ -110,10 +110,10 @@ pub(crate) use message_error_plan::{
 };
 pub(crate) use mutation::{PlannedMutations, RegistryMutation};
 pub(crate) use node_rules::{
-    NodeRuleBreaches, NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts,
-    ScheduleActivity, UnitRuleState,
+    NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts, ScheduleActivity,
+    StandingNodeRules, UnitRuleState,
 };
-pub(in crate::registry) use ownership_fingerprint::OwnedModelsFingerprint;
+pub(in crate::registry) use ownership_fingerprint::OwnedModels;
 pub(crate) use ownership_fingerprint::OwnershipFingerprints;
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,

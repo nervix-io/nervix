@@ -284,8 +284,10 @@ candidates after applying termination and consensus cordons. A cordoned voter's 
 advertisement changes neither set. A preview is current for all of it. A commit depends on less:
 the incarnation, membership, vote, cordon, loss verdict and committed record of [the nodes its
 changes place units on or move them
-from](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on), so a restart or a
-cordon of any other node leaves an admitted commit to apply.
+from](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on), and the run of
+each other node that the gate of its ownership handoff holds something on. A restart or a cordon of
+any other node leaves an admitted commit to apply. The frozen plan of each step keeps what the step
+depends on besides what it writes: those runs, and the units its node rules constrain otherwise.
 
 `COMMIT` can name the expected preview. Before engaging a gate or applying an effect, admission
 checks its position and captured inputs. A stale expected preview is refused with both expected

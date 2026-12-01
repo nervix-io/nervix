@@ -213,19 +213,18 @@ impl Runtime {
         for (entity, prepared) in preparations {
             let committed_or_pending =
                 if let Some(change) = revision_plan.domains.get(&entity.entity.domain) {
-                    let schedule_fingerprint = change.revision.ownership_fingerprint(
-                        &NodeUnitRef::new(entity.entity.node.clone(), entity.unit),
-                    );
+                    let moved = NodeUnitRef::new(entity.entity.node.clone(), entity.unit);
+                    let committed_target = change.revision.ownership_target(&moved);
                     let scheduled = change.revision.nodes.get(&entity.entity.node);
                     let committed = scheduled.is_some_and(|scheduled| {
-                        prepared.belongs_to_committed_transition(scheduled, schedule_fingerprint)
+                        prepared.belongs_to_committed_transition(scheduled, committed_target)
                     });
                     if committed {
                         true
                     } else {
                         let same_leader = prepared.coordination.same_process_as(authority);
-                        let base_is_committed =
-                            prepared.base_schedule_fingerprint == schedule_fingerprint;
+                        let base_is_committed = prepared.base_schedule_fingerprint
+                            == change.revision.ownership_base(&moved);
                         let source_still_owns_entity = if let Some(node) = scheduled
                             && let Some(unit) = node.units.get(&entity.unit)
                         {

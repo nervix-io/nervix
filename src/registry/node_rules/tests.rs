@@ -409,13 +409,22 @@ fn a_unit_no_node_admits_keeps_its_last_assignment_and_waits() {
         Some(&UnitRuleState::Violates(vec![named("eu_only")]))
     );
     assert_eq!(judgement.count().violating, 1);
-    let standing = judgement.breaches();
+    let standing = judgement.standing();
     assert!(
         judgement.new_breach(&fixture.domain, &standing).is_none(),
         "a breach the cluster left behind does not refuse the next change"
     );
+    assert!(
+        judgement.units_constrained_otherwise(&standing).is_empty(),
+        "rules that stay constrain no unit otherwise"
+    );
+    assert_eq!(
+        judgement.units_constrained_otherwise(&StandingNodeRules::default()),
+        BTreeSet::from([single("scorer")]),
+        "a rule no earlier judgement held holds its unit where it was judged"
+    );
     let fresh = judgement
-        .new_breach(&fixture.domain, &NodeRuleBreaches::default())
+        .new_breach(&fixture.domain, &StandingNodeRules::default())
         .verified("a breach no earlier judgement held is new");
     assert!(
         fresh.to_string().contains(

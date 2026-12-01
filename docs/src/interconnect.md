@@ -2170,13 +2170,16 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-The ownership fingerprint a handoff or forced recovery of one unit is bound to covers the domain's
-Models with those schema fingerprints, and that unit's committed placement and generations, so a
-preparation staged against an earlier schema or generation cannot activate after a later one is
-committed, and a committed change of another unit leaves it valid. An ingestor's units hand over one
-state, so each carries the fingerprint of all of them. The control plane computes the fingerprint of
-the committed Models before runtime installation and carries it in the complete typed execution
-revision used for activation and reconciliation; a node does not reconstruct it from a second
+A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
+base fingerprint covers the domain's Models with those schema fingerprints, and that unit's committed
+placement and generations, so nothing is prepared against another schedule than the move was planned
+from. The target fingerprint covers the definition of the unit's node with its schema fingerprint,
+and the unit's placement and generations as the move commits them, so a preparation staged against an
+earlier schema or generation cannot activate after a later one is committed, and a committed change
+of another unit or of another node's definition leaves it valid. An ingestor's units hand over one
+state, so each carries the fingerprints of all of them. The control plane computes the fingerprints
+of the committed Models before runtime installation and carries them in the complete typed execution
+revision used for activation and reconciliation; a node does not reconstruct them from a second
 schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
 to finish installing within the recovery's budget. It still validates the request's base

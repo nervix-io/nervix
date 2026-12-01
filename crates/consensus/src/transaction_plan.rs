@@ -13,23 +13,23 @@
     )
 )]
 
-use std::{collections::BTreeSet, io};
+use std::io;
 
 use error_stack::Report;
 use fjall::Keyspace;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, DomainName, TransactionCommitPlan,
-    TransactionCommitPlanStep, TransactionCommitStepKind, TransactionPreviewIdentity,
+    ClusterNodeIdentity, DomainName, TransactionCommitPlan, TransactionCommitPlanStep,
+    TransactionCommitStepKind, TransactionPreviewIdentity,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    DomainChange, DomainPlanningInputs, DomainReads, PlanningInputSet, TransactionStepEffect,
-    durable_batch::DurableBatch, records::Records,
+    CountedNodes, DomainChange, DomainPlanningInputs, DomainReads, PlanningInputSet,
+    TransactionStepEffect, durable_batch::DurableBatch, records::Records,
 };
 
 #[cfg_attr(
@@ -58,8 +58,7 @@ const COMMIT_PLAN_STEP_TAG: u8 = b'p';
 )]
 pub struct TransactionScheduleEligibility {
     domain: DomainName,
-    /// The nodes the decisions use, whose runs are the only ones that count.
-    nodes: PlanningInputSet<ClusterNodeName>,
+    nodes: CountedNodes,
     live_identities: PlanningInputSet<ClusterNodeIdentity>,
     placement_candidate_identities: PlanningInputSet<ClusterNodeIdentity>,
 }
@@ -68,24 +67,23 @@ impl TransactionScheduleEligibility {
     /// What `live_identities` and `placement_candidate_identities` say about `nodes`.
     pub fn of_nodes<'a>(
         domain: DomainName,
-        nodes: impl IntoIterator<Item = ClusterNodeName>,
+        nodes: CountedNodes,
         live_identities: impl IntoIterator<Item = &'a ClusterNodeIdentity>,
         placement_candidate_identities: impl IntoIterator<Item = &'a ClusterNodeIdentity>,
     ) -> Self {
-        let nodes = nodes.into_iter().collect::<BTreeSet<_>>();
         let live_identities = live_identities
             .into_iter()
-            .filter(|identity| nodes.contains(identity.node_id()))
+            .filter(|identity| nodes.counts_run_of(identity.node_id()))
             .cloned()
             .collect();
         let placement_candidate_identities = placement_candidate_identities
             .into_iter()
-            .filter(|identity| nodes.contains(identity.node_id()))
+            .filter(|identity| nodes.uses(identity.node_id()))
             .cloned()
             .collect();
         Self {
             domain,
-            nodes: nodes.into_iter().collect(),
+            nodes,
             live_identities,
             placement_candidate_identities,
         }
@@ -95,9 +93,9 @@ impl TransactionScheduleEligibility {
         &self.domain
     }
 
-    /// The nodes the decisions use.
-    pub fn nodes(&self) -> &[ClusterNodeName] {
-        self.nodes.as_slice()
+    /// The nodes whose runs the decisions count on.
+    pub fn nodes(&self) -> &CountedNodes {
+        &self.nodes
     }
 
     pub fn live_identities(&self) -> &[ClusterNodeIdentity] {
@@ -131,13 +129,9 @@ impl TransactionCommitAdmissionPlan {
     ) -> Self {
         let domain = inputs.domain().clone();
         let reads = Self::step_reads(&decision, inputs);
-        let mut nodes = BTreeSet::new();
-        for step in &reads {
-            nodes.extend(step.nodes().cloned());
-        }
         let eligibility = TransactionScheduleEligibility::of_nodes(
             domain,
-            nodes,
+            CountedNodes::of(&reads),
             live_identities,
             placement_candidate_identities,
         );
@@ -182,7 +176,9 @@ impl TransactionCommitAdmissionPlan {
 
     fn reads_of(inputs: &DomainPlanningInputs, step: &TransactionCommitPlanStep) -> DomainReads {
         match &step.kind {
-            TransactionCommitStepKind::Models { writes, .. } => inputs.model_reads(writes),
+            TransactionCommitStepKind::Models {
+                writes, depends_on, ..
+            } => inputs.model_step_reads(writes, depends_on),
             TransactionCommitStepKind::CreateResource { .. }
             | TransactionCommitStepKind::EditResourceLabels { .. } => inputs.catalog_reads(),
             TransactionCommitStepKind::ResetWasmState { units, .. } => inputs.reset_reads(units),
@@ -542,7 +538,12 @@ pub(crate) fn assert_count_archives(count: usize) {
     let header = TransactionCommitPlanRecordHeader {
         preview: crate::transaction::test_commit_plan("count-transaction", 1).preview,
         step_count: count,
-        eligibility: TransactionScheduleEligibility::of_nodes(domain, [], [], []),
+        eligibility: TransactionScheduleEligibility::of_nodes(
+            domain,
+            CountedNodes::default(),
+            [],
+            [],
+        ),
     };
     assert_round_trip(&header);
 }

@@ -19,21 +19,21 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
     AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchKeyFingerprint,
-    CanonicalImpactSet, CommandExecutionReference, ConcreteBranchCoverage, ConfigurationImpact,
-    ConfigurationTransition, DomainName, DomainWrites, ExecutionStepImpactReport,
-    ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution, ImpactDiagnostic,
-    ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
-    ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ImpactTopologyEdge,
-    ModelChangeAspect, ModelKind, ModelName, ModelsWrite, NodeRef, NodeSchedule, NodeUnitRef,
-    OperationImpactReason, OperationImpactReport, OwnershipMoveImpact, PauseRequirement,
-    PlacementGroup, PlannedExecutionStepImpact, QuiesceSubgraph, QuiescenceOutcome, RebuildImpact,
-    RebuildReason, RelayName, RequestedResourceVersion, ResetWasmState, ResourceBindingImpact,
-    ResourceCatalogAction, ResourceCatalogImpact, ScheduledDomain, SchemaFingerprint, StatePurge,
-    StateResetImpact, Statement, TransactionCommitPlan, TransactionCommitPlanStep,
-    TransactionCommitStepKind, TransactionEntityGatePlan, TransactionImpactReport,
-    TransactionModelTransition, TransactionOperation, TransactionOperationNumber,
-    TransactionOperationRange, TransactionPosition, TransactionPreviewIdentity, UnitWrite,
-    WasmProcessorName,
+    CanonicalImpactSet, ChangeDependencies, CommandExecutionReference, ConcreteBranchCoverage,
+    ConfigurationImpact, ConfigurationTransition, DomainName, DomainWrites,
+    ExecutionStepImpactReport, ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution,
+    ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary,
+    ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology,
+    ImpactTopologyEdge, ModelChangeAspect, ModelKind, ModelName, ModelsWrite, NodeRef,
+    NodeSchedule, NodeUnitRef, OperationImpactReason, OperationImpactReport, OwnershipMoveImpact,
+    PauseRequirement, PlacementGroup, PlannedExecutionStepImpact, QuiesceSubgraph,
+    QuiescenceOutcome, RebuildImpact, RebuildReason, RelayName, RequestedResourceVersion,
+    ResetWasmState, ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact,
+    ScheduledDomain, SchemaFingerprint, StatePurge, StateResetImpact, Statement,
+    TransactionCommitPlan, TransactionCommitPlanStep, TransactionCommitStepKind,
+    TransactionEntityGatePlan, TransactionImpactReport, TransactionModelTransition,
+    TransactionOperation, TransactionOperationNumber, TransactionOperationRange,
+    TransactionPosition, TransactionPreviewIdentity, UnitWrite, WasmProcessorName,
 };
 
 use crate::{Arbitrary, ModelVariant, StatementVariant};
@@ -1227,16 +1227,34 @@ impl Arbitrary<'_> {
             transitions.push(self.transaction_model_transition());
         }
         let writes = Box::new(self.domain_writes(domain));
+        let depends_on = self.change_dependencies();
         let no_op_operations = self.no_op_operations(operations);
         let model_gate = self.transaction_entity_gate_plan();
         let ownership_gate = self.transaction_entity_gate_plan();
         TransactionCommitStepKind::Models {
             transitions,
             writes,
+            depends_on,
             no_op_operations,
             model_gate,
             ownership_gate,
         }
+    }
+
+    /// Up to three units a decision leaves where they are, and up to three nodes whose runs it
+    /// counts on.
+    pub fn change_dependencies(&mut self) -> ChangeDependencies {
+        let mut dependencies = ChangeDependencies::default();
+        for _ in 0..self.entropy.count(ITEMS) {
+            let node = NodeRef::new(self.model_kind(), self.rule_name::<ModelName>());
+            let unit = NodeUnitRef::new(node, self.unit());
+            dependencies.units.insert(unit);
+        }
+        for _ in 0..self.entropy.count(ITEMS) {
+            let node = self.rule_name();
+            dependencies.runs.insert(node);
+        }
+        dependencies
     }
 
     /// The decision for a reset of `processor`: the reset requested, the reference of its request,
@@ -1370,7 +1388,7 @@ mod tests {
     const BYTES: usize = 8192;
 
     /// Every variant, family and shape the generators promise to reach, as [`Walk`] names them.
-    const EXPECTED: [&str; 99] = [
+    const EXPECTED: [&str; 101] = [
         "TransactionImpactReport::empty",
         "TransactionOperationRange::single",
         "TransactionOperationRange::several",
@@ -1469,6 +1487,8 @@ mod tests {
         "DomainSchedule::placement_groups",
         "UnitWrite::Place",
         "UnitWrite::Remove",
+        "ChangeDependencies::units",
+        "ChangeDependencies::runs",
         "TransactionCommitStepKind::ResetWasmState::units",
     ];
 
@@ -2162,6 +2182,7 @@ mod tests {
                         TransactionCommitStepKind::Models {
                             transitions,
                             writes,
+                            depends_on,
                             no_op_operations,
                             model_gate,
                             ownership_gate,
@@ -2174,6 +2195,12 @@ mod tests {
                             self.transition(transition);
                         }
                         self.writes(writes, domain);
+                        if !depends_on.units.is_empty() {
+                            self.see("ChangeDependencies::units");
+                        }
+                        if !depends_on.runs.is_empty() {
+                            self.see("ChangeDependencies::runs");
+                        }
                         assert!(no_op_operations.is_sorted_by(|left, right| left < right));
                         for number in no_op_operations {
                             assert!(within.contains(*number), "{number} is outside {within:?}");

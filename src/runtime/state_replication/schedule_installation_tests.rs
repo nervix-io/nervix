@@ -57,7 +57,7 @@ impl InstallationFixture {
         .placed_on(Some(source.clone()), vec![source]);
         let node = relay.identity();
         let schedule = ScheduledDomain::new(domain.clone(), vec![schema_node, relay], Vec::new());
-        let fingerprint = single_unit_ownership(&schedule, &node);
+        let fingerprint = single_unit_base(&schedule, &node);
         Self {
             domain,
             node,

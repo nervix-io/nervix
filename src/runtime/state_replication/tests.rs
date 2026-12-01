@@ -100,8 +100,8 @@ impl EmptyRelayHandoffFixture {
         });
         let target_schedule =
             ScheduledDomain::new(domain.clone(), vec![schema_node, moved], Vec::new());
-        let base_schedule_fingerprint = single_unit_ownership(&base_schedule, &entity);
-        let target_schedule_fingerprint = single_unit_ownership(&target_schedule, &entity);
+        let base_schedule_fingerprint = single_unit_base(&base_schedule, &entity);
+        let target_schedule_fingerprint = single_unit_target(&target_schedule, &entity);
         Self {
             domain,
             source,
@@ -504,7 +504,8 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
     let entity = processor.identity();
     nodes.push(processor);
     let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
-    let fingerprint = single_unit_ownership(&schedule, &entity);
+    let base_schedule_fingerprint = single_unit_base(&schedule, &entity);
+    let target_schedule_fingerprint = single_unit_target(&schedule, &entity);
     runtime
         .rebuild_domain_from_schedule(&destination, &domain, Some(schedule), false)
         .await
@@ -573,8 +574,8 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
                 domain: domain.clone(),
                 unit: nervix_models::Unit::SINGLE,
                 entity: entity.clone(),
-                base_schedule_fingerprint: fingerprint,
-                target_schedule_fingerprint: fingerprint,
+                base_schedule_fingerprint,
+                target_schedule_fingerprint,
             },
             Instant::now() + Duration::from_secs(10),
         )
@@ -676,7 +677,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
         vec![schema_node.clone(), scheduled.clone()],
         Vec::new(),
     );
-    let initial_fingerprint = single_unit_ownership(&initial_schedule, &scheduled.identity());
+    let initial_fingerprint = single_unit_target(&initial_schedule, &scheduled.identity());
     let entity = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, identifier.clone());
 
     {
@@ -743,6 +744,10 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
             }),
             SchemaFingerprint::from_digest([1; 32]),
         );
+        let nervix_models::Model::Relay(relay) = scheduled.node.config.as_mut() else {
+            unreachable!("the recovered node is a relay");
+        };
+        relay.buffer = nonzero!(8usize);
         let rebuilt_schedule = ScheduledDomain::new(
             domain.clone(),
             vec![schema_node, scheduled, unrelated_schema],
@@ -750,8 +755,8 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
         );
         assert_ne!(
             initial_fingerprint,
-            single_unit_ownership(&rebuilt_schedule, &entity.node),
-            "changed Models fence every unit of their domain"
+            single_unit_target(&rebuilt_schedule, &entity.node),
+            "a node defined otherwise is another target"
         );
         runtime
             .rebuild_domain_from_schedule(
@@ -792,7 +797,7 @@ async fn forced_recovery_reopens_a_stateless_relay_after_destination_restart() {
         .as_mut()
         .expect("the relay has a committed owner change")
         .state_recovery = OwnershipStateRecoveryOutcome::Unverified;
-    let fingerprint = single_unit_ownership(&schedule, &fixture.entity);
+    let fingerprint = single_unit_target(&schedule, &fixture.entity);
 
     let dir = tempdir().expect("temporary runtime state directory should open");
     let prepared_incarnation = {

@@ -28,8 +28,8 @@ use thiserror::Error;
 #[cfg(test)]
 use super::ActiveGraph;
 use super::{
-    DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, OwnedModelsFingerprint,
-    ResourceExecutionPlans, ScheduleDelta, SwapStopOrder, entity_pause_relays_for_schedule,
+    DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, OwnedModels, ResourceExecutionPlans,
+    ScheduleDelta, SwapStopOrder, entity_pause_relays_for_schedule,
     ownership_fingerprint::{UnitOwnership, owns_units_together},
     processor_plan::{ParametrizedNodeSpecs, parametrized_node_specs_from_scheduled_nodes},
 };
@@ -337,7 +337,7 @@ pub(crate) struct ExecutionRevision {
     pub(crate) emitters: EmitterExecutionPlans,
     pub(crate) processors: ParametrizedNodeSpecs,
     pub(crate) message_errors: ErrorArmsSpecs,
-    owned_models: OwnedModelsFingerprint,
+    owned_models: OwnedModels,
     /// The partition epoch of every branch whose count changed since it was created; a branch
     /// absent here is in its first epoch, with every key in its partition.
     pub(crate) partition_epochs: BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
@@ -407,7 +407,7 @@ impl ExecutionRevision {
                 .change_context_lazy(|| ExecutionRevisionError::MessageErrors {
                     domain: domain.clone(),
                 })?;
-        let owned_models = OwnedModelsFingerprint::of(schedule)?;
+        let owned_models = OwnedModels::of(schedule)?;
         let source_digest = Self::source_digest(scheduled)?;
         let nodes = scheduled
             .nodes()
@@ -434,9 +434,21 @@ impl ExecutionRevision {
         }))
     }
 
-    /// What a preparation of `unit` is fenced by: the domain's Models with the committed placement
-    /// and guest-state lifetime of the unit, or of every unit of its ingestor.
-    pub(crate) fn ownership_fingerprint(&self, unit: &NodeUnitRef) -> [u8; 32] {
+    /// What a handoff of `unit` is planned against while this revision is committed: the domain's
+    /// Models with the placement and guest-state lifetime of the unit, or of every unit of its
+    /// ingestor.
+    pub(crate) fn ownership_base(&self, unit: &NodeUnitRef) -> [u8; 32] {
+        self.owned_models.base(&unit.node, &self.owned_units(unit))
+    }
+
+    /// What a handoff of `unit` that commits this revision leaves committed: the definition of the
+    /// unit's node with what [`Self::ownership_base`] covers of its units.
+    pub(crate) fn ownership_target(&self, unit: &NodeUnitRef) -> [u8; 32] {
+        self.owned_models
+            .target(&unit.node, &self.owned_units(unit))
+    }
+
+    fn owned_units(&self, unit: &NodeUnitRef) -> Vec<UnitOwnership<'_>> {
         let mut owned = Vec::new();
         if let Some(node) = self.nodes.get(&unit.node) {
             for (identity, revised) in &node.units {
@@ -445,7 +457,7 @@ impl ExecutionRevision {
                 }
             }
         }
-        self.owned_models.of_units(&unit.node, &owned)
+        owned
     }
 
     /// Non-security BLAKE3: identifies the trusted schedule used to construct one execution revision.
@@ -969,19 +981,17 @@ mod tests {
                 .contains_key(&named::<nervix_models::RelayName>("events"))
         );
         let unit = NodeUnitRef::new(relay, Unit::SINGLE);
-        assert_eq!(
-            revision.ownership_fingerprint(&unit),
-            OwnershipFingerprints::of(&schedule)
-                .assured("the committed schedule has stable ownership fingerprints")
-                .unit(&unit)
-        );
+        let committed = OwnershipFingerprints::of(&schedule)
+            .assured("the committed schedule has stable ownership fingerprints");
+        assert_eq!(revision.ownership_base(&unit), committed.base(&unit));
+        assert_eq!(revision.ownership_target(&unit), committed.target(&unit));
     }
 
     /// A preparation of one unit is fenced by that unit, so whatever else a schedule does to
-    /// another unit leaves the preparation good, while Models that change fence every unit. An
-    /// ingestor's units hand over one state, so each of them is fenced by all of them.
+    /// another unit leaves the preparation good. Models that change are another base for every
+    /// unit, and another target only for the units of a node they define otherwise.
     #[test]
-    fn an_ownership_fingerprint_covers_the_models_and_its_own_unit() {
+    fn a_handoff_is_fenced_by_its_base_models_and_by_its_target_node() {
         let owner = named::<ClusterNodeName>("node-1");
         let destination = named::<ClusterNodeName>("node-2");
         let mut before = schedule(nonzero!(2usize));
@@ -1010,20 +1020,28 @@ mod tests {
             .insert(other.clone(), scheduled_other.node);
         let moving = NodeUnitRef::new(relay(), Unit::SINGLE);
         let staying = NodeUnitRef::new(other, Unit::SINGLE);
-        let fingerprint = |scheduled: &ScheduledDomain, unit: &NodeUnitRef| {
+        let base = |scheduled: &ScheduledDomain, unit: &NodeUnitRef| {
             OwnershipFingerprints::of(scheduled)
                 .assured("the fixture schedule fingerprints")
-                .unit(unit)
+                .base(unit)
+        };
+        let target = |scheduled: &ScheduledDomain, unit: &NodeUnitRef| {
+            OwnershipFingerprints::of(scheduled)
+                .assured("the fixture schedule fingerprints")
+                .target(unit)
         };
 
         let mut moved = before.clone();
         place_relay(&mut moved, &destination);
-        assert_ne!(fingerprint(&moved, &moving), fingerprint(&before, &moving));
-        assert_eq!(
-            fingerprint(&moved, &staying),
-            fingerprint(&before, &staying),
-            "a move of another unit leaves this one's preparation good"
-        );
+        for fingerprint in [base, target] {
+            assert_ne!(fingerprint(&moved, &moving), fingerprint(&before, &moving));
+            assert_eq!(
+                fingerprint(&moved, &staying),
+                fingerprint(&before, &staying),
+                "a move of another unit leaves this one's preparation good"
+            );
+        }
+        assert_ne!(base(&before, &moving), target(&before, &moving));
 
         let mut recorded = before.clone();
         relay_placement(&mut recorded)
@@ -1035,21 +1053,50 @@ mod tests {
             state_recovery: OwnershipStateRecoveryOutcome::Complete,
             resets: Vec::new(),
         });
-        assert_eq!(
-            fingerprint(&recorded, &moving),
-            fingerprint(&before, &moving),
-            "the recorded transition describes a handoff rather than what it is fenced by"
-        );
+        for fingerprint in [base, target] {
+            assert_eq!(
+                fingerprint(&recorded, &moving),
+                fingerprint(&before, &moving),
+                "the recorded transition describes a handoff rather than what it is fenced by"
+            );
+        }
 
-        let mut changed = before.clone();
-        changed.schedule = changed.schedule.with_partition_topology({
+        let mut observed = before.clone();
+        observed.schedule = observed.schedule.with_partition_topology({
             let mut topology = nervix_models::PartitionTopology::default();
             topology.suspended.insert(named("intake"));
             topology
         });
-        for unit in [&moving, &staying] {
-            assert_ne!(fingerprint(&changed, unit), fingerprint(&before, unit));
+        let mut redefined = before.clone();
+        let Model::Relay(config) = redefined
+            .schedule
+            .nodes
+            .get_mut(&staying.node)
+            .assured("the fixture schedules the other relay")
+            .config
+            .as_mut()
+        else {
+            unreachable!("the scheduled relay carries a relay model");
+        };
+        config.buffer = nonzero!(9usize);
+        for changed in [&observed, &redefined] {
+            for unit in [&moving, &staying] {
+                assert_ne!(
+                    base(changed, unit),
+                    base(&before, unit),
+                    "a move commits only against the Models it was planned from"
+                );
+            }
         }
+        for unit in [&moving, &staying] {
+            assert_eq!(target(&observed, unit), target(&before, unit));
+        }
+        assert_eq!(
+            target(&redefined, &moving),
+            target(&before, &moving),
+            "what a later change defines of another node leaves a committed move good"
+        );
+        assert_ne!(target(&redefined, &staying), target(&before, &staying));
     }
 
     #[test]
@@ -1141,15 +1188,18 @@ mod tests {
                     OwnershipFingerprints::of(&after).assured("the moved schedule fingerprints");
                 for (key, assignment) in &before.placement.of(&relay).units {
                     let member = NodeUnitRef::new(relay.clone(), *key);
+                    assert_eq!(revision.ownership_base(&member), committed.base(&member));
                     assert_eq!(
-                        revision.ownership_fingerprint(&member),
-                        committed.unit(&member)
+                        revision.ownership_target(&member),
+                        committed.target(&member)
                     );
                     if *key == unit {
-                        assert_ne!(committed.unit(&member), moved.unit(&member));
+                        assert_ne!(committed.base(&member), moved.base(&member));
+                        assert_ne!(committed.target(&member), moved.target(&member));
                     } else {
                         assert_eq!(after.placement.of(&relay).units[key], *assignment);
-                        assert_eq!(committed.unit(&member), moved.unit(&member));
+                        assert_eq!(committed.base(&member), moved.base(&member));
+                        assert_eq!(committed.target(&member), moved.target(&member));
                     }
                 }
             });

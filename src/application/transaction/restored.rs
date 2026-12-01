@@ -118,6 +118,7 @@ impl SessionServiceImpl {
                 Ok(TransactionScheduleDecision {
                     schedule: prepared.schedule,
                     ownership_moves: CanonicalImpactSet::new(ownership_moves),
+                    depends_on: prepared.depends_on,
                 })
             },
         )

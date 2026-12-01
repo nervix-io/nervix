@@ -163,7 +163,9 @@ pub use command_execution::{
     LicensingCommandOutcome, RecordedBackupArchive,
 };
 use domain_change::validate_same_reads;
-pub use domain_change::{DomainChange, DomainPlanningInputs, DomainReadConflict, DomainReads};
+pub use domain_change::{
+    CountedNodes, DomainChange, DomainPlanningInputs, DomainReadConflict, DomainReads,
+};
 pub use domain_mutation::{
     DomainMutationError, DomainMutationLease, DomainMutationOwner, DomainMutationRecoveryFence,
 };
@@ -8105,9 +8107,10 @@ fn validate_transaction_step_effect(
 
 /// The schedule once what a failed model step replaced is put back.
 ///
-/// Only a step that changed the domain's schedule can roll back, and only while `reads`, captured
-/// after that step, still describe what it left. What is put back comes from the record applying
-/// the step left, so a rollback cannot install anything but what the step replaced.
+/// Only a step that changed the domain's schedule can roll back, only while what it wrote is as it
+/// wrote it, and only while `reads`, captured after that step, still describe the domain. What is
+/// put back comes from the record applying the step left, so a rollback installs nothing but what
+/// the step replaced, and it keeps whatever else was written of the domain since.
 fn transaction_schedule_rollback(
     state: &StateMachineData,
     transaction: &ReplicatedTransaction,
@@ -8127,7 +8130,9 @@ fn transaction_schedule_rollback(
             },
         ));
     };
-    let Some(replaced) = &applying.replaced else {
+    let (Some(TransactionStepEffect::ChangeDomainSchedule { change }), Some(replaced)) =
+        (&applying.effect, &applying.replaced)
+    else {
         return Err(Report::new(TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         }));
@@ -8138,9 +8143,19 @@ fn transaction_schedule_rollback(
             id: transaction.id.clone(),
         }));
     }
-    let current = state
+    let rollback = state
         .domain_planning_inputs(domain)
-        .rollback_reads(replaced);
+        .rollback(&change.writes, replaced);
+    let Some(DomainChange {
+        reads: current,
+        writes: undone,
+    }) = rollback
+    else {
+        return Err(Report::new(TransactionMutationError::StepConflict {
+            id: transaction.id.clone(),
+            reason: DomainReadConflict::Schedule(domain.clone()).to_string(),
+        }));
+    };
     if let Err(reason) =
         validate_same_reads(std::slice::from_ref(reads), std::slice::from_ref(&current))
     {
@@ -8151,7 +8166,7 @@ fn transaction_schedule_rollback(
     }
     state
         .schedule
-        .after(domain, replaced)
+        .after(domain, &undone)
         .change_context_lazy(|| TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         })
@@ -11806,7 +11821,8 @@ mod tests {
     }
 
     /// The writes that put back what the applying step of `tx-1` replaced.
-    fn replaced_by_applying_step(state: &StateMachineData) -> &DomainWrites {
+    /// What undoing the applying step of `tx-1` reads of the domain as it is in `state`.
+    fn rollback_reads_of_applying_step(state: &StateMachineData) -> Option<super::DomainReads> {
         let transaction = state
             .transactions
             .get("tx-1")
@@ -11814,11 +11830,53 @@ mod tests {
         let TransactionState::Committing(progress) = &transaction.state else {
             panic!("the transaction must still be committing");
         };
-        progress
+        let applying = progress
             .applying
             .as_ref()
-            .and_then(|applying| applying.replaced.as_deref())
-            .verified("the applied model step records what it replaced")
+            .verified("the model step of this transaction is applying");
+        let (Some(TransactionStepEffect::ChangeDomainSchedule { change }), Some(replaced)) =
+            (&applying.effect, &applying.replaced)
+        else {
+            panic!("the applied model step records what it replaced");
+        };
+        captured_inputs(state, "tenant").rollback_reads(&change.writes, replaced)
+    }
+
+    /// Ends the applying step of `tx-1` as rolled back, with `reads` as the domain its rollback was
+    /// decided from.
+    fn roll_back_applying_step(
+        state: &mut StateMachineData,
+        reads: super::DomainReads,
+    ) -> super::AppliedConsensusCommand {
+        apply_consensus_command(
+            state,
+            &ConsensusCommand::CompleteTransactionApplication {
+                id: "tx-1".to_string(),
+                expected_next_statement: 0,
+                at: nervix_models::Timestamp::from_unix_nanos(5),
+                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
+                outcome: TransactionApplicationOutcome::RolledBack {
+                    error: "listener failed".to_string(),
+                    reads: Box::new(reads),
+                },
+            },
+        )
+    }
+
+    /// The domain `scheduled` with one more Model, as another change of its Models leaves it.
+    fn with_one_more_vhost(mut scheduled: ScheduledDomain) -> ScheduledDomain {
+        let added = nervix_models::Model::Vhost(nervix_models::CreateVhost {
+            labels: Default::default(),
+            name: nervix_models::VhostName::try_from("other").expect("valid vhost name"),
+            hostnames: vec!["other.example.com".to_string()],
+            tls: None,
+        });
+        let node = nervix_models::ScheduledNode::new(
+            added,
+            nervix_models::SchemaFingerprint::from_digest([1; 32]),
+        );
+        scheduled.schedule.nodes.insert(node.identity(), node);
+        scheduled
     }
 
     #[test]
@@ -11975,22 +12033,10 @@ mod tests {
         let after = vhost_schedule("tenant", 2);
         let mut state = StateMachineData::default();
         applying_model_step(&mut state, &before, &after);
-        let current =
-            captured_inputs(&state, "tenant").rollback_reads(replaced_by_applying_step(&state));
+        let current = rollback_reads_of_applying_step(&state)
+            .verified("nothing the step changed was written since");
 
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::CompleteTransactionApplication {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                at: nervix_models::Timestamp::from_unix_nanos(5),
-                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
-                outcome: TransactionApplicationOutcome::RolledBack {
-                    error: "listener failed".to_string(),
-                    reads: Box::new(current),
-                },
-            },
-        );
+        let applied = roll_back_applying_step(&mut state, current);
 
         assert!(applied.schedule_changed);
         assert_eq!(state.schedule.scheduled(&domain_id), Some(before));
@@ -12010,30 +12056,13 @@ mod tests {
         let before = vhost_schedule("tenant", 1);
         let after = vhost_schedule("tenant", 2);
         let mut state = StateMachineData::default();
-        let stale = {
-            let mut probe = StateMachineData::default();
-            probe
-                .domains
-                .insert(domain_id.clone(), running_domain_state("tenant"));
-            probe.schedule_domain(&domain_id, Some(&before));
-            let replaced = DomainWrites::between(Some(&after), Some(&before));
-            captured_inputs(&probe, "tenant").rollback_reads(&replaced)
-        };
         applying_model_step(&mut state, &before, &after);
+        let stale = rollback_reads_of_applying_step(&state)
+            .verified("nothing the step changed was written since");
+        let since = with_one_more_vhost(after);
+        state.schedule_domain(&domain_id, Some(&since));
 
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::CompleteTransactionApplication {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                at: nervix_models::Timestamp::from_unix_nanos(5),
-                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
-                outcome: TransactionApplicationOutcome::RolledBack {
-                    error: "listener failed".to_string(),
-                    reads: Box::new(stale),
-                },
-            },
-        );
+        let applied = roll_back_applying_step(&mut state, stale);
 
         let ConsensusResponse::Transaction(response) = applied.response else {
             panic!("a rollback answers with a transaction response");
@@ -12042,9 +12071,44 @@ mod tests {
             response.result,
             Err(TransactionMutationError::StepConflict { .. })
         ));
-        assert_eq!(state.schedule.scheduled(&domain_id), Some(after));
+        assert_eq!(state.schedule.scheduled(&domain_id), Some(since));
         let transaction = state.transactions.get("tx-1").expect("transaction remains");
         assert!(matches!(transaction.state, TransactionState::Committing(_)));
+
+        let current = rollback_reads_of_applying_step(&state)
+            .verified("nothing the step changed was written since");
+        let applied = roll_back_applying_step(&mut state, current);
+        assert!(applied.schedule_changed);
+        assert_eq!(
+            state.schedule.scheduled(&domain_id),
+            Some(with_one_more_vhost(before)),
+            "the rollback keeps what was written after the step"
+        );
+    }
+
+    #[test]
+    fn a_rollback_never_loses_a_later_write_of_what_its_step_changed() {
+        let domain_id = domain("tenant");
+        let before = vhost_schedule("tenant", 1);
+        let after = vhost_schedule("tenant", 2);
+        let mut state = StateMachineData::default();
+        applying_model_step(&mut state, &before, &after);
+        let captured = rollback_reads_of_applying_step(&state)
+            .verified("nothing the step changed was written since");
+        let again = vhost_schedule("tenant", 3);
+        state.schedule_domain(&domain_id, Some(&again));
+
+        assert_eq!(rollback_reads_of_applying_step(&state), None);
+        let applied = roll_back_applying_step(&mut state, captured);
+
+        let ConsensusResponse::Transaction(response) = applied.response else {
+            panic!("a rollback answers with a transaction response");
+        };
+        assert!(matches!(
+            response.result,
+            Err(TransactionMutationError::StepConflict { .. })
+        ));
+        assert_eq!(state.schedule.scheduled(&domain_id), Some(again));
     }
 
     #[test]

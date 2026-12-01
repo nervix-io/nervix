@@ -36,7 +36,7 @@ use thiserror::Error;
 use super::{
     background_task::BackgroundTask,
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
-    ownership_handoff::mark_complete_ownership_transitions,
+    ownership_handoff::{mark_complete_ownership_transitions, planned_move_change},
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
@@ -298,7 +298,7 @@ impl SessionServiceImpl {
             domain: domain.clone(),
         };
         mark_complete_ownership_transitions(Some(existing), &mut next);
-        let change = inputs.placement_change(Some(&next));
+        let change = planned_move_change(inputs, &next);
         let gate = self
             .drain_observed_partition_update(&domain, existing, &next)
             .await?;
@@ -310,7 +310,7 @@ impl SessionServiceImpl {
             self.validate_domain_reads(&change.reads)
                 .change_context_lazy(context)?;
             planning
-                .validate_eligibility(self, change.reads.nodes())
+                .validate_eligibility(self, change.reads.counted_nodes())
                 .await
                 .change_context_lazy(context)?;
             if self.inner.consensus.current_leader_tenure().as_ref() != Some(&tenure) {

@@ -1246,6 +1246,7 @@ impl SessionServiceImpl {
                 Ok(TransactionScheduleDecision {
                     schedule: prepared.schedule,
                     ownership_moves: CanonicalImpactSet::new(ownership_moves),
+                    depends_on: prepared.depends_on,
                 })
             },
             inspect,
@@ -1452,7 +1453,7 @@ impl SessionServiceImpl {
         );
         captured
             .schedule_inputs
-            .validate_eligibility(self, commit_plan.eligibility().nodes())
+            .validate_eligibility(self, commit_plan.eligibility().nodes().clone())
             .await
             .change_context(TransactionCommitError::PreparePlan {
                 id: transaction.id.clone(),

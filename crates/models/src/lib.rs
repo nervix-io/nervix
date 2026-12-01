@@ -102,6 +102,7 @@ mod state_inspection_settings;
 mod statement;
 mod timestamp;
 mod udf;
+mod undo;
 mod unit_placement;
 mod wasm_state_generation;
 mod wasm_state_inspection;
@@ -449,7 +450,8 @@ pub use schedule::{
     PlacementGroup, ScheduledModel, ScheduledNode, ScheduledNodes,
 };
 pub use scheduled_domain::{
-    DomainWrites, ModelsWrite, NodeSchedule, PlacedModel, PlacedNode, ScheduledDomain, UnitWrite,
+    ChangeDependencies, DomainWrites, ModelsWrite, NodeSchedule, PlacedModel, PlacedNode,
+    ScheduledDomain, UnitWrite,
 };
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
