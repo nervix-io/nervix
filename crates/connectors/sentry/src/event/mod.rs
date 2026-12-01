@@ -43,8 +43,7 @@ use nervix_connector::{
     client_config_value, physical_time::actual_utc_now,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, MessageErrorOperation, RaisedMessageError,
-    RejectedErrorClass, Timestamp,
+    ClientConfigEntry, MessageErrorOperation, RaisedMessageError, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use reqwest::{
@@ -58,7 +57,6 @@ use self::answer::RefusedEnvelope;
 
 mod answer;
 
-const SENTRY: &str = "sentry";
 /// The client setting that names the project.
 const DSN: &str = "dsn";
 const SENTRY_AUTH_HEADER: &str = "x-sentry-auth";
@@ -93,8 +91,9 @@ impl SentryEventEmitterConfig {
         mut settings: Vec<ClientConfigEntry>,
         platform: String,
     ) -> EmitterStartResult<Self> {
+        let connector = SentryEventEmitter::connector_label();
         let dsn = Self::dsn_of(&settings)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SENTRY })?;
+            .change_context(EmitterOpenError::InvalidConfiguration { connector })?;
         settings.retain(|entry| !entry.key.eq_ignore_ascii_case(DSN));
         Ok(Self {
             dsn,
@@ -122,7 +121,7 @@ impl SentryEventEmitterConfig {
     fn dsn_of(
         settings: &[ClientConfigEntry],
     ) -> error_stack::Result<Dsn, OfflineClientConfigError> {
-        let dsn = client_config_value(settings, DSN, ConnectorKind::Sentry.keyword())
+        let dsn = client_config_value(settings, DSN, SentryEventEmitter::connector_label())
             .change_context(OfflineClientConfigError::key(DSN))?;
         dsn.parse::<Dsn>()
             .change_context(OfflineClientConfigError::key(DSN))
@@ -191,35 +190,37 @@ impl SentryEventError {
     }
 }
 
+#[derive(Debug, Error)]
+enum SentryRequestError {
+    #[error("invalid Sentry authentication header")]
+    AuthenticationHeader,
+    #[error("Sentry envelope request failed")]
+    UnansweredEnvelope,
+}
+
 impl SentryEventEmitter {
     fn prepare(plan: SentryEventEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
+        let connector = Self::connector_label();
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its client's settings say. The project they name was read when the plan was
         // converted.
         let dns = host
             .dns()
-            .change_context(EmitterOpenError::Initialize { connector: SENTRY })?;
+            .change_context(EmitterOpenError::Initialize { connector })?;
         let tls_policy = host.tls_policy();
-        let client = {
-            let mapping_input =
-                HttpClientConfig::new(&plan.settings, "Sentry", &dns, &tls_policy).build();
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
+        let client =
+            match HttpClientConfig::new(&plan.settings, connector, &dns, &tls_policy).build() {
+                Ok(client) => client,
+                Err(error) => {
                     let message = error.current_context().to_string();
-                    error
-                        .change_context(EmitterOpenError::InvalidConfiguration {
-                            connector: SENTRY,
-                        })
-                        .attach_printable(message)
-                }),
-            }
-        }?;
+                    return Err(error
+                        .change_context(EmitterOpenError::InvalidConfiguration { connector })
+                        .attach_printable(message));
+                }
+            };
         let envelope_url = plan.dsn.envelope_api_url();
-        let auth = HeaderValue::from_str(&plan.dsn.to_auth(Some(SENTRY_CLIENT_AGENT)).to_string())
-            .map_err(|error| {
-                Self::config_error(format!("invalid Sentry authentication header: {error}"))
-            })?;
+        let authentication = plan.dsn.to_auth(Some(SENTRY_CLIENT_AGENT));
+        let auth = Self::authentication_header(&authentication.to_string())?;
         Ok(Self {
             client,
             envelope_url,
@@ -228,19 +229,20 @@ impl SentryEventEmitter {
         })
     }
 
-    fn config_error(error: impl std::fmt::Display) -> Report<EmitterOpenError> {
-        Report::new(EmitterOpenError::InvalidConfiguration { connector: SENTRY })
-            .attach_printable(error.to_string())
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "formats the typed external Sentry driver failure; no \
-                                   internal runtime ownership is inferred")
-    )]
-    fn publish_error(error: impl std::fmt::Display) -> Report<EmitterWriteError> {
-        Report::new(EmitterWriteError::Publish { connector: SENTRY })
-            .attach_printable(error.to_string())
+    fn authentication_header(value: &str) -> EmitterStartResult<HeaderValue> {
+        match HeaderValue::from_str(value) {
+            Ok(header) => Ok(header),
+            Err(source) => {
+                let error =
+                    Report::new(source).change_context(SentryRequestError::AuthenticationHeader);
+                let description = format!("{error:#}");
+                Err(error
+                    .change_context(EmitterOpenError::InvalidConfiguration {
+                        connector: Self::connector_label(),
+                    })
+                    .attach_printable(description))
+            }
+        }
     }
 
     /// The back-off hint a failing answer states: the one valid `Retry-After` it carries, measured
@@ -352,6 +354,10 @@ impl SentryEventEmitter {
 impl SentryEventEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::Sentry(nervix_models::SentryEmitterEntity::Event);
+
+    fn connector_label() -> &'static str {
+        Self::KIND.connector().keyword()
+    }
 }
 
 #[async_trait]
@@ -406,10 +412,17 @@ impl RecordEmitter for SentryEventEmitter {
                 .send();
             let response = match request.await {
                 Ok(response) => response,
-                Err(error) => {
-                    outcome.fail(Self::publish_error(format!(
-                        "Sentry envelope request failed: {error}"
-                    )));
+                Err(source) => {
+                    let source = source.without_url();
+                    let context = SentryRequestError::UnansweredEnvelope;
+                    let description = format!("{context}: {source}");
+                    let failure = Report::new(source)
+                        .change_context(context)
+                        .change_context(EmitterWriteError::Publish {
+                            connector: Self::connector_label(),
+                        })
+                        .attach_printable(description);
+                    outcome.fail(failure);
                     return outcome;
                 }
             };
@@ -452,9 +465,31 @@ mod envelope_properties;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use error_stack::{AttachmentKind, FrameKind};
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_primitives::net::TcpListener;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
     use super::*;
 
     const PLATFORM: &str = nervix_models::SENTRY_DEFAULT_PLATFORM;
+
+    #[test]
+    fn an_invalid_authentication_header_keeps_its_cause_and_hides_its_value() {
+        let Err(refusal) =
+            SentryEventEmitter::authentication_header("Sentry sentry_key=fixture-key\n")
+        else {
+            panic!("a newline is invalid in an HTTP header value");
+        };
+        assert_eq!(
+            refusal.current_context(),
+            &EmitterOpenError::InvalidConfiguration {
+                connector: nervix_models::ConnectorKind::Sentry.keyword(),
+            }
+        );
+        assert!(refusal.contains::<reqwest::header::InvalidHeaderValue>());
+        assert!(!format!("{refusal:?}").contains("fixture-key"));
+    }
 
     #[test]
     fn dsn_validation_is_offline_and_preserves_the_typed_key_refusal() {
@@ -683,6 +718,163 @@ mod tests {
         }
     }
 
+    /// Reads one complete envelope before replying. An empty reply closes the connection without
+    /// answering for the event.
+    async fn receive_envelope(listener: &TcpListener, payload: &[u8], reply: &[u8]) {
+        let (stream, _) = listener.accept().await.assured("the emitter connects");
+        let mut request = BufReader::new(stream);
+        let mut head = String::new();
+        loop {
+            let start = head.len();
+            let read = request
+                .read_line(&mut head)
+                .await
+                .assured("the emitter writes ASCII headers to the loopback receiver");
+            assert_ne!(read, 0, "the emitter closed before the request head ended");
+            if &head[start..] == "\r\n" {
+                break;
+            }
+        }
+        assert!(head.starts_with("POST /private-project-route/api/42/envelope/ HTTP/1.1\r\n"));
+        let head = head.to_ascii_lowercase();
+        assert!(
+            head.lines()
+                .any(|line| line == "content-type: application/x-sentry-envelope")
+        );
+        assert!(
+            head.lines()
+                .any(|line| line.starts_with("x-sentry-auth: sentry "))
+        );
+        let content_length = format!("content-length: {}", payload.len());
+        assert!(head.lines().any(|line| line == content_length));
+        let mut body = vec![0; payload.len()];
+        request
+            .read_exact(&mut body)
+            .await
+            .assured("the emitter writes the prepared payload to the loopback receiver");
+        assert_eq!(body, payload);
+        request
+            .into_inner()
+            .write_all(reply)
+            .await
+            .assured("the emitter awaits the receiver's HTTP reply");
+    }
+
+    #[nervix_primitives::test]
+    async fn publish_preserves_settled_records_and_the_typed_cause_of_an_unanswered_envelope() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .assured("the test host has a free loopback port");
+        let address = listener.local_addr().assured("the listener is bound");
+        let plan = SentryEventEmitterConfig::from_rendered_config(
+            vec![
+                setting(
+                    "dsn",
+                    &format!("http://test-key@{address}/private-project-route/42"),
+                ),
+                setting("timeout_ms", "10000"),
+            ],
+            PLATFORM.to_owned(),
+        )
+        .assured("the DSN names the loopback listener and a project");
+        let dns = nervix_dns::DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .assured("the test host provides its resolver configuration");
+        let host = nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(dns)
+            .host();
+        let mut emitter =
+            <SentryEventEmitter as nervix_connector::EmitterConnector>::open(plan, host)
+                .await
+                .assured("the fixture provides the emitter's plan, resolver and TLS policy");
+        let occurred_at = Timestamp::from_unix_nanos(946_684_800_000_000_000);
+        let payload = emitter
+            .prepare_payload(br#"{"message":"report"}"#.to_vec(), occurred_at)
+            .assured("the fixture event fits the Sentry envelope");
+        let records = (0..4)
+            .map(|id| {
+                EmitterRecord::new(
+                    EmitterRecordId::new(id),
+                    None,
+                    payload.clone(),
+                    Vec::new(),
+                    occurred_at,
+                )
+            })
+            .collect();
+        let serve = async {
+            receive_envelope(
+                &listener,
+                &payload,
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            receive_envelope(
+                &listener,
+                &payload,
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            receive_envelope(&listener, &payload, b"").await;
+        };
+        let (outcome, ()) = nervix_primitives::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(emitter.publish(records), serve)
+        })
+        .await
+        .assured("the receiver answers or closes each request before the publish can return");
+        let later_request =
+            nervix_primitives::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(
+            later_request.is_err(),
+            "the fourth envelope must stay pending"
+        );
+
+        let outcome = outcome.into_parts();
+        assert_eq!(outcome.delivered, [EmitterRecordId::new(0)]);
+        let [rejected] = outcome.rejected.as_slice() else {
+            panic!("only the event the server refused is rejected");
+        };
+        assert_eq!(rejected.id, EmitterRecordId::new(1));
+        assert_eq!(
+            rejected
+                .error
+                .external_code
+                .as_ref()
+                .map(|code| code.as_str()),
+            Some("400")
+        );
+
+        let failure = outcome
+            .infrastructure_error
+            .assured("the receiver closed the connection without answering for the third event");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Publish {
+                connector: nervix_models::ConnectorKind::Sentry.keyword(),
+            }
+        );
+        assert!(!failure.contains::<nervix_models::ExternalErrorCode>());
+        let Some(cause) = failure.downcast_ref::<reqwest::Error>() else {
+            panic!("the report must retain the HTTP driver's request error: {failure:?}");
+        };
+        assert!(cause.is_request());
+        assert!(cause.url().is_none());
+        let diagnostic = failure.frames().find_map(|frame| match frame.kind() {
+            FrameKind::Attachment(AttachmentKind::Printable(value)) => Some(value.to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some("Sentry envelope request failed: error sending request")
+        );
+        let rendered = format!("{failure:?}");
+        assert!(!rendered.contains("private-project-route"));
+        assert!(!rendered.contains("test-key"));
+    }
+
     /// One of a client's settings.
     fn setting(key: &str, value: &str) -> ClientConfigEntry {
         ClientConfigEntry {
@@ -752,7 +944,9 @@ mod tests {
             };
             assert_eq!(
                 refusal.current_context(),
-                &EmitterOpenError::InvalidConfiguration { connector: SENTRY }
+                &EmitterOpenError::InvalidConfiguration {
+                    connector: nervix_models::ConnectorKind::Sentry.keyword(),
+                }
             );
             assert!(matches!(
                 refusal.downcast_ref::<OfflineClientConfigError>(),
@@ -781,7 +975,9 @@ mod tests {
         // The failure is the node's, not the configuration's, so the host opens the emitter again.
         assert_eq!(
             *error.current_context(),
-            EmitterOpenError::Initialize { connector: SENTRY }
+            EmitterOpenError::Initialize {
+                connector: nervix_models::ConnectorKind::Sentry.keyword(),
+            }
         );
         assert_eq!(
             error
@@ -821,17 +1017,22 @@ mod tests {
         let Err(refusal) = opened else {
             panic!("an unreadable TLS file leaves nothing to open");
         };
+        let connector = nervix_models::ConnectorKind::Sentry.keyword();
         assert_eq!(
             refusal.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SENTRY }
+            &EmitterOpenError::InvalidConfiguration { connector }
         );
         assert!(
             matches!(
                 refusal.downcast_ref::<nervix_connector::HttpClientConfigError>(),
-                Some(nervix_connector::HttpClientConfigError::Tls { label: "Sentry" })
+                Some(nervix_connector::HttpClientConfigError::Tls { label }) if *label == connector
             ),
             "the refusal keeps the cause of the client that could not be built: {refusal:#}"
         );
+        assert!(matches!(
+            refusal.downcast_ref::<nervix_connector::TlsClientConfigError>(),
+            Some(nervix_connector::TlsClientConfigError::ReadCaCertificate { .. })
+        ));
     }
 
     #[nervix_primitives::test]

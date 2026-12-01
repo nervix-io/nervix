@@ -34,3 +34,4 @@ bolero = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nervix-dns = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros"] }

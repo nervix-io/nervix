@@ -2552,7 +2552,8 @@ does not name included. Both keep the status as their typed cause and as the cod
 reports, such as `Sentry envelope request returned HTTP status 401 Unauthorized` with the code `401`,
 which `DESCRIBE EMITTER` shows on its `misconfigured:` or `transient error:` line. Only a transient
 failure keeps the back-off hint its answer stated. A request that got no answer is a transient
-failure without a code.
+failure without a code. Nervix keeps the HTTP client's error for diagnosis. The displayed error
+leaves out the request URL and authentication details.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,
