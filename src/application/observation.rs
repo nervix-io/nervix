@@ -774,10 +774,12 @@ impl SessionServiceImpl {
                 }
             };
             let identity = NodeRef::new(ModelKind::Ingestor, name.clone());
-            let scheduled = match domain_schedule.and_then(|domain| domain.node(&identity)) {
-                Some(placed) => Some(placed.cloned()),
-                None => None,
-            };
+            let mut scheduled = None;
+            if let Some(domain_schedule) = domain_schedule
+                && let Some(placed) = domain_schedule.node(&identity)
+            {
+                scheduled = Some(placed.cloned());
+            }
             if let Some(scheduled) = &scheduled {
                 for unit in scheduled.placement.units.keys() {
                     let summary = match self

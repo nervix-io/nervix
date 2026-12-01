@@ -595,7 +595,7 @@ impl DomainPlanningInputs {
             };
             let before = self.placement().and_then(|placement| placement.unit(unit));
             let after = match write {
-                UnitWrite::Place(after) => Some(after),
+                UnitWrite::Place(after) => Some(after.as_ref()),
                 UnitWrite::Remove => None,
             };
             let left = match before {
@@ -899,10 +899,10 @@ impl StateMachineData {
             units,
             nodes,
             runs,
-            resources: match &reads.resources {
-                Some(_) => Some(self.domain_resource_planning_inputs(domain)),
-                None => None,
-            },
+            resources: reads
+                .resources
+                .as_ref()
+                .map(|_| self.domain_resource_planning_inputs(domain)),
             parameters: match reads.parameters {
                 Some(_) => self.parameters,
                 None => None,

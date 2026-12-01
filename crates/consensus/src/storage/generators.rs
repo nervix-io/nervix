@@ -946,7 +946,8 @@ fn write_schedule_again(
             let mut units = BTreeMap::new();
             for (unit, placed) in scheduled.placement.units() {
                 if arbitrary.entropy().flag() {
-                    units.insert(unit, nervix_models::UnitWrite::Place(placed.clone()));
+                    let placed = Box::new(placed.clone());
+                    units.insert(unit, nervix_models::UnitWrite::Place(placed));
                 }
             }
             state.schedule = state

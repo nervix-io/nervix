@@ -463,7 +463,7 @@ pub enum ModelsWrite {
 )]
 pub enum UnitWrite {
     /// The unit exists after the change, placed like this.
-    Place(ScheduledUnit),
+    Place(Box<ScheduledUnit>),
     /// The change removes the unit.
     Remove,
 }
@@ -524,7 +524,7 @@ impl DomainWrites {
                     None => false,
                 };
                 if !unchanged {
-                    units.insert(unit, UnitWrite::Place(placed.clone()));
+                    units.insert(unit, UnitWrite::Place(Box::new(placed.clone())));
                 }
             }
         }
@@ -555,7 +555,7 @@ impl DomainWrites {
         };
         for (unit, write) in &self.units {
             match write {
-                UnitWrite::Place(placed) => placement.place_unit(unit, placed.clone()),
+                UnitWrite::Place(placed) => placement.place_unit(unit, (**placed).clone()),
                 UnitWrite::Remove => placement.remove_unit(unit),
             }
         }

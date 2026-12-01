@@ -1186,7 +1186,7 @@ impl Arbitrary<'_> {
         let published = self.published_domain(domain);
         let mut units = BTreeMap::new();
         for (unit, placed) in published.placement.units() {
-            units.insert(unit, UnitWrite::Place(placed.clone()));
+            units.insert(unit, UnitWrite::Place(Box::new(placed.clone())));
         }
         let removed = self.published_domain(domain);
         for (unit, _) in removed.placement.units() {

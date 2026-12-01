@@ -1125,7 +1125,7 @@ fn writes_no_plan_could_make_are_refused_whole() {
         reads: captured.planning_reads(),
         writes: DomainWrites {
             models: ModelsWrite::Keep,
-            units: BTreeMap::from([(relay_unit("missing"), UnitWrite::Place(placed))]),
+            units: BTreeMap::from([(relay_unit("missing"), UnitWrite::Place(Box::new(placed)))]),
         },
     };
     let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
@@ -1330,7 +1330,7 @@ fn an_observation_of_a_source_reads_the_units_of_the_ingestor_that_reads_it() {
 
     assert!(observed.writes.units.is_empty());
     let mut read = Vec::new();
-    for (unit, _) in &observed.reads.units {
+    for unit in observed.reads.units.keys() {
         read.push(unit.node.identifier.as_str().to_owned());
     }
     assert_eq!(
