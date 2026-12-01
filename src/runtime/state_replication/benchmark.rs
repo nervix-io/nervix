@@ -18,7 +18,7 @@ const TOPIC: &str = "orders";
 /// lifecycle of a deduplicator with a number of branches.
 pub struct StateReplicationBenchmark {
     runtime: Runtime,
-    offsets: KafkaOffsetStateOriginator,
+    offsets: StdArc<UnitOffsetOriginator>,
     offsets_placement: RuntimeStatePlacement,
     replica: ClusterNodeName,
     next_offset: i64,
@@ -84,10 +84,12 @@ impl StateReplicationBenchmark {
                 Some(&owner),
             )
             .assured("an empty Kafka offset state initializes");
-        let offsets = assignment
-            .originator
-            .take()
-            .assured("the primary originates the offsets");
+        let offsets = StdArc::new(UnitOffsetOriginator::new(
+            assignment
+                .originator
+                .take()
+                .assured("the primary originates the offsets"),
+        ));
 
         let deduplicator =
             ModelName::parse("dedup").assured("the benchmark deduplicator name is valid");
@@ -168,6 +170,7 @@ impl StateReplicationBenchmark {
     pub async fn commit_acknowledged_offset(&mut self) {
         let lsm = self
             .offsets
+            .current()
             .read()
             .current_lsm()
             .checked_add(1)

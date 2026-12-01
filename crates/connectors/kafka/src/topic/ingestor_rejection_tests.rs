@@ -68,11 +68,9 @@ async fn a_group_keeps_uncommitted_partitions_unread_until_its_replacement_opens
         else {
             unreachable!("this fixture reads through a consumer group");
         };
-        *committed_partitions = Some(Box::new(super::KafkaGroupPartitionRead::new(
-            nervix_models::ExternalPartitionSet::Partitioned(
-                std::num::NonZeroU32::new(2).assured("two is positive"),
-            ),
-        )));
+        *committed_partitions = Some(nervix_models::ExternalPartitionSet::Partitioned(
+            std::num::NonZeroU32::new(2).assured("two is positive"),
+        ));
         let executor = Executor::default();
         let first_host = host_on(&executor);
         let mut first = KafkaTopicIngestor::open(plan.clone(), &first_host, 0)
@@ -167,11 +165,9 @@ async fn a_group_keeps_uncommitted_partitions_unread_until_its_replacement_opens
         else {
             unreachable!("this fixture reads through a consumer group");
         };
-        *committed_partitions = Some(Box::new(super::KafkaGroupPartitionRead::new(
-            nervix_models::ExternalPartitionSet::Partitioned(
-                std::num::NonZeroU32::new(3).assured("three is positive"),
-            ),
-        )));
+        *committed_partitions = Some(nervix_models::ExternalPartitionSet::Partitioned(
+            std::num::NonZeroU32::new(3).assured("three is positive"),
+        ));
         *start_at = IngestStartPosition::Latest;
         let replacement_host = host_on(&executor);
         let mut replacement = KafkaTopicIngestor::open(plan, &replacement_host, 0)

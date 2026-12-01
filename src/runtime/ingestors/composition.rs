@@ -28,7 +28,10 @@
     )
 )]
 
-use std::future::{self, Future};
+use std::{
+    any::Any,
+    future::{self, Future},
+};
 
 use error_stack::ResultExt as _;
 use nervix_connector::{
@@ -45,6 +48,7 @@ use super::{
         IngestorStart, PacedIngestorInstance, cadence::IngestorRetryCadence,
     },
     connector_host::IngestorEntityServices,
+    domain_offsets::UnitDomainOffsets,
 };
 
 /// One entity's start plan, as the composition path starts a unit of it.
@@ -104,11 +108,12 @@ pub(super) struct ComposedUnit<'a> {
 /// What a unit's start plan prepared on this node beyond the services every connector shares.
 #[derive(Default)]
 pub(super) struct UnitServices {
-    /// What the connector reaches through its handle.
-    pub(super) entity: IngestorEntityServices,
-    /// The originator a domain-offset Kafka unit commits through, which schedule application
-    /// replaces while the unit keeps running here; absent for every other unit.
-    pub(super) domain_offsets: Option<StdArc<KafkaOffsetOriginatorSlot>>,
+    /// The offsets a unit that keeps its positions in its domain reads and commits, which the
+    /// connector reaches through its handle.
+    pub(super) domain_offsets: Option<UnitDomainOffsets>,
+    /// The signaling protocol the domain compiled for a unit that names one, as the shared value
+    /// its connector reads through its handle.
+    pub(super) signaling_protocol: Option<Box<dyn Any + Send + Sync>>,
 }
 
 /// The client a unit's connector reads through, as this node renders it.
@@ -356,10 +361,23 @@ impl Runtime {
         let client = P::Client::render(&plan, self, ingestor).await?;
         let client_mounts = client.mounts(ingestor);
         let UnitServices {
-            entity,
             domain_offsets,
+            signaling_protocol,
         } = plan.services(&unit).await?;
-        let connector_host = self.ingestor_connector_host(ingestor, entity);
+        let (offset_service, offset_originator) = match domain_offsets {
+            Some(UnitDomainOffsets {
+                service,
+                originator,
+            }) => (Some(service), Some(originator)),
+            None => (None, None),
+        };
+        let connector_host = self.ingestor_connector_host(
+            ingestor,
+            IngestorEntityServices {
+                domain_offsets: offset_service,
+                signaling_protocol,
+            },
+        );
         let host_loop = P::Loop::of(&plan);
         let instances = plan.instances();
         let plan = IngestorPlan {
@@ -382,7 +400,7 @@ impl Runtime {
             intake: IngestorIntakePolicy::declared(declared, acknowledgement),
             retry: IngestorRetryCadence::policy(acknowledgement, self.inner.data_plane),
             client_mounts,
-            domain_offsets,
+            domain_offsets: offset_originator,
             connector_host,
         })
     }
