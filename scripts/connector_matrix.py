@@ -135,6 +135,15 @@ def bounds_rows(bounds):
     ]
 
 
+def outcome_rows(outcomes):
+    """The row that states the outcome an entity declares for each particular answer of its outside
+    system, where it declares any."""
+    if not outcomes:
+        return []
+    declared = [f"`{entry['answer']}`: {entry['outcome']}" for entry in outcomes]
+    return [("External outcomes", "\n".join(declared))]
+
+
 def header_label(model):
     """A declared header model as `DESCRIBE` names it: its layout and names, then what carries each
     typed value where its values are typed."""
@@ -183,6 +192,7 @@ def entity_rows(row, side, notes):
             ("Node resolver", row["host"]["resolver"]),
             ("Position class", row["position"]), ("Acknowledgement confirmation", row["confirmation"]),
         ])
+        rows.extend(outcome_rows(row["external_outcomes"]))
         rows.extend(bounds_rows(row["bounds"]))
     else:
         frame_limits = row["frame_limits"]
@@ -205,9 +215,8 @@ def entity_rows(row, side, notes):
             ("External code (`error.external_code`)", external_code_text(row, notes)),
         ])
         external_code = row["external_code"]
-        if external_code is not None and external_code["outcomes"]:
-            outcomes = [f"`{entry['answer']}`: {entry['outcome']}" for entry in external_code["outcomes"]]
-            rows.append(("External outcomes", "\n".join(outcomes)))
+        if external_code is not None:
+            rows.extend(outcome_rows(external_code["outcomes"]))
         rows.extend(bounds_rows(row["bounds"]))
         contract = row["value_contract"]
         if contract is not None:

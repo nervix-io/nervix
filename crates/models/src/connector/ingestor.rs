@@ -33,19 +33,19 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, EnumIter};
 
 use super::{
-    ChoiceRequirement, ClientIngestorAlteration, ClientIngestorEntity, DeclaredBounds, HeaderModel,
-    HttpIngestor, HttpIngestorEntity, HttpRequestIngestorAlteration, IngestorHostPolicy,
-    KafkaIngestor, KafkaIngestorEntity, KafkaTopicIngestorAlteration, LocatorDeclaration,
-    MqttIngestor, MqttIngestorEntity, MqttTopicIngestorAlteration, NatsIngestor,
-    NatsIngestorEntity, NatsSubjectIngestorAlteration, OptionDeclaration, PrometheusIngestor,
-    PrometheusIngestorEntity, PrometheusQueryIngestorAlteration, PulsarIngestor,
-    PulsarIngestorEntity, PulsarTopicIngestorAlteration, QuiescedIntake, RabbitMqIngestor,
-    RabbitMqIngestorEntity, RabbitMqQueueIngestorAlteration, RedisIngestor,
-    RedisIngestorAlteration, RedisIngestorEntity, RuntimeCapability, SqsIngestor,
-    SqsIngestorEntity, SqsQueueIngestorAlteration, SyslogIngestor, SyslogIngestorEntity,
-    SyslogListenerIngestorAlteration, WebsocketsIngestor, WebsocketsIngestorAlteration,
-    WebsocketsIngestorEntity, WrittenChoice, ZeroMqIngestor, ZeroMqIngestorEntity,
-    ZeroMqPullIngestorAlteration,
+    ChoiceRequirement, ClientIngestorAlteration, ClientIngestorEntity, DeclaredBounds,
+    ExternalOutcomeDeclaration, HeaderModel, HttpIngestor, HttpIngestorEntity,
+    HttpRequestIngestorAlteration, IngestorHostPolicy, KafkaIngestor, KafkaIngestorEntity,
+    KafkaTopicIngestorAlteration, LocatorDeclaration, MqttIngestor, MqttIngestorEntity,
+    MqttTopicIngestorAlteration, NatsIngestor, NatsIngestorEntity, NatsSubjectIngestorAlteration,
+    OptionDeclaration, PrometheusIngestor, PrometheusIngestorEntity,
+    PrometheusQueryIngestorAlteration, PulsarIngestor, PulsarIngestorEntity,
+    PulsarTopicIngestorAlteration, QuiescedIntake, RabbitMqIngestor, RabbitMqIngestorEntity,
+    RabbitMqQueueIngestorAlteration, RedisIngestor, RedisIngestorAlteration, RedisIngestorEntity,
+    RuntimeCapability, SqsIngestor, SqsIngestorEntity, SqsQueueIngestorAlteration, SyslogIngestor,
+    SyslogIngestorEntity, SyslogListenerIngestorAlteration, WebsocketsIngestor,
+    WebsocketsIngestorAlteration, WebsocketsIngestorEntity, WrittenChoice, ZeroMqIngestor,
+    ZeroMqIngestorEntity, ZeroMqPullIngestorAlteration,
     entity_union::{entity_union, ingestor_alteration_union},
 };
 use crate::{
@@ -821,6 +821,11 @@ pub trait IngestorDeclaration {
     /// it reads one way, or by none.
     const ALTERNATIVE_LOCATORS: &'static [LocatorDeclaration] = &[];
 
+    /// The outcomes this entity declares for specific answers of its outside system, which its
+    /// connector classifies a failed connection, lookup, read or acknowledgement by. Empty for an
+    /// entity that declares none.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[];
+
     /// Whether this ingestor can honor `quiesce`, as its entity declares.
     fn supports_quiesce(&self, quiesce: &IngestQuiesceMode) -> bool
     where
@@ -971,6 +976,9 @@ pub trait IngestorEntityMetadata {
     /// The names a body may locate what it reads by instead of the declared locator, none for an
     /// entity that declares no alternative.
     fn alternative_locators(&self) -> &'static [LocatorDeclaration];
+
+    /// The outcomes the entity declares for specific answers of its outside system.
+    fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
 }
 
 entity_union! {
@@ -1055,6 +1063,11 @@ impl IngestorEntityKind {
         }
         locators.extend_from_slice(self.entity().alternative_locators());
         locators
+    }
+
+    /// The outcomes this pair declares for specific answers of its outside system.
+    pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
+        self.entity().external_outcomes()
     }
 
     /// The key a form identifies this pair by: its phrase in lower case, joined by a hyphen.

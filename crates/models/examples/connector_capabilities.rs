@@ -19,10 +19,11 @@ use nervix_models::{
     ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind, DeclaredBounds,
     DeclaredPolls, EmitterBatchLegality, EmitterBodyForm, EmitterEntityCapabilities,
     EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalCodeDeclaration,
-    HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, OmittedDeadline, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
-    RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    ExternalOutcomeDeclaration, HeaderModel, IngestorDrive, IngestorEntityCapabilities,
+    IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind, LocatorDeclaration, LocatorName,
+    OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity,
+    OtelValueField, PollIntakeBatch, RateLimitDeclaration, SYSLOG_FRAME_LIMITS,
+    SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -231,6 +232,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "headers": header_model(headers), "host": host_policy(kind, host),
         "position": position_class.as_ref(),
         "confirmation": acknowledgement_confirmation.as_ref(),
+        "external_outcomes": external_outcomes(kind.external_outcomes()),
         "bounds": bounds(declared_bounds), "template": template,
     })
 }
@@ -459,15 +461,18 @@ fn emitter(kind: EmitterEntityKind) -> Value {
 
 /// What an emitter entity declares its `error.external_code` holds.
 fn external_code_declaration(declared: ExternalCodeDeclaration) -> Value {
-    let outcomes: Vec<_> = declared
-        .outcomes
-        .iter()
-        .map(|rule| json!({"answer": rule.answer.to_string(), "outcome": rule.outcome.as_ref()}))
-        .collect();
     json!({
         "space": declared.space, "form": declared.form, "example": declared.example,
-        "outcomes": outcomes,
+        "outcomes": external_outcomes(declared.outcomes),
     })
+}
+
+/// The outcomes an entity declares for specific answers of its outside system, in their order.
+fn external_outcomes(declared: &[ExternalOutcomeDeclaration]) -> Value {
+    declared
+        .iter()
+        .map(|rule| json!({"answer": rule.answer.to_string(), "outcome": rule.outcome.as_ref()}))
+        .collect()
 }
 
 /// The frames an entity's transport carries, for an entity whose declaration states them.

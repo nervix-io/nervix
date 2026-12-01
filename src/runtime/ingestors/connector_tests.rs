@@ -1010,6 +1010,49 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
     assert_eq!(observations.lock().transient_clears, 1);
 }
 
+/// An ingestor names the entity it reads, with what refused or interrupted its lookup. Any other
+/// failure reads as its most specific cause.
+#[test]
+fn an_ingestor_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
+    use nervix_connector::{HostServiceError, MissingExternalEntity};
+
+    let resuming = |verification: EntityVerificationError| {
+        Report::new(HostServiceError::DnsNotInstalled)
+            .change_context(verification)
+            .change_context(IngestorError::Resume { connector: "fake" })
+    };
+    let missing = MissingExternalEntity {
+        kind: "topic",
+        name: "orders".to_owned(),
+    };
+    let MissingExternalEntity { kind, name } = missing.clone();
+    for (verification, described) in [
+        (
+            EntityVerificationError::Missing(missing),
+            "topic 'orders' does not exist",
+        ),
+        (
+            EntityVerificationError::Refused {
+                kind,
+                name: name.clone(),
+            },
+            "access to topic 'orders' was refused: the node DNS resolver is not installed",
+        ),
+        (
+            EntityVerificationError::Unavailable { kind, name },
+            "could not verify topic 'orders': the node DNS resolver is not installed",
+        ),
+    ] {
+        assert_eq!(ingestor_failure_reason(&resuming(verification)), described);
+    }
+    let unresolved = Report::new(HostServiceError::DnsNotInstalled)
+        .change_context(IngestorError::Resume { connector: "fake" });
+    assert_eq!(
+        ingestor_failure_reason(&unresolved),
+        "the node DNS resolver is not installed"
+    );
+}
+
 #[nervix_primitives::test]
 async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     use nervix_connector_fake::{ProvisionedTopic, ProvisionedTopicState};
@@ -1082,6 +1125,31 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
             .any(|error| error.contains("could not verify topic 'orders'"))
     );
 
+    topic.set_state(ProvisionedTopicState::Refused);
+    let denied = prepare_paced_ingestor(
+        &mut connector,
+        &mut host,
+        &connector_host,
+        &mut ready,
+        &mut failed_poll,
+        &mut shutdown,
+        &mut retry,
+    )
+    .await;
+    assert_eq!(denied, PacedIngestorAction::Restart);
+    assert!(!ready);
+    assert_eq!(
+        host.lifecycle.lock().transport_failures.last(),
+        Some(&(ConnectorOutcome::Misconfiguration, Duration::from_secs(1)))
+    );
+    assert!(
+        observations
+            .lock()
+            .reported_errors
+            .iter()
+            .any(|error| error.contains("access to topic 'orders' was refused"))
+    );
+
     topic.set_state(ProvisionedTopicState::Available);
     let recovered = prepare_paced_ingestor(
         &mut connector,
@@ -1095,7 +1163,7 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     .await;
     assert_eq!(recovered, PacedIngestorAction::Poll);
     assert!(ready);
-    assert_eq!(topic.attempts().checks, 3);
+    assert_eq!(topic.attempts().checks, 4);
     assert_eq!(observations.lock().transient_clears, 1);
 }
 
