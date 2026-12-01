@@ -43,7 +43,6 @@ mod ingestor;
 mod retirement;
 mod settings;
 use std::{
-    ffi::c_int,
     future::Future,
     num::{NonZeroU32, NonZeroU64},
     pin::Pin,
@@ -123,18 +122,6 @@ const LONGEST_MESSAGE_TIMEOUT_MILLIS: u32 = i32::MAX.unsigned_abs();
 )]
 const NANOS_PER_MILLI: u32 = 1_000_000;
 
-/// The longest single wait inside librdkafka's flush. A finish waits in such steps until its
-/// deadline.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the connector contract publishes that a Kafka finish waits inside the driver's \
-                  flush in steps of at most a second"
-    )
-)]
-const FLUSH_STEP: Duration = Duration::from_secs(1);
-
 /// The native queue byte limit, expressed by librdkafka in kibibytes.
 const QUEUE_CAPACITY_PROPERTY: &str = "queue.buffering.max.kbytes";
 
@@ -186,8 +173,8 @@ enum KafkaProducerState {
 }
 
 pub struct KafkaTopicEmitter {
-    /// Shared with the flush a finish runs on the runtime's blocking pool, which keeps the producer
-    /// until librdkafka's flush returns, and whichever lets it go last retires it.
+    /// Shared with the partition lookups the emitter admits, and whichever lets the producer go
+    /// last retires it.
     producer: KafkaProducerState,
     topic: Box<str>,
     mode: BrokerPublishingMode,
@@ -933,37 +920,6 @@ impl KafkaTopicEmitter {
             .attach_printable(description)
     }
 
-    /// Sends every record `producer` queues, whatever `linger.ms` says, until each is delivered
-    /// or `deadline` passes.
-    ///
-    /// librdkafka ignores `linger.ms` only while a flush call waits: each broker thread reads that
-    /// state when it next serves its partitions. rust-rdkafka's `Producer::flush` calls librdkafka's
-    /// flush with no wait and polls between calls, so a broker thread that does not serve within
-    /// that instant keeps lingering, and a loaded node reaches the deadline with every record still
-    /// queued. This waits inside librdkafka's flush instead, one step at a time, while the
-    /// producer's polling thread takes the delivery reports that let the flush end.
-    fn flush_until(producer: &KafkaProducer, deadline: Instant) -> Result<(), KafkaError> {
-        loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .unwrap_or(Duration::ZERO);
-            let step = remaining.min(FLUSH_STEP);
-            let step_millis = c_int::try_from(step.as_millis())
-                .assured("a flush step lasts at most FLUSH_STEP, one second of milliseconds");
-            let native = producer.client().native_ptr();
-            // SAFETY: `producer` keeps the librdkafka handle `native` alive for the whole call, and
-            // librdkafka lets any thread flush a producer while its polling thread polls it.
-            let answer = unsafe { rdkafka::bindings::rd_kafka_flush(native, step_millis) };
-            let code = RDKafkaErrorCode::from(answer);
-            if code == RDKafkaErrorCode::NoError {
-                return Ok(());
-            }
-            if code != RDKafkaErrorCode::OperationTimedOut || remaining.is_zero() {
-                return Err(KafkaError::Flush(code));
-            }
-        }
-    }
-
     /// How many records the producer holds whose delivery report librdkafka has not served yet.
     ///
     /// The errors, statistics and other events waiting in the producer's queue are not records, so
@@ -1075,45 +1031,36 @@ impl EmitterLifecycle for KafkaTopicEmitter {
 
     /// Flushes the producer's queue, which holds the records a `NO ACK` publish delivered and
     /// librdkafka has not sent yet, and the records of a confirmed publish its caller stopped
-    /// awaiting before it ended. A flush sends them at once, whatever `linger.ms` says.
+    /// awaiting before it ended. The flush sends them at once, whatever `linger.ms` says.
+    ///
+    /// librdkafka sends lingering records at once only while a call to its flush is in progress, and
+    /// that call parks its thread. The producer's own polling thread makes it, in turn with serving
+    /// the delivery reports, so a finish waits for the last report without a thread of its own:
+    /// nothing else on the node delays it, and it delays nothing else. A finish that is dropped ends
+    /// the flush, and the records that remain linger again.
     ///
     /// The outcome counts records alone, each until librdkafka serves its delivery report, and never
     /// the events waiting in the producer's queue beside them.
-    ///
-    /// The flush holds a handle of its own, so a flush that outlives this finish keeps the producer
-    /// until librdkafka's flush returns, and retires it if the emitter is gone by then.
     async fn finish(&mut self, deadline: Instant) -> EmitterFinishResult {
         if self.retained_records() == 0 {
             return Ok(EmitterFinish::NothingHeld);
         }
-        let producer = self.producer().clone();
-        let flushing =
-            nervix_primitives::task::spawn_blocking(move || Self::flush_until(&producer, deadline));
-        let flushed = flushing.await.map_err(|source| {
-            Report::new(source).change_context(EmitterFinishError::Flush { connector: KAFKA })
-        })?;
-        match flushed {
-            Ok(()) => Ok(EmitterFinish::Flushed),
-            Err(error @ KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut)) => {
-                let records = self.retained_records();
-                if records == 0 {
-                    // The flush waits until librdkafka holds no message, and librdkafka still holds
-                    // one while the polling thread serves its report, so a flush can give up after
-                    // the last record's report was served. Every record then left the producer.
-                    return Ok(EmitterFinish::Flushed);
-                }
-                Err(
-                    Report::new(error).change_context(EmitterFinishError::Unsent {
-                        connector: KAFKA,
-                        records,
-                    }),
-                )
-            }
-            Err(error) => {
-                Err(Report::new(error)
-                    .change_context(EmitterFinishError::Flush { connector: KAFKA }))
-            }
+        let producer = self.producer();
+        let flush = producer.flush_in_background();
+        let drained = timeout_at(deadline, producer.context().drained()).await;
+        drop(flush);
+        if drained.is_ok() {
+            return Ok(EmitterFinish::Flushed);
         }
+        let records = self.retained_records();
+        if records == 0 {
+            // The last report was served as the deadline passed.
+            return Ok(EmitterFinish::Flushed);
+        }
+        Err(Report::new(EmitterFinishError::Unsent {
+            connector: KAFKA,
+            records,
+        }))
     }
 }
 
