@@ -497,6 +497,7 @@ class InventoryTests(unittest.TestCase):
             "iceberg-staged-file-encoding",
             "iceberg-staging-file-spans",
             "sentry-prepared-envelopes",
+            "sentry-refused-envelopes",
             "sentry-event-models",
             "sentry-emitter-plan",
             "http-poll-response-headers",
