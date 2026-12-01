@@ -999,10 +999,10 @@ HTTP request-field compilation retains the VM report beneath the emitter's reque
 and attaches its safe message for diagnostics; an invalid request program never starts the emitter.
 
 A Prometheus query that fails is a `PrometheusQueryIngestorError` beneath `IngestorError::Read`, or
-beneath `IngestorError::Misconfigured` where only an operator repairs it: a request
-that could not be sent, a response whose announced length or body exceeds the ingestor's
-`MAX BODY SIZE`, a body that could not be read, a payload that does not decode, a query the API
-refuses, a status with nothing of the API's in its body, or a result a query ingestor does not read.
+beneath `IngestorError::Misconfigured` where only an operator repairs it: a request that could not be
+sent, a response whose announced length or body exceeds the ingestor's `MAX BODY SIZE`, a body that
+could not be read, a payload that does not decode, a query the API refuses, a status with nothing of
+the API's in its body, or a result a query ingestor does not read.
 The oversized response is `ResponseTooLarge`, which names the bound and never the body, such as
 `Prometheus query response exceeds MAX BODY SIZE 16MiB`. A refused query is a `PrometheusRejection`,
 whose HTTP status, `errorType` and `error` are typed fields read from the answer: the `errorType` is
@@ -1027,10 +1027,10 @@ credentials, so a request that could not be sent keeps Reqwest's error stripped 
 `QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a transient
 failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next poll queries
 again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:` line and polls
-again after the node's longest reconnect wait. A
-sample whose value or instant cannot be read fails only its own record, reported beside the poll's
-other messages. A value of `NaN`, `+Inf` or `-Inf` is not such a failure: it reaches the codec as the
-API's string, and a codec that refuses it reports a decode rejection.
+again after the node's longest reconnect wait. A sample whose value or instant cannot be read fails
+only its own record, reported beside the poll's other messages. A value of `NaN`, `+Inf` or `-Inf` is
+not such a failure: it reaches the codec as the API's string, and a codec that refuses it reports a
+decode rejection.
 
 Iceberg object storage retains the Iceberg storage error contract when it installs the node's
 HTTP resolver. Invalid object URLs are `DataInvalid`, and an unsupported Azure connection string
