@@ -62,6 +62,19 @@ fn external_outcomes_match_borrowed_codes_and_declared_text_fragments() {
         declaration.outcome_of(ExternalResponseCode::Code(&diagnostic)),
         None
     );
+    for answer in [
+        ExternalResponseCode::Code(&code),
+        ExternalResponseCode::Text(&diagnostic),
+        ExternalResponseCode::Number(503),
+        ExternalResponseCode::Number(502),
+    ] {
+        assert_eq!(
+            ExternalOutcomeDeclaration::outcome_of(declaration.outcomes, answer),
+            declaration.outcome_of(answer),
+            "{answer}"
+        );
+        assert_eq!(ExternalOutcomeDeclaration::outcome_of(&[], answer), None);
+    }
 }
 
 #[test]

@@ -23,8 +23,8 @@ use nervix_interconnect::{
     RemoteOperationFailure,
 };
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, DomainSchedule, EntityGateTargets,
-    ModelKind, ModelName, NodeRef, NodeUnitRef, Unit,
+    ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, ModelKind, ModelName,
+    NodeRef, NodeUnitRef, ScheduledDomain, Unit,
 };
 use nervix_primitives::{
     sync::Arc,
@@ -174,7 +174,7 @@ impl HeldJunction {
         }
     }
 
-    async fn committed_schedule(&self) -> DomainSchedule {
+    async fn committed(&self) -> ScheduledDomain {
         let schedule = self.service.inner.consensus.current_schedule().await;
         schedule
             .domain(&self.domain)
@@ -191,16 +191,16 @@ impl HeldJunction {
             .consensus
             .domain_planning_inputs(&self.domain)
             .await;
-        let mut schedule = self.committed_schedule().await;
+        let mut moved = self.committed().await;
         let EntityGateTargets::Units(units) = &self.targets else {
             unreachable!("the fixture holds one unit");
         };
         for member in units {
-            let node = schedule
-                .nodes
-                .get_mut(&member.node)
+            let placement = moved
+                .placement
+                .of_mut(&member.node)
                 .verified("the fixture scheduled the junction");
-            assert!(node.place_unit(
+            assert!(placement.place_unit(
                 member.unit,
                 Some(destination.clone()),
                 vec![destination.clone()],
@@ -209,7 +209,7 @@ impl HeldJunction {
         self.service
             .inner
             .consensus
-            .replace_domain_schedule(inputs, Some(schedule), None)
+            .change_domain_schedule(inputs.placement_change(Some(&moved)), None)
             .await
             .assured("the fixture's leader commits the move");
         self.service.inner.consensus.current_revision().await
@@ -325,14 +325,14 @@ async fn a_settled_release_waits_until_this_node_runs_the_committed_placement() 
         .assured("this node applies the committed move");
     fixture.wait_until_ended(&coordination).await;
 
-    let committed = fixture.committed_schedule().await;
+    let committed = fixture.committed().await;
     assert_eq!(
         fixture
             .service
             .inner
             .runtime
             .running_unit_owners(&fixture.domain, &fixture.targets),
-        Some(committed.unit_owners(&fixture.targets))
+        Some(committed.placement.unit_owners(&fixture.targets))
     );
     fixture.remove();
 }

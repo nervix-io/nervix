@@ -102,12 +102,13 @@ pub(super) fn node_ref(kind: ModelKind, name: &str) -> NodeRef {
 
 pub(super) fn preserve_schedule(
     _graph: Option<ActiveGraph>,
-    current: Option<&DomainSchedule>,
+    current: Option<&ScheduledDomain>,
     _attribution: &ImpactAttribution,
 ) -> Result<TransactionScheduleDecision, error_stack::Report<crate::registry::RegistryError>> {
     Ok(TransactionScheduleDecision {
         schedule: current.cloned(),
         ownership_moves: CanonicalImpactSet::default(),
+        depends_on: ChangeDependencies::default(),
     })
 }
 
@@ -120,8 +121,8 @@ fn set_partitions(count: std::num::NonZeroU16) -> Statement {
     })
 }
 
-fn schedule_moving_by_tenant_from_four_to_eight() -> DomainSchedule {
-    DomainSchedule::new(named("default"), Vec::new(), Vec::new()).with_partition_epochs(
+fn schedule_moving_by_tenant_from_four_to_eight() -> ScheduledDomain {
+    ScheduledDomain::new(named("default"), Vec::new(), Vec::new()).with_partition_epochs(
         std::collections::BTreeMap::from([(
             named("by_tenant"),
             nervix_models::ParametrizerPartitionEpoch::changed(
@@ -144,16 +145,16 @@ fn a_partition_count_change_is_planned_while_no_previous_count_is_moving() {
         operation,
     )
     .expect("a domain without a schedule accepts a partition count change");
-    let settled = DomainSchedule::new(named("default"), Vec::new(), Vec::new());
+    let settled = ScheduledDomain::new(named("default"), Vec::new(), Vec::new());
     ensure_branch_partitions_change_is_settled(
         &domain,
-        Some(&settled),
+        Some(&settled.schedule),
         &set_partitions(nonzero!(2u16)),
         operation,
     )
     .expect("a branch in its first epoch accepts a partition count change");
     let retired_schedule = schedule_moving_by_tenant_from_four_to_eight();
-    let mut retired = retired_schedule.clone();
+    let mut retired = retired_schedule.schedule.clone();
     for epoch in retired.partition_epochs.values_mut() {
         *epoch = epoch.retired();
     }
@@ -170,7 +171,7 @@ fn a_partition_count_change_is_planned_while_no_previous_count_is_moving() {
 fn a_partition_count_change_is_refused_while_the_previous_count_still_moves_keys() {
     let operation = TransactionOperationNumber::from_index(0).assured("the first index fits");
     let domain = named("default");
-    let moving = schedule_moving_by_tenant_from_four_to_eight();
+    let moving = schedule_moving_by_tenant_from_four_to_eight().schedule;
     let error = ensure_branch_partitions_change_is_settled(
         &domain,
         Some(&moving),
@@ -243,7 +244,7 @@ fn wasm_reset_fixture() -> (
 
 #[test]
 fn reset_is_an_ordered_effect_and_replanning_the_same_identity_keeps_its_generation() {
-    let (mut captured, statement, _) = wasm_reset_fixture();
+    let (mut captured, statement, request) = wasm_reset_fixture();
     let plan = Registry::plan_transaction(
         captured.clone(),
         std::slice::from_ref(&statement),
@@ -273,23 +274,63 @@ fn reset_is_an_ordered_effect_and_replanning_the_same_identity_keeps_its_generat
             .branches,
         Some(ConcreteBranchCoverage::Selected { .. })
     ));
-    let PlannedTransactionStepKind::ResetWasmState { schedule, .. } = &step.kind else {
+    let PlannedTransactionStepKind::ResetWasmState { units, .. } = &step.kind else {
         panic!("the reset must stay an effect even when no Model changes");
     };
-    captured.schedule = Some(DomainSchedule::clone(schedule));
-    let repeated = Registry::plan_transaction(captured, &[statement], 0, false, preserve_schedule)
-        .assured("the same request can be planned again after publication");
+    let Statement::ResetWasmState(reset) = &statement else {
+        panic!("the fixture is a WASM state reset");
+    };
+    let published = plan_fixture_reset(&captured, reset, &request);
+    assert_ne!(
+        Some(&published),
+        captured.schedule.as_ref(),
+        "a reset begins another generation of the state it clears"
+    );
+    captured.schedule = Some(published.clone());
+    assert_eq!(
+        plan_fixture_reset(&captured, reset, &request),
+        published,
+        "the same request never begins another generation"
+    );
+    let repeated = Registry::plan_transaction(
+        captured,
+        std::slice::from_ref(&statement),
+        0,
+        false,
+        preserve_schedule,
+    )
+    .assured("the same request can be planned again after publication");
     let repeated_step = repeated
         .first_step()
         .verified("one repeated reset forms one execution step");
     let PlannedTransactionStepKind::ResetWasmState {
-        schedule: repeated_schedule,
+        units: repeated_units,
         ..
     } = &repeated_step.kind
     else {
         panic!("a repeated reset retains its typed step");
     };
-    assert_eq!(repeated_schedule, schedule);
+    assert_eq!(repeated_units, units);
+}
+
+/// The domain of `captured` as a step that resets its processor under `request` leaves it.
+fn plan_fixture_reset(
+    captured: &TransactionPlanningSnapshot,
+    reset: &ResetWasmState,
+    request: &CommandExecutionReference,
+) -> ScheduledDomain {
+    let operation = TransactionOperationNumber::from_index(0).assured("the first index fits");
+    Registry::plan_wasm_state_reset(
+        reset,
+        &captured.domain.id,
+        captured.domain.status.clone(),
+        &captured.models,
+        captured.schedule.as_ref(),
+        request,
+        &ImpactAttribution::single(operation),
+    )
+    .assured("the captured schedule has the selected WASM processor")
+    .schedule
 }
 
 #[test]
@@ -330,8 +371,8 @@ fn reset_planning_requires_a_running_scheduled_processor() {
         .schedule
         .as_mut()
         .assured("the fixture has a captured schedule")
-        .nodes
-        .shift_remove(&node_ref(ModelKind::WasmProcessor, "filter_events"));
+        .take_node(&node_ref(ModelKind::WasmProcessor, "filter_events"))
+        .assured("the fixture schedules the named WASM processor");
     let error = Registry::plan_transaction(
         missing_execution,
         std::slice::from_ref(&statement),
@@ -374,22 +415,27 @@ fn reset_planning_rejects_a_second_identity_while_the_first_is_publishing() {
         .schedule
         .as_mut()
         .assured("the fixture has a scheduled WASM processor");
-    let node = schedule
+    let parametrization = schedule
+        .schedule
         .nodes
-        .get_mut(&entity)
-        .assured("the fixture schedules the named WASM processor");
-    let parametrization = node
+        .get(&entity)
+        .assured("the fixture schedules the named WASM processor")
         .resolved_parametrization
-        .as_ref()
+        .clone()
         .assured("the fixture resolves the WASM processor branch");
     let selected = reset
         .scope
-        .resolve(parametrization)
+        .resolve(&parametrization)
         .assured("the fixture selects the declared branch field");
-    assert!(node.begin_wasm_state_reset(
+    let processor = schedule
+        .placement
+        .of_mut(&entity)
+        .assured("the fixture places the named WASM processor");
+    assert!(processor.begin_wasm_state_reset(
         first_request,
         selected.reset_scope(),
         nervix_models::WasmStateResetReason::Transaction,
+        Some(&parametrization),
     ));
     captured.operation_references[0] = CommandExecutionReference::parse("reset-filter-again")
         .assured("the second fixed reference satisfies the command identity grammar");
@@ -580,6 +626,7 @@ fn ownership_moves_raise_a_running_step_to_entity_pause() {
                     destination: destination.clone(),
                     attribution: attribution.clone(),
                 }]),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -608,6 +655,14 @@ fn stopped_schedule_move_keeps_the_execution_gate_without_reporting_a_pause() {
         .assured("the source node fixture is an identifier-shaped literal");
     let destination = ClusterNodeName::parse("node-b")
         .assured("the destination node fixture is an identifier-shaped literal");
+    let depends_on = ChangeDependencies {
+        units: BTreeSet::from([NodeUnitRef::new(
+            node_ref(ModelKind::Junction, "judged"),
+            nervix_models::Unit::SINGLE,
+        )]),
+        runs: BTreeSet::from([source.clone(), destination.clone()]),
+    };
+    let decided = depends_on.clone();
     let statement = Statement::AlterRelay(AlterRelay {
         relay: named("events"),
         operations: vec![AlterRelayOperation::SetCapacity {
@@ -642,6 +697,7 @@ fn stopped_schedule_move_keeps_the_execution_gate_without_reporting_a_pause() {
                     destination: destination.clone(),
                     attribution: attribution.clone(),
                 }]),
+                depends_on: decided.clone(),
             })
         },
     )
@@ -662,17 +718,26 @@ fn stopped_schedule_move_keeps_the_execution_gate_without_reporting_a_pause() {
     let ownership_transition_ids =
         BTreeMap::from([(step.impact.operations().first(), "transition-1".to_string())]);
     let commit = plan.commit_plan("tx".to_string(), &ownership_transition_ids);
-    let TransactionCommitStepKind::Models { schedule, .. } = &commit.steps[0].kind else {
+    let TransactionCommitStepKind::Models {
+        writes,
+        depends_on: frozen,
+        ..
+    } = &commit.steps[0].kind
+    else {
         unreachable!("the relay alteration commits one model step");
     };
-    let schedule = schedule
-        .as_deref()
-        .verified("the scheduled relay alteration retains its target schedule");
-    let transition = schedule
-        .nodes
-        .get(&expected_moved)
-        .and_then(|node| node.single_unit().ownership_transition.as_ref())
-        .verified("the admitted target schedule freezes its ownership transition");
+    assert_eq!(
+        frozen, &depends_on,
+        "the admitted step freezes what its decision depends on besides its writes"
+    );
+    let moved = nervix_models::NodeUnitRef::new(expected_moved, nervix_models::Unit::SINGLE);
+    let Some(nervix_models::UnitWrite::Place(placed)) = writes.units.get(&moved) else {
+        unreachable!("the scheduled relay alteration places the unit it moves");
+    };
+    let transition = placed
+        .ownership_transition
+        .as_ref()
+        .verified("the admitted writes freeze the ownership transition");
     assert_eq!(transition.source.as_str(), "node-a");
     assert_eq!(transition.destination.as_str(), "node-b");
     assert_eq!(transition.state_recovery.as_ref(), "complete");
@@ -747,6 +812,7 @@ fn a_run_that_changes_only_labels_keeps_every_unit_where_the_current_schedule_pl
     };
     let mut expected = current;
     expected
+        .schedule
         .nodes
         .get_mut(&schema_node)
         .assured("the fixture schedules its schema")
@@ -754,6 +820,7 @@ fn a_run_that_changes_only_labels_keeps_every_unit_where_the_current_schedule_pl
         .labels_mut()
         .clone_from(&label_map(serde_json::json!({ "owner": "Platform" })));
     expected
+        .schedule
         .nodes
         .get_mut(&relay_node)
         .assured("the fixture schedules its relay")
@@ -913,6 +980,7 @@ fn entity_pause_report_and_execution_share_the_exact_affected_graph() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -1047,6 +1115,7 @@ fn schedule_reassignment_raises_a_dynamic_change_to_an_entity_pause() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -1108,6 +1177,7 @@ fn schedule_rebuild_raises_entity_creation_to_a_domain_pause() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )
@@ -1177,6 +1247,7 @@ fn drop_recreate_retains_both_sides_of_a_rewired_graph() {
                         .assured("the fixture topology resolves")
                 }),
                 ownership_moves: CanonicalImpactSet::default(),
+                depends_on: ChangeDependencies::default(),
             })
         },
     )

@@ -130,30 +130,41 @@ fn render_cluster_schedule_lines(
     }
 
     let mut lines = Vec::new();
-    for domain in schedule.domains.values() {
-        if domain.nodes.is_empty() {
-            lines.push(format!("- domain={} nodes=none", domain.domain.as_str()));
+    for (domain, scheduled) in &schedule.domains {
+        if scheduled.schedule.nodes.is_empty() {
+            lines.push(format!("- domain={} nodes=none", domain.as_str()));
             continue;
         }
 
         // One line per unit: a node without partitions keeps its one line, and each partition of
-        // a partitioned relay names its own owner and replicas.
-        for node in domain.nodes.values() {
-            for (unit, scheduled) in &node.units {
-                let owner = match node.unit_execution_node(*unit) {
+        // a partitioned relay names its own owner and replicas. A declaration nothing executes,
+        // such as a schema, has no units and one line that names no node.
+        for placed in scheduled.nodes() {
+            let node = placed.node;
+            if !node.kind().is_schedulable() {
+                lines.push(format!(
+                    "- domain={} kind={} name={} owner=- replicas=-",
+                    domain.as_str(),
+                    node.kind().as_str(),
+                    node.identifier.as_str(),
+                ));
+                continue;
+            }
+            for (unit, placement) in &placed.placement.units {
+                let owner = match placed.unit_execution_node(*unit) {
                     Some(owner) => owner.as_str(),
                     None => "-",
                 };
                 lines.push(format!(
                     "- domain={} kind={} name={}{} owner={owner} replicas={}{}{}",
-                    domain.domain.as_str(),
+                    domain.as_str(),
                     node.kind().as_str(),
                     node.identifier.as_str(),
                     unit.status_field(),
-                    format_schedule_status_replicas(scheduled),
-                    format_ownership_transition(scheduled),
+                    format_schedule_status_replicas(placement),
+                    format_ownership_transition(placement),
                     node_rules.fields(
-                        &domain.domain,
+                        domain,
                         &nervix_models::NodeUnitRef::new(node.identity(), *unit)
                     )
                 ));

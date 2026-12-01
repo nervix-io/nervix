@@ -1064,13 +1064,15 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime) fn install_schedule_state_identities(&self, schedule: &DomainSchedule) {
-        let nodes = schedule
-            .nodes
-            .values()
-            .map(|node| ExecutionNode::from_scheduled(node, schedule))
+    pub(in crate::runtime) fn install_schedule_state_identities(
+        &self,
+        scheduled: &ScheduledDomain,
+    ) {
+        let nodes = scheduled
+            .nodes()
+            .map(|placed| ExecutionNode::from_scheduled(placed, scheduled))
             .collect::<Vec<_>>();
-        self.install_state_identities_from_nodes(&schedule.domain, nodes.iter());
+        self.install_state_identities_from_nodes(scheduled.domain(), nodes.iter());
     }
 
     /// Before cluster assignment, preserve an existing guest-state generation while installing
@@ -1126,13 +1128,12 @@ impl Runtime {
     pub(in crate::runtime) fn install_state_identities_from_graph(
         &self,
         domain: &DomainName,
-        nodes: &[ScheduledNode],
+        nodes: &[NodeSchedule],
     ) {
-        let schedule = DomainSchedule::new(domain.clone(), nodes.to_vec(), Vec::new());
-        let nodes = schedule
-            .nodes
-            .values()
-            .map(|node| ExecutionNode::from_scheduled(node, &schedule))
+        let scheduled = ScheduledDomain::new(domain.clone(), nodes.to_vec(), Vec::new());
+        let nodes = scheduled
+            .nodes()
+            .map(|placed| ExecutionNode::from_scheduled(placed, &scheduled))
             .collect::<Vec<_>>();
         self.install_state_identities_from_unplaced_nodes(domain, nodes.iter());
     }

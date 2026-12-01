@@ -9,12 +9,22 @@ use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_connector::{EntityVerificationError, EntityVerificationResult, MissingExternalEntity};
 use nervix_primitives::sync::{Arc, blocking::Mutex};
+use thiserror::Error;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ProvisionedTopicState {
     Available,
     Missing,
+    /// The client may not reach the topic, whether or not it exists.
+    Refused,
     Unreachable,
+}
+
+/// What the fake broker answers a client that may not reach a topic with.
+#[derive(Debug, Error)]
+#[error("the fake broker does not let the client read topic '{topic}'")]
+struct TopicAccessRefused {
+    topic: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,6 +129,13 @@ impl ProvisionedTopic {
             ProvisionedTopicState::Missing => Err(Report::new(EntityVerificationError::Missing(
                 self.missing_entity(),
             ))),
+            ProvisionedTopicState::Refused => Err(Report::new(TopicAccessRefused {
+                topic: self.name.clone(),
+            })
+            .change_context(EntityVerificationError::Refused {
+                kind: "topic",
+                name: self.name.clone(),
+            })),
             ProvisionedTopicState::Unreachable => {
                 Err(Report::new(EntityVerificationError::Unavailable {
                     kind: "topic",

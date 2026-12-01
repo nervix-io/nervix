@@ -5,6 +5,7 @@ mod keyspace_name_tests;
 mod licensing_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod schedule_record_tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,11 +16,11 @@ use std::{
 use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainSchedule, DomainStartPoint,
-    DomainState, DomainStatus, GeneralErrorPolicy, Model, NodeParametrization, ProcessorInputs,
-    ProcessorOutputs, RelayName, ResourceName, ResourceNodeState, ResourceNodeStatus,
-    ResourceReplicaKey, ScheduledNode, SchemaFingerprint, WasmProcessorLimits, WasmProcessorName,
-    WasmStateGeneration,
+    CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
+    DomainStatus, DomainWrites, GeneralErrorPolicy, Model, NodeParametrization, NodeSchedule,
+    ProcessorInputs, ProcessorOutputs, RelayName, ResourceName, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
+    WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
 };
 use openraft::{
     entry::RaftEntry as _, storage::RaftLogStorageExt as _, type_config::TypeConfigExt as _,
@@ -289,6 +290,16 @@ struct Harness {
 }
 
 impl Harness {
+    /// The change that leaves `domain` scheduled as `after`, planned from the applied state.
+    fn schedule_change(
+        &self,
+        domain: &DomainName,
+        after: Option<&ScheduledDomain>,
+    ) -> Box<crate::DomainChange> {
+        let inputs = self.store.inner.state().domain_planning_inputs(domain);
+        Box::new(inputs.placement_change(after))
+    }
+
     fn command_reference(index: u64) -> nervix_models::CommandExecutionReference {
         nervix_models::CommandExecutionReference::parse(format!(
             "018bcfe5-6800-7000-8000-{index:012x}"
@@ -519,7 +530,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
 -> TestResult {
     let mut harness = Harness::with_committed_parameters().await?;
     let domain = Harness::domain("tenant");
-    let processor = ScheduledNode::new(
+    let processor = NodeSchedule::new(
         Model::WasmProcessor(CreateWasmProcessor {
             labels: Default::default(),
             name: WasmProcessorName::parse("guest")?,
@@ -542,7 +553,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
         }),
         SchemaFingerprint::from_digest([1; 32]),
     );
-    let created = DomainSchedule::new(domain.id.clone(), [processor.clone()], vec![]);
+    let created = ScheduledDomain::new(domain.id.clone(), [processor.clone()], vec![]);
     harness
         .apply(
             2,
@@ -552,18 +563,13 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
             },
         )
         .await?;
-    let create_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+    let creation = harness.schedule_change(&domain.id, Some(&created));
     harness
         .apply(
             3,
-            ConsensusCommand::ReplaceDomainSchedule {
+            ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: Box::new(create_inputs),
-                schedule: Some(Box::new(created)),
+                change: creation,
                 mutation: None,
             },
         )
@@ -608,60 +614,47 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
 
     let branch = BranchKeyFingerprint::new([3; 32]);
     let mut transitioned = processor;
-    transitioned.begin_wasm_branch_state_generation(branch);
-    let branch_schedule = DomainSchedule::new(domain.id.clone(), [transitioned.clone()], vec![]);
-    transitioned.begin_wasm_state_generation();
+    transitioned
+        .placement
+        .begin_wasm_branch_state_generation(branch, None);
+    let branch_schedule = ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);
+    transitioned.placement.begin_wasm_state_generation();
     let every_branch_schedule =
-        DomainSchedule::new(domain.id.clone(), [transitioned.clone()], vec![]);
-    let branch_transition_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+        ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);
+    let branch_transition = harness.schedule_change(&domain.id, Some(&branch_schedule));
     harness
         .apply(
             5,
-            ConsensusCommand::ReplaceDomainSchedule {
+            ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: Box::new(branch_transition_inputs),
-                schedule: Some(Box::new(branch_schedule.clone())),
+                change: branch_transition,
                 mutation: Some(Box::new(lease.clone())),
             },
         )
         .await?;
-    let rejected_transition_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+    let rejected_transition = harness.schedule_change(&domain.id, Some(&every_branch_schedule));
     harness
         .apply(
             6,
-            ConsensusCommand::ReplaceDomainSchedule {
+            ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: Box::new(rejected_transition_inputs),
-                schedule: Some(Box::new(every_branch_schedule.clone())),
+                change: rejected_transition,
                 mutation: None,
             },
         )
         .await?;
     assert_eq!(
-        harness.store.inner.state().schedule.domain(&domain.id),
-        Some(&branch_schedule),
+        harness.store.inner.state().schedule.scheduled(&domain.id),
+        Some(branch_schedule),
         "a generation transition published without the domain mutation lease must not apply"
     );
-    let every_branch_transition_inputs = harness
-        .store
-        .inner
-        .state()
-        .domain_planning_inputs(&domain.id);
+    let every_branch_transition = harness.schedule_change(&domain.id, Some(&every_branch_schedule));
     harness
         .apply(
             7,
-            ConsensusCommand::ReplaceDomainSchedule {
+            ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: Box::new(every_branch_transition_inputs),
-                schedule: Some(Box::new(every_branch_schedule.clone())),
+                change: every_branch_transition,
                 mutation: Some(Box::new(lease)),
             },
         )
@@ -671,13 +664,13 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
     let recovered = harness.store.inner.state();
     let recovered_schedule = recovered
         .schedule
-        .domain(&domain.id)
+        .scheduled(&domain.id)
         .ok_or("the committed schedule must recover")?;
-    assert_eq!(recovered_schedule, &every_branch_schedule);
-    let Some(recovered_processor) = recovered_schedule.nodes.values().next() else {
+    assert_eq!(recovered_schedule, every_branch_schedule);
+    let Some(recovered_processor) = recovered_schedule.nodes().next() else {
         return Err("the recovered schedule must carry the WASM processor".into());
     };
-    let Some(generations) = recovered_processor.wasm_state_generations() else {
+    let Some(generations) = recovered_processor.placement.wasm_state_generations() else {
         return Err("the recovered WASM processor must carry its generations".into());
     };
     let third = WasmStateGeneration::try_from(3)?;
@@ -692,7 +685,7 @@ async fn record_state_and_applied_position_recover_together_at_each_boundary() -
         nervix_primitives::task::consume_budget().await;
         let mut harness = Harness::with_committed_parameters().await?;
         let domain = Harness::domain("tenant");
-        let schedule = DomainSchedule::new(domain.id.clone(), [], vec![]);
+        let schedule = ScheduledDomain::new(domain.id.clone(), [], vec![]);
         harness
             .apply(
                 2,
@@ -702,18 +695,13 @@ async fn record_state_and_applied_position_recover_together_at_each_boundary() -
                 },
             )
             .await?;
-        let inputs = harness
-            .store
-            .inner
-            .state()
-            .domain_planning_inputs(&domain.id);
+        let change = harness.schedule_change(&domain.id, Some(&schedule));
         harness
             .apply(
                 3,
-                ConsensusCommand::ReplaceDomainSchedule {
+                ConsensusCommand::ChangeDomainSchedule {
                     tenure: None,
-                    inputs: Box::new(inputs),
-                    schedule: Some(Box::new(schedule.clone())),
+                    change,
                     mutation: None,
                 },
             )
@@ -755,8 +743,8 @@ async fn record_state_and_applied_position_recover_together_at_each_boundary() -
                     Some(&changed_domain)
                 );
                 assert_eq!(
-                    recovered.schedule.domain(&changed_domain.id),
-                    Some(&schedule)
+                    recovered.schedule.scheduled(&changed_domain.id),
+                    Some(schedule)
                 );
                 assert_eq!(recovered.runtime_revision, 4);
                 assert_eq!(
@@ -2134,9 +2122,9 @@ async fn power_loss_discards_unsynced_records_and_keeps_whole_synced_revisions()
         let mut preceding = StateMachineData::default();
         let domain = Harness::domain("tenant");
         preceding.domains.insert(domain.id.clone(), domain.clone());
-        preceding.schedule.domains.insert(
-            domain.id.clone(),
-            DomainSchedule::new(domain.id.clone(), [], vec![]),
+        preceding.schedule_domain(
+            &domain.id,
+            Some(&ScheduledDomain::new(domain.id.clone(), [], vec![])),
         );
         preceding.last_applied_log_id = Some(Harness::log_id(1));
         let mut batch = DurableBatch::new(&working_set.reservation)?;
@@ -2148,7 +2136,7 @@ async fn power_loss_discards_unsynced_records_and_keeps_whole_synced_revisions()
         batch.commit(&disk)?;
         let preceding_image = disk.state.lock().durable.clone();
         let mut succeeding = preceding.clone();
-        succeeding.schedule.domains.remove(&domain.id);
+        succeeding.schedule_domain(&domain.id, None);
         succeeding
             .domains
             .get_mut(&domain.id)
@@ -2187,14 +2175,14 @@ async fn replica_update_writes_one_record_and_metadata_amid_unrelated_graphs() -
     for index in 0..10_000 {
         let domain = Harness::domain(&format!("tenant_{index}"));
         preceding.domains.insert(domain.id.clone(), domain.clone());
-        preceding.schedule.domains.insert(
-            domain.id.clone(),
-            DomainSchedule::new(domain.id, [], vec![]),
+        preceding.schedule_domain(
+            &domain.id,
+            Some(&ScheduledDomain::new(domain.id.clone(), [], vec![])),
         );
     }
     let mut graph_nodes = Vec::new();
     for index in 0..10_000 {
-        graph_nodes.push(nervix_models::ScheduledNode::new(
+        graph_nodes.push(NodeSchedule::new(
             nervix_models::Model::Schema(nervix_models::CreateSchema {
                 labels: Default::default(),
                 name: nervix_models::SchemaName::parse(&format!("schema_{index}"))?,
@@ -2209,9 +2197,13 @@ async fn replica_update_writes_one_record_and_metadata_amid_unrelated_graphs() -
         ));
     }
     let graph_domain = DomainName::try_from("tenant_9999")?;
-    preceding.schedule.domains.insert(
-        graph_domain.clone(),
-        DomainSchedule::new(graph_domain, graph_nodes, vec![]),
+    preceding.schedule_domain(
+        &graph_domain,
+        Some(&ScheduledDomain::new(
+            graph_domain.clone(),
+            graph_nodes,
+            vec![],
+        )),
     );
     let mut succeeding = preceding.clone();
     let replica = ResourceNodeStatus {
@@ -2559,9 +2551,7 @@ async fn reclaimed_command_retry_fence_survives_snapshot_installation() -> TestR
 
 #[nervix_primitives::test]
 async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_position() -> TestResult {
-    use nervix_models::{
-        DomainSchedule, DropModel, ModelKind, ModelName, Statement, Timestamp, UserName,
-    };
+    use nervix_models::{DropModel, ModelKind, ModelName, Statement, Timestamp, UserName};
 
     use crate::{
         ReplicatedTransaction, TransactionActivity, TransactionCommandResult, TransactionOutcome,
@@ -2573,7 +2563,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
         let mut harness = Harness::with_committed_parameters().await?;
         let domain = Harness::domain("tenant");
         // The transaction's one model step drops a VHOST and publishes this schedule.
-        let schedule = DomainSchedule::new(domain.id.clone(), Vec::new(), Vec::new());
+        let schedule = ScheduledDomain::new(domain.id.clone(), Vec::new(), Vec::new());
         let owner = UserName::parse("operator")?;
         let at = Timestamp::from_unix_nanos(1);
         let activity = TransactionActivity::from_timeout(at, Duration::from_secs(60));
@@ -2634,7 +2624,8 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
             )
             .await?;
         let mut commit_plan = crate::transaction::test_commit_plan("transaction", 1);
-        commit_plan.steps[0].kind = crate::transaction::test_schedule_step(&schedule);
+        let writes = DomainWrites::between(None, Some(&schedule));
+        commit_plan.steps[0].kind = crate::transaction::test_schedule_step(&writes);
         let preview = commit_plan.preview.clone();
         let planned_step = commit_plan.steps[0].clone();
         let commit_plan = crate::transaction_plan::test_admission_plan(
@@ -2677,13 +2668,9 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
             .ok_or("committing transaction mutation lease missing")?;
         assert_eq!(mutation.recovery_fence().revision(), 5);
         assert_eq!(preceding.domain_mutations.get(&domain.id), Some(&mutation));
-        let inputs = Box::new(
-            harness
-                .store
-                .inner
-                .state()
-                .domain_planning_inputs(&domain.id),
-        );
+        let change = preceding
+            .domain_planning_inputs(&domain.id)
+            .model_change(Some(&schedule));
         let mut applying_impact = planned_step.impact.clone();
         *applying_impact.actual_mut() = nervix_models::ActualExecutionStepImpact::applying();
         let command = ConsensusCommand::AdvanceTransactionCommit {
@@ -2703,9 +2690,8 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
                     admission: None,
                 },
             }),
-            effect: Some(Box::new(TransactionStepEffect::ReplaceDomainSchedule {
-                inputs,
-                schedule: Some(Box::new(schedule.clone())),
+            effect: Some(Box::new(TransactionStepEffect::ChangeDomainSchedule {
+                change: Box::new(change),
             })),
             completion: Some(TransactionOutcome::Committed),
         };
@@ -2771,7 +2757,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
                         .effect_revision,
                     6
                 );
-                assert_eq!(state.schedule.domain(&domain.id), Some(&schedule));
+                assert_eq!(state.schedule.scheduled(&domain.id), Some(schedule));
                 assert_eq!(state.runtime_revision, 6);
                 assert_eq!(state.last_applied_log_id, Some(Harness::log_id(6)));
                 harness

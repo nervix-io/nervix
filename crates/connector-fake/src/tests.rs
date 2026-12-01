@@ -29,7 +29,7 @@ async fn opening_consumes_only_the_selected_instance() {
         ),
     ]));
     let host = FakeIngestorHost::default().host();
-    let mut opened = FakeIngestor::open(&plan, &host, 0)
+    let mut opened = FakeIngestor::open(plan.clone(), &host, 0)
         .await
         .assured("instance zero is configured");
     opened
@@ -37,10 +37,10 @@ async fn opening_consumes_only_the_selected_instance() {
         .await
         .assured("the configured instance closes");
     assert!(
-        FakeIngestor::open(&plan, &host, 0).await.is_err(),
+        FakeIngestor::open(plan.clone(), &host, 0).await.is_err(),
         "an instance opens once"
     );
-    let error = match FakeIngestor::open(&plan, &host, 1).await {
+    let error = match FakeIngestor::open(plan, &host, 1).await {
         Err(error) => error,
         Ok(_) => panic!("instance one's refusal must survive opening instance zero"),
     };

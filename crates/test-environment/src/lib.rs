@@ -59,6 +59,8 @@ mod http_readiness;
 mod postgres_clients;
 mod pulsar_auth;
 mod reaper;
+mod redis;
+pub mod restartable_kafka;
 pub mod restartable_pulsar;
 pub mod restartable_rabbitmq;
 
@@ -66,6 +68,7 @@ use collector_output::{CollectorFollower, CollectorOutput};
 use http_readiness::HttpReadiness;
 pub use postgres_clients::PostgresClients;
 use reaper::ResourceReaper;
+use restartable_kafka::KafkaRun;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const REUSABLE_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -84,6 +87,7 @@ const OTEL_COLLECTOR_CONFIG: &[u8] =
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("http_readiness.rs"),
+    include_bytes!("redis.rs"),
     include_bytes!("../../../docker/clickhouse/https.xml"),
     include_bytes!("../../../docker/mock-server/Dockerfile"),
     include_bytes!("../../../docker/mock-server/app.py"),
@@ -496,6 +500,10 @@ impl DependencyEnvironment {
     }
 
     pub async fn start_kafka(&mut self) -> io::Result<()> {
+        self.start_kafka_running(KafkaRun::Once).await
+    }
+
+    async fn start_kafka_running(&mut self, run: KafkaRun) -> io::Result<()> {
         if !self.mark_starting("kafka").await? {
             return Ok(());
         }
@@ -504,9 +512,8 @@ impl DependencyEnvironment {
         let container_name = self.container_name("kafka");
         let container = self
             .start_container("kafka", KAFKA_PLAINTEXT_PORT, "Kafka", || {
-                KafkaImage::new(container_name.clone())
+                let request = KafkaImage::new(container_name.clone(), run)
                     .with_container_name(&container_name)
-                    .with_network(&network)
                     .with_copy_to(
                         "/etc/kafka/secrets/kafka.keystore.p12",
                         tls.kafka_keystore.clone(),
@@ -519,7 +526,8 @@ impl DependencyEnvironment {
                         "/etc/kafka/secrets/kafka_key_creds",
                         KAFKA_KEYSTORE_PASSWORD.as_bytes().to_vec(),
                     )
-                    .with_startup_timeout(STARTUP_TIMEOUT)
+                    .with_startup_timeout(STARTUP_TIMEOUT);
+                run.resolve_itself(request, &container_name, &network)
             })
             .await?;
         let plaintext_port = container
@@ -664,43 +672,6 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
             RABBITMQ_MANAGEMENT_ADDR,
             format!("http://127.0.0.1:{management_port}"),
         );
-        self.containers.push(RunningContainer::Generic(container));
-        Ok(())
-    }
-
-    pub async fn start_redis(&mut self) -> io::Result<()> {
-        if !self.mark_starting("redis").await? {
-            return Ok(());
-        }
-        let tls = self.ensure_tls()?.clone();
-        let container = self
-            .start_container("redis", 6379.tcp(), "Redis", || {
-                GenericImage::new("redis", "7")
-                    .with_exposed_port(6379.tcp())
-                    .with_exposed_port(6380.tcp())
-                    .with_wait_for(WaitFor::message_on_either_std(
-                        "Ready to accept connections",
-                    ))
-                    .with_copy_to(
-                        "/usr/local/etc/redis/redis.conf",
-                        include_bytes!("../../../docker/redis/redis.conf").to_vec(),
-                    )
-                    .with_copy_to("/etc/redis/certs/ca.pem", tls.ca_pem.clone())
-                    .with_copy_to("/etc/redis/certs/node.pem", tls.node_pem.clone())
-                    .with_copy_to(
-                        CopyTargetOptions::new("/etc/redis/certs/node-key.pem").with_mode(0o644),
-                        tls.node_key_pem.clone(),
-                    )
-                    .with_cmd(["redis-server", "/usr/local/etc/redis/redis.conf"])
-                    .with_startup_timeout(STARTUP_TIMEOUT)
-            })
-            .await?;
-        let port = mapped_port(&container, 6379, "Redis").await?;
-        let tls_port = mapped_port(&container, 6380, "Redis TLS").await?;
-        self.endpoints
-            .insert(REDIS_ADDR, format!("redis://127.0.0.1:{port}/"));
-        self.endpoints
-            .insert(REDIS_TLS_ADDR, format!("rediss://127.0.0.1:{tls_port}/"));
         self.containers.push(RunningContainer::Generic(container));
         Ok(())
     }
@@ -2746,10 +2717,11 @@ fn testcontainers_error(operation: &'static str) -> impl FnOnce(TestcontainersEr
 struct KafkaImage {
     env: BTreeMap<String, String>,
     docker_host: String,
+    run: KafkaRun,
 }
 
 impl KafkaImage {
-    fn new(docker_host: String) -> Self {
+    fn new(docker_host: String, run: KafkaRun) -> Self {
         let env = [
             ("KAFKA_NODE_ID", "1"),
             ("KAFKA_PROCESS_ROLES", "broker,controller"),
@@ -2775,9 +2747,14 @@ impl KafkaImage {
             ("KAFKA_SSL_KEYSTORE_TYPE", "PKCS12"),
         ]
         .into_iter()
+        .chain(run.heap())
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
-        Self { env, docker_host }
+        Self {
+            env,
+            docker_host,
+            run,
+        }
     }
 
     fn advertised_listeners(&self, plaintext_port: u16, tls_port: u16) -> String {
@@ -2834,7 +2811,8 @@ impl Image for KafkaImage {
         let advertised_listeners = self.advertised_listeners(plaintext_port, tls_port);
         let script = format!(
             "#!/usr/bin/env bash\nset -eu\nexport \
-             KAFKA_ADVERTISED_LISTENERS={advertised_listeners}\nexec /etc/kafka/docker/run\n"
+             KAFKA_ADVERTISED_LISTENERS={advertised_listeners}\n{}",
+            self.run.launch()
         );
         Ok(vec![
             ExecCommand::new(vec![
@@ -2861,9 +2839,9 @@ mod tests {
     use error_stack::Report;
 
     use super::{
-        ClientError, ContainerTeardownError, DockerError, KafkaImage, TEST_CONCURRENCY_FACTOR_ENV,
-        TeardownFailures, TestParallelism, TestParallelismArgs, TestcontainersError,
-        host_port_bind_conflict,
+        ClientError, ContainerTeardownError, DockerError, KafkaImage, KafkaRun,
+        TEST_CONCURRENCY_FACTOR_ENV, TeardownFailures, TestParallelism, TestParallelismArgs,
+        TestcontainersError, host_port_bind_conflict,
     };
 
     #[derive(clap::Parser)]
@@ -2953,7 +2931,7 @@ mod tests {
 
     #[test]
     fn kafka_advertises_separate_host_and_docker_listeners() {
-        let image = KafkaImage::new("nervix-kafka-run".to_string());
+        let image = KafkaImage::new("nervix-kafka-run".to_string(), KafkaRun::Once);
 
         assert_eq!(
             image.advertised_listeners(32_001, 32_002),

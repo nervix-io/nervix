@@ -81,9 +81,9 @@ pub(super) struct IngestorRuntime {
     pub(super) shutdown: watch::Sender<bool>,
     pub(super) parametrized: Vec<Arc<IngestorRouteRuntime>>,
     pub(super) tasks: Vec<JoinHandle<()>>,
-    /// The originator a domain-offset Kafka ingestor commits through, which schedule application
-    /// replaces while this instance runs; absent for every other ingestor.
-    pub(super) domain_offsets: Option<StdArc<KafkaOffsetOriginatorSlot>>,
+    /// The originator the unit commits its domain offsets through, which a rebind of the offsets
+    /// replaces while the unit runs; absent for a unit that keeps none.
+    pub(super) domain_offsets: Option<StdArc<UnitOffsetOriginator>>,
 }
 
 /// A locally owned input that the committed revision replaces or removes. Both sides are typed
@@ -400,7 +400,7 @@ impl Runtime {
             }));
         };
 
-        // The stopped instance's originator ends with it, so no reassignment reaches it again.
+        // The unit is no longer running, so no later rebind hands it another originator.
         let IngestorRuntime {
             shutdown,
             parametrized,
@@ -694,10 +694,10 @@ mod tests {
     use nervix_models::{
         ClientConfigEntry, ClientName, ClusterNodeName, ClusterSchedule, CodecName,
         CodecWireFormat, CreateClientMqtt, CreateCodec, CreateIngestor, CreateJsonWireSchema,
-        CreateRelay, CreateSchema, DomainConfig, DomainPace, DomainSchedule, DomainState,
-        DomainStatus, GeneralErrorPolicy, IngestorEntity, IngestorName, JsonType, ModelKind,
-        MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, ParseAsType,
-        ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, RouteParametrization,
+        CreateRelay, CreateSchema, DomainConfig, DomainPace, DomainState, DomainStatus,
+        GeneralErrorPolicy, IngestorEntity, IngestorName, JsonType, ModelKind, MqttIngestMode,
+        MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, ParseAsType, ProcessorOutputs,
+        RelayName, RelayParametrization, RetryPolicy, RouteParametrization, ScheduledDomain,
         SchemaField, SchemaName, WireSchemaField, WireSchemaName,
     };
     use nonzero_ext::nonzero;
@@ -733,7 +733,7 @@ mod tests {
         let result = runtime
             .apply_cluster_schedule(
                 &ClusterNodeName::parse("node-1").expect("valid name"),
-                &ClusterSchedule::from_iter([DomainSchedule::new(
+                &ClusterSchedule::from_iter([ScheduledDomain::new(
                     domain.clone(),
                     vec![
                         scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -892,7 +892,7 @@ mod tests {
         let client = named::<ClientName>("mqtt_main");
         let ingestor = named::<IngestorName>("mqtt_notifications");
         let node = ClusterNodeName::parse("node-1").expect("valid name");
-        let schedule = ClusterSchedule::from_iter([DomainSchedule::new(
+        let schedule = ClusterSchedule::from_iter([ScheduledDomain::new(
             domain.clone(),
             vec![
                 scheduled_model(nervix_models::Model::Schema(CreateSchema {

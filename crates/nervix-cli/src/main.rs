@@ -65,6 +65,7 @@ use thiserror::Error;
 
 mod backup;
 mod interrupt;
+mod operation_wait;
 mod restore;
 mod statement;
 mod status;

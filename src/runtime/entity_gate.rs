@@ -1936,7 +1936,7 @@ impl Runtime {
                         member.node.in_domain(domain),
                         member.unit,
                     )) {
-                        Some(buffer) => buffer.load(Ordering::Acquire),
+                        Some(messages) => messages.held(),
                         None => 0,
                     }
                 } else {
@@ -1993,7 +1993,7 @@ impl Runtime {
         key: &DomainNodeUnitRef,
     ) -> Option<EmitterPublishingDrainStatus> {
         let pending_messages = match self.inner.emitter_buffers.get(key) {
-            Some(buffered) => buffered.load(Ordering::Acquire),
+            Some(messages) => messages.held(),
             None => 0,
         };
         let awaiting_confirmation = self
@@ -2134,7 +2134,7 @@ impl Runtime {
             .emitter_buffers
             .iter()
             .filter(|entry| &entry.key().entity.domain == domain)
-            .map(|entry| entry.value().load(Ordering::Acquire))
+            .map(|entry| entry.value().held())
             .sum();
         let mut publishing_keys = self
             .inner
@@ -2156,7 +2156,7 @@ impl Runtime {
         let mut emitter_publishing = Vec::new();
         for key in publishing_keys {
             let pending_messages = match self.inner.emitter_buffers.get(&key) {
-                Some(buffered) => buffered.load(Ordering::Acquire),
+                Some(messages) => messages.held(),
                 None => 0,
             };
             let awaiting_confirmation = self

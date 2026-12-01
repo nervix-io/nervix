@@ -37,6 +37,7 @@ mod mutation;
 mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
+mod ownership_fingerprint;
 mod partition_epochs;
 mod partition_topology;
 mod placement;
@@ -93,15 +94,15 @@ pub(crate) use ingestor_plan::{
     ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,
     IngestorConnectorPlan, IngestorInputPlan, IngestorSpec, IngestorStartPlan,
-    KafkaDomainOffsetPlacement, KafkaIngestorStartPlan, KafkaOffsetPlan,
-    KafkaTopicIngestorStartPlan, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
-    NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
-    PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
-    PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
-    RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, SqsIngestorStartPlan,
-    SqsQueueIngestorStartPlan, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
-    TransportInputPlan, WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
-    WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
+    KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan, MqttIngestorStartPlan,
+    MqttTopicIngestorStartPlan, NatsIngestorStartPlan, NatsStreamIngestorStartPlan,
+    NatsSubjectIngestorStartPlan, PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan,
+    PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
+    RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
+    SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SyslogIngestorStartPlan,
+    SyslogListenerIngestorStartPlan, TransportInputPlan, WebsocketsConnectionIngestorStartPlan,
+    WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
+    ZeroMqPullIngestorStartPlan,
 };
 pub(crate) use message_error_plan::{
     ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec, ErrorArmsSpecs,
@@ -109,9 +110,11 @@ pub(crate) use message_error_plan::{
 };
 pub(crate) use mutation::{PlannedMutations, RegistryMutation};
 pub(crate) use node_rules::{
-    NodeRuleBreaches, NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts,
-    ScheduleActivity, UnitRuleState,
+    NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts, ScheduleActivity,
+    StandingNodeRules, UnitRuleState,
 };
+pub(in crate::registry) use ownership_fingerprint::OwnedModels;
+pub(crate) use ownership_fingerprint::OwnershipFingerprints;
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,
     decide as decide_partition_topology, source_specs as partition_source_specs,

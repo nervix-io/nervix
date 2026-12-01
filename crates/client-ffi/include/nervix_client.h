@@ -565,8 +565,8 @@ typedef enum nx_stop_cut_kind {
     NX_STOP_CUT_RELAY_BATCHES_IN_MOTION = 2,
     /* A relay that took a batch while the node looked at what the domain held. */
     NX_STOP_CUT_RELAY_ADMITTING = 3,
-    /* Records an emitter held to publish, the records of a publish on the wire included. A batch
-     * published in part counts whole until the rest of it is published. */
+    /* Records an emitter held to publish, the records of a publish on the wire included. A record
+     * its connector confirmed as delivered is not counted, however much of its batch is left. */
     NX_STOP_CUT_EMITTER_RECORDS_IN_MOTION = 4,
     /* Publish attempts of an emitter that were on the wire. */
     NX_STOP_CUT_PUBLISH_ON_THE_WIRE = 5,

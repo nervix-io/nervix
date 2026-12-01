@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** The Prometheus client Model with the `CONFIG` keys it declares and the API root
 //!   its address names, the query ingestor Model with its delivery mode and response bound, and what
-//!   each declares, which includes the sample a query ingestor delivers and the metadata beside it.
-//!   Client declarations also own public configuration keys, types and confidentiality.
+//!   each declares, which includes the sample a query ingestor delivers, the metadata beside it and
+//!   the outcomes of the API's answers. Client declarations also own public configuration keys, types
+//!   and confidentiality.
 //! - **Depends on.** The shared ingestor and client declarations, the HTTP transport's request
 //!   timeout, the URL Standard parser, the domain clock's period, the byte size a limit holds and
 //!   the names a body references.
@@ -24,8 +25,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+mod error_type;
 mod sample;
 
+pub use error_type::PrometheusErrorType;
 pub use sample::{
     PROMETHEUS_VECTOR_RESULT, PrometheusNonFiniteValue, PrometheusSample, PrometheusSampleValue,
     PrometheusSampleValueError, PrometheusUnsupportedResult,
@@ -41,8 +44,9 @@ use super::{
 };
 use crate::{
     AcknowledgementConfirmation, ByteSizeUnit, ClientConfigEntry, ClientName, ConnectorKind,
-    DeclaredDelivery, DeclaredIntakeBatch, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod,
-    FirstPoll, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    ConnectorOutcome, DeclaredDelivery, DeclaredIntakeBatch, DeclaredPolls, DeclaredQuiesce,
+    DomainClockPeriod, ExternalOutcomeDeclaration, ExternalResponseCode, FirstPoll,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
     IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
     IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
     IngestorReferenceKind, NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence,
@@ -267,6 +271,45 @@ impl IngestorDeclaration for PrometheusQueryIngestor {
         ],
         bounds: PROMETHEUS_INGESTOR_BOUNDS,
     };
+
+    /// What an answer that refuses a query means: by its HTTP status, or else by the `errorType` of
+    /// the API's own words. A server that refuses the client access refuses every query of it, and a
+    /// query the API finds invalid stays invalid, so only an operator repairs either. An answer that
+    /// matches neither way is transient, such as a server error's page.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(401),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(403),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("bad_data"),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("timeout"),
+            outcome: ConnectorOutcome::Transient,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("canceled"),
+            outcome: ConnectorOutcome::Transient,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("unavailable"),
+            outcome: ConnectorOutcome::Transient,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("internal"),
+            outcome: ConnectorOutcome::Transient,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("execution"),
+            outcome: ConnectorOutcome::Transient,
+        },
+    ];
 }
 
 impl IngestorEntityBody for PrometheusQueryIngestor {
@@ -383,6 +426,7 @@ connector_ingestors! {
 #[cfg(test)]
 mod tests {
     use meticulous::ResultExt as _;
+    use strum::IntoEnumIterator as _;
 
     use super::*;
 
@@ -426,6 +470,67 @@ mod tests {
             .parse::<PayloadSizeLimit>()
             .assured("the declared default is a size literal");
         assert_eq!(declared, PROMETHEUS_DEFAULT_MAX_BODY_SIZE);
+    }
+
+    /// A server that refuses access and a query the API finds invalid are the setup's, and the other
+    /// words the API names a refusal with are its own troubles.
+    #[test]
+    fn the_declared_outcomes_are_the_refusals_an_operator_repairs_and_every_word_of_the_api() {
+        let outcome = |answer, outcome| ExternalOutcomeDeclaration { answer, outcome };
+        let kind = <PrometheusQueryIngestor as crate::IngestorEntityModel>::KIND;
+        let declared = kind.external_outcomes();
+        assert_eq!(
+            declared,
+            &[
+                outcome(
+                    ExternalResponseCode::Number(401),
+                    ConnectorOutcome::Misconfiguration,
+                ),
+                outcome(
+                    ExternalResponseCode::Number(403),
+                    ConnectorOutcome::Misconfiguration,
+                ),
+                outcome(
+                    ExternalResponseCode::Code("bad_data"),
+                    ConnectorOutcome::Misconfiguration,
+                ),
+                outcome(
+                    ExternalResponseCode::Code("timeout"),
+                    ConnectorOutcome::Transient,
+                ),
+                outcome(
+                    ExternalResponseCode::Code("canceled"),
+                    ConnectorOutcome::Transient,
+                ),
+                outcome(
+                    ExternalResponseCode::Code("unavailable"),
+                    ConnectorOutcome::Transient,
+                ),
+                outcome(
+                    ExternalResponseCode::Code("internal"),
+                    ConnectorOutcome::Transient,
+                ),
+                outcome(
+                    ExternalResponseCode::Code("execution"),
+                    ConnectorOutcome::Transient,
+                ),
+            ]
+        );
+
+        let mut words = Vec::new();
+        for row in declared {
+            if let ExternalResponseCode::Code(word) = row.answer {
+                let error_type: PrometheusErrorType = word
+                    .parse()
+                    .assured("every declared word is an error type of the vocabulary");
+                words.push(error_type);
+            }
+        }
+        let vocabulary: Vec<PrometheusErrorType> = PrometheusErrorType::iter().collect();
+        assert_eq!(
+            words, vocabulary,
+            "every error type of the vocabulary has exactly one row"
+        );
     }
 
     #[test]

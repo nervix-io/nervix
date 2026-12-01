@@ -104,7 +104,6 @@ impl PlacedNodeState {
 #[derive(Default)]
 pub(super) struct ScheduledNodePlacement {
     pub(super) tasks: BTreeMap<Unit, PlacementTasks>,
-    pub(super) kafka_offset_states: BTreeMap<Unit, KafkaOffsetStateOriginator>,
     /// The originator of the materialized state of each unit of a materialized relay this node
     /// owns, handed to that unit's state task.
     pub(super) materialized_states: BTreeMap<Unit, MaterializedRelayStateOriginator>,
@@ -298,6 +297,8 @@ mod tests {
             ],
         );
         let state_relay = plans
+            .scheduled
+            .schedule
             .nodes
             .get_mut(&NodeRef::new(ModelKind::Relay, named::<ModelName>("state")))
             .assured("the fixture schedules its state relay");
@@ -306,12 +307,8 @@ mod tests {
         };
         state_relay.materialized_state =
             Some(nervix_models::MaterializedRelayState::LastByTimestamp);
-        let revision = ExecutionRevision::from_schedule(&DomainSchedule::new(
-            domain,
-            plans.nodes.into_values().collect::<Vec<_>>(),
-            Vec::new(),
-        ))
-        .assured("the fixture schedule produces a complete typed revision");
+        let revision = ExecutionRevision::from_scheduled(&plans.scheduled)
+            .assured("the fixture schedule produces a complete typed revision");
         let placed = |kind, name: &str| {
             revision
                 .nodes

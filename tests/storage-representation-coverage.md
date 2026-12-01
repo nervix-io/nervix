@@ -21,7 +21,9 @@ kind and domain admit them. The [property register](../docs/src/property-testing
 records each generated domain's revision and input bounds.
 
 `scheduled-units` generates each node's declared current units, including independent partition
-placements and WASM state lifetimes, and compares the complete domain schedule after archiving.
+placements and WASM state lifetimes, and compares the domain's complete Models and each unit's
+complete record after archiving. `domain-writes` compares what one change writes of a domain with
+the two states it was made from.
 `models-archived-counts` compares complete WASM inspections with Single or partition units,
 independent generations and full-width counts in each unit's checkpoint and recovery facts.
 
@@ -70,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
-The `NERVIX ERROR ARM` registry signature and `raft_f29950670612b236_`
+The `NERVIX ERROR ARM` registry signature and `raft_b169024dccb7c378_`
 consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
@@ -92,7 +94,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_f29950670612b236_` consensus namespace identifies the
+and the `raft_b169024dccb7c378_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -100,8 +102,9 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_f29950670612b236_` namespace and `ClusterState` encoding 70
-identify the current layout, which includes the verdicts that a recorded run is lost, the
+`raft_b169024dccb7c378_` namespace and `ClusterState` encoding 72
+identify the current layout, which includes each domain's Models apart from the record of each of its
+units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
 each completed drop step, the drop report and the stop report a command's stored result keeps,
 labels on domains, logical resources and users and
@@ -117,7 +120,7 @@ acknowledgement timing of the alive interval, sweep interval and total relay tim
 `RESET WASM PROCESSOR ... STATE` statement generators draw a processor and an unparametrized,
 all-branches or branch scope; the statement takes its domain from the transaction that
 keeps it. Consensus generators keep the same reset in a transaction's step effect and commit plan
-step, beside the planning inputs that name the domain.
+step, beside what the step reads of the domain.
 
 Ingestor count declarations retain their full positive 64-bit range. Compact execution-unit ranks
 retain every instance ordinal a supported target can materialize, including ordinals above `u32::MAX`.
@@ -158,9 +161,10 @@ contain synthetic data and describe the current shapes.
 | Committed cluster parameters | `cluster-parameters` | All 42 class-typed parameter values, including the coherent remote ACK timing group, payload unfold limit and UDF compile budget, duration nanoseconds, byte limits, counts and revision identities survive validated archive and JSON round trips with complete equality |
 | Committed node records and their typed announcement messages | `node-records` | Complete commit revision, node name, incarnation, explicit unknown or positive CPU and memory measurements, transport/DNS/database/consensus policy, runtime, shutdown, operational (web console pacing included) and engine/connector host capacities, all four positive receive bounds, every detected and undetected property outcome and tags at their bounds survive canonical durable encoding and validated JSON; current announcement requests and every publication outcome survive the same validated archive codec |
 | Verdicts that a node's recorded run is lost, the commands that record and withdraw them, and their typed refusals | `node-losses` | The complete run, time and leader term of a verdict, the run, time and tenure of each command, and every refusal survive the production canonical storage codec |
-| Domain schedule units in control-plane storage | `scheduled-units` | The complete schedule, including each unit kind, full-width ordinal, primary, assigned nodes and ownership state, survives archive encoding unchanged |
-| Execution revision built from a scheduled domain | `execution-revision-units` | Every declared partition retains its placement and the handoff fingerprint changes with it; moving one unit names that exact unit in the reassignment and preserves every sibling |
-| Consensus state records: unit-keyed schedules, domains with their clock mappings and authorities, users, resource versions, node statuses, node records and uploads, cordons, admission fences, verdicts that a recorded run is lost, mutation leases, restore installations, transactions, commit plans, impact reports, command executions and the metadata with its retry fence and required cluster parameters | `consensus-state-records` | The recovered `StateMachineData` equals the stored one, records, derived indexes and metadata alike, for a revision written into an empty keyspace and for a second revision written as the changes from it, with records replaced and removed |
+| A domain's Models and the record of each of its units in control-plane storage | `scheduled-units` | The complete Models, and each unit's complete record, including its generation, unit kind, full-width ordinal, primary, assigned nodes and ownership state, survive archive encoding unchanged |
+| What one change writes of a domain's schedule | `domain-writes` | The writes between two states turn the first into exactly the second, name no unit both place alike, survive archive encoding unchanged, and hold a whole state when they create it |
+| Execution revision built from a scheduled domain | `execution-revision-units` | Every declared partition retains its placement, and the handoff fingerprint of a unit changes with that unit alone; moving one unit names that exact unit in the reassignment and preserves every sibling |
+| Consensus state records: each domain's Models and the record of each of its units, domains with their clock mappings and authorities, users, resource versions, node statuses, node records and uploads, cordons, admission fences, verdicts that a recorded run is lost, mutation leases, restore installations, transactions, commit plans, impact reports, command executions and the metadata with its retry fence and required cluster parameters | `consensus-state-records` | The recovered `StateMachineData` equals the stored one, records, derived indexes and metadata alike, for a revision written into an empty keyspace and for a second revision written as the changes from it, with records replaced and removed |
 | Damaged consensus state | `consensus-state-corruption` | Recovery fails with `StorageFailure::InvalidState`, or recovers a state in which every record that names its key is stored under it, every verdict names the run its node's record names, each resource version has at most one upload, and every transaction counts its pending and completed operations and numbers a failing one within those it accepted, and which stores and recovers again unchanged |
 | Raft votes, log positions, log entries of every command, conditional orphaned-pause recovery replies and typed refusal causes, current state metadata, snapshot manifests, log keys, section keys and sections | `consensus-raft-records` | Complete equality through the storage codec and its conversions; a log key names its entry's index and a section key its section |
 | Malformed Raft records | `consensus-raft-records-malformed` | Arbitrary bytes fail with the typed storage failure, or decode to a value that stores back to the same record |

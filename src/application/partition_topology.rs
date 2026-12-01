@@ -24,8 +24,8 @@ use nervix_connector_pulsar::PulsarTopicPartitionInspector;
 use nervix_consensus::{DomainPlanningInputs, LeaderTenure};
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    ClusterSchedule, DomainName, DomainSchedule, ExternalPartitionSet, GeneralErrorPolicy,
-    IngestorName, ParametrizerName, SourcePartitionObservation,
+    ClusterSchedule, DomainName, ExternalPartitionSet, GeneralErrorPolicy, IngestorName,
+    ParametrizerName, ScheduledDomain, SourcePartitionObservation,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
@@ -36,7 +36,9 @@ use thiserror::Error;
 use super::{
     background_task::BackgroundTask,
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
-    ownership_handoff::{PlannedMoveCommit, mark_complete_ownership_transitions},
+    ownership_handoff::{
+        PlannedMoveCommit, mark_complete_ownership_transitions, planned_move_change,
+    },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
@@ -103,7 +105,7 @@ fn watcher_specs(
 ) -> Result<BTreeMap<WatcherKey, WatcherSpec>, Report<crate::registry::RegistryError>> {
     let mut desired = BTreeMap::<WatcherKey, WatcherSpec>::new();
     for domain in schedule.domains.values() {
-        for source in partition_source_specs(&domain.domain, domain)?.into_values() {
+        for source in partition_source_specs(domain.domain(), &domain.schedule)?.into_values() {
             let subjects = if source.parametrizers.is_empty() {
                 vec![ObservationSubject::Readers(source.ingestor.clone())]
             } else {
@@ -116,7 +118,7 @@ fn watcher_specs(
             };
             for subject in subjects {
                 let key = WatcherKey {
-                    domain: domain.domain.clone(),
+                    domain: domain.domain().clone(),
                     subject,
                 };
                 desired
@@ -231,19 +233,21 @@ impl SessionServiceImpl {
     async fn drain_observed_partition_update(
         &self,
         domain: &DomainName,
-        existing: &DomainSchedule,
-        next: &DomainSchedule,
+        existing: &ScheduledDomain,
+        next: &ScheduledDomain,
     ) -> Result<Option<ClusterEntityGate>, Report<ObservationError>> {
         let entities = ScheduleDelta::classify(existing, next).entity_gate_entities();
         if entities.is_empty() {
             return Ok(None);
         }
-        let plan = EntityGatePlan::for_model_change(Some(existing), entities.clone(), entities);
-        let purpose = if ScheduleDelta::changes_a_partition_count(existing, next) {
-            EntityGatePurpose::PartitionChange
-        } else {
-            EntityGatePurpose::ModelAlteration
-        };
+        let plan =
+            EntityGatePlan::for_model_change(Some(&existing.schedule), entities.clone(), entities);
+        let purpose =
+            if ScheduleDelta::changes_a_partition_count(&existing.schedule, &next.schedule) {
+                EntityGatePurpose::PartitionChange
+            } else {
+                EntityGatePurpose::ModelAlteration
+            };
         let context = || ObservationError::Publication {
             domain: domain.clone(),
         };
@@ -283,19 +287,20 @@ impl SessionServiceImpl {
         tenure: LeaderTenure,
         inputs: &DomainPlanningInputs,
         planning: &DomainSchedulePlanningSnapshot,
-        mut next: DomainSchedule,
+        mut next: ScheduledDomain,
     ) -> Result<bool, Report<ObservationError>> {
         let existing = inputs
-            .schedule()
+            .scheduled()
             .verified("the observer captured an active schedule");
         if &next == existing {
             return Ok(false);
         }
-        let domain = next.domain.clone();
+        let domain = next.domain().clone();
         let context = || ObservationError::Publication {
             domain: domain.clone(),
         };
         mark_complete_ownership_transitions(Some(existing), &mut next);
+        let change = planned_move_change(inputs, &next);
         let gate = self
             .drain_observed_partition_update(&domain, existing, &next)
             .await?;
@@ -304,11 +309,10 @@ impl SessionServiceImpl {
             .await
             .change_context_lazy(context)?;
         let committed = async {
-            self.validate_domain_planning_inputs(inputs)
-                .await
+            self.validate_domain_reads(&change.reads)
                 .change_context_lazy(context)?;
             planning
-                .validate_eligibility(self)
+                .validate_eligibility(self, change.reads.counted_nodes())
                 .await
                 .change_context_lazy(context)?;
             if self.inner.consensus.current_leader_tenure().as_ref() != Some(&tenure) {
@@ -316,7 +320,7 @@ impl SessionServiceImpl {
             }
             self.inner
                 .consensus
-                .update_partition_topology(tenure, inputs.clone(), next)
+                .update_partition_topology(tenure, change)
                 .await
                 .change_context_lazy(context)?;
             Ok(true)
@@ -382,9 +386,10 @@ impl WatcherSpec {
             // Capture before connecting or polling. Every external result belongs to this one
             // configuration, schedule, placement topology and leader tenure.
             let inputs = service.inner.consensus.domain_planning_inputs(domain).await;
-            let Some(existing) = inputs.schedule() else {
+            let Some(scheduled) = inputs.scheduled() else {
                 break;
             };
+            let existing = &scheduled.schedule;
             let specs = match partition_source_specs(domain, existing) {
                 Ok(specs) => specs,
                 Err(error) => {
@@ -458,7 +463,7 @@ impl WatcherSpec {
                 continue;
             }
             let publish = async {
-                let graph = ActiveGraph::from_scheduled_models(existing).change_context(
+                let graph = ActiveGraph::from_scheduled_models(scheduled).change_context(
                     ObservationError::Publication {
                         domain: domain.clone(),
                     },
@@ -471,7 +476,7 @@ impl WatcherSpec {
                         &inputs,
                         domain,
                         Some(graph),
-                        Some(existing),
+                        Some(scheduled),
                         Some(&decision.topology),
                     )
                     .change_context(ObservationError::Publication {

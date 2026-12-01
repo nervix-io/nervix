@@ -66,7 +66,7 @@ impl SessionServiceImpl {
             .await;
         let planning_inputs = control
             .planning_inputs
-            .after_domain_update(inputs.state.clone(), None);
+            .after_domain_recreation(inputs.state.clone());
         let schedule_inputs = self
             .capture_domain_schedule_planning_snapshot(&planning_inputs)
             .await;
@@ -118,6 +118,7 @@ impl SessionServiceImpl {
                 Ok(TransactionScheduleDecision {
                     schedule: prepared.schedule,
                     ownership_moves: CanonicalImpactSet::new(ownership_moves),
+                    depends_on: prepared.depends_on,
                 })
             },
         )

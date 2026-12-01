@@ -47,8 +47,8 @@ use nervix_models::{
     AdmissionVerdict, AdmissionVerdicts, ClusterNodeIdentity, ClusterNodeIncarnation,
     ClusterNodeName, ClusterParameterRecord, ClusterParameterValues, ClusterSchedule,
     CommittedNodeRecord, CoordinationIdentity, DomainClockAuthority, DomainName, DomainSchedule,
-    DomainState, DomainStatus, NodeCapabilityRecord, NodeEndpoint, NodePrerequisites, NodeRecord,
-    NodeServiceUrl, PrerequisiteMismatch, ResourceId, ResourceName, ResourceNodeStatus,
+    DomainState, DomainStatus, DomainWrites, NodeCapabilityRecord, NodeEndpoint, NodePrerequisites,
+    NodeRecord, NodeServiceUrl, PrerequisiteMismatch, ResourceId, ResourceName, ResourceNodeStatus,
     ResourceUpload, ResourceUploadKey, ResourceVersion, ResourceVersionStatus, Statement,
     TransactionImpactReport, UserName,
 };
@@ -127,6 +127,7 @@ pub use cluster_parameters::ClusterParameterPlanningInputs;
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
 mod connectivity_fault;
+mod domain_change;
 mod domain_mutation;
 mod domain_pause_recovery;
 mod domain_start;
@@ -148,6 +149,7 @@ mod records;
 mod replication;
 mod restore;
 mod retention;
+mod schedule_records;
 mod settings;
 mod snapshot;
 pub use command_execution::{
@@ -159,6 +161,10 @@ pub use command_execution::{
     CommandExecutionTransactionOperation, CommandExecutionTransactionRequest,
     CommandExecutionTransactionStatus, CommandExecutionTransactionTarget, DiagnosticSpan,
     LicensingCommandOutcome, RecordedBackupArchive,
+};
+use domain_change::validate_same_reads;
+pub use domain_change::{
+    CountedNodes, DomainChange, DomainPlanningInputs, DomainReadConflict, DomainReads,
 };
 pub use domain_mutation::{
     DomainMutationError, DomainMutationLease, DomainMutationOwner, DomainMutationRecoveryFence,
@@ -177,6 +183,8 @@ pub use restore::{
     RestoredResource,
 };
 pub use retention::RaftRetentionPolicy;
+pub use schedule_records::DomainWriteError;
+use schedule_records::ScheduleRecords;
 pub use settings::{
     ApiBatchCapacity, ApiChannelCapacity, AppendBatchEntries, AppendIdleBound,
     ConsensusEventCapacity, ELECTION_TIMEOUT_MAX_HEARTBEATS, ELECTION_TIMEOUT_MIN_HEARTBEATS,
@@ -195,7 +203,7 @@ mod storage_fault;
 mod transaction_plan;
 mod transaction_report;
 
-use records::{Records, ResourceRecords, ScheduleRecords};
+use records::{Records, ResourceRecords};
 use replication::AppendPath;
 #[cfg(test)]
 use storage::FjallLogReader;
@@ -210,9 +218,11 @@ use domain_mutation::DomainMutationAdmission;
 pub use storage_fault::{StorageBoundary, StorageFault, StoragePause};
 use transaction_report::TransactionReportRecords;
 mod entity_labels;
+mod operation_resolution;
 pub use entity_labels::{
     EntityLabelReadError, EntityLabelTransactionSnapshot, EntityLabelWriteError,
 };
+pub use operation_resolution::{OperationResolutionOutcome, StopRequestWithdrawal};
 mod wire;
 
 pub use transaction::{
@@ -227,9 +237,8 @@ pub use transaction::{
     TransactionStepResult,
 };
 pub use transaction_plan::{
-    FrozenTransactionCommitStep, TransactionCommitAdmissionPlan, TransactionCommitPlanBuildError,
-    TransactionCommitPlanReadError, TransactionCommitPlanStoreError,
-    TransactionScheduleEligibility,
+    FrozenTransactionCommitStep, TransactionCommitAdmissionPlan, TransactionCommitPlanReadError,
+    TransactionCommitPlanStoreError, TransactionScheduleEligibility,
 };
 pub use transaction_report::{
     TransactionReportArchive, TransactionReportArchiveError, TransactionReportReadError,
@@ -333,6 +342,15 @@ impl DomainResourcePlanningInputs {
     pub fn completed_versions(&self) -> &[ResourceId] {
         self.completed_versions.as_slice()
     }
+
+    /// Holds `resource` with `labels` in the catalog, as creating it or editing its labels does.
+    fn insert_catalog_entry(
+        &mut self,
+        resource: ResourceName,
+        labels: nervix_models::EntityLabels,
+    ) {
+        self.catalog.insert(resource, labels);
+    }
 }
 
 /// Membership and operator eligibility inputs consumed by schedule decisions.
@@ -408,83 +426,6 @@ impl ScheduleTopologyInputs {
     /// The topology with `run` recorded lost.
     pub fn with_lost_run(mut self, run: ClusterNodeIdentity) -> Self {
         self.lost_runs = self.lost_runs.0.into_iter().chain([run]).collect();
-        self
-    }
-}
-
-/// Domain-owned authoritative inputs captured together for one plan.
-///
-/// Values are compared directly at the replicated apply boundary. There is deliberately no Raft
-/// log revision: writes that do not change these inputs cannot make an otherwise current plan
-/// stale.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub struct DomainPlanningInputs {
-    parameters: Option<ClusterParameterRecord>,
-    domain: DomainName,
-    state: Option<Box<DomainState>>,
-    resources: DomainResourcePlanningInputs,
-    schedule: Option<Box<DomainSchedule>>,
-    topology: ScheduleTopologyInputs,
-}
-
-impl DomainPlanningInputs {
-    pub fn parameters(&self) -> Option<&ClusterParameterRecord> {
-        self.parameters.as_ref()
-    }
-    pub fn domain(&self) -> &DomainName {
-        &self.domain
-    }
-
-    pub fn state(&self) -> Option<&DomainState> {
-        self.state.as_deref()
-    }
-
-    pub fn resources(&self) -> &DomainResourcePlanningInputs {
-        &self.resources
-    }
-
-    pub fn schedule(&self) -> Option<&DomainSchedule> {
-        self.schedule.as_deref()
-    }
-
-    pub fn topology(&self) -> &ScheduleTopologyInputs {
-        &self.topology
-    }
-
-    /// Derive the authoritative state a plan expects after its own pause transition.
-    pub fn after_domain_pause(mut self) -> Self {
-        if let Some(state) = self.state.as_deref_mut() {
-            state.status = DomainStatus::Paused;
-        }
-        self
-    }
-
-    /// Derive the authoritative inputs expected after this plan publishes a schedule.
-    pub fn after_schedule(mut self, schedule: Option<DomainSchedule>) -> Self {
-        self.schedule = schedule.map(Box::new);
-        self
-    }
-
-    /// Derive the authoritative inputs expected after this plan replaces domain state and schedule.
-    pub fn after_domain_update(
-        mut self,
-        state: DomainState,
-        schedule: Option<DomainSchedule>,
-    ) -> Self {
-        self.state = Some(Box::new(state));
-        self.schedule = schedule.map(Box::new);
-        self
-    }
-
-    /// Derive the catalog expected after creating a resource or editing its labels.
-    pub fn after_resource_catalog(
-        mut self,
-        resource: ResourceName,
-        labels: nervix_models::EntityLabels,
-    ) -> Self {
-        self.resources.catalog.insert(resource, labels);
         self
     }
 }
@@ -592,25 +533,24 @@ pub enum ConsensusCommand {
         finished_before: nervix_models::Timestamp,
         retry_fence: nervix_models::Timestamp,
     },
-    ReplaceDomainSchedule {
-        inputs: Box<DomainPlanningInputs>,
-        schedule: Option<Box<DomainSchedule>>,
+    /// Makes one change of a domain's schedule: its Models, the units it places, alters or removes,
+    /// or both.
+    ChangeDomainSchedule {
+        change: Box<DomainChange>,
         mutation: Option<Box<DomainMutationLease>>,
-        /// The leadership that took the hold of the planned move this schedule commits, when it
-        /// commits one. The entry applies only under that leadership's own term: each participant
-        /// ends its hold once it has applied an entry of a later term, and a schedule committed
-        /// after that could install a copy of the moved state that the source has moved past.
+        /// The leadership that took the hold of the planned move this change commits, when it
+        /// commits one. The entry applies only under that leadership's own term: a later leadership
+        /// ends the hold, and a move committed after that could install a copy of the moved state
+        /// that its source has run past.
         tenure: Option<LeaderTenure>,
     },
     UpdatePartitionTopology {
         tenure: LeaderTenure,
-        inputs: Box<DomainPlanningInputs>,
-        schedule: Box<DomainSchedule>,
+        change: Box<DomainChange>,
     },
     ApplyAutomaticDomainSchedule {
         fence: AutomaticScheduleFence,
-        inputs: Box<DomainPlanningInputs>,
-        schedule: Option<Box<DomainSchedule>>,
+        change: Box<DomainChange>,
     },
     /// Orders ownership-handoff reconciliation after every schedule proposal inherited by this
     /// leader. The command intentionally changes no model; its committed log position is the
@@ -635,6 +575,11 @@ pub enum ConsensusCommand {
     /// calls the stop off and the domain runs on.
     WithdrawDomainStopRequest {
         domain_id: DomainName,
+        reference: nervix_models::CommandExecutionReference,
+    },
+    /// Calls off or forces through the waiting operation that the command executing under
+    /// `reference` names, and records what it did with that command.
+    ResolveOperation {
         reference: nervix_models::CommandExecutionReference,
     },
     /// Ends the stop that began at `began_at_revision`, if the domain is still in it. An enforced
@@ -775,7 +720,7 @@ pub enum ConsensusCommand {
         effect: Option<Box<TransactionStepEffect>>,
         completion: Option<TransactionOutcome>,
         /// The leadership that took the hold of the planned move the step commits, as
-        /// [`ConsensusCommand::ReplaceDomainSchedule`] carries it. It belongs to the proposal and
+        /// [`ConsensusCommand::ChangeDomainSchedule`] carries it. It belongs to the proposal and
         /// not to the recorded step, so a step recorded by one leader is recognized when a later
         /// leader proposes it again.
         tenure: Option<LeaderTenure>,
@@ -811,11 +756,11 @@ pub enum ConsensusCommand {
         mutation: Box<DomainMutationLease>,
     },
     /// Starts the stopped domain of the applying `START` command `reference` with the start that
-    /// command resolved against `inputs`, and records the revision of that start in the command's
+    /// command resolved from `reads`, and records the revision of that start in the command's
     /// execution, in one applied revision.
     StartDomain {
         reference: nervix_models::CommandExecutionReference,
-        inputs: Box<DomainPlanningInputs>,
+        reads: Box<DomainReads>,
         start: Box<DomainStart>,
     },
 }
@@ -894,9 +839,12 @@ pub enum ConsensusConflict {
     RestoreInstallation {
         cause: Box<RestoreStateInstallationError>,
     },
-    /// What a proposal planned against changed before it applied; planning again may succeed.
+    /// Something a change read was changed before it applied; planning again may succeed.
     #[error("{cause}")]
-    DomainPlanningInputs { cause: DomainPlanningInputConflict },
+    DomainReads { cause: DomainReadConflict },
+    /// A change whose writes cannot be made, which was planned wrongly.
+    #[error("{cause}")]
+    DomainWrites { cause: DomainWriteError },
     #[error("{refusal}")]
     DomainStart { refusal: DomainStartRefusal },
     #[error("{refusal}")]
@@ -1002,36 +950,32 @@ impl std::fmt::Display for ConsensusCommand {
                 write!(f, "finish-command-execution:{reference}")
             }
             Self::ReclaimCommandExecutions { .. } => f.write_str("reclaim-command-executions"),
-            Self::ReplaceDomainSchedule {
-                inputs, schedule, ..
-            } => {
-                if schedule.is_some() {
-                    write!(f, "replace-domain-schedule:{}", inputs.domain().as_str())
+            Self::ChangeDomainSchedule { change, .. } => {
+                if change.clears_schedule() {
+                    write!(f, "clear-domain-schedule:{}", change.domain().as_str())
                 } else {
-                    write!(f, "clear-domain-schedule:{}", inputs.domain().as_str())
+                    write!(f, "change-domain-schedule:{}", change.domain().as_str())
                 }
             }
-            Self::UpdatePartitionTopology { inputs, .. } => {
+            Self::UpdatePartitionTopology { change, .. } => {
                 write!(
                     f,
                     "update-kafka-partition-schedule:{}",
-                    inputs.domain().as_str()
+                    change.domain().as_str()
                 )
             }
-            Self::ApplyAutomaticDomainSchedule {
-                inputs, schedule, ..
-            } => {
-                if schedule.is_some() {
+            Self::ApplyAutomaticDomainSchedule { change, .. } => {
+                if change.clears_schedule() {
                     write!(
                         f,
-                        "apply-automatic-domain-schedule:{}",
-                        inputs.domain().as_str()
+                        "clear-automatic-domain-schedule:{}",
+                        change.domain().as_str()
                     )
                 } else {
                     write!(
                         f,
-                        "clear-automatic-domain-schedule:{}",
-                        inputs.domain().as_str()
+                        "apply-automatic-domain-schedule:{}",
+                        change.domain().as_str()
                     )
                 }
             }
@@ -1044,6 +988,9 @@ impl std::fmt::Display for ConsensusCommand {
             }
             Self::WithdrawDomainStopRequest { domain_id, .. } => {
                 write!(f, "withdraw-domain-stop-request:{}", domain_id.as_str())
+            }
+            Self::ResolveOperation { reference } => {
+                write!(f, "resolve-operation:{reference}")
             }
             Self::EndDomainStop { domain_id, .. } => {
                 write!(f, "end-domain-stop:{}", domain_id.as_str())
@@ -1058,8 +1005,8 @@ impl std::fmt::Display for ConsensusCommand {
             Self::RecoverOrphanedModelPause { domain_id, .. } => {
                 write!(f, "recover-orphaned-model-pause:{}", domain_id.as_str())
             }
-            Self::StartDomain { inputs, .. } => {
-                write!(f, "start-domain:{}", inputs.domain().as_str())
+            Self::StartDomain { reads, .. } => {
+                write!(f, "start-domain:{}", reads.domain().as_str())
             }
             Self::ReconcileDomainClockAuthority { domain_id, .. } => {
                 write!(f, "reconcile-domain-clock-authority:{}", domain_id.as_str())
@@ -2037,28 +1984,6 @@ impl StateMachineData {
         }
     }
 
-    fn domain_planning_inputs(&self, domain: &DomainName) -> DomainPlanningInputs {
-        // A stop's requests, ending and report decide nothing a transaction plans, and a step after
-        // a `STOP` step cannot know how the stop will end, so the record is no planning input.
-        let state = match self.domains.get(domain) {
-            Some(state) => {
-                let mut planned = state.clone();
-                planned.stop = None;
-                planned.labels = nervix_models::EntityLabels::default();
-                Some(Box::new(planned))
-            }
-            None => None,
-        };
-        DomainPlanningInputs {
-            parameters: self.parameters,
-            domain: domain.clone(),
-            state,
-            resources: self.domain_resource_planning_inputs(domain),
-            schedule: self.schedule.domain(domain).cloned().map(Box::new),
-            topology: self.schedule_topology_inputs(),
-        }
-    }
-
     /// Every input a transaction of `domain` is planned and checked against, from this one state.
     fn transaction_control(&self, domain: &DomainName) -> TransactionControlSnapshot {
         TransactionControlSnapshot {
@@ -2071,16 +1996,6 @@ impl StateMachineData {
         if applied.schedule_changed || applied.domains_changed {
             self.runtime_revision = revision;
         }
-    }
-
-    fn replace_domain_schedule(&mut self, domain: &DomainName, schedule: Option<&DomainSchedule>) {
-        let Some(domain_schedule) = schedule else {
-            self.schedule.domains.remove(domain);
-            return;
-        };
-        self.schedule
-            .domains
-            .insert(domain.clone(), domain_schedule.clone());
     }
 
     fn advance_domain_clock_authority(
@@ -2167,10 +2082,11 @@ impl StateMachineData {
         let Some(domain) = self.domains.get_mut(domain_id) else {
             return false;
         };
-        !matches!(
-            domain.withdraw_stop_request(reference),
-            nervix_models::StopWithdrawal::NotHeld
-        )
+        if domain.withdraw_stop_request(reference) == nervix_models::StopWithdrawal::NotHeld {
+            return false;
+        }
+        self.record_stop_withdrawal(reference, StopRequestWithdrawal::Clause);
+        true
     }
 
     /// Ends the stop that began at `began_at_revision`, if the domain is still in it. Returns
@@ -3840,6 +3756,14 @@ impl Observer {
             .domain_planning_inputs(domain)
     }
 
+    /// Whether everything `reads` name is as it was read, in this node's applied state.
+    pub fn validate_domain_reads(
+        &self,
+        reads: &DomainReads,
+    ) -> error_stack::Result<(), DomainReadConflict> {
+        self.inner.store.inner.state().validate_domain_reads(reads)
+    }
+
     pub async fn transaction_control_snapshot(
         &self,
         domain: &DomainName,
@@ -4604,44 +4528,40 @@ impl Proposer {
         })
     }
 
-    pub async fn replace_domain_schedule(
+    /// Makes `change` under `mutation`, unless something it read was changed first.
+    pub async fn change_domain_schedule(
         &self,
-        inputs: DomainPlanningInputs,
-        schedule: Option<DomainSchedule>,
+        change: DomainChange,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), ConsensusError> {
-        self.propose_domain_schedule(inputs, schedule, mutation, None)
-            .await
+        self.propose_domain_change(change, mutation, None).await
     }
 
-    /// Replaces the domain's schedule with one a planned move leads to, only while `tenure` leads:
-    /// the leadership that took the move's hold.
+    /// Makes `change`, which commits a planned move, only while `tenure` leads: the leadership that
+    /// took the move's hold.
     ///
-    /// The entry is refused once it would apply under a later leader's term, so a move whose hold
-    /// another leadership has already ended is never recorded.
-    pub async fn replace_domain_schedule_of_planned_move(
+    /// The entry is refused once it would apply under a later leadership's term, so a move whose
+    /// hold another leadership has already ended is never recorded.
+    pub async fn change_domain_schedule_of_planned_move(
         &self,
         tenure: &LeaderTenure,
-        inputs: DomainPlanningInputs,
-        schedule: Option<DomainSchedule>,
+        change: DomainChange,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), ConsensusError> {
-        self.propose_domain_schedule(inputs, schedule, mutation, Some(tenure))
+        self.propose_domain_change(change, mutation, Some(tenure))
             .await
     }
 
-    async fn propose_domain_schedule(
+    async fn propose_domain_change(
         &self,
-        inputs: DomainPlanningInputs,
-        schedule: Option<DomainSchedule>,
+        change: DomainChange,
         mutation: Option<&DomainMutationLease>,
         tenure: Option<&LeaderTenure>,
     ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
-            .client_write(ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(inputs),
-                schedule: schedule.map(Box::new),
+            .client_write(ConsensusCommand::ChangeDomainSchedule {
+                change: Box::new(change),
                 mutation: mutation.cloned().map(Box::new),
                 tenure: tenure.cloned(),
             })
@@ -4652,19 +4572,17 @@ impl Proposer {
     /// Publish external partition topology against the schedule it was derived from.
     ///
     /// This narrow update is allowed while a domain mutation owns broader model work. The broader
-    /// plan carries its own captured inputs and will conflict if this metadata changed its base.
+    /// plan states what it read and will conflict if this metadata changed it.
     pub async fn update_partition_topology(
         &self,
         tenure: LeaderTenure,
-        inputs: DomainPlanningInputs,
-        schedule: DomainSchedule,
+        change: DomainChange,
     ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
             .client_write(ConsensusCommand::UpdatePartitionTopology {
                 tenure,
-                inputs: Box::new(inputs),
-                schedule: Box::new(schedule),
+                change: Box::new(change),
             })
             .await?;
         Self::applied_response(response.data)
@@ -4673,8 +4591,7 @@ impl Proposer {
     pub async fn apply_automatic_domain_schedule(
         &self,
         fence: AutomaticScheduleFence,
-        inputs: DomainPlanningInputs,
-        schedule: Option<DomainSchedule>,
+        change: DomainChange,
     ) -> Result<(), Report<ConsensusError>> {
         if fence.leader_tenure.leader_id != self.inner.local_node_id {
             return Err(Report::new(ConsensusError::LeadershipLost {
@@ -4688,8 +4605,7 @@ impl Proposer {
             .raft
             .client_write(ConsensusCommand::ApplyAutomaticDomainSchedule {
                 fence,
-                inputs: Box::new(inputs),
-                schedule: schedule.map(Box::new),
+                change: Box::new(change),
             })
             .await;
         let response = match written {
@@ -6583,16 +6499,21 @@ fn refuse_stopping_domain(
     state: &StateMachineData,
     domain: &DomainName,
 ) -> error_stack::Result<(), DomainMutationError> {
-    if state
+    let Some(stopping) = state
         .domains
         .get(domain)
-        .is_some_and(|current| current.status == DomainStatus::Stopping)
-    {
-        return Err(Report::new(DomainMutationError::Stopping {
-            domain: domain.clone(),
-        }));
+        .filter(|current| current.status == DomainStatus::Stopping)
+    else {
+        return Ok(());
+    };
+    let mut waiting = Vec::new();
+    for operation in stopping.waiting_operations() {
+        waiting.extend(operation.id);
     }
-    Ok(())
+    Err(Report::new(DomainMutationError::Stopping {
+        domain: domain.clone(),
+        waiting,
+    }))
 }
 
 fn admit_domain_mutation(
@@ -6683,71 +6604,6 @@ fn validate_domain_mutation(
             owner: requested.owner().clone(),
         })),
     }
-}
-
-/// Which of a domain's planning inputs changed after a proposal captured them.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    thiserror::Error,
-)]
-pub enum DomainPlanningInputConflict {
-    #[error("domain '{}' configuration changed", .0.as_str())]
-    Domain(DomainName),
-    #[error("domain '{}' resource inputs changed", .0.as_str())]
-    Resources(DomainName),
-    #[error("domain '{}' schedule changed", .0.as_str())]
-    Schedule(DomainName),
-    #[error("domain '{}' membership changed", .0.as_str())]
-    Membership(DomainName),
-    #[error("domain '{}' voter set changed", .0.as_str())]
-    Voters(DomainName),
-    #[error("domain '{}' node eligibility changed", .0.as_str())]
-    Eligibility(DomainName),
-    #[error("domain '{}' cluster parameters changed", .0.as_str())]
-    Parameters(DomainName),
-}
-
-fn validate_domain_planning_inputs(
-    state: &StateMachineData,
-    expected: &DomainPlanningInputs,
-) -> error_stack::Result<(), DomainPlanningInputConflict> {
-    let current = state.domain_planning_inputs(expected.domain());
-    let domain = expected.domain().clone();
-    if current.state != expected.state {
-        return Err(Report::new(DomainPlanningInputConflict::Domain(domain)));
-    }
-    if current.resources != expected.resources {
-        return Err(Report::new(DomainPlanningInputConflict::Resources(domain)));
-    }
-    if current.schedule != expected.schedule {
-        return Err(Report::new(DomainPlanningInputConflict::Schedule(domain)));
-    }
-    if current.topology.members != expected.topology.members {
-        return Err(Report::new(DomainPlanningInputConflict::Membership(domain)));
-    }
-    if current.topology.voters != expected.topology.voters {
-        return Err(Report::new(DomainPlanningInputConflict::Voters(domain)));
-    }
-    if current.topology.cordoned != expected.topology.cordoned
-        || current.topology.records != expected.topology.records
-        || current.topology.lost_runs != expected.topology.lost_runs
-    {
-        return Err(Report::new(DomainPlanningInputConflict::Eligibility(
-            domain,
-        )));
-    }
-    if current.parameters != expected.parameters {
-        return Err(Report::new(DomainPlanningInputConflict::Parameters(domain)));
-    }
-    Ok(())
 }
 
 fn release_domain_mutation(
@@ -7012,48 +6868,37 @@ fn apply_consensus_command_at(
                 .command_executions
                 .reclaim(*finished_before, *retry_fence);
         }
-        ConsensusCommand::ReplaceDomainSchedule {
-            inputs,
-            schedule,
+        ConsensusCommand::ChangeDomainSchedule {
+            change,
             mutation,
             tenure,
         } => {
             if let Some(reason) = ended_planned_move_tenure(tenure.as_ref(), context) {
                 return AppliedConsensusCommand::conflict(reason);
             }
-            let domain = inputs.domain();
-            if let Err(reason) = validate_domain_mutation(state, domain, mutation.as_deref()) {
+            if let Err(reason) =
+                validate_domain_mutation(state, change.domain(), mutation.as_deref())
+            {
                 return AppliedConsensusCommand::conflict(reason.to_string());
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+            if let Err(refusal) = state.apply_domain_change(change) {
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            state.replace_domain_schedule(domain, schedule.as_deref());
             changes.schedule_changed = true;
         }
-        ConsensusCommand::UpdatePartitionTopology {
-            tenure,
-            inputs,
-            schedule,
-        } => {
+        ConsensusCommand::UpdatePartitionTopology { tenure, change } => {
             if context.leader_term != tenure.term {
                 return AppliedConsensusCommand::conflict(
                     "partition observation leader tenure changed".to_string(),
                 );
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+            if let Err(refusal) = state.apply_domain_change(change) {
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            state.replace_domain_schedule(inputs.domain(), Some(schedule));
             changes.schedule_changed = true;
         }
-        ConsensusCommand::ApplyAutomaticDomainSchedule {
-            fence,
-            inputs,
-            schedule,
-        } => {
-            let domain = inputs.domain();
-            if let Err(reason) = validate_domain_mutation(state, domain, None) {
+        ConsensusCommand::ApplyAutomaticDomainSchedule { fence, change } => {
+            if let Err(reason) = validate_domain_mutation(state, change.domain(), None) {
                 return AppliedConsensusCommand::conflict(reason.to_string());
             }
             if context.leader_term != fence.leader_tenure.term {
@@ -7061,10 +6906,9 @@ fn apply_consensus_command_at(
                     "automatic schedule decision leader tenure changed".to_string(),
                 );
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+            if let Err(refusal) = state.apply_domain_change(change) {
+                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
             }
-            state.replace_domain_schedule(domain, schedule.as_deref());
             changes.schedule_changed = true;
         }
         ConsensusCommand::ReconcileOwnershipHandoffPreparations { .. } => {}
@@ -7105,6 +6949,9 @@ fn apply_consensus_command_at(
             reference,
         } => {
             changes.domains_changed = state.withdraw_domain_stop_request(domain_id, reference);
+        }
+        ConsensusCommand::ResolveOperation { reference } => {
+            return operation_resolution::apply_operation_resolution(state, reference);
         }
         ConsensusCommand::EndDomainStop {
             domain_id,
@@ -7169,9 +7016,9 @@ fn apply_consensus_command_at(
         } => return state.recover_orphaned_model_pause(domain_id, mutation),
         ConsensusCommand::StartDomain {
             reference,
-            inputs,
+            reads,
             start,
-        } => return state.start_domain(reference, inputs, start),
+        } => return state.start_domain(reference, reads, start),
         ConsensusCommand::ReconcileDomainClockAuthority {
             domain_id,
             expected_start_version,
@@ -7555,13 +7402,7 @@ fn apply_consensus_command_at(
                     changes,
                 );
             }
-            if decision.steps.len() != plan.inputs().len() {
-                return AppliedConsensusCommand::transaction(
-                    Err(TransactionMutationError::InvalidCommitPlan { id: id.clone() }),
-                    changes,
-                );
-            }
-            if !plan.is_consistent() {
+            if decision.steps.len() != plan.reads().len() {
                 return AppliedConsensusCommand::transaction(
                     Err(TransactionMutationError::InvalidCommitPlan { id: id.clone() }),
                     changes,
@@ -7583,9 +7424,10 @@ fn apply_consensus_command_at(
                     changes,
                 );
             }
-            if let Some(inputs) = plan.inputs().first()
-                && let Err(reason) = validate_domain_planning_inputs(state, inputs)
-            {
+            // Every step is checked now, from the domain as the steps before it will leave it, so
+            // a change of something a later step read cannot fail the commit halfway.
+            let current_reads = plan.reads_from(state.domain_planning_inputs(&transaction.domain));
+            if let Err(reason) = validate_same_reads(plan.reads(), &current_reads) {
                 return AppliedConsensusCommand::transaction(
                     Err(TransactionMutationError::PlanningInputsChanged {
                         id: id.clone(),
@@ -7719,7 +7561,7 @@ fn apply_consensus_command_at(
             };
             if current_preview.transaction_id != failure.id
                 || failure.report.domain() != &transaction.domain
-                || failure.inputs.domain() != &transaction.domain
+                || failure.reads.domain() != &transaction.domain
                 || current_preview.position.accepted_operations() != transaction.statement_count
             {
                 return AppliedConsensusCommand::transaction(
@@ -7747,7 +7589,7 @@ fn apply_consensus_command_at(
                     changes,
                 );
             }
-            if let Err(reason) = validate_domain_planning_inputs(state, &failure.inputs) {
+            if let Err(reason) = state.validate_domain_reads(&failure.reads) {
                 return AppliedConsensusCommand::transaction(
                     Err(TransactionMutationError::PlanningInputsChanged {
                         id: failure.id.clone(),
@@ -7862,11 +7704,12 @@ fn apply_consensus_command_at(
                 Some(log_id) => log_id.index,
                 None => 0,
             };
-            let requested_application = TransactionApplyingStep {
+            let mut requested_application = TransactionApplyingStep {
                 effect_revision,
                 next_statement: *next_statement,
                 result: result.as_ref().clone(),
                 effect: effect.as_deref().cloned(),
+                preceding: None,
                 completion: completion.clone(),
             };
             if let TransactionState::Committing(progress) = &transaction.state
@@ -7946,6 +7789,31 @@ fn apply_consensus_command_at(
             ) {
                 return AppliedConsensusCommand::transaction_report(Err(error), changes);
             }
+            let changed_schedule = match effect.as_deref() {
+                Some(TransactionStepEffect::ChangeDomainSchedule { change }) => {
+                    let scheduled = state.schedule.scheduled(change.domain());
+                    let preceding = DomainWrites::between(None, scheduled.as_ref());
+                    requested_application.preceding = Some(Box::new(preceding));
+                    match state.changed_schedule(change) {
+                        Ok(schedule) => Some(schedule),
+                        Err(refusal) => {
+                            return AppliedConsensusCommand::transaction(
+                                Err(TransactionMutationError::StepConflict {
+                                    id: id.clone(),
+                                    reason: refusal.to_string(),
+                                }),
+                                changes,
+                            );
+                        }
+                    }
+                }
+                Some(
+                    TransactionStepEffect::CreateResourceCatalog { .. }
+                    | TransactionStepEffect::EditResourceLabels { .. }
+                    | TransactionStepEffect::ResetWasmState { .. },
+                )
+                | None => None,
+            };
             if let Err(error) =
                 transaction.begin_application(*expected_next_statement, *at, requested_application)
             {
@@ -7969,6 +7837,10 @@ fn apply_consensus_command_at(
                     ),
                     changes,
                 );
+            }
+            if let Some(schedule) = changed_schedule {
+                state.schedule = schedule;
+                changes.schedule_changed = true;
             }
             if let Some(effect) = effect {
                 apply_transaction_step_effect(state, &transaction.domain, effect, &mut changes);
@@ -7998,8 +7870,8 @@ fn apply_consensus_command_at(
                 return AppliedConsensusCommand::transaction_report(Err(error), changes);
             }
             let restored_schedule = match outcome {
-                TransactionApplicationOutcome::RolledBack { inputs, .. } => {
-                    match transaction_schedule_rollback(state, &transaction, inputs) {
+                TransactionApplicationOutcome::RolledBack { reads, .. } => {
+                    match transaction_schedule_rollback(state, &transaction, reads) {
                         Ok(schedule) => Some(schedule),
                         Err(error) => {
                             return AppliedConsensusCommand::transaction_report(
@@ -8047,7 +7919,7 @@ fn apply_consensus_command_at(
                 );
             }
             if let Some(schedule) = restored_schedule {
-                state.replace_domain_schedule(&transaction.domain, schedule.as_ref());
+                state.schedule = schedule;
                 changes.schedule_changed = true;
             }
             if matches!(transaction.state, TransactionState::Finished(_))
@@ -8283,9 +8155,9 @@ fn validate_transaction_step_effect(
             id: transaction.id.clone(),
         }));
     }
-    let effect_matches = transaction.domain == *effect.inputs().domain()
+    let effect_matches = transaction.domain == *effect.reads().domain()
         && match effect {
-            TransactionStepEffect::ReplaceDomainSchedule { .. } => statements
+            TransactionStepEffect::ChangeDomainSchedule { .. } => statements
                 .iter()
                 .all(|statement| statement.statement.is_model_mutation()),
             TransactionStepEffect::CreateResourceCatalog {
@@ -8300,14 +8172,14 @@ fn validate_transaction_step_effect(
                     && state.validate_label_set(labels).is_ok()
             }
             TransactionStepEffect::EditResourceLabels {
-                inputs,
+                reads,
                 identifier,
                 labels,
             } => {
                 statements.len() == 1
                     && entity_labels::matches_resource_edit(
                         &statements[0].statement,
-                        inputs,
+                        reads,
                         identifier,
                         labels,
                     )
@@ -8327,7 +8199,7 @@ fn validate_transaction_step_effect(
         }));
     }
 
-    match validate_domain_planning_inputs(state, effect.inputs()) {
+    match state.validate_domain_reads(effect.reads()) {
         Err(reason) => Err(Report::new(TransactionMutationError::StepConflict {
             id: transaction.id.clone(),
             reason: reason.to_string(),
@@ -8336,16 +8208,16 @@ fn validate_transaction_step_effect(
     }
 }
 
-/// The schedule a failed model step replaced, which a rollback of that step puts back.
+/// The schedule once the one a failed model step found is put back.
 ///
-/// Only a step that replaced the domain schedule can roll back, and only while `inputs`, captured
-/// after that step, still describe the domain; the schedule itself comes from the planning basis
-/// the step recorded, so a rollback cannot install anything but the schedule the step replaced.
+/// Only a step that changed the domain's schedule can roll back, and only while `reads`, captured
+/// after that step, still describe the domain. What is put back comes from the record applying the
+/// step left, so a rollback cannot install anything but the schedule the step found.
 fn transaction_schedule_rollback(
     state: &StateMachineData,
     transaction: &ReplicatedTransaction,
-    inputs: &DomainPlanningInputs,
-) -> Result<Option<DomainSchedule>, Report<TransactionMutationError>> {
+    reads: &DomainReads,
+) -> Result<ScheduleRecords, Report<TransactionMutationError>> {
     let TransactionState::Committing(progress) = &transaction.state else {
         return Err(Report::new(TransactionMutationError::NotCommitting {
             id: transaction.id.clone(),
@@ -8360,27 +8232,33 @@ fn transaction_schedule_rollback(
             },
         ));
     };
-    let Some(TransactionStepEffect::ReplaceDomainSchedule {
-        inputs: step_inputs,
-        ..
-    }) = &applying.effect
-    else {
+    let Some(preceding) = &applying.preceding else {
         return Err(Report::new(TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         }));
     };
-    if inputs.domain() != &transaction.domain {
+    let domain = &transaction.domain;
+    if reads.domain() != domain {
         return Err(Report::new(TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         }));
     }
-    if let Err(reason) = validate_domain_planning_inputs(state, inputs) {
+    let rollback = state.domain_planning_inputs(domain).rollback(preceding);
+    if let Err(reason) = validate_same_reads(
+        std::slice::from_ref(reads),
+        std::slice::from_ref(&rollback.reads),
+    ) {
         return Err(Report::new(TransactionMutationError::StepConflict {
             id: transaction.id.clone(),
             reason: reason.to_string(),
         }));
     }
-    Ok(step_inputs.schedule().cloned())
+    state
+        .schedule
+        .after(domain, &rollback.writes)
+        .change_context_lazy(|| TransactionMutationError::EffectMismatch {
+            id: transaction.id.clone(),
+        })
 }
 
 /// Applies a committed step's effect.
@@ -8391,12 +8269,6 @@ fn apply_transaction_step_effect(
     changes: &mut StateMachineChanges,
 ) {
     match effect {
-        TransactionStepEffect::ReplaceDomainSchedule {
-            inputs, schedule, ..
-        } => {
-            state.replace_domain_schedule(inputs.domain(), schedule.as_deref());
-            changes.schedule_changed = true;
-        }
         TransactionStepEffect::CreateResourceCatalog {
             identifier, labels, ..
         } => {
@@ -8412,7 +8284,10 @@ fn apply_transaction_step_effect(
             );
             entry.labels.clone_from(labels);
         }
-        TransactionStepEffect::ResetWasmState { .. } => {}
+        // The step's own command staged the changed schedule beside its other checks, and the reset
+        // is published once the step is applying.
+        TransactionStepEffect::ChangeDomainSchedule { .. }
+        | TransactionStepEffect::ResetWasmState { .. } => {}
     }
 }
 
@@ -8495,12 +8370,13 @@ mod tests {
     use nervix_models::{
         AdmissionVerdict, ClusterNodeIdentity, ClusterNodeIncarnation, ConsensusFloors,
         DomainClockAuthority, DomainClockState, DomainConfig, DomainName, DomainPace,
-        DomainSchedule, DomainStartPoint, DomainState, DomainStatus, DomainTimeRate, EntityLabels,
+        DomainStartPoint, DomainState, DomainStatus, DomainTimeRate, DomainWrites, EntityLabels,
         NodeEndpoint, NodePrerequisites, PrerequisiteMismatch, PrerequisiteTimings,
         RaftLogDurability, ResourceId, ResourceName, ResourceNodeState, ResourceNodeStatus,
         ResourceReplicaKey, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
-        ResourceVersion, ResourceVersionCounter, ResourceVersionStatus, Statement, Timestamp,
-        TimingPrerequisite, TransactionPosition, TrustRootFingerprint, WireContractFingerprint,
+        ResourceVersion, ResourceVersionCounter, ResourceVersionStatus, ScheduledDomain, Statement,
+        Timestamp, TimingPrerequisite, TransactionPosition, TrustRootFingerprint,
+        WireContractFingerprint,
     };
     use nervix_primitives::sync::{Arc, atomic::AtomicU64};
     use openraft::{
@@ -8516,11 +8392,11 @@ mod tests {
         ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
         CommandExecutionDisposition, CommandExecutionEffect, CommandExecutionRequestConflict,
         CommandExecutionResult, CommandExecutionState, ConsensusCommand, ConsensusConflict,
-        ConsensusResponse, FjallLogReader, FjallStore, GossipNode, GossipState,
-        IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure, MembershipMutation,
-        MembershipSnapshot, NewcomerRefusal, ProtocolOriginError, RefusedRuns, ResourceRecords,
-        SnapshotChunkPart, SnapshotMeta, SnapshotTransferError, SnapshotTransferIds,
-        StateMachineData, StoredMembership, TransactionApplicationOutcome,
+        ConsensusResponse, DomainChange, DomainReadConflict, FjallLogReader, FjallStore,
+        GossipNode, GossipState, IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure,
+        MembershipMutation, MembershipSnapshot, NewcomerRefusal, ProtocolOriginError, RefusedRuns,
+        ResourceRecords, SnapshotChunkPart, SnapshotMeta, SnapshotTransferError,
+        SnapshotTransferIds, StateMachineData, StoredMembership, TransactionApplicationOutcome,
         TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionMutationError,
         TransactionOutcome, TransactionStatement, TransactionStatementRequest,
         TransactionStepEffect, TransactionStepResult, TypeConfig, UserRecord,
@@ -8538,6 +8414,15 @@ mod tests {
 
     fn captured_inputs(state: &StateMachineData, raw: &str) -> Box<super::DomainPlanningInputs> {
         Box::new(state.domain_planning_inputs(&domain(raw)))
+    }
+
+    /// The change that leaves the domain `raw` scheduled as `after`, planned from `state`.
+    fn schedule_change(
+        state: &StateMachineData,
+        raw: &str,
+        after: Option<&ScheduledDomain>,
+    ) -> Box<DomainChange> {
+        Box::new(captured_inputs(state, raw).placement_change(after))
     }
 
     fn transaction_activity(at: i64) -> TransactionActivity {
@@ -9241,8 +9126,17 @@ mod tests {
         );
     }
 
-    fn domain_schedule(raw: &str) -> DomainSchedule {
-        DomainSchedule::new(domain(raw), Vec::new(), Vec::new())
+    fn scheduled_domain(raw: &str) -> ScheduledDomain {
+        ScheduledDomain::new(domain(raw), Vec::new(), Vec::new())
+    }
+
+    /// The domains `state` holds Models of.
+    fn scheduled_domains(state: &StateMachineData) -> Vec<&str> {
+        let mut domains = Vec::new();
+        for (domain, _) in state.schedule.schedules() {
+            domains.push(domain.as_str());
+        }
+        domains
     }
 
     pub(super) fn running_domain_state(raw: &str) -> DomainState {
@@ -9331,7 +9225,7 @@ mod tests {
         );
     }
 
-    /// Proposes the unpaced start the `START` command `index` resolved against `inputs`.
+    /// Proposes the unpaced start the `START` command `index` resolved from `inputs`.
     pub(super) fn propose_start(
         state: &mut StateMachineData,
         index: u64,
@@ -9341,7 +9235,7 @@ mod tests {
             state,
             &ConsensusCommand::StartDomain {
                 reference: command_reference(index),
-                inputs,
+                reads: Box::new(inputs.start_reads(None)),
                 start: Box::new(super::DomainStart {
                     start: DomainStartPoint::Resume,
                     clock: super::DomainStartClock::Unpaced,
@@ -10711,12 +10605,12 @@ mod tests {
         );
 
         admit_start_command(&mut state, "paced", 1);
-        let inputs = captured_inputs(&state, "paced");
+        let reads = captured_inputs(&state, "paced").start_reads(Some(first_owner.node_id()));
         let started = apply_consensus_command(
             &mut state,
             &ConsensusCommand::StartDomain {
                 reference: command_reference(1),
-                inputs,
+                reads: Box::new(reads),
                 start: Box::new(super::DomainStart {
                     start: DomainStartPoint::At {
                         timestamp: Timestamp::from_unix_nanos(1_000),
@@ -10885,26 +10779,24 @@ mod tests {
     }
 
     #[test]
-    fn consensus_command_display_distinguishes_replace_and_clear() {
+    fn consensus_command_display_distinguishes_change_and_clear() {
         let empty = StateMachineData::default();
-        let replace = ConsensusCommand::ReplaceDomainSchedule {
+        let change = ConsensusCommand::ChangeDomainSchedule {
             tenure: None,
-            inputs: captured_inputs(&empty, "tenant"),
-            schedule: Some(Box::new(domain_schedule("tenant"))),
+            change: schedule_change(&empty, "tenant", Some(&scheduled_domain("tenant"))),
             mutation: None,
         };
         let scheduled = StateMachineData {
-            schedule: ClusterSchedule::from_iter([domain_schedule("tenant")]).into(),
+            schedule: ClusterSchedule::from_iter([scheduled_domain("tenant")]).into(),
             ..Default::default()
         };
-        let clear = ConsensusCommand::ReplaceDomainSchedule {
+        let clear = ConsensusCommand::ChangeDomainSchedule {
             tenure: None,
-            inputs: captured_inputs(&scheduled, "tenant"),
-            schedule: None,
+            change: schedule_change(&scheduled, "tenant", None),
             mutation: None,
         };
 
-        assert_eq!(replace.to_string(), "replace-domain-schedule:tenant");
+        assert_eq!(change.to_string(), "change-domain-schedule:tenant");
         assert_eq!(clear.to_string(), "clear-domain-schedule:tenant");
         assert_eq!(ConsensusResponse::Applied.to_string(), "ok");
     }
@@ -10912,10 +10804,9 @@ mod tests {
     #[test]
     fn encode_decode_roundtrip_and_invalid_bytes_fail() {
         let state = StateMachineData::default();
-        let command = ConsensusCommand::ReplaceDomainSchedule {
+        let command = ConsensusCommand::ChangeDomainSchedule {
             tenure: None,
-            inputs: captured_inputs(&state, "tenant"),
-            schedule: Some(Box::new(domain_schedule("tenant"))),
+            change: schedule_change(&state, "tenant", Some(&scheduled_domain("tenant"))),
             mutation: None,
         };
 
@@ -10937,167 +10828,73 @@ mod tests {
     }
 
     #[test]
-    fn apply_consensus_command_replaces_sorts_and_clears_schedule() {
+    fn apply_consensus_command_changes_sorts_and_clears_schedule() {
         let mut state = StateMachineData {
-            schedule: ClusterSchedule::from_iter([domain_schedule("zeta")]).into(),
+            schedule: ClusterSchedule::from_iter([scheduled_domain("zeta")]).into(),
             ..Default::default()
         };
 
-        let alpha_inputs = captured_inputs(&state, "alpha");
+        let alpha = scheduled_domain("alpha");
+        let change = schedule_change(&state, "alpha", Some(&alpha));
         apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: alpha_inputs,
-                schedule: Some(Box::new(domain_schedule("alpha"))),
+                change,
                 mutation: None,
             },
         );
-        assert_eq!(
-            state
-                .schedule
-                .domains
-                .keys()
-                .map(DomainName::as_str)
-                .collect::<Vec<_>>(),
-            vec!["alpha", "zeta"]
-        );
+        assert_eq!(scheduled_domains(&state), vec!["alpha", "zeta"]);
 
-        let alpha_inputs = captured_inputs(&state, "alpha");
+        let change = schedule_change(&state, "alpha", Some(&alpha));
         apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: alpha_inputs,
-                schedule: Some(Box::new(domain_schedule("alpha"))),
+                change,
                 mutation: None,
             },
         );
-        assert_eq!(state.schedule.domains.len(), 2);
+        assert_eq!(scheduled_domains(&state).len(), 2);
 
-        let zeta_inputs = captured_inputs(&state, "zeta");
+        let change = schedule_change(&state, "zeta", None);
         apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: zeta_inputs,
-                schedule: None,
+                change,
                 mutation: None,
             },
         );
-        assert_eq!(
-            state
-                .schedule
-                .domains
-                .keys()
-                .map(DomainName::as_str)
-                .collect::<Vec<_>>(),
-            vec!["alpha"]
-        );
+        assert_eq!(scheduled_domains(&state), vec!["alpha"]);
     }
 
     #[test]
     fn schedule_publication_rejects_a_changed_base() {
-        let committed = domain_schedule("tenant");
+        let committed = scheduled_domain("tenant");
         let mut state = StateMachineData {
             schedule: ClusterSchedule::from_iter([committed.clone()]).into(),
             ..Default::default()
         };
-        let stale = captured_inputs(&StateMachineData::default(), "tenant");
+        let stale = schedule_change(&StateMachineData::default(), "tenant", None);
 
         let applied = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: stale,
-                schedule: None,
+                change: stale,
                 mutation: None,
             },
         );
 
         assert_eq!(
             applied.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' schedule changed".to_string()
-            ))
+            ConsensusResponse::Conflict(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Schedule(domain("tenant")),
+            })
         );
-        assert_eq!(state.schedule.domain(&domain("tenant")), Some(&committed));
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(committed));
         assert!(!applied.schedule_changed);
-    }
-
-    #[test]
-    fn schedule_publication_rejects_changed_cordon_inputs() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let mut state = StateMachineData::default();
-        let node = ClusterNodeName::parse("node-1")?;
-        let membership = openraft::Membership::new(
-            vec![BTreeSet::from([node.clone()])],
-            BTreeMap::from([(node.clone(), crate::Node::new("https://node-1.invalid"))]),
-        )?;
-        state.last_membership =
-            nervix_primitives::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-        let stale = captured_inputs(&state, "tenant");
-        apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::SetNodeCordoned {
-                node_id: node,
-                cordoned: true,
-            },
-        );
-
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                tenure: None,
-                inputs: stale,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
-                mutation: None,
-            },
-        );
-
-        assert_eq!(
-            applied.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' node eligibility changed".to_string()
-            ))
-        );
-        assert!(state.schedule.domain(&domain("tenant")).is_none());
-        assert!(!applied.schedule_changed);
-        Ok(())
-    }
-
-    #[test]
-    fn schedule_publication_rejects_changed_membership_inputs()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = StateMachineData::default();
-        let stale = captured_inputs(&state, "tenant");
-        let node = ClusterNodeName::parse("node-1")?;
-        let membership = openraft::Membership::new(
-            vec![BTreeSet::from([node.clone()])],
-            BTreeMap::from([(node, crate::Node::new("https://node-1.invalid"))]),
-        )?;
-        state.last_membership =
-            nervix_primitives::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
-                tenure: None,
-                inputs: stale,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
-                mutation: None,
-            },
-        );
-
-        assert_eq!(
-            applied.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' membership changed".to_string()
-            ))
-        );
-        assert!(state.schedule.domain(&domain("tenant")).is_none());
-        assert!(!applied.schedule_changed);
-        Ok(())
     }
 
     #[test]
@@ -11108,6 +10905,7 @@ mod tests {
             .domains
             .insert(tenant.clone(), running_domain_state("tenant"));
         let inputs = state.domain_planning_inputs(&tenant).after_domain_pause();
+        let change = inputs.placement_change(Some(&scheduled_domain("tenant")));
         let pause = apply_consensus_command(
             &mut state,
             &ConsensusCommand::PauseDomain {
@@ -11119,22 +10917,22 @@ mod tests {
 
         let applied = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: Box::new(inputs),
-                schedule: Some(Box::new(domain_schedule("tenant"))),
+                change: Box::new(change),
                 mutation: None,
             },
         );
 
         assert_eq!(applied.response, ConsensusResponse::Applied);
-        assert!(state.schedule.domain(&tenant).is_some());
+        assert!(state.schedule.schedule(&tenant).is_some());
     }
 
     #[test]
     fn partition_topology_can_advance_under_domain_ownership_and_fences_the_broader_plan() {
         let mut state = StateMachineData::default();
-        let stale = captured_inputs(&state, "tenant");
+        let topology = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
+        let stale = schedule_change(&state, "tenant", None);
         let owner = super::DomainMutationOwner::transaction("transaction".to_string());
         let lease = super::DomainMutationAdmission::decide(
             None,
@@ -11148,12 +10946,11 @@ mod tests {
         let topology_update = apply_consensus_command(
             &mut state,
             &ConsensusCommand::UpdatePartitionTopology {
-                inputs: stale.clone(),
                 tenure: LeaderTenure {
                     leader_id: ClusterNodeName::parse("node-1").assured("valid fixture node"),
                     term: 0,
                 },
-                schedule: Box::new(domain_schedule("tenant")),
+                change: topology,
             },
         );
         assert_eq!(topology_update.response, ConsensusResponse::Applied);
@@ -11161,27 +10958,26 @@ mod tests {
         let mutation = state.domain_mutations.get(&domain("tenant")).cloned();
         let broader = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: stale,
-                schedule: None,
+                change: stale,
                 mutation: mutation.map(Box::new),
             },
         );
         assert_eq!(
             broader.response,
-            ConsensusResponse::Conflict(ConsensusConflict::Reason(
-                "domain 'tenant' schedule changed".to_string()
-            ))
+            ConsensusResponse::Conflict(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Schedule(domain("tenant")),
+            })
         );
-        assert!(state.schedule.domain(&domain("tenant")).is_some());
+        assert!(state.schedule.schedule(&domain("tenant")).is_some());
     }
 
     #[test]
     fn automatic_schedule_publication_rejects_a_stale_leader_tenure() {
-        let proposed = domain_schedule("tenant");
+        let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
-        let inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&proposed));
         let applied = apply_consensus_command_at(
             &mut state,
             &ConsensusCommand::ApplyAutomaticDomainSchedule {
@@ -11192,8 +10988,7 @@ mod tests {
                         term: 7,
                     },
                 },
-                inputs,
-                schedule: Some(Box::new(proposed)),
+                change,
             },
             AppliedEntryContext { leader_term: 8 },
         );
@@ -11204,7 +10999,7 @@ mod tests {
                 "automatic schedule decision leader tenure changed".to_string()
             ))
         );
-        assert_eq!(state.schedule.domains.len(), 0);
+        assert!(scheduled_domains(&state).is_empty());
         assert!(!applied.schedule_changed);
     }
 
@@ -11218,15 +11013,14 @@ mod tests {
 
     #[test]
     fn a_planned_move_commits_only_under_the_leadership_that_holds_it() {
-        let proposed = domain_schedule("tenant");
+        let proposed = scheduled_domain("tenant");
         for (applied_under, commits) in [(6, false), (7, true), (8, false)] {
             let mut state = StateMachineData::default();
-            let inputs = captured_inputs(&state, "tenant");
+            let change = schedule_change(&state, "tenant", Some(&proposed));
             let applied = apply_consensus_command_at(
                 &mut state,
-                &ConsensusCommand::ReplaceDomainSchedule {
-                    inputs,
-                    schedule: Some(Box::new(proposed.clone())),
+                &ConsensusCommand::ChangeDomainSchedule {
+                    change,
                     mutation: None,
                     tenure: Some(held_under(7)),
                 },
@@ -11237,7 +11031,10 @@ mod tests {
 
             if commits {
                 assert_eq!(applied.response, ConsensusResponse::Applied);
-                assert_eq!(state.schedule.domain(&domain("tenant")), Some(&proposed));
+                assert_eq!(
+                    state.schedule.scheduled(&domain("tenant")).as_ref(),
+                    Some(&proposed)
+                );
                 assert!(applied.schedule_changed);
             } else {
                 assert_eq!(
@@ -11248,7 +11045,7 @@ mod tests {
                             .to_string()
                     ))
                 );
-                assert_eq!(state.schedule.domains.len(), 0);
+                assert!(state.schedule.scheduled(&domain("tenant")).is_none());
                 assert!(!applied.schedule_changed);
             }
         }
@@ -11259,8 +11056,10 @@ mod tests {
         let before = vhost_schedule("tenant", 1);
         let after = vhost_schedule("tenant", 2);
         let mut state = StateMachineData::default();
-        let impact = admitted_model_step(&mut state, &before, &after);
-        let proposal = model_step_proposal(&state, impact, &after, Some(held_under(7)));
+        let writes = DomainWrites::between(Some(&before), Some(&after));
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let change = captured_inputs(&state, "tenant").model_change(Some(&after));
+        let proposal = model_step_proposal(impact, change, Some(held_under(7)));
 
         let refused = apply_consensus_command_at(
             &mut state,
@@ -11273,15 +11072,18 @@ mod tests {
         let error = response
             .result
             .expect_err("a later leadership's entry cannot commit the move");
-        assert!(matches!(
-            &error,
-            TransactionMutationError::StepConflict { id, reason }
-                if id == "tx-1"
-                    && reason == "the leadership that took the hold of this planned move (term 7) \
-                                  ended before the move was committed"
-        ), "{error}");
+        assert!(
+            matches!(
+                &error,
+                TransactionMutationError::StepConflict { id, reason }
+                    if id == "tx-1"
+                        && reason == "the leadership that took the hold of this planned move (term 7) \
+                                      ended before the move was committed"
+            ),
+            "{error}"
+        );
         assert_eq!(
-            state.schedule.domains.get(&domain("tenant")),
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
             Some(&before)
         );
 
@@ -11297,7 +11099,7 @@ mod tests {
             .result
             .expect("the leadership that holds the move commits it");
         assert_eq!(
-            state.schedule.domains.get(&domain("tenant")),
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
             Some(&after)
         );
 
@@ -11324,16 +11126,16 @@ mod tests {
             .result
             .expect("the recorded step is recognized under a later leadership");
         assert_eq!(
-            state.schedule.domains.get(&domain("tenant")),
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
             Some(&after)
         );
     }
 
     #[test]
     fn automatic_schedule_publication_ignores_an_unrelated_state_change() {
-        let proposed = domain_schedule("tenant");
+        let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
-        let inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&proposed));
         apply_consensus_command(
             &mut state,
             &ConsensusCommand::CreateUser {
@@ -11364,22 +11166,21 @@ mod tests {
                         term: 7,
                     },
                 },
-                inputs,
-                schedule: Some(Box::new(proposed)),
+                change,
             },
             AppliedEntryContext { leader_term: 7 },
         );
 
         assert_eq!(applied.response, ConsensusResponse::Applied);
-        assert_eq!(state.schedule.domains.len(), 1);
+        assert_eq!(scheduled_domains(&state), vec!["tenant"]);
         assert!(applied.schedule_changed);
     }
 
     #[test]
     fn automatic_schedule_publication_applies_a_current_fence() {
-        let proposed = domain_schedule("tenant");
+        let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
-        let inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&proposed));
         let applied = apply_consensus_command_at(
             &mut state,
             &ConsensusCommand::ApplyAutomaticDomainSchedule {
@@ -11390,14 +11191,13 @@ mod tests {
                         term: 7,
                     },
                 },
-                inputs,
-                schedule: Some(Box::new(proposed.clone())),
+                change,
             },
             AppliedEntryContext { leader_term: 7 },
         );
 
         assert_eq!(applied.response, ConsensusResponse::Applied);
-        assert_eq!(state.schedule.domain(&domain("tenant")), Some(&proposed));
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(proposed));
         assert!(applied.schedule_changed);
     }
 
@@ -11430,17 +11230,16 @@ mod tests {
         state.record_runtime_revision(42, &user_change);
         assert_eq!(state.runtime_revision, 41);
 
-        let schedule_inputs = captured_inputs(&state, "tenant");
-        let schedule_change = apply_consensus_command(
+        let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
+        let changed = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: schedule_inputs,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
+                change,
                 mutation: None,
             },
         );
-        state.record_runtime_revision(43, &schedule_change);
+        state.record_runtime_revision(43, &changed);
         assert_eq!(state.runtime_revision, 43);
     }
 
@@ -11775,13 +11574,12 @@ mod tests {
             blocked_lifecycle.response,
             ConsensusResponse::Conflict(_)
         ));
-        let schedule_inputs = captured_inputs(&state, "tenant");
+        let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
         let blocked_schedule = apply_consensus_command(
             &mut state,
-            &ConsensusCommand::ReplaceDomainSchedule {
+            &ConsensusCommand::ChangeDomainSchedule {
                 tenure: None,
-                inputs: schedule_inputs,
-                schedule: Some(Box::new(domain_schedule("tenant"))),
+                change,
                 mutation: None,
             },
         );
@@ -12122,7 +11920,7 @@ mod tests {
         assert!(!state.transactions.contains_key("retained"));
     }
 
-    fn vhost_schedule(raw: &str, tls_version: u64) -> DomainSchedule {
+    fn vhost_schedule(raw: &str, tls_version: u64) -> ScheduledDomain {
         let vhost = nervix_models::Model::Vhost(nervix_models::CreateVhost {
             labels: Default::default(),
             name: nervix_models::VhostName::try_from("edge").expect("valid vhost name"),
@@ -12132,9 +11930,9 @@ mod tests {
                 version: tls_version,
             }),
         });
-        DomainSchedule::new(
+        ScheduledDomain::new(
             domain(raw),
-            vec![nervix_models::ScheduledNode::new(
+            vec![nervix_models::NodeSchedule::new(
                 vhost,
                 nervix_models::SchemaFingerprint::from_digest([1; 32]),
             )],
@@ -12142,34 +11940,39 @@ mod tests {
         )
     }
 
-    /// Opens `tx-1` with one model mutation and applies its step, which replaces `before` with
-    /// `after`, leaving the step applying.
-    fn applying_model_step(
-        state: &mut StateMachineData,
-        before: &DomainSchedule,
-        after: &DomainSchedule,
-    ) {
-        let impact = admitted_model_step(state, before, after);
-        let proposal = model_step_proposal(state, impact, after, None);
-        let advanced = apply_consensus_command(state, &proposal);
-        let ConsensusResponse::Transaction(response) = advanced.response else {
-            panic!("a transaction step answers with a transaction response");
-        };
-        response
-            .result
-            .expect("the model step applies against the captured schedule");
-        assert_eq!(
-            state.schedule.domains.get(&domain("tenant")),
-            Some(after)
-        );
+    /// A domain of one relay, which runs on `owner`.
+    fn relay_schedule(raw: &str, owner: &str) -> ScheduledDomain {
+        let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
+            labels: Default::default(),
+            name: nervix_models::RelayName::parse("events")
+                .assured("the test relay is an identifier-shaped literal"),
+            schema: nervix_models::SchemaName::parse("event")
+                .assured("the test schema is an identifier-shaped literal"),
+            buffer: std::num::NonZeroUsize::MIN,
+            parametrization: nervix_models::RelayParametrization::Unparametrized,
+            materialized_state: None,
+        });
+        let owner = nervix_models::ClusterNodeName::parse(owner)
+            .assured("the test node name is a valid literal");
+        ScheduledDomain::new(
+            domain(raw),
+            vec![
+                nervix_models::NodeSchedule::new(
+                    relay,
+                    nervix_models::SchemaFingerprint::from_digest([1; 32]),
+                )
+                .placed_on(Some(owner.clone()), vec![owner]),
+            ],
+            Vec::new(),
+        )
     }
 
-    /// Opens `tx-1` with one model mutation and admits its commit, which is to replace `before`
-    /// with `after`, leaving the step to be proposed. Answers the impact the step reports.
+    /// Opens `tx-1` with one model mutation and admits its commit, whose one step makes `writes` of
+    /// `before`. Answers the impact of the step while it applies.
     fn admitted_model_step(
         state: &mut StateMachineData,
-        before: &DomainSchedule,
-        after: &DomainSchedule,
+        before: &ScheduledDomain,
+        writes: &DomainWrites,
     ) -> nervix_models::ExecutionStepImpactReport {
         let owner =
             UserName::parse("app_user").assured("the test owner is an identifier-shaped literal");
@@ -12177,7 +11980,7 @@ mod tests {
         state
             .domains
             .insert(domain_id.clone(), running_domain_state("tenant"));
-        state.replace_domain_schedule(&domain_id, Some(before));
+        state.schedule_domain(&domain_id, Some(before));
         apply_consensus_command(
             state,
             &ConsensusCommand::OpenTransaction {
@@ -12223,7 +12026,7 @@ mod tests {
         );
         let report = crate::transaction_report::test_report_archive("tx-1", &domain_id, 1);
         let mut decision = crate::transaction::test_commit_plan("tx-1", 1);
-        decision.steps[0].kind = crate::transaction::test_schedule_step(after);
+        decision.steps[0].kind = crate::transaction::test_schedule_step(writes);
         let plan = crate::transaction_plan::test_admission_plan(state, &domain_id, decision);
         let mut step_impact = plan.decision().steps[0].impact.clone();
         *step_impact.actual_mut() = nervix_models::ActualExecutionStepImpact::applying();
@@ -12241,15 +12044,13 @@ mod tests {
         step_impact
     }
 
-    /// The proposal applying the admitted step of `tx-1`, which replaces the domain's schedule with
-    /// `after`, and which `tenure` holds when it commits a planned move.
+    /// The proposal that applies `change` as the admitted step of `tx-1`, with `impact`, and that
+    /// `tenure` holds when the step commits a planned move.
     fn model_step_proposal(
-        state: &StateMachineData,
         impact: nervix_models::ExecutionStepImpactReport,
-        after: &DomainSchedule,
+        change: DomainChange,
         tenure: Option<LeaderTenure>,
     ) -> ConsensusCommand {
-        let inputs = captured_inputs(state, "tenant");
         ConsensusCommand::AdvanceTransactionCommit {
             id: "tx-1".to_string(),
             expected_next_statement: 0,
@@ -12266,13 +12067,170 @@ mod tests {
                     admission: None,
                 },
             }),
-            effect: Some(Box::new(TransactionStepEffect::ReplaceDomainSchedule {
-                inputs,
-                schedule: Some(Box::new(after.clone())),
+            effect: Some(Box::new(TransactionStepEffect::ChangeDomainSchedule {
+                change: Box::new(change),
             })),
             completion: Some(TransactionOutcome::Committed),
             tenure,
         }
+    }
+
+    /// Applies `change` as the admitted step of `tx-1`, with `impact`.
+    fn advance_model_step(
+        state: &mut StateMachineData,
+        impact: nervix_models::ExecutionStepImpactReport,
+        change: DomainChange,
+    ) -> super::TransactionMutationResponse {
+        let advanced = apply_consensus_command(state, &model_step_proposal(impact, change, None));
+        let ConsensusResponse::Transaction(response) = advanced.response else {
+            panic!("a transaction step answers with a transaction response");
+        };
+        *response
+    }
+
+    /// Opens `tx-1` with one model mutation and applies its step, which replaces `before` with
+    /// `after`, leaving the step applying.
+    fn applying_model_step(
+        state: &mut StateMachineData,
+        before: &ScheduledDomain,
+        after: &ScheduledDomain,
+    ) {
+        let writes = DomainWrites::between(Some(before), Some(after));
+        let impact = admitted_model_step(state, before, &writes);
+        let change = captured_inputs(state, "tenant").model_change(Some(after));
+        advance_model_step(state, impact, change)
+            .result
+            .expect("the model step applies against the captured schedule");
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(after)
+        );
+    }
+
+    /// What putting back the schedule the applying step of `tx-1` found reads of the domain as it is
+    /// in `state`.
+    fn rollback_reads_of_applying_step(state: &StateMachineData) -> super::DomainReads {
+        let transaction = state
+            .transactions
+            .get("tx-1")
+            .verified("the model step of this transaction is applying");
+        let TransactionState::Committing(progress) = &transaction.state else {
+            panic!("the transaction must still be committing");
+        };
+        let preceding = progress
+            .applying
+            .as_ref()
+            .and_then(|applying| applying.preceding.as_deref())
+            .verified("the applied model step records the schedule it found");
+        captured_inputs(state, "tenant").rollback_reads(preceding)
+    }
+
+    /// Ends the applying step of `tx-1` as rolled back, with `reads` as the domain its rollback was
+    /// decided from.
+    fn roll_back_applying_step(
+        state: &mut StateMachineData,
+        reads: super::DomainReads,
+    ) -> super::AppliedConsensusCommand {
+        apply_consensus_command(
+            state,
+            &ConsensusCommand::CompleteTransactionApplication {
+                id: "tx-1".to_string(),
+                expected_next_statement: 0,
+                at: nervix_models::Timestamp::from_unix_nanos(5),
+                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
+                outcome: TransactionApplicationOutcome::RolledBack {
+                    error: "listener failed".to_string(),
+                    reads: Box::new(reads),
+                },
+            },
+        )
+    }
+
+    /// The domain `scheduled` with one more Model, as another change of its Models leaves it.
+    fn with_one_more_vhost(mut scheduled: ScheduledDomain) -> ScheduledDomain {
+        let added = nervix_models::Model::Vhost(nervix_models::CreateVhost {
+            labels: Default::default(),
+            name: nervix_models::VhostName::try_from("other").expect("valid vhost name"),
+            hostnames: vec!["other.example.com".to_string()],
+            tls: None,
+        });
+        let node = nervix_models::ScheduledNode::new(
+            added,
+            nervix_models::SchemaFingerprint::from_digest([1; 32]),
+        );
+        scheduled.schedule.nodes.insert(node.identity(), node);
+        scheduled
+    }
+
+    #[test]
+    fn a_transaction_step_that_reads_less_than_it_was_admitted_with_is_refused_whole() {
+        let before = relay_schedule("tenant", "node-1");
+        let after = relay_schedule("tenant", "node-2");
+        let writes = DomainWrites::between(Some(&before), Some(&after));
+        let mut state = StateMachineData::default();
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let unread = DomainChange {
+            reads: captured_inputs(&state, "tenant").planning_reads(),
+            writes,
+        };
+        let admitted = state.clone();
+
+        let refused = advance_model_step(&mut state, impact, unread)
+            .result
+            .expect_err("a step makes its change from what it was admitted with");
+
+        assert!(
+            matches!(
+                &refused,
+                TransactionMutationError::InvalidStepResult { id } if id == "tx-1"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(state, admitted);
+    }
+
+    #[test]
+    fn a_transaction_step_whose_writes_fit_no_schedule_is_refused_whole() {
+        let before = relay_schedule("tenant", "node-1");
+        let (unit, placed) = before
+            .placement
+            .units()
+            .next()
+            .verified("the fixture places its relay");
+        let unscheduled = nervix_models::NodeUnitRef::new(
+            nervix_models::NodeRef::new(
+                unit.node.kind,
+                nervix_models::ModelName::parse("missing")
+                    .assured("the test entity is an identifier-shaped literal"),
+            ),
+            unit.unit,
+        );
+        let writes = DomainWrites {
+            models: nervix_models::ModelsWrite::Keep,
+            units: BTreeMap::from([(
+                unscheduled,
+                nervix_models::UnitWrite::Place(Box::new(placed.clone())),
+            )]),
+        };
+        let mut state = StateMachineData::default();
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let reads = captured_inputs(&state, "tenant")
+            .model_step_reads(&writes, &nervix_models::ChangeDependencies::default());
+        let admitted = state.clone();
+
+        let refused = advance_model_step(&mut state, impact, DomainChange { reads, writes })
+            .result
+            .expect_err("a unit of a node the Models do not schedule cannot be placed");
+
+        assert!(
+            matches!(
+                &refused,
+                TransactionMutationError::StepConflict { id, reason }
+                    if id == "tx-1" && reason.contains("missing")
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(state, admitted);
     }
 
     #[test]
@@ -12338,9 +12296,8 @@ mod tests {
             TransactionMutationError::StepConflict { .. }
         ));
 
-        let wrong_domain = TransactionStepEffect::ReplaceDomainSchedule {
-            inputs: captured_inputs(&state, "another"),
-            schedule: Some(Box::new(after)),
+        let wrong_domain = TransactionStepEffect::ChangeDomainSchedule {
+            change: schedule_change(&state, "another", Some(&scheduled_domain("another"))),
         };
         let wrong_effect = super::validate_transaction_step_effect(
             &state,
@@ -12430,24 +12387,12 @@ mod tests {
         let after = vhost_schedule("tenant", 2);
         let mut state = StateMachineData::default();
         applying_model_step(&mut state, &before, &after);
-        let current = captured_inputs(&state, "tenant");
+        let current = rollback_reads_of_applying_step(&state);
 
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::CompleteTransactionApplication {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                at: nervix_models::Timestamp::from_unix_nanos(5),
-                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
-                outcome: TransactionApplicationOutcome::RolledBack {
-                    error: "listener failed".to_string(),
-                    inputs: current,
-                },
-            },
-        );
+        let applied = roll_back_applying_step(&mut state, current);
 
         assert!(applied.schedule_changed);
-        assert_eq!(state.schedule.domains.get(&domain_id), Some(&before));
+        assert_eq!(state.schedule.scheduled(&domain_id), Some(before));
         let transaction = state.transactions.get("tx-1").expect("tombstone remains");
         assert!(matches!(
             transaction.finished_outcome(),
@@ -12464,29 +12409,12 @@ mod tests {
         let before = vhost_schedule("tenant", 1);
         let after = vhost_schedule("tenant", 2);
         let mut state = StateMachineData::default();
-        let stale = {
-            let mut probe = StateMachineData::default();
-            probe
-                .domains
-                .insert(domain_id.clone(), running_domain_state("tenant"));
-            probe.replace_domain_schedule(&domain_id, Some(&before));
-            captured_inputs(&probe, "tenant")
-        };
         applying_model_step(&mut state, &before, &after);
+        let stale = rollback_reads_of_applying_step(&state);
+        let since = with_one_more_vhost(after);
+        state.schedule_domain(&domain_id, Some(&since));
 
-        let applied = apply_consensus_command(
-            &mut state,
-            &ConsensusCommand::CompleteTransactionApplication {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                at: nervix_models::Timestamp::from_unix_nanos(5),
-                actual: Box::new(nervix_models::ActualExecutionStepImpact::applying()),
-                outcome: TransactionApplicationOutcome::RolledBack {
-                    error: "listener failed".to_string(),
-                    inputs: stale,
-                },
-            },
-        );
+        let applied = roll_back_applying_step(&mut state, stale);
 
         let ConsensusResponse::Transaction(response) = applied.response else {
             panic!("a rollback answers with a transaction response");
@@ -12495,9 +12423,18 @@ mod tests {
             response.result,
             Err(TransactionMutationError::StepConflict { .. })
         ));
-        assert_eq!(state.schedule.domains.get(&domain_id), Some(&after));
+        assert_eq!(state.schedule.scheduled(&domain_id), Some(since));
         let transaction = state.transactions.get("tx-1").expect("transaction remains");
         assert!(matches!(transaction.state, TransactionState::Committing(_)));
+
+        let current = rollback_reads_of_applying_step(&state);
+        let applied = roll_back_applying_step(&mut state, current);
+        assert!(applied.schedule_changed);
+        assert_eq!(
+            state.schedule.scheduled(&domain_id),
+            Some(before),
+            "a rollback puts back exactly the schedule its step found"
+        );
     }
 
     #[test]
@@ -12846,7 +12783,7 @@ mod tests {
                 activity: transaction_activity(3),
                 expected_preview: queued_preview.clone(),
                 report: incomplete.clone(),
-                inputs: state.domain_planning_inputs(&domain_id),
+                reads: state.domain_planning_inputs(&domain_id).planning_reads(),
                 operation,
                 error: failure_message.clone(),
             }),
@@ -12876,7 +12813,7 @@ mod tests {
                 activity: transaction_activity(4),
                 expected_preview: incomplete_preview.clone(),
                 report: incomplete,
-                inputs: state.domain_planning_inputs(&domain_id),
+                reads: state.domain_planning_inputs(&domain_id).planning_reads(),
                 operation,
                 error: failure_message.clone(),
             }),
@@ -13023,7 +12960,7 @@ mod tests {
             },
         );
 
-        let inputs = captured_inputs(&state, "tenant");
+        let reads = captured_inputs(&state, "tenant").catalog_reads();
         let first_step = ConsensusCommand::AdvanceTransactionCommit {
             tenure: None,
             id: "tx-1".to_string(),
@@ -13042,7 +12979,7 @@ mod tests {
                 },
             }),
             effect: Some(Box::new(TransactionStepEffect::CreateResourceCatalog {
-                inputs,
+                reads: Box::new(reads),
                 identifier: resource("resource_0"),
                 labels: nervix_models::EntityLabels::default(),
             })),

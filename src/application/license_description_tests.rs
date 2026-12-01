@@ -203,7 +203,7 @@ fn columns(batch: &RecordBatch) -> Vec<Column<'_>> {
     for field in batch.schema_ref().fields() {
         columns.push(Column {
             name: field.name(),
-            ty: parse_as_type_from_arrow(field.data_type())
+            ty: crate::runtime_schema::parse_as_type_from_arrow(field.data_type())
                 .assured("licensing columns use the shared scalar types"),
             optional: field.is_nullable(),
         });

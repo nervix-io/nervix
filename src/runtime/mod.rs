@@ -92,8 +92,8 @@ use nervix_models::{
 mod fixture_vocabulary {
     pub(super) use nervix_models::{
         ClusterSchedule, CreateClientHttp, CreateClientPrometheus, CreateClientRabbitMq,
-        CreateEmitter, CreateIngestor, CreateReingestor, CreateRelay, DomainSchedule,
-        IngestorEntity, Model, RouteParametrization, ScheduledNode, ScheduledNodes,
+        CreateEmitter, CreateIngestor, CreateReingestor, CreateRelay, IngestorEntity, Model,
+        NodeSchedule, RouteParametrization, ScheduledDomain,
     };
 }
 #[cfg(test)]
@@ -174,12 +174,12 @@ use crate::{
         ErrorArmsSpecs, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
         GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,
         HttpIngestorStartPlan, HttpRequestIngestorStartPlan, IngestorConnectorPlan,
-        IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaDomainOffsetPlacement,
-        KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan,
-        LoweredConstruction, MessageErrorCompileSchemas, MessageErrorRouteKey,
-        MessageErrorRouteSpec, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
-        NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
-        ParametrizedNodeSpecs, ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+        IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaIngestorStartPlan,
+        KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan, LoweredConstruction,
+        MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpec,
+        MqttIngestorStartPlan, MqttTopicIngestorStartPlan, NatsIngestorStartPlan,
+        NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan, ParametrizedNodeSpecs,
+        ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
         ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
         PlannedEntryRoute, PlannedRouteParametrization, PlannedSignalingProtocol,
@@ -471,8 +471,9 @@ use domain_execution::{
 #[cfg(test)]
 use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
-    DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterPublication,
-    EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows, RowToPack,
+    DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
+    EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
+    RowToPack,
 };
 use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
@@ -565,8 +566,9 @@ use ingestor_quiesce::{
 };
 use ingestor_start::IngestorRuntime;
 use kafka_offset_state::{
-    KafkaOffsetOriginatorSlot, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
+    CommittedUnitOffset, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
     KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
+    UnitOffsetOriginator,
 };
 use local_drain::LocalIntake;
 use local_save::NodeSave;
@@ -704,8 +706,9 @@ pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
     ForcedRuntimeStateRecoveryTransition, RuntimeState, RuntimeStateHandoffTransition,
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
-    ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentToken, StateAuthorityError,
-    StateCapability, StateIdentityError, StateReplicationRoles, StoredStateIssue,
+    ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
+    StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
+    StoredStateIssue,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
@@ -721,11 +724,11 @@ use test_fixtures::{
     offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
     parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    runtime_with_dns, scheduled_model, string_branch_key, test_domain_clock,
-    test_domain_clock_authority, test_execution_revision, test_ingestor_quiesce_control,
-    test_named_parametrization, test_optional_schema, test_parametrization,
-    test_relay_boundary_services, test_schema, u32_branch_key, unpaced_domain_state,
-    unparametrized_subscription_definition, validate_wasm_test_output_groups,
+    runtime_with_dns, scheduled_model, single_unit_base, single_unit_target, string_branch_key,
+    test_domain_clock, test_domain_clock_authority, test_execution_revision,
+    test_ingestor_quiesce_control, test_named_parametrization, test_optional_schema,
+    test_parametrization, test_relay_boundary_services, test_schema, u32_branch_key,
+    unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
     validate_wasm_test_outputs, vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm,
     wasm_generated_pool, wasm_guest_column, wasm_guest_stream, wasm_input_acks,
     wasm_input_for_records, wasm_input_for_values, wasm_test_generated_output, wasm_test_output,

@@ -1,7 +1,7 @@
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    DomainSchedule, ModelKind, ModelName, NodeRef, ScheduledNode, SchemaFingerprint,
+    ModelKind, ModelName, NodeRef, NodeSchedule, ScheduledDomain, SchemaFingerprint,
 };
 
 use super::{DataHop, GraphLoop, LoopStep};
@@ -24,11 +24,11 @@ const RELAYS: &str = "
 fn validate(name: &str, shape: &str) -> Result<ActiveGraph, Report<RegistryError>> {
     let source = format!("{RELAYS}{shape}");
     let (domain, models) = example_graph_models(name, &source);
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain,
         models
             .into_iter()
-            .map(|model| ScheduledNode::new(model, SchemaFingerprint::from_digest([0; 32]))),
+            .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]))),
         Vec::new(),
     );
     ActiveGraph::from_scheduled_models(&schedule)

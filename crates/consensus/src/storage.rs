@@ -55,8 +55,9 @@ use crate::{
     durable_batch::{DurableBatch, StorageFailure},
     raft_record::{EntryRecord, LogIdRecord, StoredMembershipRecord, VoteRecord},
     read_key,
-    records::{Records, ResourceRecords, ScheduleRecords},
+    records::{Records, ResourceRecords},
     replication::append_batch_target_bytes,
+    schedule_records::ScheduleRecords,
     snapshot::{
         KEY_MANIFEST, SealedSnapshot, SectionWriter, SnapshotGenerations, SnapshotManifest,
         SnapshotManifestRecord, SnapshotRetention, SnapshotSection, generation_prefix,
@@ -109,7 +110,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "f29950670612b236", "_", $role)
+        concat!("raft_", "b169024dccb7c378", "_", $role)
     };
 }
 
@@ -285,7 +286,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 70,
+    ClusterState = 72,
 }
 
 #[derive(Debug)]
@@ -447,9 +448,7 @@ impl StateMachineData {
             runtime_revision,
             parameters,
             password_work,
-            schedule: ScheduleRecords {
-                domains: Records::load(b's', sm)?,
-            },
+            schedule: ScheduleRecords::load(sm)?,
             domains: Records::load(b'd', sm)?,
             domain_clock_authorities: Records::load(b'a', sm)?,
             users: Records::load(b'u', sm)?,
@@ -476,6 +475,7 @@ impl StateMachineData {
             )?,
         };
         state.resources.check_recovered()?;
+        state.schedule.check_recovered()?;
         state.check_recovered_entity_labels()?;
         state.check_recovered_node_losses()?;
         state.check_recovered_password_work()?;
@@ -494,7 +494,7 @@ impl StateMachineData {
     /// Checks every recovered label map under the recovered record's committed policy.
     fn check_recovered_entity_labels(&self) -> io::Result<()> {
         let Some(parameters) = self.parameters.as_ref() else {
-            if self.schedule.domains.len() != 0
+            if !self.schedule.is_empty()
                 || self.entity_label_sets().any(|labels| !labels.is_empty())
             {
                 return Err(io::Error::other(StorageFailure::InvalidState));
@@ -554,7 +554,7 @@ impl StateMachineData {
         let families = [
             usize::from(self.cluster_identity.is_some()),
             usize::from(self.licensing.is_some()),
-            self.schedule.domains.len(),
+            self.schedule.stored_records()?,
             self.domains.len(),
             self.domain_clock_authorities.len(),
             self.users.len(),
@@ -647,8 +647,7 @@ impl StateMachineData {
             (None, None) => {}
         }
         self.schedule
-            .domains
-            .write_changes(&preceding.schedule.domains, b's', batch, sm)?;
+            .write_changes(&preceding.schedule, batch, sm)?;
         self.domains
             .write_changes(&preceding.domains, b'd', batch, sm)?;
         self.domain_clock_authorities.write_changes(
@@ -2360,7 +2359,7 @@ impl RaftSnapshotBuilder<TypeConfig> for FjallStore {
 }
 
 #[cfg(test)]
-mod generators;
+pub(crate) mod generators;
 #[cfg(test)]
 mod properties;
 #[cfg(test)]

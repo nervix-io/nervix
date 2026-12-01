@@ -867,8 +867,9 @@ ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
-the destination's checkpoint inventory under the destination's process incarnation and the complete
-target-schedule fingerprint, and applying staged checkpoints accepts only that exact preparation. A
+the destination's checkpoint inventory under the destination's process incarnation and the
+fingerprint of the unit's target ownership, and applying staged checkpoints accepts only that exact
+preparation. A
 relay that only forwards records owns zero durable checkpoints. The destination can install its
 committed move with an empty inventory after restarting. A stateful move with missing or mismatched
 preparation fails and leaves every saved checkpoint unchanged unless the schedule authorizes a
@@ -1045,7 +1046,7 @@ What that contract is depends on the ingestor, and three groups differ sharply:
 | Ingestor | Ingestor acknowledgement | Admitted work the save cut, or a forced ending |
 | --- | --- | --- |
 | Kafka, Pulsar, RabbitMQ, SQS, MQTT, and NATS STREAM in an `ACK` mode | The offset is committed, the broker acknowledged, or the message deleted only after the record is acknowledged through the graph | Redelivered after the restart |
-| HTTP polling, Prometheus | None; the ingestor polls the external system each cadence | Read again by a later poll |
+| HTTP polling, Prometheus | None; the ingestor polls the external system each cadence | Not redelivered. A later HTTP poll reads what the endpoint answers then, and a later Prometheus query asks for its own instant |
 | NATS SUBJECT, Redis Pub/Sub, ZeroMQ, WebSocket clients, Syslog | None exists; these ingestors offer no acknowledged mode | Lost, with nothing to redeliver it |
 | HTTP and WebSocket endpoints | `MODE NO ACK` confirms admission; `MODE ACK` holds its reply through the graph root | Held ACK replies report unavailable on intake stop; only the sender can retry, and admitted effects may duplicate |
 | Client ingestors | The producer receives each batch's outcome once its acknowledgement root resolves | Reported to its producer as of unknown outcome, or not at all when the producer's session ended first; the application decides whether to submit it again |
@@ -1327,7 +1328,12 @@ and peer protocol owners. An ending peer owner cancels unadmitted records and re
 terminal-outcome permits even if the runtime retains an intake already admitted; that intake's
 verdict remains admitted. A batch the runtime holds back for room for its acknowledgement watches
 is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane
-when the node stops; it is never admitted afterwards. Decoded metadata stays charged while a borrower keeps it. Runtime
+when the node stops; it is never admitted afterwards. The relay intake ends with the background
+tasks, before the interconnect. Until the interconnect stops, the node refuses every new relay grant
+for capacity instead of taking a batch that nothing would admit, so its peers hold their batches
+back, as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns
+before membership removes it takes them as a new run. Decoded metadata stays charged while a
+borrower keeps it. Runtime
 teardown cancels and joins its charged ACK watcher tasks, closes delivery and admission routing
 queues, and negatively resolves remaining volatile correlations exactly once. The once-a-second
 acknowledgement sweep is one of the joined tasks. A sweep is synchronous, so its task cannot observe the
@@ -1480,8 +1486,8 @@ succeeds.
 
 After admission, the control plane converts the committed schedule into a complete typed execution
 revision before runtime installation. Running and stopped domains use that same revision for local
-placement, state identities, passive recovery, and ownership handoff. The handoff fingerprint keeps
-the committed schedule's exact bytes. If an installation fails, the failed revision is not recorded
+placement, state identities, passive recovery, and ownership handoff. The ownership fingerprints it
+carries are those of the committed Models and unit records. If an installation fails, the failed revision is not recorded
 as applied, and the next attempt plans each domain's change from the schedule that domain's
 execution runs, including a domain the failed attempt had already brought to the revision.
 

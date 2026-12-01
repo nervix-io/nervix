@@ -10,6 +10,8 @@
     nervix::layer(harness, reason = "tests replicated planning input admission")
 )]
 
+use nervix_models::ScheduledDomain;
+
 use super::*;
 
 fn seeded_state() -> StateMachineData {
@@ -63,7 +65,11 @@ fn publish_timeout(state: &mut StateMachineData, seconds: u64) {
     let inputs = ClusterParameterPlanningInputs {
         capabilities: BTreeMap::new(),
         current,
-        schedule: ClusterSchedule::from(&state.schedule).domains,
+        schedule: state
+            .schedule
+            .schedules()
+            .map(|(domain, schedule)| (domain.clone(), schedule.clone()))
+            .collect(),
         domains: (&state.domains).into(),
         resources: state.resources.versions.values().cloned().collect(),
     };
@@ -85,12 +91,12 @@ fn publish_timeout(state: &mut StateMachineData, seconds: u64) {
 }
 
 fn schedule_commands(inputs: &DomainPlanningInputs) -> Vec<ConsensusCommand> {
-    let schedule = DomainSchedule::new(inputs.domain().clone(), [], Vec::new());
+    let scheduled = ScheduledDomain::new(inputs.domain().clone(), [], Vec::new());
+    let change = inputs.placement_change(Some(&scheduled));
     vec![
-        ConsensusCommand::ReplaceDomainSchedule {
+        ConsensusCommand::ChangeDomainSchedule {
             tenure: None,
-            inputs: Box::new(inputs.clone()),
-            schedule: Some(Box::new(schedule.clone())),
+            change: Box::new(change.clone()),
             mutation: None,
         },
         ConsensusCommand::UpdatePartitionTopology {
@@ -99,8 +105,7 @@ fn schedule_commands(inputs: &DomainPlanningInputs) -> Vec<ConsensusCommand> {
                     .assured("valid literal cluster node name"),
                 term: 0,
             },
-            inputs: Box::new(inputs.clone()),
-            schedule: Box::new(schedule.clone()),
+            change: Box::new(change.clone()),
         },
         ConsensusCommand::ApplyAutomaticDomainSchedule {
             fence: AutomaticScheduleFence {
@@ -110,8 +115,7 @@ fn schedule_commands(inputs: &DomainPlanningInputs) -> Vec<ConsensusCommand> {
                     term: 0,
                 },
             },
-            inputs: Box::new(inputs.clone()),
-            schedule: Some(Box::new(schedule.clone())),
+            change: Box::new(change),
         },
     ]
 }
@@ -129,8 +133,9 @@ fn planning_parameter_fence_policy_change_refuses_each_schedule_writer() {
         assert!(
             matches!(
                 &applied.response,
-                ConsensusResponse::Conflict(ConsensusConflict::Reason(reason))
-                    if reason == "domain 'orders' cluster parameters changed"
+                ConsensusResponse::Conflict(ConsensusConflict::DomainReads {
+                    cause: DomainReadConflict::Parameters(changed),
+                }) if changed == &domain
             ),
             "a plan captured before the parameter publication must conflict: {:?}",
             applied.response
@@ -156,11 +161,12 @@ fn planning_parameter_fence_returning_policy_does_not_revive_a_captured_plan() {
         .verified("both successful parameter publications retained the seeded record");
     assert_eq!(current.values, captured_record.values);
     assert!(current.revision > captured_record.revision);
-    let rejection = validate_domain_planning_inputs(&state, &captured)
+    let rejection = state
+        .validate_domain_reads(&captured.planning_reads())
         .expect_err("a later parameter revision cannot reuse a captured planning identity");
     assert!(matches!(
         rejection.current_context(),
-        DomainPlanningInputConflict::Parameters(changed) if changed == &domain
+        DomainReadConflict::Parameters(changed) if changed == &domain
     ));
 }
 
@@ -190,11 +196,12 @@ fn planning_parameter_fence_preserves_existing_conflict_precedence() {
         },
     );
     assert_eq!(applied.response, ConsensusResponse::Applied);
-    let rejection = validate_domain_planning_inputs(&state, &captured)
+    let rejection = state
+        .validate_domain_reads(&captured.planning_reads())
         .expect_err("the domain and policy both changed");
     assert!(matches!(
         rejection.current_context(),
-        DomainPlanningInputConflict::Domain(changed) if changed == &domain
+        DomainReadConflict::Domain(changed) if changed == &domain
     ));
 }
 
@@ -210,7 +217,10 @@ fn planning_parameter_fence_current_inputs_still_publish_each_schedule_writer() 
         assert_eq!(applied.response, ConsensusResponse::Applied);
         assert!(applied.schedule_changed);
         assert_eq!(
-            attempted.schedule.domains.get(&domain).map(|s| &s.domain),
+            attempted
+                .schedule
+                .schedule(&domain)
+                .map(|models| &models.domain),
             Some(&domain)
         );
     }
@@ -231,7 +241,7 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
         thread,
     };
 
-    fn assignment(count: u16) -> DomainSchedule {
+    fn assignment(count: u16) -> ScheduledDomain {
         let domain = DomainName::parse("orders").assured("valid fixture domain");
         let branch =
             nervix_models::ParametrizerName::parse("by_tenant").assured("valid fixture branch");
@@ -261,12 +271,13 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
         let units = (0..u64::from(count))
             .map(|index| Unit::try_instance(index).assured("the bounded instance fits"))
             .collect::<Vec<_>>();
-        let node = nervix_models::ScheduledNode::new(
+        let node = nervix_models::NodeSchedule::new(
             nervix_models::Model::Ingestor(intake),
             nervix_models::SchemaFingerprint::from_digest([1; 32]),
         )
         .with_units(&units);
-        let mut schedule = DomainSchedule::new(domain, [node], Vec::new());
+        let mut scheduled = ScheduledDomain::new(domain, [node], Vec::new());
+        let schedule = &mut scheduled.schedule;
         let count = NonZeroU16::new(count).assured("fixture counts are positive");
         schedule.partition_topology.sources.insert(
             source,
@@ -290,15 +301,15 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
                 transition: None,
             },
         );
-        schedule
+        scheduled
     }
 
     fn assert_coherent(state: &StateMachineData, domain: &DomainName) {
-        let schedule = state
+        let scheduled = state
             .schedule
-            .domains
-            .get(domain)
+            .scheduled(domain)
             .assured("the initial schedule stays installed");
+        let schedule = &scheduled.schedule;
         let count = schedule
             .partition_topology
             .parametrizers
@@ -308,7 +319,11 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
             .partitions()
             .count()
             .get();
-        assert_eq!(schedule.nodes[0].units.len(), usize::from(count));
+        let intake = scheduled
+            .nodes()
+            .next()
+            .assured("the fixture schedules its ingestor");
+        assert_eq!(intake.placement.units.len(), usize::from(count));
         assert_eq!(
             schedule
                 .partition_epochs
@@ -338,8 +353,8 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
         || {
             let mut state = seeded_state();
             let initial = assignment(8);
-            let domain = initial.domain.clone();
-            state.replace_domain_schedule(&domain, Some(&initial));
+            let domain = initial.domain().clone();
+            state.schedule_domain(&domain, Some(&initial));
             let captured = state.domain_planning_inputs(&domain);
             let state = Arc::new(Mutex::new(state));
             let observer = thread::spawn({
@@ -354,8 +369,7 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
                                     .assured("valid fixture node"),
                                 term: 7,
                             },
-                            inputs: Box::new(captured),
-                            schedule: Box::new(assignment(12)),
+                            change: Box::new(captured.placement_change(Some(&assignment(12)))),
                         },
                         AppliedEntryContext { leader_term: 7 },
                     )
@@ -367,9 +381,8 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
                 move || {
                     apply_consensus_command_at(
                         &mut state.lock(),
-                        &ConsensusCommand::ReplaceDomainSchedule {
-                            inputs: Box::new(captured),
-                            schedule: Some(Box::new(assignment(16))),
+                        &ConsensusCommand::ChangeDomainSchedule {
+                            change: Box::new(captured.model_change(Some(&assignment(16)))),
                             mutation: None,
                         },
                         AppliedEntryContext { leader_term: 7 },

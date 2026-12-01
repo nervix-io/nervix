@@ -567,9 +567,11 @@ The capacity claim is one of three parts of the record Raft commits for every no
 One announcement commits all three under the claim's incarnation rules: an identical announcement
 changes nothing, a newer incarnation replaces the whole record, a different record for an
 incarnation that already has one is refused, departure keeps the last record, and `DROP NODE`
-removes it. Raft records the revision, its log index, that committed each record. The records are
-schedule planning inputs beside members, voters and cordons, so a changed record invalidates a
-captured plan. A record travels in neither gossip nor the join handshake, and its change publishes
+removes it. Raft records the revision, its log index, that committed each record. A change that
+places a unit on a node or moves one from it depends on the node's record, beside its membership, its
+vote, its cordon and the verdict about its run, so a changed record refuses a captured change that
+uses the node, and [no other change](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on).
+A record travels in neither gossip nor the join handshake, and its change publishes
 no notice.
 
 ### Detected Properties
@@ -1542,6 +1544,22 @@ The WebAssembly proposals a guest may use are a fixed part of the guest contract
 every node enables exactly the set [WASM Processor Guests](wasm-processor-guests.md#webassembly-features)
 lists, and keeps relaxed SIMD at the node's native results, whatever its Wasmtime version enables by
 default.
+
+Every other Wasmtime option that has an effect in Nervix's build is a fixed contract as well, set
+explicitly so that a Wasmtime upgrade cannot change it. None is a setting:
+
+| Engine behavior | Fixed value |
+| --- | --- |
+| Instance allocation | On demand: each branch allocates its own memory, table and call stacks, with no pool whose slots could run out |
+| Memory relocation | Allowed: a guest memory that outgrows its reservation moves, so a zero `--wasm-memory-reservation-bytes` still grows to `MAX MEMORY` |
+| Memory initialization | Copy-on-write from the module's image, where the platform supports it, so a branch holds only the pages it writes; a module with sparse data gets an image for up to 16 MiB of initialized memory |
+| Table initialization | Lazy: a slot is filled when it is first used |
+| Call stacks | Mapped fresh for a branch and never zeroed again |
+| Out-of-bounds accesses | Caught as faults in the guard region and raised as traps |
+| Trap backtrace | The innermost 20 guest frames with their module offsets; debug information in a module and the `WASMTIME_BACKTRACE_DETAILS` environment variable are ignored |
+| Bits of a computed NaN | The node's processor's, as [Floating-Point NaN Bits](wasm-processor-guests.md#floating-point-nan-bits) states |
+| Fuel of each instruction | The units [Execution Limits](wasm-processor-guests.md#execution-limits) defines |
+| Compilation | Cranelift with its backtracking register allocator, without inlining or branch hints, with native unwind information and symbols and without native debug information |
 
 `--udf-watchdog` is checked when a Roto UDF call returns: a call that took longer fails its whole
 batch, and each node judges the calls it runs by its own value. It cannot interrupt native code

@@ -613,7 +613,7 @@ mod tests {
         ];
         // The planner only needs the arms, route declarations and activation surfaces of these
         // current Models; external clients and processor resources are bound by their own owners.
-        let nodes = unplaced_schedule(models);
+        let nodes = unplaced_schedule(models).schedule.nodes;
         let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
             .expect("the fixture surfaces resolve");
         (domain, nodes, activation)

@@ -234,13 +234,14 @@ impl Registry {
         schedule: &ClusterSchedule,
     ) -> Result<(), Report<RegistryError>> {
         let desired_domains = schedule.domains.keys().cloned().collect::<HashSet<_>>();
-        for domain_schedule in schedule.domains.values() {
-            let models = domain_schedule
+        for scheduled in schedule.domains.values() {
+            let models = scheduled
+                .schedule
                 .nodes
                 .values()
                 .map(|node| node.config.as_ref().clone())
                 .collect::<ModelIndex>();
-            self.synchronize_domain_models(&domain_schedule.domain, models)?;
+            self.synchronize_domain_models(scheduled.domain(), models)?;
         }
         let stale_domains = self
             .state

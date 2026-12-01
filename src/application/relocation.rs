@@ -15,11 +15,11 @@ use std::collections::BTreeSet;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{ConsensusError, DomainMutationLease, DomainPlanningInputs};
+use nervix_consensus::{ConsensusError, DomainChange, DomainMutationLease, DomainPlanningInputs};
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainSchedule, DomainStatus, Model, NodeRef, NodeUnitRef,
+    ClusterNodeName, DomainName, DomainPlacement, DomainStatus, Model, NodeRef, NodeUnitRef,
     PlacementName, PlacementPolicy, QuiesceLevel, RelayName, Relocation,
-    RelocationPreferenceStrategy, ScheduledNode,
+    RelocationPreferenceStrategy, ScheduledDomain, ScheduledNode,
 };
 
 use super::{
@@ -31,6 +31,7 @@ use super::{
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
         PlannedMoveCommit, PlannedOwnershipHandoff, mark_complete_ownership_transitions,
+        planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
@@ -104,7 +105,7 @@ struct RelocationPlan {
     members: Vec<RelocationPlanMember>,
     unsatisfied: Vec<String>,
     /// The schedule to commit, absent when the plan moves nothing.
-    schedule: Option<DomainSchedule>,
+    schedule: Option<ScheduledDomain>,
 }
 
 impl RelocationPlan {
@@ -240,30 +241,31 @@ impl SessionServiceImpl {
             .runtime
             .pause_relocation_publication_if_armed(domain)
             .await;
-        if let Err(error) = self.validate_domain_planning_inputs(&plan.inputs).await {
+        mark_complete_ownership_transitions(plan.inputs.scheduled(), &mut planned_schedule);
+        let change = planned_move_change(&plan.inputs, &planned_schedule);
+        if let Err(error) = self.validate_domain_reads(&change.reads) {
             return command_error(format!(
                 "failed to commit the relocation onto node '{}' for domain '{}': {error}",
                 plan.destination,
                 domain.as_str()
             ));
         }
-        if let Err(error) = plan.planning.validate_eligibility(self).await {
+        if let Err(error) = plan
+            .planning
+            .validate_eligibility(self, change.reads.counted_nodes())
+            .await
+        {
             return command_error(format!(
                 "failed to commit the relocation onto node '{}' for domain '{}': {error}",
                 plan.destination,
                 domain.as_str()
             ));
         }
-        let current_domain_schedule = plan.inputs.schedule().cloned();
-        mark_complete_ownership_transitions(
-            current_domain_schedule.as_ref(),
-            &mut planned_schedule,
-        );
         let mut handoff = if moved > 0 {
             match self
                 .begin_planned_ownership_handoff(
                     domain,
-                    current_domain_schedule.as_ref(),
+                    plan.inputs.scheduled(),
                     Some(&planned_schedule),
                 )
                 .await
@@ -275,12 +277,7 @@ impl SessionServiceImpl {
             None
         };
         if let Err(error) = self
-            .commit_relocated_schedule(
-                handoff.as_ref(),
-                plan.inputs.clone(),
-                planned_schedule,
-                mutation,
-            )
+            .commit_relocated_schedule(handoff.as_ref(), change, mutation)
             .await
         {
             if let Some(handoff) = handoff.take() {
@@ -343,13 +340,11 @@ impl SessionServiceImpl {
         command_ok(message)
     }
 
-    /// Proposes the relocated schedule against the inputs the plan captured, under the domain
-    /// mutation the command holds.
+    /// Proposes the relocation's change under the domain mutation the command holds.
     async fn commit_relocated_schedule(
         &self,
         handoff: Option<&PlannedOwnershipHandoff>,
-        inputs: DomainPlanningInputs,
-        schedule: DomainSchedule,
+        change: DomainChange,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), ConsensusError> {
         // A test build can make the leader refuse the commit as a leader whose lease lapsed does:
@@ -358,11 +353,11 @@ impl SessionServiceImpl {
         if self
             .inner
             .runtime
-            .take_relocation_commit_refusal(inputs.domain())
+            .take_relocation_commit_refusal(change.domain())
         {
             return Err(Report::new(self.inner.consensus.lapsed_lease_refusal()));
         }
-        self.replace_schedule_of_planned_move(handoff, inputs, Some(schedule), mutation)
+        self.change_schedule_of_planned_move(handoff, change, mutation)
             .await
     }
 
@@ -412,7 +407,7 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
             }));
         };
-        let Some(current) = inputs.schedule() else {
+        let Some(current) = inputs.scheduled() else {
             return Err(Report::new(RelocationError::NoActiveSchedule {
                 domain: domain.clone(),
             }));
@@ -444,7 +439,7 @@ impl SessionServiceImpl {
         for member in &unit.members {
             owners.push(relocation_member_owner(
                 domain,
-                current,
+                &current.placement,
                 &member.runtime_unit,
                 &live_nodes,
             )?);
@@ -507,7 +502,7 @@ impl SessionServiceImpl {
         };
         let gated_relays = if let QuiesceLevel::EntityPause = level {
             ownership_handoff_relays_for_schedule(
-                current,
+                &current.schedule,
                 &moved
                     .iter()
                     .map(|member| member.node.clone())
@@ -525,9 +520,8 @@ impl SessionServiceImpl {
                 let scheduled = planned
                     .as_ref()
                     .unwrap_or(current)
-                    .nodes
-                    .get(&member.runtime_unit.node)
-                    .and_then(|node| node.unit(member.runtime_unit.unit))
+                    .placement
+                    .unit(&member.runtime_unit)
                     .verified(
                         "owner validation resolved the exact unit and planning preserves its \
                          identity",
@@ -543,9 +537,8 @@ impl SessionServiceImpl {
                     replicas: scheduled.replica_nodes().into_iter().cloned().collect(),
                     promoted_replica: moves
                         && current
-                            .nodes
-                            .get(&member.runtime_unit.node)
-                            .and_then(|node| node.unit(member.runtime_unit.unit))
+                            .placement
+                            .unit(&member.runtime_unit)
                             .is_some_and(|unit| unit.is_assigned_to(&relocation.destination)),
                 }
             })
@@ -553,7 +546,7 @@ impl SessionServiceImpl {
 
         let unsatisfied = unsatisfied_preference_lines(
             &unit,
-            planned.as_ref().unwrap_or(current),
+            &planned.as_ref().unwrap_or(current).placement,
             &members
                 .iter()
                 .map(|member| member.runtime_unit.node.clone())
@@ -579,7 +572,7 @@ impl SessionServiceImpl {
     fn refuse_relocation_breaking_node_rules(
         domain: &DomainName,
         graph: &ActiveGraph,
-        planned: &DomainSchedule,
+        planned: &ScheduledDomain,
         planning: &DomainSchedulePlanningSnapshot,
         schedulable_nodes: &BTreeSet<ClusterNodeName>,
         moved: &[NodeUnitRef],
@@ -656,9 +649,9 @@ impl SessionServiceImpl {
         domain: &DomainName,
         graph: &ActiveGraph,
         schedulable_nodes: &BTreeSet<ClusterNodeName>,
-        current: &DomainSchedule,
+        current: &ScheduledDomain,
         records: &std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
-    ) -> error_stack::Result<DomainSchedule, crate::registry::RegistryError> {
+    ) -> error_stack::Result<ScheduledDomain, crate::registry::RegistryError> {
         let cluster_nodes = schedulable_nodes.iter().cloned().collect::<Vec<_>>();
         #[cfg(feature = "testing")]
         {
@@ -689,17 +682,21 @@ impl SessionServiceImpl {
 /// Rewrites the assignments of every moved member onto the destination, leaving every other
 /// runtime node untouched.
 fn planned_relocation_schedule(
-    current: &DomainSchedule,
-    desired: &DomainSchedule,
+    current: &ScheduledDomain,
+    desired: &ScheduledDomain,
     destination: &ClusterNodeName,
     moved: &[NodeUnitRef],
     replica_count: usize,
     schedulable_nodes: &BTreeSet<ClusterNodeName>,
     live_nodes: &BTreeSet<ClusterNodeName>,
-) -> DomainSchedule {
+) -> ScheduledDomain {
     let mut planned = current.clone();
+    let ScheduledDomain {
+        schedule,
+        placement,
+    } = &mut planned;
     for member in moved {
-        let Some(node) = planned.nodes.get_mut(&member.node) else {
+        let Some(node) = schedule.nodes.get(&member.node) else {
             continue;
         };
         let replica_slots = if relay_without_materialized_state(node) {
@@ -707,62 +704,44 @@ fn planned_relocation_schedule(
         } else {
             replica_count
         };
-        let unit = node
-            .units
-            .get_mut(&member.unit)
+        let unit = placement
+            .unit_mut(member)
             .verified("the owner check resolved this exact unit");
         if unit.execution_node() == Some(destination) {
             continue;
         }
+        let mut candidates = Vec::new();
+        if let Some(former_owner) = unit.execution_node()
+            && schedulable_nodes.contains(former_owner)
         {
-            let mut candidates = Vec::new();
-            if let Some(former_owner) = unit.execution_node()
-                && schedulable_nodes.contains(former_owner)
-            {
-                candidates.push(former_owner.clone());
-            }
+            candidates.push(former_owner.clone());
+        }
+        candidates.extend(
+            unit.replica_nodes()
+                .into_iter()
+                .filter(|replica| live_nodes.contains(*replica))
+                .cloned(),
+        );
+        if let Some(desired) = desired.placement.unit(member) {
             candidates.extend(
-                unit.replica_nodes()
-                    .into_iter()
-                    .filter(|replica| live_nodes.contains(*replica))
+                desired
+                    .assigned_nodes
+                    .iter()
+                    .filter(|node| schedulable_nodes.contains(*node))
                     .cloned(),
             );
-            if let Some(desired) = desired
-                .nodes
-                .get(&member.node)
-                .and_then(|node| node.units.get(&member.unit))
-            {
-                candidates.extend(
-                    desired
-                        .assigned_nodes
-                        .iter()
-                        .filter(|node| schedulable_nodes.contains(*node))
-                        .cloned(),
-                );
-            }
-            let mut assigned = vec![destination.clone()];
-            for candidate in candidates {
-                if assigned.len() > replica_slots {
-                    break;
-                }
-                if !assigned.contains(&candidate) {
-                    assigned.push(candidate);
-                }
-            }
-            unit.primary_node = Some(destination.clone());
-            unit.assigned_nodes = assigned;
         }
-    }
-
-    let moved_members = moved.iter().collect::<ahash::HashSet<_>>();
-    for group in &mut planned.placement_groups {
-        if group
-            .members
-            .iter()
-            .any(|group_member| moved_members.contains(group_member))
-        {
-            group.primary_node = Some(destination.clone());
+        let mut assigned = vec![destination.clone()];
+        for candidate in candidates {
+            if assigned.len() > replica_slots {
+                break;
+            }
+            if !assigned.contains(&candidate) {
+                assigned.push(candidate);
+            }
         }
+        unit.primary_node = Some(destination.clone());
+        unit.assigned_nodes = assigned;
     }
     planned
 }
@@ -770,7 +749,7 @@ fn planned_relocation_schedule(
 /// Every soft preference touching the unit whose owners after the move disagree with its policy.
 fn unsatisfied_preference_lines(
     unit: &RelocationUnit,
-    schedule: &DomainSchedule,
+    placement: &DomainPlacement,
     context: &[NodeRef],
 ) -> Vec<String> {
     let mut context = context.to_vec();
@@ -783,11 +762,7 @@ fn unsatisfied_preference_lines(
     }
     let mut lines = Vec::new();
     for preference in &unit.preferences {
-        let owner = |member: &NodeUnitRef| {
-            let node = schedule.nodes.get(&member.node)?;
-            let unit = node.unit(member.unit)?;
-            unit.execution_node()
-        };
+        let owner = |member: &NodeUnitRef| placement.unit(member)?.execution_node();
         let (Some(left), Some(right)) = (owner(&preference.left), owner(&preference.right)) else {
             continue;
         };
@@ -817,15 +792,11 @@ fn unsatisfied_preference_lines(
 /// owner, and failover is already reassigning it.
 fn relocation_member_owner<'a>(
     domain: &DomainName,
-    schedule: &'a DomainSchedule,
+    placement: &'a DomainPlacement,
     member: &NodeUnitRef,
     live_nodes: &BTreeSet<ClusterNodeName>,
 ) -> error_stack::Result<&'a ClusterNodeName, RelocationError> {
-    let scheduled = match schedule.nodes.get(&member.node) {
-        Some(node) => node.unit(member.unit),
-        None => None,
-    };
-    let scheduled = scheduled.ok_or_else(|| {
+    let scheduled = placement.unit(member).ok_or_else(|| {
         Report::new(RelocationError::MemberNotScheduled {
             domain: domain.clone(),
             member: member.node.clone(),
@@ -865,16 +836,16 @@ fn format_node_list(nodes: &[ClusterNodeName]) -> String {
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        CreateJunction, JunctionName, ModelKind, ModelName, SchemaFingerprint, Unit,
+        CreateJunction, JunctionName, ModelKind, ModelName, NodeSchedule, SchemaFingerprint, Unit,
     };
 
     use super::*;
 
-    fn junction_node(name: &str, primary: &str, replicas: &[&str]) -> ScheduledNode {
+    fn junction_node(name: &str, primary: &str, replicas: &[&str]) -> NodeSchedule {
         let identifier = ModelName::try_from(name).expect("test name must be an identifier");
         let mut assigned_nodes = vec![node_name(primary)];
         assigned_nodes.extend(replicas.iter().map(|node| node_name(node)));
-        ScheduledNode::new(
+        NodeSchedule::new(
             Model::Junction(CreateJunction {
                 labels: Default::default(),
                 name: JunctionName::from(&identifier),
@@ -893,8 +864,8 @@ mod tests {
         )
     }
 
-    fn schedule(nodes: Vec<ScheduledNode>) -> DomainSchedule {
-        DomainSchedule::new(
+    fn schedule(nodes: Vec<NodeSchedule>) -> ScheduledDomain {
+        ScheduledDomain::new(
             DomainName::parse("relocation_test").expect("valid domain"),
             nodes,
             Vec::new(),
@@ -1005,11 +976,11 @@ mod tests {
     #[test]
     fn resolves_a_live_owner() {
         let schedule = schedule(vec![junction_node("route", "node-1", &["node-2"])]);
-        let domain = schedule.domain.clone();
+        let domain = schedule.domain().clone();
         assert_eq!(
             relocation_member_owner(
                 &domain,
-                &schedule,
+                &schedule.placement,
                 &NodeUnitRef::new(member("route"), Unit::SINGLE),
                 &live(&["node-1"])
             )
@@ -1021,10 +992,10 @@ mod tests {
     #[test]
     fn rejects_a_member_whose_owner_is_unavailable() {
         let schedule = schedule(vec![junction_node("route", "node-3", &[])]);
-        let domain = schedule.domain.clone();
+        let domain = schedule.domain().clone();
         let error = relocation_member_owner(
             &domain,
-            &schedule,
+            &schedule.placement,
             &NodeUnitRef::new(member("route"), Unit::SINGLE),
             &live(&["node-1", "node-2"]),
         )
@@ -1040,10 +1011,10 @@ mod tests {
     #[test]
     fn rejects_a_member_that_is_not_scheduled() {
         let schedule = schedule(Vec::new());
-        let domain = schedule.domain.clone();
+        let domain = schedule.domain().clone();
         let error = relocation_member_owner(
             &domain,
-            &schedule,
+            &schedule.placement,
             &NodeUnitRef::new(member("route"), Unit::SINGLE),
             &live(&["node-1"]),
         )
@@ -1060,11 +1031,11 @@ mod tests {
     #[test]
     fn relocating_one_partition_preserves_its_sibling_and_the_siblings_group() {
         use nervix_models::{
-            CreateSchema, NodeParametrization, ParseAsType, PlacementGroupSchedule,
+            CreateSchema, NodeParametrization, ParseAsType, PlacementGroup,
             ResolvedParametrization, SchemaField,
         };
         let mut node = junction_node("route", "node-1", &["node-3"]);
-        let Model::Junction(model) = node.config.as_mut() else {
+        let Model::Junction(model) = node.node.config.as_mut() else {
             panic!("the fixture is a junction");
         };
         model.parametrized_by = NodeParametrization::ParametrizedBy {
@@ -1084,24 +1055,23 @@ mod tests {
             },
             nervix_models::ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(2u16)),
         )));
-        assert!(node.place_unit(
+        assert!(node.placement.place_unit(
             Unit::partition(0),
             Some(node_name("node-1")),
             vec![node_name("node-1"), node_name("node-3")]
         ));
-        assert!(node.place_unit(
+        assert!(node.placement.place_unit(
             Unit::partition(1),
             Some(node_name("node-3")),
             vec![node_name("node-3"), node_name("node-1")]
         ));
         let moved = NodeUnitRef::new(node.identity(), Unit::partition(0));
         let groups = (0..2)
-            .map(|index| PlacementGroupSchedule {
+            .map(|index| PlacementGroup {
                 members: vec![NodeUnitRef::new(node.identity(), Unit::partition(index))],
-                primary_node: node.units[&Unit::partition(index)].primary_node.clone(),
             })
             .collect();
-        let current = DomainSchedule::new(
+        let current = ScheduledDomain::new(
             "relocation_test".try_into().assured("valid name"),
             [node],
             groups,
@@ -1115,17 +1085,27 @@ mod tests {
             &live(&["node-1", "node-2", "node-3"]),
             &live(&["node-1", "node-2", "node-3"]),
         );
+        let sibling = NodeUnitRef::new(moved.node.clone(), Unit::partition(1));
         assert_eq!(
-            planned.nodes[&moved.node].units[&Unit::partition(1)],
-            current.nodes[&moved.node].units[&Unit::partition(1)]
-        );
-        assert_eq!(planned.placement_groups[1], current.placement_groups[1]);
-        assert_eq!(
-            planned.placement_groups[0].primary_node,
-            Some(node_name("node-2"))
+            planned.placement.unit(&sibling),
+            current.placement.unit(&sibling)
         );
         assert_eq!(
-            planned.nodes[&moved.node].units[&Unit::partition(0)].assigned_nodes,
+            planned.schedule, current.schedule,
+            "a relocation leaves the domain's Models as they are"
+        );
+        assert_eq!(
+            planned
+                .placement
+                .group_primary(&planned.schedule.placement_groups[0]),
+            Some(&node_name("node-2"))
+        );
+        assert_eq!(
+            planned
+                .placement
+                .unit(&moved)
+                .assured("the moved partition stays scheduled")
+                .assigned_nodes,
             vec![node_name("node-2"), node_name("node-1")]
         );
     }
@@ -1143,10 +1123,7 @@ mod tests {
             &live(&["node-1", "node-2", "node-3"]),
             &live(&["node-1", "node-2", "node-3"]),
         );
-        let node = planned
-            .nodes
-            .get(&member("route"))
-            .expect("member must remain scheduled");
+        let node = planned.placement.of(&member("route"));
         assert_eq!(
             node.single_unit().primary_node.as_ref(),
             Some(&node_name("node-2"))
@@ -1170,10 +1147,7 @@ mod tests {
             &live(&["node-1", "node-2"]),
             &live(&["node-1", "node-2"]),
         );
-        let node = planned
-            .nodes
-            .get(&member("route"))
-            .expect("member must remain scheduled");
+        let node = planned.placement.of(&member("route"));
         assert_eq!(node.single_unit().assigned_nodes, vec![node_name("node-2")]);
     }
 

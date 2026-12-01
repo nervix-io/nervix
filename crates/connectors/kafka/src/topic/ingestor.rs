@@ -67,8 +67,9 @@ use nervix_connector::{
     PartitionInspectorHost,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalPartitionAssignment, IngestStartPosition,
-    IngestorMetadataType, KAFKA_COMMIT_ANSWER_DEADLINE, KafkaTopicName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ExternalPartition, ExternalPartitionAssignment,
+    ExternalPartitionSet, IngestStartPosition, IngestorMetadataType, KAFKA_COMMIT_ANSWER_DEADLINE,
+    KafkaTopicName, Timestamp,
 };
 use nervix_primitives::time::{Instant, sleep_until, timeout};
 use nervix_recovery::{Discarded as _, Reported as _};
@@ -87,15 +88,16 @@ use tracing::{debug, warn};
 const KAFKA: &str = "kafka";
 
 /// How one Kafka ingestor records the offsets it has accepted.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KafkaTopicIngestorOffsetMode {
     ConsumerGroup {
         group_id: String,
         commit: KafkaGroupCommit,
         /// Where a partition without a usable committed offset starts.
         start_at: IngestStartPosition,
-        /// The source topology committed by the host before this reader opens.
-        committed_partitions: Option<Box<KafkaGroupPartitionRead>>,
+        /// The topic's partitions as the host committed them before the instance opens, which takes
+        /// in no record of any other. Absent while the instance reads whatever its group assigns it.
+        committed_partitions: Option<ExternalPartitionSet>,
     },
     /// The ingestor's domain keeps its offsets. An instance reads, replaces and commits them
     /// through the domain-owned offsets its host handle hands over when it opens.
@@ -151,21 +153,20 @@ impl KafkaTopicIngestorOffsetMode {
 
 /// An inherited group reader's fixed observation and at most one unadmitted native position.
 /// Its broker offset remains unstored while pause and rewind run through the bounded executor.
-#[derive(Clone)]
-pub struct KafkaGroupPartitionRead {
-    partitions: nervix_models::ExternalPartitionSet,
+struct KafkaGroupPartitionRead {
+    partitions: ExternalPartitionSet,
     pending: Option<DomainOffsetPosition>,
-    /// While this reader can be held, remembers the partitions whose native pause belongs to
-    /// topology. A hold ending must not reopen those partitions.
-    paused_for_topology: Option<BTreeSet<i32>>,
+    /// The partitions whose native pause belongs to topology. A hold ending must not reopen them.
+    paused_for_topology: BTreeSet<i32>,
 }
 
 impl KafkaGroupPartitionRead {
-    pub fn new(partitions: nervix_models::ExternalPartitionSet) -> Self {
+    /// The reader of the topic's `partitions`, as the host committed them.
+    fn new(partitions: ExternalPartitionSet) -> Self {
         Self {
             partitions,
             pending: None,
-            paused_for_topology: None,
+            paused_for_topology: BTreeSet::new(),
         }
     }
 
@@ -179,9 +180,7 @@ impl KafkaGroupPartitionRead {
         group_id: &str,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
         if let Some(position) = self.pending.clone() {
-            if let Some(paused) = &mut self.paused_for_topology {
-                paused.insert(position.partition);
-            }
+            self.paused_for_topology.insert(position.partition);
             control
                 .run(consumer, {
                     let position = position.clone();
@@ -252,10 +251,9 @@ impl KafkaGroupPartitionRead {
                 .recv()
                 .await
                 .map_err(|source| KafkaTopicIngestor::receive_failure(topic, source))?;
-            if u32::try_from(message.partition()).is_ok_and(|index| {
-                self.partitions
-                    .contains(nervix_models::ExternalPartition::new(index))
-            }) {
+            if u32::try_from(message.partition())
+                .is_ok_and(|index| self.partitions.contains(ExternalPartition::new(index)))
+            {
                 if message.offset().checked_add(1).is_none() {
                     return Err(Report::new(KafkaTopicIngestorError::OffsetOverflow {
                         topic: message.topic().to_owned(),
@@ -659,9 +657,9 @@ enum InstanceOffsetMode {
     ConsumerGroup {
         group_id: String,
         commit: KafkaGroupCommit,
-        /// The source topology committed by the host before this reader opened, with the position
-        /// this reader has not admitted yet and the partitions it paused for topology.
-        committed_partitions: Option<Box<KafkaGroupPartitionRead>>,
+        /// What this reader keeps of the topic's committed partitions: the position it has not
+        /// admitted yet and the partitions it paused for topology.
+        committed_partitions: Option<KafkaGroupPartitionRead>,
     },
     Domain {
         /// The domain-owned offsets the host keeps for this ingestor, which the instance took from
@@ -700,69 +698,78 @@ impl IngestorConnector for KafkaTopicIngestor {
     /// Opens one instance, which keeps what it takes from its host handle for as long as it
     /// lives: the node-owned executor it admits its driver jobs and its consumer's retirement
     /// through, and in domain-offset mode the domain-owned offsets it keeps its positions in.
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let config = plan.offset_mode.consumer_config(&plan.config);
-        let control = KafkaControl::new(&config, host.executor())
-            .change_context(IngestorError::Open { connector: KAFKA })?;
-        let consumer = KafkaConsumerHandle::create(&config, host.executor())
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let KafkaTopicIngestorPlan {
+                settings,
+                config: entries,
+                topic,
+                offset_mode,
+            } = plan;
+            Box::pin(async move {
+                let config = offset_mode.consumer_config(&entries);
+                let control = KafkaControl::new(&config, host.executor())
+                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                let consumer = KafkaConsumerHandle::create(&config, host.executor())
+                    .await
+                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                let (offset_mode, allowance_hold) = match offset_mode {
+                    KafkaTopicIngestorOffsetMode::ConsumerGroup {
+                        group_id,
+                        commit,
+                        // The consumer's configuration above starts the group there.
+                        start_at: _,
+                        committed_partitions,
+                    } => {
+                        // A consumer-group member services its group whenever the host holds its
+                        // reads back: for its read allowance, and while a payload it read waits for
+                        // the node's extension workers.
+                        let hold = KafkaAllowanceHold::new(&config)
+                            .change_context(IngestorError::Open { connector: KAFKA })?;
+                        let mode = InstanceOffsetMode::ConsumerGroup {
+                            group_id,
+                            commit,
+                            committed_partitions: committed_partitions
+                                .map(KafkaGroupPartitionRead::new),
+                        };
+                        (mode, Some(hold))
+                    }
+                    KafkaTopicIngestorOffsetMode::Domain { group_id: _ } => {
+                        let offsets = host
+                            .domain_offsets()
+                            .change_context(IngestorError::Open { connector: KAFKA })?;
+                        (InstanceOffsetMode::Domain { offsets }, None)
+                    }
+                };
+                Ok(Self {
+                    control,
+                    consumer,
+                    settings,
+                    topic,
+                    offset_mode,
+                    // librdkafka keeps retrying a commit it could not send for as long as the group has no
+                    // reachable coordinator, so the ingestor stops waiting at the entity's declared commit
+                    // wait and the commit fails. The commit stays the instance's one commit in flight,
+                    // which the next commit waits for first.
+                    commits: GroupCommits::new(KAFKA_COMMIT_ANSWER_DEADLINE),
+                    rejections_outstanding: false,
+                    instance_index,
+                    assignment: KafkaConsumerAssignment::default(),
+                    observed_generation: None,
+                    allowance_hold,
+                    pending_read_error: None,
+                })
+            })
             .await
-            .change_context(IngestorError::Open { connector: KAFKA })?;
-        let mut offset_mode = match &plan.offset_mode {
-            KafkaTopicIngestorOffsetMode::ConsumerGroup {
-                group_id,
-                commit,
-                committed_partitions,
-                ..
-            } => InstanceOffsetMode::ConsumerGroup {
-                group_id: group_id.clone(),
-                commit: *commit,
-                committed_partitions: committed_partitions.clone(),
-            },
-            KafkaTopicIngestorOffsetMode::Domain { .. } => InstanceOffsetMode::Domain {
-                offsets: host
-                    .domain_offsets()
-                    .change_context(IngestorError::Open { connector: KAFKA })?,
-            },
-        };
-        // A consumer-group member services its group whenever the host holds its reads back: for
-        // its read allowance, and while a payload it read waits for the node's extension workers.
-        let allowance_hold = if let InstanceOffsetMode::ConsumerGroup {
-            committed_partitions,
-            ..
-        } = &mut offset_mode
-        {
-            if let Some(partitions) = committed_partitions {
-                partitions.paused_for_topology = Some(BTreeSet::new());
-            }
-            Some(
-                KafkaAllowanceHold::new(&config)
-                    .change_context(IngestorError::Open { connector: KAFKA })?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            control,
-            consumer,
-            settings: plan.settings,
-            topic: plan.topic.clone(),
-            offset_mode,
-            // librdkafka keeps retrying a commit it could not send for as long as the group has no
-            // reachable coordinator, so the ingestor stops waiting at the entity's declared commit
-            // wait and the commit fails. The commit stays the instance's one commit in flight,
-            // which the next commit waits for first.
-            commits: GroupCommits::new(KAFKA_COMMIT_ANSWER_DEADLINE),
-            rejections_outstanding: false,
-            instance_index,
-            assignment: KafkaConsumerAssignment::default(),
-            observed_generation: None,
-            allowance_hold,
-            pending_read_error: None,
-        })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -915,7 +922,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                     &self.consumer,
                     &self.control,
                     &self.topic,
-                    committed_partitions.as_deref_mut(),
+                    committed_partitions.as_mut(),
                     &mut self.commits,
                     group_id,
                 );
@@ -1145,7 +1152,7 @@ impl KafkaTopicIngestor {
                     consumer,
                     control,
                     topic,
-                    committed_partitions.as_deref_mut(),
+                    committed_partitions.as_mut(),
                     commits,
                     group_id,
                 )

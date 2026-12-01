@@ -55,6 +55,16 @@ impl StateInspection {
                     entity,
                 )
             }
+            StateInspectionEntity::ClusterOperations => {
+                let entity = wire::ClusterOperationsInspectionEntity::create(
+                    encoder.fbb(),
+                    &wire::ClusterOperationsInspectionEntityArgs::default(),
+                );
+                EncodedUnion::new(
+                    wire::StateInspectionEntity::ClusterOperationsInspectionEntity,
+                    entity,
+                )
+            }
         };
         let result = match &self.result {
             StateInspectionResult::Page(page) => EncodedUnion::new(
@@ -102,6 +112,9 @@ impl StateInspection {
             }
             wire::StateInspectionEntity::ClusterLicenseInspectionEntity => {
                 StateInspectionEntity::ClusterLicense
+            }
+            wire::StateInspectionEntity::ClusterOperationsInspectionEntity => {
+                StateInspectionEntity::ClusterOperations
             }
             unknown => return Err(decoder.unknown_union("StateInspection.entity", unknown.0)),
         };

@@ -22,9 +22,9 @@ use meticulous::OptionExt;
 #[cfg(test)]
 use nervix_models::NodeCapabilities;
 use nervix_models::{
-    ClusterNodeName, CommittedNodeRecord, DomainName, DomainSchedule, Model, ModelKind, NodeRef,
-    NodeUnitRef, PartitionTopology, PlacementGroupSchedule, PlacementPolicy, ScheduledNode,
-    ScheduledNodes, SchemaFingerprint, Unit,
+    ClusterNodeName, CommittedNodeRecord, DomainName, Model, ModelKind, NodeRef, NodeSchedule,
+    NodeUnitRef, PartitionTopology, PlacementGroup, PlacementPolicy, ScheduledDomain,
+    SchemaFingerprint, Unit,
 };
 use num_rational::Ratio;
 use petgraph::{Direction, graph::DiGraph, prelude::NodeIndex, visit::EdgeRef};
@@ -40,15 +40,20 @@ use crate::registry::{
 
 /// Server intakes follow live membership even when a node cannot receive placed work.
 pub(crate) fn assign_server_listener_nodes(
-    schedule: &mut DomainSchedule,
+    scheduled: &mut ScheduledDomain,
     live_nodes: &[ClusterNodeName],
 ) {
     let live_nodes = SortedSet::from_unsorted(live_nodes.to_vec()).into_vec();
-    for node in schedule.nodes.values_mut() {
-        if node.config.executes_on_every_cluster_node() {
-            node.single_unit_mut().primary_node = live_nodes.first().cloned();
-            node.single_unit_mut().assigned_nodes = live_nodes.clone();
+    for (identity, node) in &scheduled.schedule.nodes {
+        if !node.executes_on_every_cluster_node() {
+            continue;
         }
+        let Some(placement) = scheduled.placement.of_mut(identity) else {
+            continue;
+        };
+        let unit = placement.single_unit_mut();
+        unit.primary_node = live_nodes.first().cloned();
+        unit.assigned_nodes = live_nodes.clone();
     }
 }
 #[cfg(feature = "testing")]
@@ -64,7 +69,7 @@ pub(crate) struct DomainSchedulingInputs<'a> {
     pub domain: &'a DomainName,
     pub cluster_nodes: &'a [ClusterNodeName],
     pub replica_count: usize,
-    pub existing: Option<&'a DomainSchedule>,
+    pub existing: Option<&'a ScheduledDomain>,
     /// The committed record of every live node the plan may read, which supplies both the
     /// capacity claim the load tier weighs and the facts node rules select by.
     pub records: &'a BTreeMap<ClusterNodeName, CommittedNodeRecord>,
@@ -585,16 +590,16 @@ fn unit_assignment_limit(model: &Model) -> Option<usize> {
     }
 }
 
-/// The scheduled node `node` becomes with every unit placed as `assignments` say, after counting
-/// each unit's nodes in `node_load` and recording the nodes of all its units in `assigned_by_key`
-/// for the locality of the nodes placed after it.
+/// What `node` is scheduled as with every unit placed as `assignments` say, after counting each
+/// unit's nodes in `node_load` and recording the nodes of all its units in `assigned_by_key` for
+/// the locality of the nodes placed after it.
 fn place_scheduled_node(
     node: ActiveNode,
     schema_fingerprint: SchemaFingerprint,
     mut assignments: Vec<UnitAssignment>,
     node_load: &mut HashMap<ClusterNodeName, usize>,
     assigned_by_key: &mut HashMap<NodeRef, Vec<ClusterNodeName>>,
-) -> ScheduledNode {
+) -> NodeSchedule {
     let key = node.node_ref();
     let limit = unit_assignment_limit(node.config.as_ref());
     let mut seen = HashSet::new();
@@ -620,17 +625,18 @@ fn place_scheduled_node(
         .iter()
         .map(|assignment| assignment.unit)
         .collect::<Vec<_>>();
-    let mut scheduled_node = ScheduledNode::new((*node.config).clone(), schema_fingerprint)
+    let mut scheduled = NodeSchedule::new((*node.config).clone(), schema_fingerprint)
         .with_resolved_parametrization(node.resolved_parametrization)
         .with_units(&declared_units);
     for assignment in assignments {
         let primary = assignment.nodes.first().cloned();
-        scheduled_node
+        scheduled
+            .placement
             .place_unit(assignment.unit, primary, assignment.nodes)
             .then_some(())
             .assured("every assigned unit was read from the units this node is scheduled as");
     }
-    scheduled_node
+    scheduled
 }
 
 impl ActiveGraph {
@@ -647,9 +653,9 @@ impl ActiveGraph {
         domain: &DomainName,
         cluster_nodes: &[ClusterNodeName],
         replica_count: usize,
-        existing: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
         records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
-    ) -> Result<DomainSchedule, Report<RegistryError>> {
+    ) -> Result<ScheduledDomain, Report<RegistryError>> {
         #[cfg(feature = "testing")]
         {
             self.schedule_for_domain_inner(
@@ -673,10 +679,10 @@ impl ActiveGraph {
         domain: &DomainName,
         cluster_nodes: &[ClusterNodeName],
         replica_count: usize,
-        existing: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
         scheduler_mode: SchedulerMode,
         records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
-    ) -> Result<DomainSchedule, Report<RegistryError>> {
+    ) -> Result<ScheduledDomain, Report<RegistryError>> {
         self.schedule_for_domain_inner(
             domain,
             cluster_nodes,
@@ -692,13 +698,13 @@ impl ActiveGraph {
         domain: &DomainName,
         cluster_nodes: &[ClusterNodeName],
         replica_count: usize,
-        existing: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
         #[cfg(feature = "testing")] scheduler_mode: SchedulerMode,
         records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
-    ) -> Result<DomainSchedule, Report<RegistryError>> {
+    ) -> Result<ScheduledDomain, Report<RegistryError>> {
         let empty = PartitionTopology::default();
         let topology = match existing {
-            Some(schedule) => &schedule.partition_topology,
+            Some(existing) => &existing.schedule.partition_topology,
             None => &empty,
         };
         self.schedule_for_domain_with_topology(
@@ -723,12 +729,13 @@ impl ActiveGraph {
         #[cfg(feature = "testing")] scheduler_mode: SchedulerMode,
         topology: &PartitionTopology,
         restored: Option<&nervix_models::PartitionTopologySnapshot>,
-    ) -> Result<DomainSchedule, Report<RegistryError>> {
+    ) -> Result<ScheduledDomain, Report<RegistryError>> {
         let domain = inputs.domain;
         let existing = inputs.existing;
+        let models = existing.map(|existing| &existing.schedule);
         let specs = super::partition_topology::source_specs(domain, self)?;
         let empty = PartitionTopology::default();
-        let previous = match (restored, existing) {
+        let previous = match (restored, models) {
             (Some(snapshot), _) => &snapshot.topology,
             (None, Some(schedule)) => &schedule.partition_topology,
             (None, None) => &empty,
@@ -736,11 +743,11 @@ impl ActiveGraph {
         let decision = super::partition_topology::decide(self, &specs, previous, &topology.sources);
         let topology = &decision.topology;
         let changed_sources =
-            super::partition_topology::changed_source_branches(domain, &specs, topology, existing)?;
+            super::partition_topology::changed_source_branches(domain, &specs, topology, models)?;
         let graph = self.resolve_partition_topology(domain, topology, existing, restored)?;
         let epochs = match restored {
             Some(snapshot) => {
-                PartitionEpochs::restored(snapshot, &graph.branch_partitions(topology, existing))
+                PartitionEpochs::restored(snapshot, &graph.branch_partitions(topology, models))
                     .ok_or_else(|| {
                         Report::new(RegistryError::PartitionTopology {
                             domain: domain.clone(),
@@ -749,7 +756,7 @@ impl ActiveGraph {
             }
             None => PartitionEpochs::decide(
                 existing,
-                &graph.branch_partitions(topology, existing),
+                &graph.branch_partitions(topology, models),
                 topology,
                 &changed_sources,
                 &graph.branches_with_keyed_state(),
@@ -780,7 +787,7 @@ impl ActiveGraph {
         epochs: PartitionEpochs,
         restored: bool,
         node_matches: &NodeRuleMatches,
-    ) -> DomainSchedule {
+    ) -> ScheduledDomain {
         let DomainSchedulingInputs {
             domain,
             cluster_nodes,
@@ -856,7 +863,7 @@ impl ActiveGraph {
             .map(|candidate| (candidate.node.node_ref(), candidate.index))
             .collect::<HashMap<_, _>>();
 
-        let mut scheduled_nodes = ScheduledNodes::with_capacity(nodes.len());
+        let mut scheduled_nodes = Vec::with_capacity(nodes.len());
         for PlacementCandidate { index, node, .. } in nodes {
             let key = node.node_ref();
             let units = epochs.scheduled_units(&node);
@@ -1018,7 +1025,7 @@ impl ActiveGraph {
                 &mut node_load,
                 &mut assigned_by_key,
             );
-            for (unit, assignment) in &scheduled_node.units {
+            for (unit, assignment) in &scheduled_node.placement.units {
                 if let Some(primary) = assignment.execution_node() {
                     assigned_by_unit.insert(
                         NodeUnitRef::new(scheduled_node.identity(), *unit),
@@ -1026,50 +1033,32 @@ impl ActiveGraph {
                     );
                 }
             }
-            scheduled_nodes.insert(scheduled_node.identity(), scheduled_node);
+            scheduled_nodes.push(scheduled_node);
         }
         let placement_groups = unit_groups
             .groups
             .into_iter()
-            .map(|members| {
-                let primary_node = match members.first() {
-                    Some(member) => {
-                        let placement = scheduled_nodes
-                            .get(&member.node)
-                            .and_then(|node| node.unit(member.unit));
-                        placement.and_then(|unit| unit.primary_node.clone())
-                    }
-                    None => None,
-                };
-                PlacementGroupSchedule {
-                    members,
-                    primary_node,
-                }
-            })
+            .map(|members| PlacementGroup { members })
             .collect();
-        let mut schedule = DomainSchedule {
-            domain: domain.clone(),
-            nodes: scheduled_nodes,
-            placement_groups,
-            partition_epochs: epochs.into_map(),
-            partition_topology: topology.clone(),
-        };
+        let mut scheduled = ScheduledDomain::new(domain.clone(), scheduled_nodes, placement_groups)
+            .with_partition_epochs(epochs.into_map())
+            .with_partition_topology(topology.clone());
         if !restored {
-            super::partition_topology::continue_source_epochs(&mut schedule, existing);
+            super::partition_topology::continue_source_epochs(&mut scheduled, existing);
         }
-        schedule
+        scheduled
     }
 }
 
 /// Where `existing` last placed `member`, primary first; empty for a unit it never placed.
 fn last_assignment(
-    existing: Option<&DomainSchedule>,
+    existing: Option<&ScheduledDomain>,
     member: &NodeUnitRef,
 ) -> Vec<ClusterNodeName> {
-    let Some(node) = existing.and_then(|schedule| schedule.nodes.get(&member.node)) else {
+    let Some(existing) = existing else {
         return Vec::new();
     };
-    let Some(unit) = node.unit(member.unit) else {
+    let Some(unit) = existing.placement.unit(member) else {
         return Vec::new();
     };
     let mut nodes = Vec::with_capacity(unit.assigned_nodes.len());
@@ -1204,7 +1193,7 @@ mod tests {
         let schedule = graph
             .schedule_for_domain(&domain, &nodes, 0, None, &capabilities)
             .assured("the fixture topology resolves");
-        let relay = scheduled_node(&schedule, ModelKind::Relay, "tenant_events");
+        let relay = node_placement(&schedule, ModelKind::Relay, "tenant_events");
         let counts = nodes
             .iter()
             .map(|node| {
@@ -1227,7 +1216,7 @@ mod tests {
             .schedule_for_domain(&domain, &nodes, 0, None, &capabilities)
             .assured("the fixture topology resolves");
         assert!(
-            scheduled_node(&restricted, ModelKind::Relay, "tenant_events")
+            node_placement(&restricted, ModelKind::Relay, "tenant_events")
                 .units
                 .values()
                 .all(|unit| !unit.assigned_nodes.contains(&nodes[2]))
@@ -1237,13 +1226,11 @@ mod tests {
         std::fs::remove_dir_all(path).expect("closed registry directory");
     }
 
-    #[cfg(feature = "testing")]
-    use nervix_models::ModelName;
     use nervix_models::{
         AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, GeneralErrorPolicy,
-        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, NodeParametrization,
-        ProcessorInputs, SyslogIngestor, SyslogListenerIngestor, WebsocketsEndpointIngestor,
-        WebsocketsIngestor,
+        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, ModelName,
+        NodeParametrization, ProcessorInputs, SyslogIngestor, SyslogListenerIngestor,
+        WebsocketsEndpointIngestor, WebsocketsIngestor,
     };
     use nonzero_ext::nonzero;
 
@@ -1252,9 +1239,9 @@ mod tests {
         storage::Registry,
         test_fixtures::{
             branch_for_relay, branch_schema, client_model, codec, emitter, endpoint,
-            full_graph_batch, ingestor, ingestor_with_params, named, placement, processor,
-            reingestor, relay, relay_parametrized_by_relay_branch, relay_parametrized_like,
-            scheduled_node, schema, syslog_client, temp_db_path,
+            full_graph_batch, ingestor, ingestor_with_params, named, node_placement, placement,
+            processor, reingestor, relay, relay_parametrized_by_relay_branch,
+            relay_parametrized_like, schema, syslog_client, temp_db_path,
             unparametrized_transforming_outputs, vhost, wire_schema,
         },
     };
@@ -1298,31 +1285,29 @@ mod tests {
             )
             .assured("the fixture topology resolves");
 
-        let owner = scheduled_node(&schedule, ModelKind::Ingestor, "ing")
+        let owner = node_placement(&schedule, ModelKind::Ingestor, "ing")
             .assigned_single_node()
             .expect("ingestor should be assigned");
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Deduplicator, "p99_proc").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Deduplicator, "p99_proc").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Relay, "notifications").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Relay, "notifications").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Relay, "p99").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Relay, "p99").assigned_single_node(),
             Some(owner)
         );
-        assert_eq!(schedule.placement_groups.len(), 1);
-        assert_eq!(schedule.placement_groups[0].members.len(), 5);
-        assert_eq!(
-            schedule.placement_groups[0].primary_node.as_ref(),
-            Some(owner)
-        );
+        let groups = &schedule.schedule.placement_groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members.len(), 5);
+        assert_eq!(schedule.placement.group_primary(&groups[0]), Some(owner));
 
         let _ = fs::remove_dir_all(path);
     }
@@ -1362,13 +1347,13 @@ mod tests {
             )
             .assured("the fixture topology resolves");
 
-        let intake = scheduled_node(&schedule, ModelKind::Ingestor, "ing")
+        let intake = node_placement(&schedule, ModelKind::Ingestor, "ing")
             .assigned_single_node()
             .assured("the intake has an owner");
-        let relay = scheduled_node(&schedule, ModelKind::Relay, "notifications")
+        let relay = node_placement(&schedule, ModelKind::Relay, "notifications")
             .assigned_single_node()
             .assured("the relay has an owner");
-        let processor = scheduled_node(&schedule, ModelKind::Deduplicator, "p99_proc")
+        let processor = node_placement(&schedule, ModelKind::Deduplicator, "p99_proc")
             .assigned_single_node()
             .assured("the processor has an owner");
         assert_ne!(intake, relay, "the intake-to-relay hop prefers separation");
@@ -1445,19 +1430,19 @@ mod tests {
             .assured("the fixture topology resolves");
 
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_a").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Ingestor, "ing_a").assigned_single_node(),
             Some(&named::<ClusterNodeName>("node-1"))
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_b").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Ingestor, "ing_b").assigned_single_node(),
             Some(&named::<ClusterNodeName>("node-2"))
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_c").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Ingestor, "ing_c").assigned_single_node(),
             Some(&named::<ClusterNodeName>("node-1"))
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Junction, "join").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Junction, "join").assigned_single_node(),
             Some(&named::<ClusterNodeName>("node-2")),
             "explicit placement preference must beat two upstream-locality votes for node-1"
         );
@@ -1558,8 +1543,8 @@ mod tests {
                 &crate::registry::uniform_records(&three_nodes()),
             )
             .assured("the fixture topology resolves");
-        let upstream = scheduled_node(&schedule, ModelKind::Relay, "events");
-        let processor = scheduled_node(&schedule, ModelKind::Junction, "route");
+        let upstream = node_placement(&schedule, ModelKind::Relay, "events");
+        let processor = node_placement(&schedule, ModelKind::Junction, "route");
         assert_eq!(processor.units.len(), 4);
         for (unit, assignment) in &processor.units {
             assert_eq!(
@@ -1597,7 +1582,7 @@ mod tests {
             )
             .assured("the fixture topology resolves");
 
-        let relay = scheduled_node(&schedule, ModelKind::Relay, "tenant_events");
+        let relay = node_placement(&schedule, ModelKind::Relay, "tenant_events");
         let units = relay.units.keys().copied().collect::<Vec<_>>();
         assert_eq!(
             units,
@@ -1631,8 +1616,14 @@ mod tests {
             None,
             "a partitioned relay has no one owner"
         );
-        assert_eq!(relay.execution_node(), None);
-        assert_eq!(relay.execution_nodes().len(), 3);
+        let placed = schedule
+            .node(&NodeRef::new(
+                ModelKind::Relay,
+                named::<ModelName>("tenant_events"),
+            ))
+            .assured("the schedule holds the fixture relay");
+        assert_eq!(placed.execution_node(), None);
+        assert_eq!(placed.execution_nodes().len(), 3);
 
         let again = graph
             .schedule_for_domain(
@@ -1670,7 +1661,7 @@ mod tests {
             )
             .assured("the fixture topology resolves");
 
-        let relay = scheduled_node(&schedule, ModelKind::Relay, "tenant_state");
+        let relay = node_placement(&schedule, ModelKind::Relay, "tenant_state");
         assert_eq!(relay.units.len(), 2);
         for unit in relay.units.values() {
             assert_eq!(
@@ -1727,13 +1718,13 @@ mod tests {
             .assured("the fixture topology resolves");
 
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_a")
+            node_placement(&schedule, ModelKind::Ingestor, "ing_a")
                 .single_unit()
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-1")]
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_b")
+            node_placement(&schedule, ModelKind::Ingestor, "ing_b")
                 .single_unit()
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-2")]
@@ -1773,15 +1764,15 @@ mod tests {
             )
             .assured("the fixture topology resolves");
 
-        let ingestor_node = scheduled_node(&schedule, ModelKind::Ingestor, "ing")
+        let ingestor_node = node_placement(&schedule, ModelKind::Ingestor, "ing")
             .assigned_single_node()
             .cloned()
             .clone();
-        let processor_node = scheduled_node(&schedule, ModelKind::Deduplicator, "p99_proc")
+        let processor_node = node_placement(&schedule, ModelKind::Deduplicator, "p99_proc")
             .assigned_single_node()
             .cloned()
             .clone();
-        let emitter_node = scheduled_node(&schedule, ModelKind::Emitter, "emit")
+        let emitter_node = node_placement(&schedule, ModelKind::Emitter, "emit")
             .assigned_single_node()
             .cloned()
             .clone();
@@ -1938,8 +1929,16 @@ mod tests {
                 &crate::registry::uniform_records(&cluster_nodes),
             )
             .assured("the fixture topology resolves");
-        let ingestor = scheduled_node(&schedule, ModelKind::Ingestor, "ing");
-        assert_eq!(ingestor.single_unit().assigned_nodes, cluster_nodes);
+        let ingestor = schedule
+            .node(&NodeRef::new(
+                ModelKind::Ingestor,
+                named::<ModelName>("ing"),
+            ))
+            .assured("the schedule holds the fixture ingestor");
+        assert_eq!(
+            ingestor.placement.single_unit().assigned_nodes,
+            cluster_nodes
+        );
         assert_eq!(ingestor.execution_node(), None);
         assert!(cluster_nodes.iter().all(|node| ingestor.executes_on(node)));
 
@@ -1979,11 +1978,11 @@ mod tests {
                 )
                 .assured("the fixture topology resolves");
             let ingestor =
-                scheduled_node(&schedule, ModelKind::Ingestor, "ing").assigned_single_node();
-            let processor = scheduled_node(&schedule, ModelKind::Deduplicator, "p99_proc")
+                node_placement(&schedule, ModelKind::Ingestor, "ing").assigned_single_node();
+            let processor = node_placement(&schedule, ModelKind::Deduplicator, "p99_proc")
                 .assigned_single_node();
             let emitter =
-                scheduled_node(&schedule, ModelKind::Emitter, "emit").assigned_single_node();
+                node_placement(&schedule, ModelKind::Emitter, "emit").assigned_single_node();
             ingestor != processor || processor != emitter
         });
 
@@ -2058,26 +2057,26 @@ mod tests {
             .assured("the fixture topology resolves");
 
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_a")
+            node_placement(&schedule, ModelKind::Ingestor, "ing_a")
                 .single_unit()
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-1")]
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_b")
+            node_placement(&schedule, ModelKind::Ingestor, "ing_b")
                 .single_unit()
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-2")]
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "ing_c")
+            node_placement(&schedule, ModelKind::Ingestor, "ing_c")
                 .single_unit()
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-1")]
         );
 
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Emitter, "emit_shared")
+            node_placement(&schedule, ModelKind::Emitter, "emit_shared")
                 .single_unit()
                 .assigned_nodes,
             vec![named::<ClusterNodeName>("node-1")]
@@ -2159,7 +2158,7 @@ mod tests {
             .assured("the fixture topology resolves");
 
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Ingestor, "http_ing")
+            node_placement(&schedule, ModelKind::Ingestor, "http_ing")
                 .single_unit()
                 .assigned_nodes,
             vec![
@@ -2181,18 +2180,23 @@ mod tests {
                 )
                 .assured("the fixture topology resolves");
             super::assign_server_listener_nodes(&mut schedule, &live_nodes);
-            let listener = scheduled_node(&schedule, ModelKind::Ingestor, "http_ing");
-            assert_eq!(listener.single_unit().assigned_nodes, live_nodes);
+            let listener = schedule
+                .node(&NodeRef::new(
+                    ModelKind::Ingestor,
+                    named::<ModelName>("http_ing"),
+                ))
+                .assured("the schedule holds the fixture listener");
+            assert_eq!(listener.placement.single_unit().assigned_nodes, live_nodes);
             assert!(live_nodes.iter().all(|node| listener.executes_on(node)));
             assert_eq!(
-                scheduled_node(&schedule, ModelKind::Relay, "notifications")
+                node_placement(&schedule, ModelKind::Relay, "notifications")
                     .single_unit()
                     .assigned_nodes,
                 eligible
             );
             super::assign_server_listener_nodes(&mut schedule, &live_nodes[..2]);
             assert_eq!(
-                scheduled_node(&schedule, ModelKind::Ingestor, "http_ing")
+                node_placement(&schedule, ModelKind::Ingestor, "http_ing")
                     .single_unit()
                     .assigned_nodes,
                 live_nodes[..2]
@@ -2290,7 +2294,7 @@ mod tests {
             .assured("the fixture topology resolves");
 
         assert_eq!(
-            scheduled_node(&initial_schedule, ModelKind::Ingestor, "ws_ing")
+            node_placement(&initial_schedule, ModelKind::Ingestor, "ws_ing")
                 .single_unit()
                 .assigned_nodes,
             vec![
@@ -2300,7 +2304,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            scheduled_node(&reduced_schedule, ModelKind::Ingestor, "ws_ing")
+            node_placement(&reduced_schedule, ModelKind::Ingestor, "ws_ing")
                 .single_unit()
                 .assigned_nodes,
             vec![

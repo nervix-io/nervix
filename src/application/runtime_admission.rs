@@ -312,7 +312,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use nervix_models::{
-        ClusterSchedule, CreateRelay, DomainSchedule, Model, RelayParametrization, ScheduledNode,
+        ClusterSchedule, CreateRelay, Model, NodeSchedule, RelayParametrization, ScheduledDomain,
         SchemaFingerprint,
     };
     use nonzero_ext::nonzero;
@@ -347,10 +347,10 @@ mod tests {
         let stale = ConsensusRuntimeState {
             parameters: None,
             revision: 1,
-            schedule: ClusterSchedule::from_iter([DomainSchedule::new(
+            schedule: ClusterSchedule::from_iter([ScheduledDomain::new(
                 nervix_models::DomainName::parse("testing")
                     .assured("the fixture domain name is valid"),
-                vec![ScheduledNode::new(
+                vec![NodeSchedule::new(
                     Model::Relay(CreateRelay {
                         labels: Default::default(),
                         name: nervix_models::RelayName::parse("events")

@@ -5,7 +5,7 @@
 //! - **Owns.** The RabbitMQ client Model, the queue ingestor and emitter Models and the exchange
 //!   emitter Model with their delivery modes, the queue and exchange names with the rule AMQP holds
 //!   them to, the routing key an exchange emitter computes for every record, and what each entity
-//!   declares, the metadata a delivery exposes included.
+//!   declares, the metadata a delivery exposes and the outcomes of the broker's answers included.
 //!   Client declarations also own public configuration keys, types and confidentiality.
 //! - **Depends on.** The shared ingestor and emitter declarations and the names a body references.
 //! - **Must not know.** The AMQP driver, or how a queue is consumed or a queue or an exchange is
@@ -32,15 +32,16 @@ use super::{
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, Expression, HeaderLayout, HeaderModel, IngestAcknowledgement,
-    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
-    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
-    IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse, OptionDeclaration,
-    PositionClass, RetryPolicy,
+    AcknowledgementConfirmation, ClientName, ConnectorKind, ConnectorOutcome, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, EnvelopeClauseKind, Expression, ExternalCodeDeclaration,
+    ExternalOutcomeDeclaration, ExternalResponseCode, HeaderLayout, HeaderModel,
+    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
+    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
+    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
+    IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
+    OptionDeclaration, PositionClass, RetryPolicy,
 };
 
 configured_client!(RabbitMq: unpooled, config CLIENT_CONFIG, CreateClientRabbitMq => RabbitMqConfigEntry);
@@ -83,6 +84,50 @@ external_names! {
 fn rabbitmq_name_rule(text: &str) -> Result<(), ExternalNameError> {
     require_length(text, RABBITMQ_NAME_MAX)
 }
+
+/// What every reply text of RabbitMQ's refusal of a message above its `max_message_size` contains.
+/// AMQP gives that refusal no code of its own. The broker closes the channel with the 406 of every
+/// failed precondition, and only the text names the message's size and the limit.
+pub const RABBITMQ_MESSAGE_SIZE_REFUSAL: &str = "PRECONDITION_FAILED - message size";
+
+/// `ACCESS_REFUSED`: the broker does not accept the login, or its user may not do what it asked.
+const ACCESS_REFUSED: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Number(403),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+/// `NOT_FOUND`: the broker has no queue or exchange of the name it was asked for.
+const NOT_FOUND: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Number(404),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+
+/// What a RabbitMQ broker answers an emitter with, whichever entity it publishes to, and what each
+/// answer means. A message comes back in a `basic.return`, which rejects its record. A channel or a
+/// connection is closed with a reply code and a reply text, and a close named here by neither is
+/// transient.
+pub const RABBITMQ_REPLY_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "AMQP reply code",
+    form: "a decimal number, the reply code of the broker's basic.return, or of the channel or \
+           connection close",
+    example: "312",
+    outcomes: &[
+        // `CONTENT_TOO_LARGE` and `NO_ROUTE`, which a broker returns a message with.
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(311),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(312),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ACCESS_REFUSED,
+        NOT_FOUND,
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Text(RABBITMQ_MESSAGE_SIZE_REFUSAL),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+    ],
+};
 
 /// One queue a RabbitMQ client consumes.
 #[derive(
@@ -282,6 +327,9 @@ impl IngestorDeclaration for RabbitMqQueueIngestor {
         options: &[OptionDeclaration::INSTANCES],
         bounds: RABBITMQ_INGESTOR_BOUNDS,
     };
+
+    /// A consumer publishes nothing, so no answer refuses a record of it.
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[ACCESS_REFUSED, NOT_FOUND];
 }
 
 impl IngestorEntityBody for RabbitMqQueueIngestor {
@@ -489,12 +537,7 @@ impl EmitterDeclaration for RabbitMqQueueEmitter {
         options: &[],
         envelope: RABBITMQ_EMITTER_ENVELOPE,
         properties: RABBITMQ_EMITTER_PROPERTIES,
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "AMQP reply code",
-            form: "a decimal number, the reply code of the broker's basic.return or channel close",
-            example: "312",
-            outcomes: &[],
-        }),
+        external_code: Some(RABBITMQ_REPLY_CODES),
         bounds: RABBITMQ_QUEUE_EMITTER_BOUNDS,
     };
 }
@@ -551,12 +594,7 @@ impl EmitterDeclaration for RabbitMqExchangeEmitter {
         }],
         envelope: RABBITMQ_EMITTER_ENVELOPE,
         properties: RABBITMQ_EMITTER_PROPERTIES,
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "AMQP reply code",
-            form: "a decimal number, the reply code of the broker's basic.return or channel close",
-            example: "312",
-            outcomes: &[],
-        }),
+        external_code: Some(RABBITMQ_REPLY_CODES),
         bounds: RABBITMQ_EXCHANGE_EMITTER_BOUNDS,
     };
 }

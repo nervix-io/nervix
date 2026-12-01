@@ -173,7 +173,7 @@ impl SessionServiceImpl {
         let schedule = self.inner.consensus.current_schedule().await;
         let committed: BTreeMap<NodeUnitRef, Option<ClusterNodeName>> =
             match schedule.domain(&hold.domain) {
-                Some(schedule) => schedule.unit_owners(&hold.targets),
+                Some(scheduled) => scheduled.placement.unit_owners(&hold.targets),
                 None => BTreeMap::new(),
             };
         running == committed

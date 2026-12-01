@@ -11,15 +11,15 @@ use std::time::Duration;
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
-    DomainSchedule, EmitterEntity, EmitterName, GeneralErrorPolicy, IngestQuiesceMode,
-    IngestorName, ModelKind, ModelName, NodeParametrization, NodeRef, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ZeroMqEmitter,
+    EmitterEntity, EmitterName, GeneralErrorPolicy, IngestQuiesceMode, IngestorName, ModelKind,
+    ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
+    ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
     ZeroMqPushEmitter,
 };
 use nervix_primitives::{
     sync::{
         Arc, StdArc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         watch,
     },
     time::Instant,
@@ -158,7 +158,10 @@ fn domain_drain_status_reports_structured_emitter_publishing_state() {
                 ModelKind::Emitter,
                 emitter.clone(),
             )),
-            Arc::new(AtomicUsize::new(pending_messages)),
+            Arc::new(EmitterHeldMessages::counting(
+                pending_messages,
+                pending_messages,
+            )),
         );
     }
 
@@ -1258,7 +1261,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
             materialized_state: None,
         }))
     };
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain("testing"),
         vec![
             scheduled_model(nervix_models::Model::Schema(nervix_models::CreateSchema {
@@ -1292,29 +1295,30 @@ fn emitter_entity_pause_gates_every_input_relay() {
         ],
         Vec::new(),
     );
-    let emitter_node = schedule
-        .nodes
-        .values_mut()
-        .find(|node| node.kind() == ModelKind::Emitter)
-        .expect("test schedule must contain its emitter");
-    emitter_node.single_unit_mut().primary_node =
-        Some(ClusterNodeName::parse("node-2").expect("valid name"));
-    emitter_node.single_unit_mut().assigned_nodes =
-        vec![ClusterNodeName::parse("node-2").expect("valid name")];
     let entity = NodeRef {
         kind: ModelKind::Emitter,
         identifier: ModelName::from(&emitter.name),
     };
+    let emitter_node = ClusterNodeName::parse("node-2").expect("valid name");
+    schedule
+        .placement
+        .of_mut(&entity)
+        .expect("test schedule must contain its emitter")
+        .place_every_unit(Some(emitter_node.clone()), vec![emitter_node]);
 
     assert_eq!(
-        crate::registry::entity_pause_relays_for_schedule(&schedule, &[entity]),
+        crate::registry::entity_pause_relays_for_schedule(&schedule.schedule, &[entity]),
         vec![named("source_a"), named("source_b")]
     );
     let activation =
-        DomainActivationPlan::from_scheduled_nodes(&domain("testing"), &schedule.nodes)
+        DomainActivationPlan::from_scheduled_nodes(&domain("testing"), &schedule.schedule.nodes)
             .expect("the test schedule has planned schemas and relays");
-    let emitter_plans = EmitterExecutionPlans::from_scheduled_nodes(&schedule.nodes, &activation)
-        .expect("the test emitter has a matching client and inputs");
+    let emitter_plans = EmitterExecutionPlans::from_scheduled_nodes(
+        &schedule.schedule.nodes,
+        &schedule.placement,
+        &activation,
+    )
+    .expect("the test emitter has a matching client and inputs");
     let planned = emitter_plans
         .emitter(&emitter.name)
         .expect("the scheduled emitter has one plan");
@@ -1328,7 +1332,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
     );
     assert!(planned.inputs[0].from_where.is_some());
     assert!(planned.inputs[1].from_where.is_none());
-    let revision = ExecutionRevision::from_schedule(&schedule)
+    let revision = ExecutionRevision::from_scheduled(&schedule)
         .assured("the emitter fixture produces a complete revision");
     let remote_consumers = Runtime::remote_runtime_consumers_for_revision(
         &revision,
@@ -1363,7 +1367,7 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
             materialized_state: Vec::new(),
         }))
     };
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain("testing"),
         vec![
             junction("corridor_source", "inbound", "corridor_stage"),
@@ -1377,11 +1381,11 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
     });
 
     assert_eq!(
-        crate::registry::entity_pause_relays_for_schedule(&schedule, &affected),
+        crate::registry::entity_pause_relays_for_schedule(&schedule.schedule, &affected),
         vec![named("corridor_stage"), named("inbound")]
     );
     assert_eq!(
-        crate::registry::ownership_handoff_relays_for_schedule(&schedule, &affected),
+        crate::registry::ownership_handoff_relays_for_schedule(&schedule.schedule, &affected),
         vec![named("inbound")]
     );
 }

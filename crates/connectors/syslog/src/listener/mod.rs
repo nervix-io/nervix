@@ -350,28 +350,34 @@ impl IngestorConnector for SyslogListenerIngestor {
 
     type Plan = SyslogListenerIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let tls_acceptor = match &plan.client.transport {
-            SyslogListenerTransport::Tls(tls) => {
-                let config = tls_server_config(tls, &host.tls_policy())
-                    .change_context(IngestorError::Open { connector: SYSLOG })?;
-                Some(TlsAcceptor::from(config))
-            }
-            SyslogListenerTransport::Udp | SyslogListenerTransport::Tcp { .. } => None,
-        };
-        Ok(Self {
-            client: plan.client.clone(),
-            bind_addr: plan.bind_addr,
-            settings: plan.settings,
-            connections: plan.connections,
-            tls_acceptor,
-            listener: None,
-            listener_faults: plan.listener_faults.clone(),
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let tls_acceptor = match &plan.client.transport {
+                SyslogListenerTransport::Tls(tls) => {
+                    let config = tls_server_config(tls, &host.tls_policy())
+                        .change_context(IngestorError::Open { connector: SYSLOG })?;
+                    Some(TlsAcceptor::from(config))
+                }
+                SyslogListenerTransport::Udp | SyslogListenerTransport::Tcp { .. } => None,
+            };
+            Ok(Self {
+                client: plan.client,
+                bind_addr: plan.bind_addr,
+                settings: plan.settings,
+                connections: plan.connections,
+                tls_acceptor,
+                listener: None,
+                listener_faults: plan.listener_faults,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {

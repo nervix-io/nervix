@@ -3,8 +3,9 @@ Feature: Error arms
   first arm whose class covers a failed row's error and whose WHERE holds handles the row. An arm
   that ends normally acknowledges it, once every record the arm sends is accepted; RETHROW, an error
   no arm handles and an arm that fails refuse it. LOG, an unhandled error and a failed arm are
-  reported, and RETHROW reports nothing. The rows of these scenarios say in their handling field
-  which arm is written for them.
+  reported, and RETHROW reports nothing. A statement whose arm no error can reach, or whose arm could
+  never build the record it sends, is refused before it is stored. The rows of these scenarios say in
+  their handling field which arm is written for them.
 
   @error_arms
   Scenario Outline: A <kind> resolves each failed row as the first arm that fits it decides
@@ -42,6 +43,15 @@ Feature: Error arms
         ON LIMIT ERROR WHERE input.divisor = 0 DROP
         ON LIMIT ERROR LOG
         ON DESTINATION LIMIT ERROR WHERE input.divisor = 0 DROP;
+      """
+    And these Plexus statements fail with "<kind> 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'audited' in error arm 2: SET leaves required fields 'tenant', 'reason' of schema 'failure' unset"
+      """
+      <head>
+        FLUSH IMMEDIATE
+        ON LIMIT ERROR DROP
+        ON ANY ERROR
+          SEND TO stored SET tenant = input.tenant, id = input.id, reason = error.class
+          SEND TO audited SET id = input.id, ratio = partial_output.ratio;
       """
     And these Plexus statements are executed
       """
@@ -218,6 +228,17 @@ Feature: Error arms
         ON CODEC ERROR DROP
         ON GENERAL ERROR LOG;
       """
+    And these Plexus statements fail with "ingestor 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
+      """
+      CREATE HTTP ENDPOINT INGESTOR handling
+        FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
+        TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO stored SET tenant = input.tenant, id = input.id
+        ON GENERAL ERROR LOG;
+      """
     And these Plexus statements are executed
       """
       CREATE HTTP ENDPOINT INGESTOR handling
@@ -345,6 +366,16 @@ Feature: Error arms
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR RETHROW
         ON UNAVAILABLE ERROR DROP
+        ON GENERAL ERROR LOG;
+      """
+    And these Plexus statements fail with "emitter 'handling' route 'readings' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 2: SET leaves required field 'id' of schema 'failure' unset"
+      """
+      CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT tenant, id SET ratio = 10 / input.divisor
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
+        ON LIMIT ERROR DROP
+        ON ANY ERROR SEND TO stored SET tenant = input.tenant, reason = error.class
         ON GENERAL ERROR LOG;
       """
     And these Plexus statements are executed
@@ -489,6 +520,17 @@ Feature: Error arms
         FLUSH IMMEDIATE
         ON FAILED ERROR LOG
         ON TIMEOUT ERROR DROP;
+      """
+    And these Plexus statements fail with "correlator 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required fields 'id', 'reason' of schema 'failure' unset"
+      """
+      CREATE CORRELATOR handling
+        LEFT FROM left_readings RIGHT FROM right_readings
+        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 2m
+        ON CORRELATION TIMEOUT DROP, DROP
+        PARAMETRIZED BY by_tenant
+        TO ratios SET tenant = left.tenant, id = left.id, ratio = left.amount / right.divisor
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO stored SET tenant = left.tenant, divisor = right.divisor;
       """
     And these Plexus statements are executed
       """
@@ -652,6 +694,16 @@ Feature: Error arms
           ON INTERNAL ERROR LOG
           ON INTERNAL ERROR DROP;
       """
+    And these Plexus statements fail with "inferencer 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
+      """
+      CREATE INFERENCER handling FROM readings
+        USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' <tensor_type>[2] = input.vector }
+        OUTPUT SCHEMA { 'score' <tensor_type>[1] }
+        PARAMETRIZED BY by_tenant
+        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+          ON ANY ERROR SEND TO stored SET tenant = input.tenant, id = input.id;
+      """
     And these Plexus statements are executed
       """
       CREATE INFERENCER handling FROM readings
@@ -789,6 +841,16 @@ Feature: Error arms
         ON REFUSED ERROR DROP
         ON GLOBAL ERROR LOG;
       """
+    And these Plexus statements fail with "wasm_processor 'handling' route 'filtered' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'tenant' of schema 'failure' unset"
+      """
+      CREATE WASM PROCESSOR handling FROM readings
+        USING RESOURCE wasm_error_arms VERSION 1 FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_tenant
+        TO filtered SET value = value
+        ON ANY ERROR SEND TO stored SET id = input.id, reason = error.message, value = input.value
+        ON GLOBAL ERROR LOG;
+      """
     And these Plexus statements are executed
       """
       CREATE WASM PROCESSOR handling FROM readings
@@ -909,6 +971,15 @@ Feature: Error arms
           WHERE 10 / divisor > 0
           ON EVALUATION ERROR DROP
           ON EVALUATION ERROR WHERE partial_output.handling = 'stored' LOG;
+      """
+    And these Plexus statements fail with "window_processor 'handling' route 'results' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'id' of schema 'failure' unset"
+      """
+      CREATE WINDOW PROCESSOR handling FROM readings
+        WIDTH 1 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
+        TO results
+          SET id = FIRST(input.id), handling = FIRST(input.handling), divisor = FIRST(input.divisor)
+          WHERE 10 / divisor > 0
+          ON ANY ERROR SEND TO stored SET reason = error.class;
       """
     And these Plexus statements are executed
       """
@@ -1047,6 +1118,15 @@ Feature: Error arms
           ON FAILED ERROR LOG
           ON THROTTLED ERROR DROP;
       """
+    And these Plexus statements fail with "generator 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required fields 'handling', 'reason' of schema 'failure' unset"
+      """
+      CREATE GENERATOR handling USING MATERIALIZED STATE sources EACH 100ms
+        PARAMETRIZED BY by_tenant
+        TO ratios
+          SET handling = relay_state.sources.handling, ratio = 10 / relay_state.sources.divisor
+          FLUSH IMMEDIATE
+          ON ANY ERROR SEND TO stored SET ratio = partial_output.ratio;
+      """
     And these Plexus statements are executed
       """
       CREATE GENERATOR handling USING MATERIALIZED STATE sources EACH 100ms
@@ -1118,6 +1198,110 @@ Feature: Error arms
       """
       generator 'handling' message error in domain '{{domain}}'
       """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # What an arm's SET must set is decided by the schema of the relay it sends to, so it is checked
+  # when the arm is written and again whenever that relay or its schema changes.
+  @error_arms
+  Scenario Outline: A record that can never be built is refused before its statement is stored
+    Given entity gate deadline is configured as "30s"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( id STRING, divisor I64 );
+      CREATE SCHEMA ratio ( id STRING, ratio I64 );
+      CREATE SCHEMA failure ( id STRING, reason STRING, ratio I64 OPTIONAL );
+      CREATE SCHEMA audited_failure ( id STRING, reason STRING, ratio I64 OPTIONAL, auditor STRING );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( id string, divisor integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY ratios SCHEMA ratio UNPARAMETRIZED;
+      CREATE RELAY stored SCHEMA failure UNPARAMETRIZED;
+      CREATE VHOST edge error-arms-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM intake MODE ACK MAX 32 ACK TIMEOUT 60s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
+        TO readings INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus statements fail with "junction 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
+      """
+      CREATE JUNCTION handling FROM readings UNPARAMETRIZED
+        TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO stored SET id = input.id;
+      """
+    # A misspelled field is refused by its own name, not only by the one it leaves unset.
+    And these Plexus statements fail with "junction 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: unknown_set: SET field 'raeson' is not declared in the output schema"
+      """
+      CREATE JUNCTION handling FROM readings UNPARAMETRIZED
+        TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO stored SET id = input.id, raeson = error.class;
+      """
+    # A field is unset until its own assignment runs, so no record is built from its value before.
+    And these Plexus statements fail with "junction 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: null_for_required_field: SET field 'id' may be null but the output field is required"
+      """
+      CREATE JUNCTION handling FROM readings UNPARAMETRIZED
+        TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO stored SET id = reason, reason = error.class;
+      """
+    And these Plexus statements are executed
+      """
+      CREATE JUNCTION handling FROM readings UNPARAMETRIZED
+        TO ratios INHERIT id SET ratio = 10 / input.divisor FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO stored SET id = input.id, reason = concat(id, ' ', error.class);
+      CREATE SUBSCRIPTION stored_subscription TO stored;
+      START;
+      """
+    And endpoint request "stored" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
+      """
+      {"id":"r-1","divisor":0}
+      """
+    Then endpoint request "stored" answers HTTP 200 with "completed" cause "none"
+    And within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "id":"r-1" | "reason":"r-1 evaluation"
+      """
+    And the last relay subscription payload does not contain "ratio"
+    When these Plexus statements fail with "junction 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'auditor' of schema 'failure' unset"
+      """
+      ALTER SCHEMA failure ADD FIELD auditor STRING;
+      """
+    And these Plexus statements fail with "junction 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'ratio' of schema 'failure' unset"
+      """
+      ALTER SCHEMA failure ALTER FIELD ratio DROP OPTIONAL;
+      """
+    And these Plexus statements fail with "junction 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'auditor' of schema 'audited_failure' unset"
+      """
+      ALTER RELAY stored SET SCHEMA audited_failure;
+      """
+    And these Plexus statements are executed
+      """
+      ALTER SCHEMA failure ADD FIELD note STRING OPTIONAL;
+      BEGIN;
+      ALTER RELAY stored SET SCHEMA audited_failure;
+      ALTER JUNCTION handling ALTER ROUTE TO ratios REPLACE ON ERROR 1
+        ON ANY ERROR SEND TO stored SET id = input.id, reason = error.class, auditor = error.node;
+      COMMIT;
+      CREATE SUBSCRIPTION audited_subscription TO stored;
+      """
+    And endpoint request "audited" is posted on node "node-1" host "error-arms-{{test_id}}.example.com" path "/readings"
+      """
+      {"id":"r-2","divisor":0}
+      """
+    Then endpoint request "audited" answers HTTP 200 with "completed" cause "none"
+    And within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "id":"r-2" | "reason":"evaluation" | "auditor":"handling"
+      """
+    And the last relay subscription payload does not contain "ratio"
 
     Examples:
       | cluster_size |

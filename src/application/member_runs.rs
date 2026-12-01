@@ -14,10 +14,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_consensus::ScheduleTopologyInputs;
+use nervix_consensus::{CountedNodes, ScheduleTopologyInputs, TransactionScheduleEligibility};
 use nervix_interconnect::RunStanding;
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CommittedNodeRecord,
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CommittedNodeRecord, DomainName,
 };
 
 use super::session_service::SessionServiceImpl;
@@ -168,12 +168,21 @@ impl MemberRuns {
             .collect()
     }
 
-    /// Whether a plan made from `planned` may still be published now that these runs count: the
-    /// same runs keep their work, and the same ones are open to new work. Anything else that
-    /// changed, such as a cordoned run that began to terminate, changes no plan.
-    pub(in crate::application) fn has_the_eligibility_of(&self, planned: &Self) -> bool {
-        self.voter_identities() == planned.voter_identities()
-            && self.open_identities() == planned.open_identities()
+    /// What these runs say about `nodes`: which of them keep their work, and which of those a change
+    /// uses take new work. A change made while they counted may still be made while they say the
+    /// same about the nodes it counts on. Anything else that changed, such as a cordoned run that
+    /// began to terminate, changes no plan.
+    pub(in crate::application) fn eligibility(
+        &self,
+        domain: DomainName,
+        nodes: CountedNodes,
+    ) -> TransactionScheduleEligibility {
+        TransactionScheduleEligibility::of_nodes(
+            domain,
+            nodes,
+            &self.voter_identities(),
+            &self.open_identities(),
+        )
     }
 
     /// The members placement may give new work, in name order.
@@ -223,6 +232,7 @@ impl SessionServiceImpl {
 mod tests {
     use std::time::Duration;
 
+    use meticulous::ResultExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_interconnect::{HealthProbeAnswer, RunProbes};
     use nervix_primitives::time::Instant;
@@ -424,8 +434,18 @@ mod tests {
         assert!(!names(runs.candidates()).contains(&"node-1"));
     }
 
+    /// What `runs` say about `nodes`.
+    fn eligibility_of(runs: &MemberRuns, nodes: &[&str]) -> TransactionScheduleEligibility {
+        let domain = "orders".parse().assured("the test names a valid domain");
+        runs.eligibility(
+            domain,
+            CountedNodes::used(nodes.iter().map(|name| node(name))),
+        )
+    }
+
     #[test]
-    fn eligibility_tracks_a_voters_termination_run_and_cordon_and_nothing_of_a_learner() {
+    fn eligibility_tracks_a_used_voters_termination_run_and_cordon_and_nothing_of_a_learner() {
+        let used: &[&str] = &["node-1", "node-3", "learner"];
         let planned_topology = topology().with_learner(node("learner"));
         let planned_evidence = evidence(&planned_topology, &[answered("node-3", 1)]);
         let planned = MemberRuns::of(&planned_topology, &planned_evidence);
@@ -434,7 +454,15 @@ mod tests {
         let changed = MemberRuns::of(&planned_topology, &terminating);
         assert_ne!(changed.open_identities(), planned.open_identities());
         assert_eq!(changed.voter_identities(), planned.voter_identities());
-        assert!(!changed.has_the_eligibility_of(&planned));
+        assert_ne!(
+            eligibility_of(&changed, used),
+            eligibility_of(&planned, used)
+        );
+        assert_eq!(
+            eligibility_of(&changed, &["node-1"]),
+            eligibility_of(&planned, &["node-1"]),
+            "a run of a node a change does not use decides nothing about it"
+        );
         assert_eq!(
             changed.terminating_voters(),
             BTreeSet::from([node("node-3")])
@@ -443,14 +471,22 @@ mod tests {
         let restarted = evidence(&planned_topology, &[answered("node-3", 2)]);
         let changed = MemberRuns::of(&planned_topology, &restarted);
         assert_ne!(changed.voter_identities(), planned.voter_identities());
-        assert!(!changed.has_the_eligibility_of(&planned));
+        assert_ne!(
+            eligibility_of(&changed, used),
+            eligibility_of(&planned, used)
+        );
+        assert_eq!(
+            eligibility_of(&changed, &["node-1"]),
+            eligibility_of(&planned, &["node-1"])
+        );
 
         let failing = evidence(
             &planned_topology,
             &[answered("node-3", 1), ("node-3", HealthProbeAnswer::Failed)],
         );
-        assert!(
-            MemberRuns::of(&planned_topology, &failing).has_the_eligibility_of(&planned),
+        assert_eq!(
+            eligibility_of(&MemberRuns::of(&planned_topology, &failing), used),
+            eligibility_of(&planned, used),
             "a probe that fails once changes no plan"
         );
 
@@ -459,7 +495,10 @@ mod tests {
         let unchanged = MemberRuns::of(&planned_topology, &learner);
         assert_eq!(unchanged.open_identities(), planned.open_identities());
         assert_eq!(unchanged.voter_identities(), planned.voter_identities());
-        assert!(unchanged.has_the_eligibility_of(&planned));
+        assert_eq!(
+            eligibility_of(&unchanged, used),
+            eligibility_of(&planned, used)
+        );
 
         // A cordoned owner that begins to terminate was no destination before it did.
         let cordoned = planned_topology.with_cordon(node("node-3"));
@@ -467,7 +506,10 @@ mod tests {
         let after = MemberRuns::of(&cordoned, &terminating);
         assert_eq!(after.open_identities(), before.open_identities());
         assert_eq!(after.voter_identities(), before.voter_identities());
-        assert!(after.has_the_eligibility_of(&before));
-        assert!(!MemberRuns::of(&cordoned, &restarted).has_the_eligibility_of(&before));
+        assert_eq!(eligibility_of(&after, used), eligibility_of(&before, used));
+        assert_ne!(
+            eligibility_of(&MemberRuns::of(&cordoned, &restarted), used),
+            eligibility_of(&before, used)
+        );
     }
 }

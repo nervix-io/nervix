@@ -26,8 +26,8 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
-    ConsensusError, ConsensusTransactionError, DomainMutationLease, DomainPlanningInputs,
-    LeaderTenure, LeadershipObservation,
+    ConsensusError, ConsensusTransactionError, DomainChange, DomainMutationLease,
+    DomainPlanningInputs, LeaderTenure, LeadershipObservation,
 };
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
@@ -41,9 +41,10 @@ use nervix_interconnect::{
     Transport,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName, NodeRef,
-    NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
-    OwnershipTransition, ScheduledNode, Unit,
+    ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
+    NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    OwnershipStateResetCause, OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode,
+    Unit,
 };
 use nervix_primitives::{sync::StdArc, time::sleep};
 use tracing::{debug, info, warn};
@@ -61,23 +62,74 @@ use super::{
 };
 use crate::{
     registry::{
-        EntityGatePlan, ExecutionRevision, PlannedClusterRevision,
+        EntityGatePlan, OwnershipFingerprints, PlannedClusterRevision,
         ownership_handoff_gate_participants,
     },
     runtime::{OwnershipHandoffError, OwnershipHandoffResult, Runtime},
 };
 
-fn ownership_handoff_schedule_fingerprint(
-    schedule: &nervix_models::DomainSchedule,
-) -> OwnershipHandoffResult<[u8; 32]> {
-    ExecutionRevision::ownership_fingerprint(schedule)
+fn ownership_fingerprints(
+    scheduled: &ScheduledDomain,
+) -> OwnershipHandoffResult<OwnershipFingerprints<'_>> {
+    OwnershipFingerprints::of(scheduled)
         .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))
+}
+
+/// What the preparation of one unit is fenced by: the unit's ownership before its move commits and
+/// after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnitHandoffFingerprints {
+    base: [u8; 32],
+    target: [u8; 32],
+}
+
+/// What the preparation of every unit a handoff moves or reads is fenced by.
+#[derive(Debug, Clone)]
+struct HandoffFingerprints {
+    units: BTreeMap<NodeUnitRef, UnitHandoffFingerprints>,
+}
+
+impl HandoffFingerprints {
+    fn of(
+        current: &ScheduledDomain,
+        planned: &ScheduledDomain,
+        moves: &[PlannedOwnershipMove],
+    ) -> OwnershipHandoffResult<Self> {
+        let current = ownership_fingerprints(current)?;
+        let planned = ownership_fingerprints(planned)?;
+        let mut units = BTreeMap::new();
+        for moved in moves {
+            let mut read = vec![NodeUnitRef::new(moved.entity.clone(), moved.unit)];
+            match &moved.input {
+                PlannedOwnershipInput::Unit => {}
+                PlannedOwnershipInput::IngestorUnits(layout) => {
+                    for (unit, _) in &layout.sources {
+                        read.push(NodeUnitRef::new(moved.entity.clone(), *unit));
+                    }
+                }
+            }
+            for unit in read {
+                let fingerprints = UnitHandoffFingerprints {
+                    base: current.base(&unit),
+                    target: planned.target(&unit),
+                };
+                units.insert(unit, fingerprints);
+            }
+        }
+        Ok(Self { units })
+    }
+
+    fn of_unit(&self, entity: &NodeRef, unit: Unit) -> UnitHandoffFingerprints {
+        *self
+            .units
+            .get(&NodeUnitRef::new(entity.clone(), unit))
+            .verified("a handoff fingerprints every unit its moves name before it prepares any")
+    }
 }
 
 pub(in crate::application) struct PlannedOwnershipHandoff {
     operation_id: String,
-    base_schedule_fingerprint: [u8; 32],
-    target_schedule_fingerprint: [u8; 32],
+    fingerprints: HandoffFingerprints,
     node_incarnations: BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     /// The nodes on which the base or the target schedule runs part of the moved unit's boundary,
     /// live or not when the hold was planned.
@@ -186,8 +238,7 @@ struct PlannedHandoffRequestScope<'a> {
     operation_id: &'a str,
     domain: &'a DomainName,
     node_incarnations: &'a BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-    base_schedule_fingerprint: [u8; 32],
-    target_schedule_fingerprint: [u8; 32],
+    fingerprints: &'a HandoffFingerprints,
     preparation_deadline: nervix_primitives::time::Instant,
 }
 
@@ -204,6 +255,7 @@ impl PlannedHandoffRequestScope<'_> {
         moved: &PlannedOwnershipMove,
         input: nervix_interconnect::OwnershipHandoffInput,
     ) -> RemotePrepareOwnershipHandoffStateRequest {
+        let fingerprints = self.fingerprints.of_unit(&moved.entity, moved.unit);
         RemotePrepareOwnershipHandoffStateRequest {
             coordination: self.coordination.clone(),
             operation_id: self.operation_id.to_string(),
@@ -214,8 +266,8 @@ impl PlannedHandoffRequestScope<'_> {
             domain: self.domain.clone(),
             unit: moved.unit,
             entity: moved.entity.clone(),
-            base_schedule_fingerprint: self.base_schedule_fingerprint,
-            target_schedule_fingerprint: self.target_schedule_fingerprint,
+            base_schedule_fingerprint: fingerprints.base,
+            target_schedule_fingerprint: fingerprints.target,
             input,
         }
     }
@@ -246,7 +298,6 @@ struct ClusterOwnershipHandoffPreparations {
     coordination: CoordinationIdentity,
     operation_id: String,
     domain: DomainName,
-    target_schedule_fingerprint: [u8; 32],
     attempts: BTreeMap<NodeUnitRef, AttemptedOwnershipHandoffMove>,
     publication_may_be_in_flight: bool,
     cleanup_owner: Option<SessionServiceImpl>,
@@ -256,13 +307,14 @@ struct ClusterOwnershipHandoffPreparations {
 struct AttemptedOwnershipHandoffMove {
     moved: PlannedOwnershipMove,
     input_checkpoint_count: usize,
+    /// The ownership of the moved unit once its move commits.
+    target_fingerprint: [u8; 32],
 }
 
 struct PendingOwnershipHandoffPreparationCleanup {
     coordination: CoordinationIdentity,
     operation_id: String,
     domain: DomainName,
-    target_schedule_fingerprint: [u8; 32],
     attempts: BTreeMap<NodeUnitRef, AttemptedOwnershipHandoffMove>,
     publication_may_be_in_flight: bool,
 }
@@ -438,32 +490,33 @@ impl PlannedOwnershipMove {
         nodes
     }
 
+    /// Whether `scheduled`, with the ownership `fingerprints` of its units, holds this move as the
+    /// handoff `operation_id` planned it.
     fn belongs_to_committed_transition(
         &self,
-        schedule: &nervix_models::DomainSchedule,
+        scheduled: &ScheduledDomain,
+        fingerprints: &OwnershipFingerprints<'_>,
         operation_id: &str,
-        target_schedule_fingerprint: [u8; 32],
-    ) -> OwnershipHandoffResult<bool> {
-        if ownership_handoff_schedule_fingerprint(schedule)? != target_schedule_fingerprint {
-            return Ok(false);
+        target_fingerprint: [u8; 32],
+    ) -> bool {
+        let moved = NodeUnitRef::new(self.entity.clone(), self.unit);
+        if fingerprints.target(&moved) != target_fingerprint {
+            return false;
         }
-        let Some(node) = schedule.nodes.get(&self.entity) else {
-            return Ok(false);
-        };
-        let Some(unit) = node.units.get(&self.unit) else {
-            return Ok(false);
+        let Some(unit) = scheduled.placement.unit(&moved) else {
+            return false;
         };
         if unit.primary_node.as_ref() != Some(&self.destination) {
-            return Ok(false);
+            return false;
         }
         let Some(transition) = unit.ownership_transition.as_ref() else {
-            return Ok(false);
+            return false;
         };
-        Ok(transition.id == operation_id
+        transition.id == operation_id
             && transition.source == self.former_owner
             && transition.destination == self.destination
             && transition.state_recovery == OwnershipStateRecoveryOutcome::Complete
-            && transition.resets.is_empty())
+            && transition.resets.is_empty()
     }
 }
 
@@ -473,13 +526,11 @@ impl ClusterOwnershipHandoffPreparations {
         coordination: CoordinationIdentity,
         operation_id: String,
         domain: &DomainName,
-        target_schedule_fingerprint: [u8; 32],
     ) -> Self {
         Self {
             coordination,
             operation_id,
             domain: domain.clone(),
-            target_schedule_fingerprint,
             attempts: BTreeMap::new(),
             publication_may_be_in_flight: false,
             cleanup_owner: Some(service.clone()),
@@ -488,12 +539,18 @@ impl ClusterOwnershipHandoffPreparations {
 
     /// Records the destination before its prepare RPC can persist anything. A missing response is
     /// therefore cleanup work, just like a successful response.
-    fn record_attempt(&mut self, moved: &PlannedOwnershipMove, input_checkpoint_count: usize) {
+    fn record_attempt(
+        &mut self,
+        moved: &PlannedOwnershipMove,
+        input_checkpoint_count: usize,
+        target_fingerprint: [u8; 32],
+    ) {
         self.attempts.insert(
             NodeUnitRef::new(moved.entity.clone(), moved.unit),
             AttemptedOwnershipHandoffMove {
                 moved: moved.clone(),
                 input_checkpoint_count,
+                target_fingerprint,
             },
         );
     }
@@ -524,7 +581,6 @@ impl ClusterOwnershipHandoffPreparations {
                 coordination: self.coordination.clone(),
                 operation_id: self.operation_id.clone(),
                 domain: self.domain.clone(),
-                target_schedule_fingerprint: self.target_schedule_fingerprint,
                 attempts: std::mem::take(&mut self.attempts),
                 publication_may_be_in_flight: self.publication_may_be_in_flight,
             },
@@ -638,30 +694,19 @@ pub(in crate::application) enum ForcedRecoveryReadiness {
 impl ForcedOwnershipRecoveryCoordinator<'_> {
     pub(in crate::application) async fn prepare_schedule(
         &self,
-        current: &nervix_models::DomainSchedule,
-        target: &mut nervix_models::DomainSchedule,
+        current: &ScheduledDomain,
+        target: &mut ScheduledDomain,
         attempts: &mut ForcedRecoveryPreparations<'_>,
     ) -> ForcedRecoveryReadiness {
-        let base_schedule_fingerprint = match ownership_handoff_schedule_fingerprint(current) {
-            Ok(fingerprint) => fingerprint,
+        let moves = planned_ownership_moves(Some(current), Some(target));
+        let fingerprints = match HandoffFingerprints::of(current, target, &moves) {
+            Ok(fingerprints) => fingerprints,
             Err(reason) => {
                 self.reset_every_move(current, target, OwnershipStateResetCause::InvalidCheckpoint);
                 warn!(
-                    domain = current.domain.as_str(),
+                    domain = current.domain().as_str(),
                     error = %format_args!("{reason:#}"),
-                    "forced ownership recovery could not fingerprint the committed schedule"
-                );
-                return ForcedRecoveryReadiness::Ready;
-            }
-        };
-        let target_schedule_fingerprint = match ownership_handoff_schedule_fingerprint(target) {
-            Ok(fingerprint) => fingerprint,
-            Err(reason) => {
-                self.reset_every_move(current, target, OwnershipStateResetCause::InvalidCheckpoint);
-                warn!(
-                    domain = current.domain.as_str(),
-                    error = %format_args!("{reason:#}"),
-                    "forced ownership recovery could not fingerprint the target schedule"
+                    "forced ownership recovery could not fingerprint the units it moves"
                 );
                 return ForcedRecoveryReadiness::Ready;
             }
@@ -672,17 +717,18 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
             result: OwnershipHandoffResult<nervix_interconnect::ForcedOwnershipRecoveryPreparation>,
         }
 
-        let moves = planned_ownership_moves(Some(current), Some(target));
         let mut preparations = FuturesUnordered::new();
         for moved in moves {
             nervix_primitives::task::consume_budget().await;
-            let Some(transition) = target.nodes.get(&moved.entity).and_then(|node| {
-                node.units
-                    .get(&moved.unit)
-                    .and_then(|unit| unit.ownership_transition.as_ref())
-            }) else {
+            let unit = NodeUnitRef::new(moved.entity.clone(), moved.unit);
+            let Some(transition) = target
+                .placement
+                .unit(&unit)
+                .and_then(|unit| unit.ownership_transition.as_ref())
+            else {
                 continue;
             };
+            let unit_fingerprints = fingerprints.of_unit(&moved.entity, moved.unit);
             if transition.state_recovery == OwnershipStateRecoveryOutcome::Complete {
                 continue;
             }
@@ -702,11 +748,11 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                     source: moved.former_owner.clone(),
                     destination: moved.destination.clone(),
                     destination_incarnation: *incarnation,
-                    domain: current.domain.clone(),
+                    domain: current.domain().clone(),
                     unit: moved.unit,
                     entity: moved.entity.clone(),
-                    base_schedule_fingerprint,
-                    target_schedule_fingerprint,
+                    base_schedule_fingerprint: unit_fingerprints.base,
+                    target_schedule_fingerprint: unit_fingerprints.target,
                 });
             if let Some(request) = &request {
                 attempts.attempts.push(request.clone());
@@ -774,28 +820,25 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         while let Some(preparation) = preparations.next().await {
             nervix_primitives::task::consume_budget().await;
             let moved = preparation.moved;
-            let node = target
-                .nodes
-                .get_mut(&moved.entity)
-                .verified("the forced recovery move was derived from this target schedule");
             match preparation.result {
                 Ok(prepared) => {
                     #[cfg(feature = "testing")]
                     {
                         confirmed = true;
                     }
-                    node.units
-                        .get_mut(&moved.unit)
-                        .verified("the moved unit exists in the target schedule")
-                        .ownership_transition = Some(OwnershipTransition {
-                        id: preparation.transition_id,
-                        source: moved.former_owner.clone(),
-                        destination: moved.destination.clone(),
-                        state_recovery: prepared.state_recovery,
-                        resets: prepared.resets,
-                    });
+                    Self::record_transition(
+                        target,
+                        &moved,
+                        OwnershipTransition {
+                            id: preparation.transition_id,
+                            source: moved.former_owner.clone(),
+                            destination: moved.destination.clone(),
+                            state_recovery: prepared.state_recovery,
+                            resets: prepared.resets,
+                        },
+                    );
                     warn!(
-                        domain = current.domain.as_str(),
+                        domain = current.domain().as_str(),
                         kind = moved.entity.kind.as_str(),
                         name = moved.entity.identifier.as_str(),
                         source = %moved.former_owner,
@@ -807,7 +850,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                 Err(reason) if reason.current_context().is_budget_expiry() => {
                     readiness = ForcedRecoveryReadiness::BudgetPassed;
                     warn!(
-                        domain = current.domain.as_str(),
+                        domain = current.domain().as_str(),
                         kind = moved.entity.kind.as_str(),
                         name = moved.entity.identifier.as_str(),
                         source = %moved.former_owner,
@@ -819,15 +862,13 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                 }
                 Err(reason) => {
                     Self::mark_reset(
-                        node,
-                        moved.unit,
+                        target,
+                        &moved,
                         preparation.transition_id,
-                        moved.former_owner.clone(),
-                        moved.destination.clone(),
                         OwnershipStateResetCause::MissingCheckpoint,
                     );
                     warn!(
-                        domain = current.domain.as_str(),
+                        domain = current.domain().as_str(),
                         kind = moved.entity.kind.as_str(),
                         name = moved.entity.identifier.as_str(),
                         source = %moved.former_owner,
@@ -841,74 +882,76 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         #[cfg(feature = "testing")]
         self.runtime
             .fault_injection()
-            .observe_forced_recovery_preparation(&current.domain, confirmed)
+            .observe_forced_recovery_preparation(current.domain(), confirmed)
             .await;
         readiness
     }
 
     fn reset_every_move(
         &self,
-        current: &nervix_models::DomainSchedule,
-        target: &mut nervix_models::DomainSchedule,
+        current: &ScheduledDomain,
+        target: &mut ScheduledDomain,
         cause: OwnershipStateResetCause,
     ) {
         for moved in planned_ownership_moves(Some(current), Some(target)) {
-            let node = target
-                .nodes
-                .get_mut(&moved.entity)
-                .verified("the forced recovery move was derived from this target schedule");
-            Self::mark_reset(
-                node,
-                moved.unit,
-                uuid::Uuid::now_v7().to_string(),
-                moved.former_owner,
-                moved.destination,
-                cause,
-            );
+            Self::mark_reset(target, &moved, uuid::Uuid::now_v7().to_string(), cause);
         }
     }
 
     fn mark_reset(
-        node: &mut ScheduledNode,
-        unit: Unit,
+        target: &mut ScheduledDomain,
+        moved: &PlannedOwnershipMove,
         id: String,
-        source: ClusterNodeName,
-        destination: ClusterNodeName,
         cause: OwnershipStateResetCause,
     ) {
-        let resets = node
+        let resets = target
+            .schedule
+            .nodes
+            .get(&moved.entity)
+            .verified("the forced recovery move was derived from this target schedule")
             .ownership_state_components()
             .into_iter()
             .map(|component| OwnershipStateReset { component, cause })
             .collect();
-        node.units
-            .get_mut(&unit)
+        Self::record_transition(
+            target,
+            moved,
+            OwnershipTransition {
+                id,
+                source: moved.former_owner.clone(),
+                destination: moved.destination.clone(),
+                state_recovery: OwnershipStateRecoveryOutcome::Reset,
+                resets,
+            },
+        );
+    }
+
+    fn record_transition(
+        target: &mut ScheduledDomain,
+        moved: &PlannedOwnershipMove,
+        transition: OwnershipTransition,
+    ) {
+        target
+            .placement
+            .unit_mut(&NodeUnitRef::new(moved.entity.clone(), moved.unit))
             .verified("the moved unit exists in the target schedule")
-            .ownership_transition = Some(OwnershipTransition {
-            id,
-            source,
-            destination,
-            state_recovery: OwnershipStateRecoveryOutcome::Reset,
-            resets,
-        });
+            .ownership_transition = Some(transition);
     }
 }
 
 pub(in crate::application) fn prefer_former_owners_as_replicas(
-    current: Option<&nervix_models::DomainSchedule>,
-    planned: &mut nervix_models::DomainSchedule,
+    current: Option<&ScheduledDomain>,
+    planned: &mut ScheduledDomain,
     live_nodes: &[ClusterNodeName],
 ) {
     let Some(current) = current else {
         return;
     };
     let live_nodes = live_nodes.iter().collect::<BTreeSet<_>>();
-    for (identity, planned_node) in &mut planned.nodes {
-        let Some(current_node) = current.nodes.get(identity) else {
-            continue;
-        };
-        for (unit_id, planned_unit) in &mut planned_node.units {
-            let Some(current_unit) = current_node.units.get(unit_id) else {
+    for (identity, planned_placement) in planned.placement.nodes_mut() {
+        let current_placement = current.placement.of(identity);
+        for (unit_id, planned_unit) in &mut planned_placement.units {
+            let Some(current_unit) = current_placement.unit(*unit_id) else {
                 continue;
             };
             let (Some(former_owner), Some(destination)) = (
@@ -937,60 +980,27 @@ pub(in crate::application) fn prefer_former_owners_as_replicas(
 }
 
 pub(in crate::application) fn planned_ownership_moves(
-    current: Option<&nervix_models::DomainSchedule>,
-    planned: Option<&nervix_models::DomainSchedule>,
+    current: Option<&ScheduledDomain>,
+    planned: Option<&ScheduledDomain>,
 ) -> Vec<PlannedOwnershipMove> {
     let (Some(current), Some(planned)) = (current, planned) else {
         return Vec::new();
     };
     let mut moves = Vec::new();
-    for (identity, planned_node) in &planned.nodes {
-        let Some(current_node) = current.nodes.get(identity) else {
+    for planned_node in planned.nodes() {
+        let identity = planned_node.identity();
+        let Some(current_node) = current.node(&identity) else {
             continue;
         };
-        let layout = if identity.kind == nervix_models::ModelKind::Ingestor
-            && current_node.units.keys().ne(planned_node.units.keys())
-            && current_node
-                .units
-                .keys()
-                .all(|unit| matches!(unit.kind(), nervix_models::UnitKind::Instance(_)))
-            && planned_node
-                .units
-                .keys()
-                .all(|unit| matches!(unit.kind(), nervix_models::UnitKind::Instance(_)))
-        {
-            let sources = current_node
-                .units
-                .iter()
-                .map(|(unit, placement)| placement.primary_node.clone().map(|owner| (*unit, owner)))
-                .collect::<Option<Vec<_>>>();
-            match sources {
-                Some(sources) if !sources.is_empty() => {
-                    Some(StdArc::new(PlannedIngestorUnitLayout {
-                        sources,
-                        count: std::num::NonZeroU64::new(
-                            u64::try_from(planned_node.units.len()).assured("unit counts fit u64"),
-                        )
-                        .verified("a scheduled ingestor has a nonempty instance layout"),
-                        schema_fingerprint: planned_node.schema_fingerprint,
-                        kafka_offsets: planned_node
-                            .ownership_state_components()
-                            .contains(&nervix_models::OwnershipStateComponent::KafkaOffsets),
-                    }))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        for (unit_id, planned_unit) in &planned_node.units {
+        let layout = PlannedIngestorUnitLayout::between(current_node, planned_node);
+        for (unit_id, planned_unit) in &planned_node.placement.units {
             if let Some(layout) = &layout {
                 let Some(destination) = &planned_unit.primary_node else {
                     continue;
                 };
                 let current_owner = current_node
-                    .units
-                    .get(unit_id)
+                    .placement
+                    .unit(*unit_id)
                     .and_then(|unit| unit.primary_node.as_ref());
                 let former_owner = match current_owner {
                     Some(owner) => owner.clone(),
@@ -1007,7 +1017,7 @@ pub(in crate::application) fn planned_ownership_moves(
                 });
                 continue;
             }
-            let Some(current_unit) = current_node.units.get(unit_id) else {
+            let Some(current_unit) = current_node.placement.unit(*unit_id) else {
                 continue;
             };
             let (Some(former_owner), Some(destination)) = (
@@ -1036,18 +1046,60 @@ pub(in crate::application) fn planned_ownership_moves(
     moves
 }
 
+impl PlannedIngestorUnitLayout {
+    /// The new layout of an ingestor whose instances change, with the owners its former instances
+    /// hand over from. `None` for every other node, and for an ingestor one of whose former
+    /// instances has no owner.
+    fn between(current: PlacedNode<'_>, planned: PlacedNode<'_>) -> Option<StdArc<Self>> {
+        let is_instanced = |placed: PlacedNode<'_>| {
+            placed
+                .placement
+                .units
+                .keys()
+                .all(|unit| matches!(unit.kind(), nervix_models::UnitKind::Instance(_)))
+        };
+        let changes = planned.identity().kind == nervix_models::ModelKind::Ingestor
+            && current
+                .placement
+                .units
+                .keys()
+                .ne(planned.placement.units.keys());
+        if !changes || !is_instanced(current) || !is_instanced(planned) {
+            return None;
+        }
+        let sources = current
+            .placement
+            .units
+            .iter()
+            .map(|(unit, placement)| placement.primary_node.clone().map(|owner| (*unit, owner)))
+            .collect::<Option<Vec<_>>>()?;
+        if sources.is_empty() {
+            return None;
+        }
+        Some(StdArc::new(Self {
+            sources,
+            count: std::num::NonZeroU64::new(
+                u64::try_from(planned.placement.units.len()).assured("unit counts fit u64"),
+            )
+            .verified("a scheduled ingestor has a nonempty instance layout"),
+            schema_fingerprint: planned.node.schema_fingerprint,
+            kafka_offsets: planned
+                .node
+                .ownership_state_components()
+                .contains(&nervix_models::OwnershipStateComponent::KafkaOffsets),
+        }))
+    }
+}
+
 pub(in crate::application) fn mark_complete_ownership_transitions(
-    current: Option<&nervix_models::DomainSchedule>,
-    planned: &mut nervix_models::DomainSchedule,
+    current: Option<&ScheduledDomain>,
+    planned: &mut ScheduledDomain,
 ) {
     let transition_id = uuid::Uuid::now_v7().to_string();
     for moved in planned_ownership_moves(current, Some(planned)) {
-        let node = planned
-            .nodes
-            .get_mut(&moved.entity)
-            .verified("every planned ownership move was derived from this target schedule");
-        node.units
-            .get_mut(&moved.unit)
+        planned
+            .placement
+            .unit_mut(&NodeUnitRef::new(moved.entity, moved.unit))
             .verified("the moved unit exists in the target schedule")
             .ownership_transition = Some(OwnershipTransition {
             id: transition_id.clone(),
@@ -1081,10 +1133,65 @@ pub(in crate::application) fn format_planned_ownership_move(
 }
 
 pub(in crate::application) fn planned_relocation_count(
-    current: Option<&nervix_models::DomainSchedule>,
-    planned: Option<&nervix_models::DomainSchedule>,
+    current: Option<&ScheduledDomain>,
+    planned: Option<&ScheduledDomain>,
 ) -> usize {
     planned_ownership_moves(current, planned).len()
+}
+
+/// The gate that holds what the moves from `current` to `planned` hand over.
+fn ownership_handoff_gate(
+    current: &ScheduledDomain,
+    planned: &ScheduledDomain,
+    moves: &[PlannedOwnershipMove],
+) -> EntityGatePlan {
+    let moved = moves
+        .iter()
+        .map(|moved| NodeUnitRef::new(moved.entity.clone(), moved.unit));
+    EntityGatePlan::for_ownership_handoff(Some(current), Some(planned), moved)
+}
+
+/// What a schedule that moves units as `planned` does from `current` depends on besides the units
+/// it moves: the run of every node the handoff's gate holds something on, and of every node it
+/// captures state on or prepares state on, the replicas of a regrouped ingestor's units included. A
+/// run that ends takes the gate along, and the handoff can no longer be activated with it.
+pub(in crate::application) fn planned_handoff_dependencies(
+    current: Option<&ScheduledDomain>,
+    planned: Option<&ScheduledDomain>,
+) -> ChangeDependencies {
+    let moves = planned_ownership_moves(current, planned);
+    let mut dependencies = ChangeDependencies::default();
+    if moves.is_empty() {
+        return dependencies;
+    }
+    if let (Some(current), Some(planned)) = (current, planned) {
+        let gate = ownership_handoff_gate(current, planned, &moves);
+        dependencies.runs = ownership_handoff_gate_participants(
+            current,
+            planned,
+            &gate.affected_entities(),
+            gate.relays(),
+        );
+    }
+    for moved in &moves {
+        let used = moved
+            .source_nodes()
+            .into_iter()
+            .chain(moved.preparation_nodes());
+        dependencies.runs.extend(used.cloned());
+    }
+    dependencies
+}
+
+/// The change that moves units as `planned` does from where `inputs` found them, behind a planned
+/// handoff of what they hold.
+pub(in crate::application) fn planned_move_change(
+    inputs: &DomainPlanningInputs,
+    planned: &ScheduledDomain,
+) -> DomainChange {
+    let change = inputs.placement_change(Some(planned));
+    let handoff = planned_handoff_dependencies(inputs.scheduled(), Some(planned));
+    inputs.depending_on(change, &handoff)
 }
 
 impl SessionServiceImpl {
@@ -1282,8 +1389,8 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn begin_planned_ownership_handoff(
         &self,
         domain: &DomainName,
-        current: Option<&nervix_models::DomainSchedule>,
-        planned: Option<&nervix_models::DomainSchedule>,
+        current: Option<&ScheduledDomain>,
+        planned: Option<&ScheduledDomain>,
     ) -> Result<Option<PlannedOwnershipHandoff>, Report<DomainAlterError>> {
         self.begin_planned_ownership_handoff_with_gate(domain, current, planned, None, None, None)
             .await
@@ -1294,8 +1401,8 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn begin_shutdown_ownership_handoff(
         &self,
         domain: &DomainName,
-        current: Option<&nervix_models::DomainSchedule>,
-        planned: Option<&nervix_models::DomainSchedule>,
+        current: Option<&ScheduledDomain>,
+        planned: Option<&ScheduledDomain>,
         budget: Duration,
     ) -> Result<Option<PlannedOwnershipHandoff>, Report<DomainAlterError>> {
         self.begin_planned_ownership_handoff_with_gate(
@@ -1312,8 +1419,8 @@ impl SessionServiceImpl {
     pub(in crate::application) async fn begin_planned_ownership_handoff_with_exact_gate(
         &self,
         domain: &DomainName,
-        current: Option<&nervix_models::DomainSchedule>,
-        planned: Option<&nervix_models::DomainSchedule>,
+        current: Option<&ScheduledDomain>,
+        planned: Option<&ScheduledDomain>,
         gate: &EntityGatePlan,
         impact: Option<(
             &TransactionStepImpactRecorder,
@@ -1331,31 +1438,25 @@ impl SessionServiceImpl {
         .await
     }
 
-    /// Replaces a domain's schedule with one that commits `handoff`'s move, when there is one, only
-    /// under the leadership that holds it.
-    pub(in crate::application) async fn replace_schedule_of_planned_move(
+    /// Makes `change`, which commits `handoff`'s move when there is one, and then only under the
+    /// leadership that holds the move.
+    pub(in crate::application) async fn change_schedule_of_planned_move(
         &self,
         handoff: Option<&PlannedOwnershipHandoff>,
-        inputs: DomainPlanningInputs,
-        schedule: Option<nervix_models::DomainSchedule>,
+        change: DomainChange,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), ConsensusError> {
         match handoff {
             Some(handoff) => {
                 self.inner
                     .consensus
-                    .replace_domain_schedule_of_planned_move(
-                        handoff.tenure(),
-                        inputs,
-                        schedule,
-                        mutation,
-                    )
+                    .change_domain_schedule_of_planned_move(handoff.tenure(), change, mutation)
                     .await
             }
             None => {
                 self.inner
                     .consensus
-                    .replace_domain_schedule(inputs, schedule, mutation)
+                    .change_domain_schedule(change, mutation)
                     .await
             }
         }
@@ -1383,8 +1484,8 @@ impl SessionServiceImpl {
     async fn begin_planned_ownership_handoff_with_gate(
         &self,
         domain: &DomainName,
-        current: Option<&nervix_models::DomainSchedule>,
-        planned: Option<&nervix_models::DomainSchedule>,
+        current: Option<&ScheduledDomain>,
+        planned: Option<&ScheduledDomain>,
         gate: Option<&EntityGatePlan>,
         impact: Option<(
             &TransactionStepImpactRecorder,
@@ -1401,34 +1502,25 @@ impl SessionServiceImpl {
             .verified("an ownership move can only be derived from a current domain schedule");
         let planned = planned
             .verified("an ownership move can only be derived from a planned domain schedule");
-        let base_schedule_fingerprint =
-            ownership_handoff_schedule_fingerprint(current).map_err(|reason| {
-                Report::new(DomainAlterError::EntityGate {
-                    domain: domain.clone(),
-                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
-                    reason: reason.to_string(),
-                })
-            })?;
-        let target_schedule_fingerprint =
-            ownership_handoff_schedule_fingerprint(planned).map_err(|reason| {
-                Report::new(DomainAlterError::EntityGate {
-                    domain: domain.clone(),
-                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
-                    reason: reason.to_string(),
-                })
-            })?;
+        let fingerprints = HandoffFingerprints::of(current, planned, &moves).map_err(|reason| {
+            Report::new(DomainAlterError::EntityGate {
+                domain: domain.clone(),
+                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                reason: reason.to_string(),
+            })
+        })?;
         let first_move = moves
             .first()
             .verified("the empty ownership move set returned before planning a handoff");
-        let first_node = planned
-            .nodes
-            .get(&first_move.entity)
-            .verified("every ownership move was derived from the planned schedule");
-        let Some(first_transition) = first_node
-            .units
-            .get(&first_move.unit)
-            .and_then(|unit| unit.ownership_transition.as_ref())
-        else {
+        let planned_transition = |moved: &PlannedOwnershipMove| {
+            planned
+                .placement
+                .unit(&NodeUnitRef::new(moved.entity.clone(), moved.unit))
+                .verified("every ownership move was derived from the planned schedule")
+                .ownership_transition
+                .as_ref()
+        };
+        let Some(first_transition) = planned_transition(first_move) else {
             return Err(Report::new(DomainAlterError::EntityGate {
                 domain: domain.clone(),
                 operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
@@ -1438,15 +1530,7 @@ impl SessionServiceImpl {
         };
         let operation_id = first_transition.id.clone();
         for moved in &moves {
-            let node = planned
-                .nodes
-                .get(&moved.entity)
-                .verified("every ownership move was derived from the planned schedule");
-            let Some(transition) = node
-                .units
-                .get(&moved.unit)
-                .and_then(|unit| unit.ownership_transition.as_ref())
-            else {
+            let Some(transition) = planned_transition(moved) else {
                 return Err(Report::new(DomainAlterError::EntityGate {
                     domain: domain.clone(),
                     operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
@@ -1507,13 +1591,7 @@ impl SessionServiceImpl {
         let gate_plan = match gate {
             Some(gate) => gate,
             None => {
-                computed_gate = crate::registry::EntityGatePlan::for_ownership_handoff(
-                    Some(current),
-                    Some(planned),
-                    moves.iter().map(|moved| {
-                        nervix_models::NodeUnitRef::new(moved.entity.clone(), moved.unit)
-                    }),
-                );
+                computed_gate = ownership_handoff_gate(current, planned, &moves);
                 &computed_gate
             }
         };
@@ -1605,15 +1683,13 @@ impl SessionServiceImpl {
             coordination.clone(),
             operation_id.clone(),
             domain,
-            target_schedule_fingerprint,
         );
         let scope = PlannedHandoffRequestScope {
             coordination: &coordination,
             operation_id: &operation_id,
             domain,
             node_incarnations: &node_incarnations,
-            base_schedule_fingerprint,
-            target_schedule_fingerprint,
+            fingerprints: &fingerprints,
             preparation_deadline,
         };
         if let Err(error) = self
@@ -1637,8 +1713,7 @@ impl SessionServiceImpl {
             .await;
         let mut handoff = PlannedOwnershipHandoff {
             operation_id,
-            base_schedule_fingerprint,
-            target_schedule_fingerprint,
+            fingerprints,
             node_incarnations,
             participants,
             preparations,
@@ -1729,7 +1804,7 @@ impl SessionServiceImpl {
 
     fn verify_handoff_preparation_sources(
         request: &RemotePrepareOwnershipHandoffStateRequest,
-        scheduled: &ScheduledNode,
+        placement: &NodePlacement,
         incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     ) -> OwnershipHandoffResult<()> {
         let (recipient, incarnation) = request.recipient();
@@ -1756,7 +1831,7 @@ impl SessionServiceImpl {
                     || selection.unit != request.unit
                     || !matches!(selection.unit.kind(), nervix_models::UnitKind::Instance(index) if index < selection.count.get())
                     || units.len() != sources.len()
-                    || units != scheduled.units.keys().copied().collect()
+                    || units != placement.units.keys().copied().collect()
                     || !sources.iter().any(|source| source.node == request.source)
                 {
                     return Err(OwnershipHandoffError::participant(
@@ -1778,7 +1853,7 @@ impl SessionServiceImpl {
             }
         };
         for (unit, source) in sources {
-            if scheduled
+            if placement
                 .unit(unit)
                 .and_then(|unit| unit.primary_node.as_ref())
                 != Some(source)
@@ -1831,7 +1906,11 @@ impl SessionServiceImpl {
                     request.entity.identifier.as_str()
                 ))
             })?;
-        Self::verify_handoff_preparation_sources(&request, &scheduled, &current_incarnations)?;
+        Self::verify_handoff_preparation_sources(
+            &request,
+            &scheduled.placement,
+            &current_incarnations,
+        )?;
         if request.recipient().0 == self.inner.consensus.local_node_id() {
             let _operation = self.inner.ownership_handoff_operations.lock().await;
             self.verify_ownership_handoff_coordinator(&request.coordination)
@@ -1876,6 +1955,7 @@ impl SessionServiceImpl {
         handoff: &PlannedOwnershipHandoff,
         moved: &PlannedOwnershipMove,
     ) -> OwnershipHandoffResult<()> {
+        let fingerprints = handoff.fingerprints.of_unit(&moved.entity, moved.unit);
         let request = RemoteConfirmOwnershipHandoffStateRequest {
             coordination: handoff.gate.coordination.clone(),
             operation_id: handoff.operation_id.clone(),
@@ -1892,8 +1972,8 @@ impl SessionServiceImpl {
             domain: handoff.gate.domain.clone(),
             unit: moved.unit,
             entity: moved.entity.clone(),
-            base_schedule_fingerprint: handoff.base_schedule_fingerprint,
-            target_schedule_fingerprint: handoff.target_schedule_fingerprint,
+            base_schedule_fingerprint: fingerprints.base,
+            target_schedule_fingerprint: fingerprints.target,
             participant: nervix_interconnect::OwnershipHandoffParticipant::Destination,
         };
         let sources = match &moved.input {
@@ -2003,14 +2083,18 @@ impl SessionServiceImpl {
                     request.domain.as_str()
                 ))
             })?;
-            if ownership_handoff_schedule_fingerprint(current)? != request.base_schedule_fingerprint
-            {
+            let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
+            if ownership_fingerprints(current)?.base(&moved) != request.base_schedule_fingerprint {
                 return Err(OwnershipHandoffError::schedule(format!(
-                    "domain '{}' changed schedule before ownership handoff publication",
-                    request.domain.as_str()
+                    "domain '{}' changed the ownership of {} '{}'{} before ownership handoff \
+                     publication",
+                    request.domain.as_str(),
+                    request.entity.kind.as_str(),
+                    request.entity.identifier.as_str(),
+                    request.unit.label_suffix(),
                 )));
             }
-            let scheduled = current.nodes.get(&request.entity).ok_or_else(|| {
+            let scheduled = current.node(&request.entity).ok_or_else(|| {
                 OwnershipHandoffError::schedule(format!(
                     "{} '{}' is absent from the ownership handoff base schedule",
                     request.entity.kind.as_str(),
@@ -2024,8 +2108,8 @@ impl SessionServiceImpl {
             );
             for unit in units {
                 if !scheduled
-                    .units
-                    .get(unit)
+                    .placement
+                    .unit(*unit)
                     .is_some_and(|unit| unit.is_primary_on(node))
                 {
                     return Err(OwnershipHandoffError::participant(format!(
@@ -2211,34 +2295,33 @@ impl SessionServiceImpl {
                 return;
             }
             let schedule = self.inner.consensus.current_schedule().await;
-            if let Some(domain_schedule) = schedule.domain(&cleanup.domain) {
+            if let Some(scheduled) = schedule.domain(&cleanup.domain) {
+                let fingerprints = match ownership_fingerprints(scheduled) {
+                    Ok(fingerprints) => fingerprints,
+                    Err(error) => {
+                        warn!(
+                            domain = cleanup.domain.as_str(),
+                            coordination = %cleanup.coordination,
+                            operation_id = cleanup.operation_id,
+                            error = %format_args!("{error:#}"),
+                            "could not classify an ambiguous durable ownership handoff preparation"
+                        );
+                        return;
+                    }
+                };
                 let attempts = cleanup.attempts.values().cloned().collect::<Vec<_>>();
                 for attempt in attempts {
                     nervix_primitives::task::consume_budget().await;
                     let moved = attempt.moved;
-                    let committed = moved.belongs_to_committed_transition(
-                        domain_schedule,
+                    if moved.belongs_to_committed_transition(
+                        scheduled,
+                        &fingerprints,
                         &cleanup.operation_id,
-                        cleanup.target_schedule_fingerprint,
-                    );
-                    match committed {
-                        Ok(true) => {
-                            cleanup
-                                .attempts
-                                .remove(&NodeUnitRef::new(moved.entity.clone(), moved.unit));
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            warn!(
-                                domain = cleanup.domain.as_str(),
-                                coordination = %cleanup.coordination,
-                                operation_id = cleanup.operation_id,
-                                error = %format_args!("{error:#}"),
-                                "could not classify an ambiguous durable ownership handoff \
-                                 preparation"
-                            );
-                            return;
-                        }
+                        attempt.target_fingerprint,
+                    ) {
+                        cleanup
+                            .attempts
+                            .remove(&NodeUnitRef::new(moved.entity.clone(), moved.unit));
                     }
                 }
             }
@@ -2384,7 +2467,7 @@ impl SessionServiceImpl {
                             })?;
                         Self::verify_handoff_preparation_sources(
                             &request,
-                            &scheduled,
+                            &scheduled.placement,
                             &current_incarnations,
                         )?;
                         let _operation = service.inner.ownership_handoff_operations.lock().await;
@@ -2641,9 +2724,10 @@ impl SessionServiceImpl {
                         request.domain.as_str()
                     ))
                 })?;
-                let fingerprint = ownership_handoff_schedule_fingerprint(current)?;
-                if fingerprint == request.target_schedule_fingerprint {
-                    let node = current.nodes.get(&request.entity).ok_or_else(|| {
+                let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
+                let fingerprints = ownership_fingerprints(current)?;
+                if fingerprints.target(&moved) == request.target_schedule_fingerprint {
+                    let node = current.node(&request.entity).ok_or_else(|| {
                         OwnershipHandoffError::schedule(format!(
                             "{} '{}' is absent from the ownership handoff target schedule",
                             request.entity.kind.as_str(),
@@ -2651,8 +2735,8 @@ impl SessionServiceImpl {
                         ))
                     })?;
                     if !node
-                        .units
-                        .get(&request.unit)
+                        .placement
+                        .unit(request.unit)
                         .is_some_and(|unit| unit.is_primary_on(&request.destination))
                     {
                         return Err(OwnershipHandoffError::participant(format!(
@@ -2665,11 +2749,14 @@ impl SessionServiceImpl {
                     }
                     break;
                 }
-                if fingerprint != request.base_schedule_fingerprint {
+                if fingerprints.base(&moved) != request.base_schedule_fingerprint {
                     return Err(OwnershipHandoffError::schedule(format!(
-                        "domain '{}' advanced to a different schedule before ownership handoff \
-                         activation",
-                        request.domain.as_str()
+                        "domain '{}' advanced to another ownership of {} '{}'{} before ownership \
+                         handoff activation",
+                        request.domain.as_str(),
+                        request.entity.kind.as_str(),
+                        request.entity.identifier.as_str(),
+                        request.unit.label_suffix(),
                     )));
                 }
                 schedule_rx.changed().await.assured(
@@ -2723,6 +2810,7 @@ impl SessionServiceImpl {
                     moved.destination
                 )));
             }
+            let fingerprints = handoff.fingerprints.of_unit(&moved.entity, moved.unit);
             let request = RemoteActivateOwnershipHandoffStateRequest {
                 coordination: handoff.gate.coordination.clone(),
                 operation_id: handoff.operation_id.clone(),
@@ -2733,8 +2821,8 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
                 unit: moved.unit,
                 entity: moved.entity.clone(),
-                base_schedule_fingerprint: handoff.base_schedule_fingerprint,
-                target_schedule_fingerprint: handoff.target_schedule_fingerprint,
+                base_schedule_fingerprint: fingerprints.base,
+                target_schedule_fingerprint: fingerprints.target,
                 activation_budget: remaining,
             };
             if request.destination == *self.inner.consensus.local_node_id() {

@@ -27,7 +27,9 @@ use std::future::{self, Future};
 
 use async_trait::async_trait;
 use error_stack::ResultExt as _;
-use nervix_connector::{EmitterHost, PooledClient, RecordEmitter, RowEmitter, RowRequestEmitter};
+use nervix_connector::{
+    EmitterHost, EmitterStartResult, PooledClient, RecordEmitter, RowEmitter, RowRequestEmitter,
+};
 use nervix_models::EmitterBodyForm;
 
 use super::super::{
@@ -82,11 +84,15 @@ pub(super) trait EmitterComposition: Sync {
     }
 
     /// Converts this start plan to the plan its connector opens, for an `input` the host prepared.
+    ///
+    /// A plan whose conversion its connector could never open with, such as a Sentry client whose
+    /// `dsn` names no project, is refused before anything of the connector opens, as the connector
+    /// would refuse it.
     fn connector_plan(
         &self,
         unit: &EmitterUnit<'_>,
         input: &Self::Input,
-    ) -> <Self::Connector as nervix_connector::EmitterConnector>::Plan;
+    ) -> EmitterStartResult<<Self::Connector as nervix_connector::EmitterConnector>::Plan>;
 }
 
 /// The input the host prepares for the connectors of one family.
@@ -300,7 +306,9 @@ where
 
         let input = P::Input::prepare(self, unit)?;
         let host = self.host(unit).await?;
-        let plan = self.connector_plan(unit, &input);
+        let plan = self
+            .connector_plan(unit, &input)
+            .change_context(EmitterRuntimeError::InitializeConnector)?;
         let connector = P::Connector::open(plan, host)
             .await
             .change_context(EmitterRuntimeError::InitializeConnector)?;

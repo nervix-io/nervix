@@ -674,19 +674,35 @@ impl<Content: PreparedContent> PreparedPayloads<Content> {
                 .checked_add(payload.members.len().arch_into())
                 .assured("one write counts source memberships already retained in memory");
         }
-        let mut in_flight = None;
-        if let Some(work) = &self.observations {
-            let mut write = work.scope();
-            write.set(EmitterWorkKind::InFlight, messages);
-            in_flight = Some(write);
-        }
         PreparedWrite {
             records,
             payloads: WrittenPayloads {
                 first_members,
-                _in_flight: in_flight,
+                _in_flight: self.in_flight(messages),
             },
         }
+    }
+
+    /// A write of the first retained payload alone, in packing order, for an emitter that is handed
+    /// its payloads one at a time so that each answer is applied before the next payload is sent.
+    /// Absent when no payload is retained.
+    pub(super) fn next_payload_write(&self) -> Option<PreparedWrite<Content::Written>> {
+        let (first_member, payload) = self.retained.first_key_value()?;
+        Some(PreparedWrite {
+            records: vec![payload.written(EmitterRecordId::new(0))],
+            payloads: WrittenPayloads {
+                first_members: vec![*first_member],
+                _in_flight: self.in_flight(payload.members.len().arch_into()),
+            },
+        })
+    }
+
+    /// The contribution of one write that hands its emitter `messages` source rows.
+    fn in_flight(&self, messages: u64) -> Option<EmitterWork> {
+        let work = self.observations.as_ref()?;
+        let mut write = work.scope();
+        write.set(EmitterWorkKind::InFlight, messages);
+        Some(write)
     }
 
     /// The emitter's answers for one write, applied to the members of the payloads they name.

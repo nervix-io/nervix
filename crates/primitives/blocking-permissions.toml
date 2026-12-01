@@ -82,13 +82,6 @@ path = "crates/dns/src/lib.rs"
 reason = "The resolver names no executor: the Rust client and the CLI build it without one, and a node's startup preflight loads it through the same call."
 
 [[permission]]
-bound = "The flush returns by the physical deadline the host hands the emitter's finish."
-items = ["task::spawn_blocking"]
-owner = "The Kafka emitter's final producer-queue drain."
-path = "crates/connectors/kafka/src/topic/mod.rs"
-reason = "librdkafka's flush parks its calling thread until the broker answers. It waits on the network and computes nothing, so it would hold a CPU or storage worker idle for the whole drain."
-
-[[permission]]
 bound = "One rename of the archive the client already wrote and synchronized."
 items = ["task::spawn_blocking"]
 owner = "The Rust client's backup download."
@@ -380,6 +373,13 @@ bound = "Each test or model creates its fixed finite participants for one case a
 items = ["thread::spawn"]
 owner = "Kafka offset commit-barrier Shuttle checks."
 path = "src/runtime/kafka_offset_state.rs"
+reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
+
+[[permission]]
+bound = "Each model creates one finite participant beside its own thread for one case and joins it before it returns; the registered runner bounds exploration."
+items = ["thread::spawn"]
+owner = "Unit offset originator Shuttle checks."
+path = "src/runtime/kafka_offset_state/unit_originator.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]

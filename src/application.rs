@@ -157,6 +157,7 @@ mod client_producers;
 mod client_traffic;
 mod cluster_description;
 mod cluster_identity;
+mod cluster_inspection;
 mod cluster_parameters;
 mod cluster_status;
 mod command_execution;
@@ -193,6 +194,7 @@ mod node_records;
 mod node_settings;
 mod observability_http;
 mod observation;
+mod operation;
 mod ownership_handoff;
 mod ownership_hold;
 mod partition_transition;
@@ -1489,16 +1491,15 @@ impl Application {
                             .collect::<HashSet<_>>();
                         let mut automatic_decision_selected = false;
                         let mut automatic_decision_published = false;
-                        for domain_schedule in current_schedule.domains.values() {
+                        for (domain, scheduled) in &current_schedule.domains {
                             nervix_primitives::task::consume_budget().await;
-                            if active_domains.contains(&domain_schedule.domain)
-                                || committing_domains.contains(&domain_schedule.domain)
-                                || runtime_for_reconcile
-                                    .domain_alter_is_active(&domain_schedule.domain)
+                            if active_domains.contains(domain)
+                                || committing_domains.contains(domain)
+                                || runtime_for_reconcile.domain_alter_is_active(domain)
                             {
                                 continue;
                             }
-                            let mut failover_schedule = domain_schedule.clone();
+                            let mut failover_schedule = scheduled.clone();
                             let failover_moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
                                 &mut failover_schedule,
                                 None,
@@ -1511,7 +1512,7 @@ impl Application {
                             for failover_move in &failover_moves {
                                 if let Some(replica) = failover_move.promoted_replica.as_ref() {
                                     info!(
-                                        domain = domain_schedule.domain.as_str(),
+                                        domain = domain.as_str(),
                                         node = failover_move.label,
                                         promoted_replica = %replica,
                                         "failover promoted live replica to primary"
@@ -1520,7 +1521,7 @@ impl Application {
                                     failover_move.fallback_node.as_ref()
                                 {
                                     warn!(
-                                        domain = domain_schedule.domain.as_str(),
+                                        domain = domain.as_str(),
                                         node = failover_move.label,
                                         %fallback_node,
                                         "failover found no live replica; moving scheduled node without \
@@ -1531,7 +1532,7 @@ impl Application {
                             automatic_decision_selected = true;
                             automatic_decision_published = service_for_reconcile
                                 .publish_automatic_schedule(
-                                    &publication, Some(domain_schedule), failover_schedule, "owner failover",
+                                    &publication, Some(scheduled), failover_schedule, "owner failover",
                                 )
                                 .await;
                             break;
@@ -2317,7 +2318,7 @@ impl Application {
                                 .map_err(|failure| {
                                     OwnershipHandoffError::participant(failure.to_string())
                                 })?;
-                            if !scheduled.unit(request.unit).is_some_and(|unit| {
+                            if !scheduled.placement.unit(request.unit).is_some_and(|unit| {
                                 unit.is_primary_on(service.inner.consensus.local_node_id())
                             }) {
                                 return Err(OwnershipHandoffError::participant(format!(

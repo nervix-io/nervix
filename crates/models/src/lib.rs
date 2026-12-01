@@ -69,6 +69,7 @@ mod node_selector;
 mod parametrizer_partitions;
 pub use node_selector::{NODE_SCOPE, NODE_TAG_FUNCTION, NodeSelectorField};
 mod node_ref;
+mod operation;
 mod partition_epoch;
 mod partition_topology;
 mod password_credential;
@@ -86,6 +87,7 @@ mod resource;
 mod resource_binding;
 mod restore;
 mod schedule;
+mod scheduled_domain;
 mod schema;
 mod schema_definition;
 mod schema_fingerprint;
@@ -101,6 +103,7 @@ mod state_inspection_settings;
 mod statement;
 mod timestamp;
 mod udf;
+mod unit_placement;
 mod wasm_state_generation;
 mod wasm_state_inspection;
 mod window_model_digest;
@@ -232,17 +235,18 @@ pub use connector::{
     PostgresEmitterEntity, PostgresSslMode, PostgresTableEmitter, PostgresTableEmitterChange,
     PostgresTableEmitterMode, PostgresTableName, PostgresTablePublishingMode,
     PostgresValueEncoding, PostgresValueMapping, PrometheusApiRoot, PrometheusApiRootError,
-    PrometheusClientConfigError, PrometheusConfigEntry, PrometheusIngestMode, PrometheusIngestor,
-    PrometheusIngestorEntity, PrometheusNonFiniteValue, PrometheusQueryIngestor,
-    PrometheusQueryIngestorAlteration, PrometheusQueryIngestorChange, PrometheusSample,
-    PrometheusSampleValue, PrometheusSampleValueError, PrometheusUnsupportedResult,
-    PropertyDeclaration, PropertyType, PulsarConfigEntry, PulsarEmitter, PulsarEmitterChange,
-    PulsarEmitterEntity, PulsarIngestMode, PulsarIngestor, PulsarIngestorEntity,
-    PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    PrometheusClientConfigError, PrometheusConfigEntry, PrometheusErrorType, PrometheusIngestMode,
+    PrometheusIngestor, PrometheusIngestorEntity, PrometheusNonFiniteValue,
+    PrometheusQueryIngestor, PrometheusQueryIngestorAlteration, PrometheusQueryIngestorChange,
+    PrometheusSample, PrometheusSampleValue, PrometheusSampleValueError,
+    PrometheusUnsupportedResult, PropertyDeclaration, PropertyType, PulsarConfigEntry,
+    PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, PulsarIngestMode, PulsarIngestor,
+    PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicEmitterChange, PulsarTopicEmitterMode,
     PulsarTopicIngestor, PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
-    PulsarTopicPublishingMode, QuiescedIntake, RabbitMqConfigEntry, RabbitMqEmitter,
-    RabbitMqEmitterChange, RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqExchangeEmitter,
+    PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_REPLY_CODES,
+    REDIS_PUBSUB_EXTERNAL_CODES, RabbitMqConfigEntry, RabbitMqEmitter, RabbitMqEmitterChange,
+    RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqExchangeEmitter,
     RabbitMqExchangeEmitterChange, RabbitMqExchangeName, RabbitMqExchangePublishingMode,
     RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
@@ -253,9 +257,9 @@ pub use connector::{
     RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
     RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
-    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_MAX_EVENT_BYTES, SQS_ATTRIBUTE_VALUES,
-    SQS_DELAY_MAXIMUM, SQS_MESSAGE_SIZE_MAXIMUM, SYSLOG_FRAME_LIMITS, SentryConfigEntry,
-    SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SentryEventEmitter,
+    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
+    SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_MESSAGE_SIZE_MAXIMUM, SYSLOG_FRAME_LIMITS,
+    SentryConfigEntry, SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SentryEventEmitter,
     SentryEventEmitterChange, SentryEventEmitterMode, SentryEventPublishingMode, SqsConfigEntry,
     SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SqsIngestMode, SqsIngestor, SqsIngestorEntity,
     SqsQueueEmitter, SqsQueueEmitterChange, SqsQueueEmitterMode, SqsQueueIngestor,
@@ -367,6 +371,9 @@ pub use node_record::{
     OnnxRuntimeDetection, PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
 };
 pub use node_ref::{DomainNodeRef, NodeRef};
+pub use operation::{
+    OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
+};
 pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
@@ -444,9 +451,11 @@ pub use restore::{
 };
 pub use schedule::{
     ClusterSchedule, DomainNodeUnitRef, DomainSchedule, EntityGateTargets, NodeUnitRef,
-    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, PlacementGroupSchedule, ScheduledModel,
-    ScheduledNode, ScheduledNodes, ScheduledUnit,
+    PlacementGroup, ScheduledModel, ScheduledNode, ScheduledNodes,
+};
+pub use scheduled_domain::{
+    ChangeDependencies, DomainWrites, ModelsWrite, NodeSchedule, PlacedModel, PlacedNode,
+    ScheduledDomain, UnitWrite,
 };
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
@@ -503,6 +512,11 @@ pub use statement::{
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
+pub use unit_placement::{
+    DomainPlacement, NodePlacement, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
+    OwnershipStateReset, OwnershipStateResetCause, OwnershipTransition, RecordGeneration,
+    ScheduledUnit, UnitRecord,
+};
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,
     WasmStateRecoveries, WasmStateRecovery, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,

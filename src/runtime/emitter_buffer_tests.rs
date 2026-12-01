@@ -15,6 +15,7 @@
 use super::*;
 use crate::runtime::{
     emitter_ordering_group::EvaluatedOrderingGroups,
+    emitter_retry::EmitterGiveUp,
     test_fixtures::{emitter_context, input_batch, input_batch_with, input_schema, named},
 };
 
@@ -133,7 +134,12 @@ async fn retiring_one_source_branch_settles_only_its_unresolved_host_rows() {
     assert_eq!(buffer.pending.len(), 2);
     assert_eq!(buffer.pending[0].relay_batch().key, beta);
     assert_eq!(buffer.pending[1].source_relay(), &named("independent"));
-    assert_eq!(buffer.buffered_messages.reported.load(Ordering::Acquire), 3);
+    assert_eq!(buffer.buffered_messages.published.held(), 3);
+    assert_eq!(
+        buffer.buffered_messages.published.undelivered(),
+        3,
+        "the surviving branches' rows and the row the connector staged are undelivered"
+    );
     buffer
         .retire_branches(&retired, &mut |report| sent += report.messages)
         .await;
@@ -685,8 +691,8 @@ fn batch_buffer_rejects_input_without_an_initialized_flush_policy() {
 
 #[test]
 fn batch_buffer_tracks_size_messages_deadline_and_latest_timestamp() {
-    let reported_messages = Arc::new(AtomicUsize::new(0));
-    let buffered_messages = Arc::new(EmitterBufferedMessages::new(reported_messages.clone()));
+    let held_messages = Arc::new(EmitterHeldMessages::default());
+    let buffered_messages = Arc::new(EmitterBufferedMessages::new(held_messages.clone()));
     let mut buffer = EmitterBatchBuffer::default();
     buffer.flush_policy = Some(RuntimeFlushPolicy::Each {
         interval: Duration::from_secs(60),
@@ -753,7 +759,7 @@ fn batch_buffer_tracks_size_messages_deadline_and_latest_timestamp() {
             .expect("the fixture clock stays installed"),
         "a second push does not bring the cadence forward"
     );
-    assert_eq!(reported_messages.load(Ordering::Acquire), 3);
+    assert_eq!(held_messages.held(), 3);
     assert_eq!(buffer.pending_messages, 3);
     assert!(
         buffer.delivered_report().is_none(),
@@ -973,17 +979,231 @@ async fn a_emitter_that_commits_separately_takes_the_rows_it_accepted() {
 
 #[test]
 fn buffered_and_staged_message_counts_are_summed_independently() {
-    let reported = Arc::new(AtomicUsize::new(0));
-    let buffered = EmitterBufferedMessages::new(reported.clone());
+    let held_messages = Arc::new(EmitterHeldMessages::default());
+    let buffered = EmitterBufferedMessages::new(held_messages.clone());
 
     buffered.set_buffered(2);
     buffered.set_staged(3);
-    assert_eq!(reported.load(Ordering::Acquire), 5);
+    assert_eq!(held_messages.held(), 5);
 
     buffered.set_buffered(0);
-    assert_eq!(reported.load(Ordering::Acquire), 3);
+    assert_eq!(held_messages.held(), 3);
     buffered.set_staged(0);
-    assert_eq!(reported.load(Ordering::Acquire), 0);
+    assert_eq!(held_messages.held(), 0);
+}
+
+/// A buffer holding one batch of `values`, and the counts its node reads of it.
+fn buffer_holding(values: &[i64]) -> (EmitterBatchBuffer, Arc<EmitterHeldMessages>) {
+    let held_messages = Arc::new(EmitterHeldMessages::default());
+    let mut buffer = EmitterBatchBuffer::new(
+        &emitter_context(),
+        &FlushPolicy::Immediate,
+        Arc::new(EmitterBufferedMessages::new(held_messages.clone())),
+    );
+    retain(&mut buffer, values);
+    (buffer, held_messages)
+}
+
+fn retain(buffer: &mut EmitterBatchBuffer, values: &[i64]) {
+    buffer
+        .retain_without_cadence(EmitterPublishBatch::from_batch(
+            batch_of(values),
+            Timestamp::from_unix_nanos(100),
+        ))
+        .expect("the fixture buffer has an initialized immediate flush policy");
+}
+
+#[track_caller]
+fn assert_counts(held_messages: &EmitterHeldMessages, held: usize, undelivered: usize) {
+    assert_eq!(
+        held_messages.held(),
+        held,
+        "what waits for the emitter read"
+    );
+    assert_eq!(
+        held_messages.undelivered(),
+        undelivered,
+        "what a stop reports"
+    );
+}
+
+/// Resolves every row of the buffer's first batch in `rows` as its connector staged it.
+fn stage(buffer: &mut EmitterBatchBuffer, rows: std::ops::Range<usize>) {
+    for row in rows {
+        buffer.pending[0]
+            .mark_delivered(row, DeliveredAcknowledgements::Connector)
+            .expect("an unresolved row can be staged");
+    }
+}
+
+/// A delivered or rejected row is undelivered no more, while the batch counts whole for everything
+/// that waits for the emitter until the emitter lets the batch go.
+#[test]
+fn a_resolved_row_leaves_the_undelivered_count_and_its_batch_counts_whole_until_it_is_finished() {
+    let (mut buffer, held_messages) = buffer_holding(&[1, 2, 3]);
+    assert_counts(&held_messages, 3, 3);
+
+    buffer.pending[0]
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .expect("the first row can be delivered");
+    assert_counts(&held_messages, 3, 2);
+
+    // A row resolves once, whatever answers for it again.
+    buffer.pending[0]
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .expect("a delivered row can be answered for again");
+    assert!(
+        !buffer.pending[0]
+            .mark_rejected(0)
+            .expect("a delivered row can be answered for again")
+    );
+    assert_counts(&held_messages, 3, 2);
+
+    assert!(
+        buffer.pending[0]
+            .mark_rejected(1)
+            .expect("the second row can be rejected")
+    );
+    assert_counts(&held_messages, 3, 1);
+
+    buffer.pending[0]
+        .mark_delivered(2, DeliveredAcknowledgements::Host)
+        .expect("the third row can be delivered");
+    assert_counts(&held_messages, 3, 0);
+
+    buffer.clear();
+    assert_counts(&held_messages, 0, 0);
+}
+
+/// A rejected row is undelivered until its message error is handled: until then the emitter still
+/// owes it, and a delivery cut short leaves it for the next attempt.
+#[nervix_primitives::test]
+async fn a_rejected_row_is_undelivered_until_its_message_error_is_handled() {
+    let (mut buffer, held_messages) = buffer_holding(&[1, 2]);
+
+    let cut_short = nervix_primitives::time::timeout(
+        Duration::from_millis(20),
+        buffer.pending[0].mark_rejected_after_delivery(0, std::future::pending()),
+    )
+    .await;
+    assert!(cut_short.is_err(), "the message error is never delivered");
+    assert_counts(&held_messages, 2, 2);
+
+    buffer.pending[0]
+        .mark_rejected_after_delivery(0, std::future::ready(()))
+        .await
+        .expect("the row's message error is delivered");
+    assert_counts(&held_messages, 2, 1);
+}
+
+/// The rows a failed attempt left are what its retry still holds: the attempt that publishes the
+/// rest takes them out of the count one by one, and nothing it delivered before counts again.
+#[test]
+fn a_retry_holds_only_the_rows_the_attempts_before_it_left() {
+    let (mut buffer, held_messages) = buffer_holding(&[1, 2, 3]);
+    buffer.pending[0]
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .expect("the first attempt delivers the first row");
+    // A batch that joins the buffer while the rest waits for its retry counts beside it.
+    retain(&mut buffer, &[4, 5]);
+    assert_counts(&held_messages, 5, 4);
+
+    for row in 1..3 {
+        buffer.pending[0]
+            .mark_delivered(row, DeliveredAcknowledgements::Host)
+            .expect("the retry delivers the rest");
+    }
+    assert_counts(&held_messages, 5, 2);
+}
+
+/// A staged row is not delivered before its commit ends. The buffer counts it until the connector
+/// says how many rows it holds, which then counts it, so no attempt and no failed commit counts it
+/// twice or loses sight of it.
+#[test]
+fn a_staged_row_is_undelivered_until_its_commit_ends() {
+    let (mut buffer, held_messages) = buffer_holding(&[1, 2]);
+    stage(&mut buffer, 0..2);
+    assert_eq!(
+        held_messages.undelivered(),
+        2,
+        "a publish cut before its connector said what it holds loses sight of no row"
+    );
+
+    buffer.report_staged_messages(2);
+    assert_eq!(held_messages.undelivered(), 2);
+    // The publish ended, so only the connector holds the rows.
+    buffer.clear();
+    assert_counts(&held_messages, 2, 2);
+    // A commit that failed leaves them staged.
+    buffer.report_staged_messages(2);
+    assert_counts(&held_messages, 2, 2);
+
+    buffer.report_staged_messages(0);
+    assert_counts(&held_messages, 0, 0);
+}
+
+#[test]
+fn a_row_staged_from_a_batch_a_retry_holds_is_counted_once() {
+    let (mut buffer, held_messages) = buffer_holding(&[1, 2, 3]);
+    // The attempt failed after its connector staged the first row.
+    stage(&mut buffer, 0..1);
+    buffer.report_staged_messages(1);
+    assert_eq!(held_messages.undelivered(), 3);
+
+    // Its commit ends while the rest waits for the retry, which stages it in turn.
+    buffer.report_staged_messages(0);
+    assert_counts(&held_messages, 3, 2);
+    stage(&mut buffer, 1..3);
+    assert_counts(&held_messages, 3, 2);
+    buffer.report_staged_messages(2);
+    buffer.clear();
+    assert_counts(&held_messages, 2, 2);
+}
+
+/// A batch that leaves the buffer takes with it only the rows still counted, and what happens to
+/// its rows afterwards counts nowhere. Nor does what happens to a copy of a buffered batch.
+#[nervix_primitives::test]
+async fn a_batch_that_left_the_buffer_counts_nowhere() {
+    let (mut buffer, held_messages) = buffer_holding(&[1, 2, 3]);
+    retain(&mut buffer, &[4, 5]);
+    buffer.pending[0]
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .expect("the first row can be delivered");
+    let mut copy = buffer.pending[0].clone();
+    copy.mark_delivered(1, DeliveredAcknowledgements::Host)
+        .expect("a copy's row can be delivered");
+    assert_counts(&held_messages, 5, 4);
+
+    buffer.pending[0].give_up_now();
+    let mut give_up = EmitterGiveUp::new(Some(Duration::from_secs(60)));
+    give_up.record_unavailable(&mut buffer, "unreachable", None);
+    give_up.collect(&mut buffer).await;
+    let mut given_up = give_up
+        .take_given_up()
+        .expect("the first batch's limit ran out")
+        .batches;
+    assert_counts(&held_messages, 2, 2);
+    given_up[0]
+        .mark_delivered(2, DeliveredAcknowledgements::Host)
+        .expect("a row of a given-up batch can be resolved");
+    assert_counts(&held_messages, 2, 2);
+
+    let mut drained = buffer.drain_pending();
+    assert_counts(&held_messages, 0, 0);
+    drained[0]
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .expect("a row of a drained batch can be resolved");
+    assert_counts(&held_messages, 0, 0);
+
+    // A batch some of whose rows are resolved already brings only the rest.
+    buffer
+        .retain_without_cadence(drained.remove(0))
+        .expect("the fixture buffer has an initialized immediate flush policy");
+    assert_counts(&held_messages, 2, 1);
+    buffer.pending[0]
+        .mark_delivered(1, DeliveredAcknowledgements::Host)
+        .expect("the batch is counted again");
+    assert_counts(&held_messages, 2, 0);
 }
 
 /// An emitter that commits on its own cadence still holds staged messages when its emitter task is
@@ -993,17 +1213,17 @@ fn buffered_and_staged_message_counts_are_summed_independently() {
 #[test]
 fn a_torn_down_emitter_keeps_none_of_its_staged_messages_counted() {
     let context = emitter_context();
-    let reported_messages = Arc::new(AtomicUsize::new(0));
-    let buffered_messages = Arc::new(EmitterBufferedMessages::new(reported_messages.clone()));
+    let held_messages = Arc::new(EmitterHeldMessages::default());
+    let buffered_messages = Arc::new(EmitterBufferedMessages::new(held_messages.clone()));
     let mut buffer =
         EmitterBatchBuffer::new(&context, &FlushPolicy::Immediate, buffered_messages.clone());
     buffer.report_staged_messages(3);
-    assert_eq!(reported_messages.load(Ordering::Acquire), 3);
+    assert_eq!(held_messages.held(), 3);
 
     drop(buffer);
 
     assert_eq!(
-        reported_messages.load(Ordering::Acquire),
+        held_messages.held(),
         0,
         "a torn-down emitter still reports the messages its emitter had staged"
     );
@@ -1012,8 +1232,8 @@ fn a_torn_down_emitter_keeps_none_of_its_staged_messages_counted() {
 #[test]
 fn batch_buffer_drain_clear_reconfigure_and_drop_reset_accounting() {
     let context = emitter_context();
-    let reported_messages = Arc::new(AtomicUsize::new(0));
-    let buffered_messages = Arc::new(EmitterBufferedMessages::new(reported_messages.clone()));
+    let held_messages = Arc::new(EmitterHeldMessages::default());
+    let buffered_messages = Arc::new(EmitterBufferedMessages::new(held_messages.clone()));
     let mut buffer = EmitterBatchBuffer::new(
         &context,
         &FlushPolicy::Each {
@@ -1050,7 +1270,7 @@ fn batch_buffer_drain_clear_reconfigure_and_drop_reset_accounting() {
     assert_eq!(buffer.pending_bytes, 0);
     assert_eq!(buffer.pending_messages, 0);
     assert!(buffer.deadline().is_none());
-    assert_eq!(reported_messages.load(Ordering::Acquire), 0);
+    assert_eq!(held_messages.held(), 0);
 
     buffer
         .push(
@@ -1062,11 +1282,11 @@ fn batch_buffer_drain_clear_reconfigure_and_drop_reset_accounting() {
     buffer.clear();
     assert!(buffer.delivered_report().is_none());
     assert_eq!(buffer.pending_messages, 0);
-    assert_eq!(reported_messages.load(Ordering::Acquire), 0);
+    assert_eq!(held_messages.held(), 0);
 
     buffered_messages.set_buffered(7);
     drop(buffer);
-    assert_eq!(reported_messages.load(Ordering::Acquire), 0);
+    assert_eq!(held_messages.held(), 0);
 }
 
 #[nervix_primitives::test]
@@ -1137,8 +1357,8 @@ async fn retained_batch_clone_owns_exactly_one_attached_ack_share() {
 async fn batch_buffer_drop_no_acks_every_retained_batch() {
     let (first_acks, first_completion) = AckSet::root();
     let (second_acks, second_completion) = AckSet::root();
-    let reported_messages = Arc::new(AtomicUsize::new(0));
-    let buffered_messages = Arc::new(EmitterBufferedMessages::new(reported_messages.clone()));
+    let held_messages = Arc::new(EmitterHeldMessages::default());
+    let buffered_messages = Arc::new(EmitterBufferedMessages::new(held_messages.clone()));
     let context = emitter_context();
     let mut buffer = EmitterBatchBuffer::default();
     buffer.flush_policy = Some(RuntimeFlushPolicy::Immediate {
@@ -1174,7 +1394,7 @@ async fn batch_buffer_drop_no_acks_every_retained_batch() {
         second_completion.wait().await,
         AckOutcome::NoAck("emitter dropped buffered batch".to_string())
     );
-    assert_eq!(reported_messages.load(Ordering::Acquire), 0);
+    assert_eq!(held_messages.held(), 0);
 }
 
 /// The source batch `orders (order_id STRING, amount I64)`, one row for each of `rows`.

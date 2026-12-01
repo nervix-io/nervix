@@ -52,10 +52,10 @@ use nervix_models::{
     MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter,
     MySqlTableEmitter, NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter,
     OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
-    PulsarTopicEmitter, PulsarTopicPublishingMode, RabbitMqEmitter, RabbitMqExchangeEmitter,
-    RabbitMqQueueEmitter, RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction,
-    SchemaName, SentryEmitter, SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter,
-    UnmetPublishingRequirement, ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
+    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
+    RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
+    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
+    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -890,7 +890,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     &client.config,
                 )?,
                 topic: topic.clone(),
-                mode: decide_kafka_publication(mode)?,
+                publication: decide_kafka_publication(mode)?,
                 partition_from_branch: emitter.envelope.partition_from_branch,
             })),
             (
@@ -1466,22 +1466,28 @@ fn decide_ack_timeout(ack_timeout: &str) -> Result<Duration, Report<EmitterStart
     Ok(timeout)
 }
 
-/// How a Pulsar emitter learns that a record was accepted, as its `MODE` declares it.
-fn decide_pulsar_publication(
-    mode: &PulsarTopicPublishingMode,
-) -> Result<BrokerPublication, Report<EmitterStartPlanError>> {
-    match mode {
-        PulsarTopicPublishingMode::NoAck { .. } => Ok(BrokerPublication::NoAck),
-        PulsarTopicPublishingMode::Ack {
-            window,
-            ack_timeout,
-            ..
-        } => Ok(BrokerPublication::Ack {
-            window: *window,
-            ack_timeout: decide_ack_timeout(ack_timeout)?,
-        }),
-    }
+/// How a broker emitter learns that a record was accepted, as its `MODE` declares it.
+macro_rules! declared_publication {
+    ($function:ident, $Mode:ident) => {
+        fn $function(
+            mode: &nervix_models::$Mode,
+        ) -> Result<BrokerPublication, Report<EmitterStartPlanError>> {
+            match mode {
+                nervix_models::$Mode::NoAck { .. } => Ok(BrokerPublication::NoAck),
+                nervix_models::$Mode::Ack {
+                    window,
+                    ack_timeout,
+                    ..
+                } => Ok(BrokerPublication::Ack {
+                    window: *window,
+                    ack_timeout: decide_ack_timeout(ack_timeout)?,
+                }),
+            }
+        }
+    };
 }
+declared_publication!(decide_kafka_publication, KafkaTopicPublishingMode);
+declared_publication!(decide_pulsar_publication, PulsarTopicPublishingMode);
 
 /// The confirmation window and timeout an acknowledging publishing mode declares.
 fn decide_ack_confirmation(
@@ -1520,7 +1526,6 @@ macro_rules! broker_publication {
         }
     };
 }
-broker_publication!(decide_kafka_publication, KafkaTopicPublishingMode);
 broker_publication!(decide_rabbitmq_publication, RabbitMqQueuePublishingMode);
 broker_publication!(
     decide_rabbitmq_exchange_publication,

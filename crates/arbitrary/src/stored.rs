@@ -13,15 +13,15 @@ use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     CommandExecutionReference, DiscardedWork, DiscardedWorkKind, DomainClockAuthority,
     DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName, DomainPace,
-    DomainSchedule, DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause,
-    DomainStopEnding, DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model,
-    ModelName, NodeRef, NodeStopReport, OperatorStopRequest, OwnershipStateComponent,
+    DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
+    DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model, ModelName, NodeRef,
+    NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest, OwnershipStateComponent,
     OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
-    OwnershipTransition, PlacementGroupSchedule, RequestedResourceVersion, ResolvedParametrization,
-    ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ResourceUpload,
-    ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState, ResourceVersion,
-    RestoreStateAuthority, ScheduledNode, SchemaFingerprint, StopCutKind, StopCuts, StopEnding,
-    StopReport, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
+    OwnershipTransition, PlacementGroup, RecordGeneration, RequestedResourceVersion,
+    ResolvedParametrization, ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey,
+    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
+    ResourceVersion, RestoreStateAuthority, ScheduledDomain, SchemaFingerprint, StopCutKind,
+    StopCuts, StopEnding, StopReport, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
     WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetPhase,
     WasmStateResetReason, WasmStateResetScope,
 };
@@ -1167,17 +1167,21 @@ impl Arbitrary<'_> {
     /// transitions the control plane applies: new lifetimes for every branch or one branch,
     /// coordinated resets begun and completed, and recovery attempts admitted and settled. Every
     /// other kind of node holds no guest state and is left as it is.
-    fn advance_wasm_state(&mut self, node: &mut ScheduledNode) {
-        if node.wasm_processor().is_none() {
+    fn advance_wasm_state(&mut self, scheduled: &mut NodeSchedule) {
+        if scheduled.node.wasm_processor().is_none() {
             return;
         }
+        let parametrization = scheduled.node.resolved_parametrization.clone();
+        let parametrization = parametrization.as_ref();
         let steps = self.entropy.count(RECORDS);
         for _ in 0..steps {
             match self.entropy.byte() % 5 {
-                0 => node.begin_wasm_state_generation(),
+                0 => scheduled.placement.begin_wasm_state_generation(),
                 1 => {
                     let branch = self.branch_fingerprint();
-                    node.begin_wasm_branch_state_generation(branch);
+                    scheduled
+                        .placement
+                        .begin_wasm_branch_state_generation(branch, parametrization);
                 }
                 2 => {
                     let request = self.execution_reference();
@@ -1188,10 +1192,16 @@ impl Arbitrary<'_> {
                         WasmStateResetReason::Guest,
                         WasmStateResetReason::RejectedSnapshot,
                     ]);
-                    node.begin_wasm_state_reset(request, scope, reason);
+                    scheduled.placement.begin_wasm_state_reset(
+                        request,
+                        scope,
+                        reason,
+                        parametrization,
+                    );
                 }
                 3 => {
-                    let Some(reset) = node
+                    let Some(reset) = scheduled
+                        .placement
                         .units
                         .values()
                         .filter_map(|unit| unit.wasm_state_reset.as_ref())
@@ -1200,16 +1210,16 @@ impl Arbitrary<'_> {
                         continue;
                     };
                     let request = reset.request().clone();
-                    node.complete_wasm_state_reset(&request);
+                    scheduled.placement.complete_wasm_state_reset(&request);
                 }
-                _ => self.attempt_wasm_state_recovery(node),
+                _ => self.attempt_wasm_state_recovery(scheduled),
             }
         }
     }
 
-    /// Admits a recovery attempt for a refused lifetime of one scope of `node`, and settles it with
-    /// an outcome when the admission recorded or resumed one.
-    fn attempt_wasm_state_recovery(&mut self, node: &mut ScheduledNode) {
+    /// Admits a recovery attempt for a refused lifetime of one scope of `scheduled`, and settles it
+    /// with an outcome when the admission recorded or resumed one.
+    fn attempt_wasm_state_recovery(&mut self, scheduled: &mut NodeSchedule) {
         let scope = self.reset_scope();
         let branch = match &scope {
             WasmStateResetScope::Branch(branch) => Some(branch),
@@ -1218,7 +1228,9 @@ impl Arbitrary<'_> {
         };
         let origin = match (
             branch,
-            node.resolved_parametrization
+            scheduled
+                .node
+                .resolved_parametrization
                 .as_ref()
                 .and_then(|parametrization| parametrization.partitions()),
         ) {
@@ -1233,8 +1245,17 @@ impl Arbitrary<'_> {
             }
             _ => None,
         };
-        let unit = origin.map(|origin| origin.unit);
-        let Some(generations) = node.wasm_state_generations_of_key(branch, unit) else {
+        let unit = match origin {
+            Some(origin) => origin.unit,
+            None => match scheduled.placed().unit_of_branch(branch) {
+                Some(unit) => unit,
+                None => return,
+            },
+        };
+        let Some(generations) = scheduled
+            .placed()
+            .wasm_state_generations_of_key(branch, Some(unit))
+        else {
             return;
         };
         let generation = generations.of_reset_scope(&scope);
@@ -1242,7 +1263,9 @@ impl Arbitrary<'_> {
             WasmSavedStateRejection::SnapshotEnvelope,
             WasmSavedStateRejection::ApplicationState,
         ]);
-        let admission = node.admit_wasm_state_recovery(scope, generation, rejection, unit);
+        let admission = scheduled
+            .placement
+            .admit_wasm_state_recovery(scope, generation, rejection, unit);
         let request = match admission {
             Some(
                 WasmStateRecoveryAdmission::Admitted(request)
@@ -1262,63 +1285,73 @@ impl Arbitrary<'_> {
             WasmStateRecoveryOutcome::Recovered,
             WasmStateRecoveryOutcome::Failed,
         ]);
-        node.settle_wasm_state_recovery(&scope, &request, outcome, unit);
+        scheduled
+            .placement
+            .settle_wasm_state_recovery(&scope, &request, outcome, unit);
     }
 
-    /// One entry of a domain schedule, built the way the scheduler builds one: any Model with its
-    /// resource versions pinned, its schema fingerprint and resolved or pending parametrization,
-    /// where it is placed, an ownership move in progress, and for a WASM
-    /// processor the guest-state lifetimes, resets and recovery attempts it has published.
-    pub fn scheduled_node(&mut self) -> ScheduledNode {
+    /// One node of a domain, built the way the scheduler builds one: any Model with its resource
+    /// versions pinned, its schema fingerprint and resolved or pending parametrization, and beside
+    /// it where each of its units is placed, an ownership move in progress, and for a WASM
+    /// processor the guest-state lifetimes, resets and recovery attempts it has published. A Model
+    /// nothing schedules has no units.
+    pub fn scheduled_node(&mut self) -> NodeSchedule {
         let config = self.pinned_model();
         let fingerprint = self.schema_fingerprint();
         let parametrization = self.resolved_parametrization();
-        let mut node =
-            ScheduledNode::new(config, fingerprint).with_resolved_parametrization(parametrization);
+        let mut scheduled =
+            NodeSchedule::new(config, fingerprint).with_resolved_parametrization(parametrization);
         let primary = self.optional_cluster_node();
         let assigned = self.records(Self::rule_name::<ClusterNodeName>);
-        node = node.placed_on(primary, assigned);
-        if !node.units.is_empty() && self.entropy.flag() {
+        scheduled = scheduled.placed_on(primary, assigned);
+        if let Some(units) = std::num::NonZeroUsize::new(scheduled.placement.units.len())
+            && self.entropy.flag()
+        {
             let transition = self.ownership_transition();
-            let units = std::num::NonZeroUsize::new(node.units.len())
-                .assured("every scheduled node is scheduled as at least one unit");
             let moving = self.entropy.index(units);
-            let (_, unit) = node
+            let unit = scheduled
+                .placement
                 .units
-                .get_index_mut(moving)
+                .values_mut()
+                .nth(moving)
                 .verified("the index above is below the unit count");
             unit.ownership_transition = Some(transition);
         }
-        self.advance_wasm_state(&mut node);
-        node
+        self.advance_wasm_state(&mut scheduled);
+        scheduled
     }
 
-    /// One placement group of a domain schedule: its member nodes and the cluster node they share.
-    fn placement_group(&mut self) -> PlacementGroupSchedule {
+    /// One hard colocation group of a domain: the units that run on one cluster node together.
+    fn placement_group(&mut self) -> PlacementGroup {
         let members = self.records(|arbitrary| {
             let kind = arbitrary.model_kind();
             let node = NodeRef::new(kind, arbitrary.name::<ModelName>());
-            nervix_models::NodeUnitRef::new(node, arbitrary.unit())
+            NodeUnitRef::new(node, arbitrary.unit())
         });
-        let primary_node = self.optional_cluster_node();
-        PlacementGroupSchedule {
-            members,
-            primary_node,
-        }
+        PlacementGroup { members }
     }
 
-    /// The committed schedule of the domain named `domain`: its scheduled nodes in the order the
-    /// registry emitted them, and its placement groups.
-    pub fn domain_schedule_of(&mut self, domain: DomainName) -> DomainSchedule {
+    /// The domain named `domain` as its committed records describe it: its scheduled nodes in the
+    /// order the registry emitted them, its placement groups, and where its units run.
+    pub fn scheduled_domain_of(&mut self, domain: DomainName) -> ScheduledDomain {
         let nodes = self.records(Self::scheduled_node);
         let placement_groups = self.records(Self::placement_group);
         let mut partition_epochs = std::collections::BTreeMap::new();
         for epoch in self.records(Self::branch_partition_epoch) {
             partition_epochs.insert(self.name::<nervix_models::ParametrizerName>(), epoch);
         }
-        DomainSchedule::new(domain, nodes, placement_groups)
+        ScheduledDomain::new(domain, nodes, placement_groups)
             .with_partition_epochs(partition_epochs)
             .with_partition_topology(self.partition_topology())
+    }
+
+    /// The generation of one committed record, its first write and the last one it could have
+    /// included.
+    pub fn record_generation(&mut self) -> RecordGeneration {
+        let number = self.entropy.boundary_biased(1..=u64::MAX);
+        RecordGeneration::new(
+            std::num::NonZeroU64::new(number).verified("the range above starts at one"),
+        )
     }
 
     pub fn partition_topology(&mut self) -> nervix_models::PartitionTopology {

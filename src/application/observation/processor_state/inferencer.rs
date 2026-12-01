@@ -1,6 +1,6 @@
 //! Layer: control plane.
 //! Owns: admitted inference inspection schemas and their sensitivity at one committed revision.
-//! Depends on: owned schedule snapshots, typed configuration and bulk execution admission.
+//! Depends on: owned schedule snapshots, typed configuration and bounded execution admission.
 //! Must not know: ONNX values, branch tasks, checkpoint storage or tensor encoding.
 
 #![cfg_attr(
@@ -15,11 +15,12 @@ use nervix_models::CreateInferencer;
 
 use super::*;
 
-/// Lay out an inferencer's inspection sections under a charge for their metadata. A bulk class
-/// without room for that charge holds the layout back: it runs again, from the same owned schedule,
-/// once the whole charge is free.
+/// Lay out an inferencer's inspection sections under a charge of `class` for their metadata. A
+/// class without room for that charge holds the layout back: it runs again, from the same owned
+/// schedule, once the whole charge is free.
 pub(super) async fn prepare(
     executor: &Executor,
+    class: MemoryClass,
     mut schedule: ClusterSchedule,
     domain: &DomainName,
     processor: &NodeRef,
@@ -32,7 +33,7 @@ pub(super) async fn prepare(
     executor
         .run_cpu_growing(
             CpuClass::Bulk,
-            MemoryClass::Bulk,
+            class,
             1,
             schedule,
             move |schedule, memory, cancellation| {
@@ -49,43 +50,43 @@ pub(super) async fn prepare(
         .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?
 }
 
-/// The metadata a layout admitted before it takes the processor's node out of its schedule.
+/// The metadata a layout admitted before it takes the processor out of its domain.
 struct MeasuredLayout {
     moving_partitions: Option<nervix_models::ResolvedParametrizerPartitions>,
     sections: Vec<SectionLayout>,
     memory: Reservation,
 }
 
-/// How measuring a layout's metadata went: admitted, or short of room in the bulk class.
+/// How measuring a layout's metadata went: admitted, or short of room in its class.
 enum Measured {
     Admitted(MeasuredLayout),
     Short { needed: u64 },
 }
 
-/// One attempt at a layout. Only the last step takes the node out of `schedule`, so an attempt
-/// short of room hands the schedule back whole.
+/// One attempt at a layout. Only the last step takes the processor out of `domain`, so an attempt
+/// short of room hands the domain back whole.
 fn layout(
-    mut schedule: DomainSchedule,
+    mut domain: ScheduledDomain,
     processor: &NodeRef,
     memory: Reservation,
     cancellation: &Cancellation,
-) -> Attempt<Result<ProcessorLayout, StateInspectionRejection>, DomainSchedule> {
-    let measured = match measure(&schedule, processor, memory, cancellation) {
+) -> Attempt<Result<ProcessorLayout, StateInspectionRejection>, ScheduledDomain> {
+    let measured = match measure(&domain.schedule, processor, memory, cancellation) {
         Ok(Measured::Admitted(measured)) => measured,
         Ok(Measured::Short { needed }) => {
             return Attempt::Short {
-                input: schedule,
+                input: domain,
                 needed,
             };
         }
         Err(rejection) => return Attempt::Finished(Err(rejection)),
     };
     // Move the node from the owned snapshot instead of copying its model and INITIAL expressions.
-    let Some(node) = schedule.nodes.swap_remove(processor) else {
+    let Some(scheduled) = domain.take_node(processor) else {
         return Attempt::Finished(Err(StateInspectionRejection::UnknownEntity));
     };
     Attempt::Finished(Ok(ProcessorLayout {
-        node,
+        scheduled,
         moving_partitions: measured.moving_partitions,
         sections: measured.sections,
         _metadata: Some(measured.memory),
@@ -163,8 +164,8 @@ fn measure(
     }))
 }
 
-/// The declared sections under their charge, or the charge they need when the bulk class has no
-/// room for it now.
+/// The declared sections under their charge, or the charge they need when its class has no room
+/// for it now.
 enum AdmittedSections {
     Admitted {
         sections: Vec<SectionLayout>,

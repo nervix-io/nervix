@@ -74,7 +74,9 @@ confirms. Follow its metadata, sorted-header, recovery and shared client section
 For RabbitMQ publication, read [Emitters → RabbitMQ](../../../docs/src/emitters.md#rabbitmq) for
 the queue/default-exchange and named-exchange choices, `MANDATORY`, persistence, exact AMQP
 `PROPERTIES` types and envelope alterations. Do not promise consumer completion from a publisher
-confirm or message durability from routing alone.
+confirm or message durability from routing alone. Provision the queue or the exchange and the user's
+permissions first: while the broker has no such queue or exchange, or refuses the login or the access,
+`DESCRIBE INGESTOR` and `DESCRIBE EMITTER` show it as `misconfigured:`.
 
 For connector-specific event counts, including Redis publishes with no subscribers, read
 [Connector-declared events](../../../docs/src/metrics-and-observability.md#connector-declared-events)
@@ -955,6 +957,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
   A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
   contract.
+- End a wait by hand with its id: `CANCEL '<id>';` calls the request off and cuts nothing,
+  `ENFORCE '<id>';` forces it through and cuts unfinished work. Both work from any session and never
+  inside a transaction. The id is the statement's execution reference: it is printed when the
+  statement begins to wait, and `SHOW OPERATIONS;` lists every waiting one with what it waits for.
+  Closing a client or a protocol `CancelRequest` ends only that client's wait, never the operation.
 - Do not promise that an emitter's `NO ACK` survives a stop on every emitter. A `STOP`, a replacement
   or a node shutdown sends what a Kafka producer still queues, awaits the receipts of what a Pulsar
   producer accepted and waits for an MQTT QoS 0 client to send what it holds, all within its
@@ -1050,7 +1057,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   class. The first arm whose class covers the error and whose `WHERE` holds runs, so put a narrower
   arm above a wider one; an arm that can never run is refused. A route needs no arm: what none
   handles is reported and not acknowledged. `DROP` and a completed `SEND TO` acknowledge the row,
-  `RETHROW` returns it to its source without an event or a warning, and only `LOG` reports. Change
+  `RETHROW` returns it to its source without an event or a warning, and only `LOG` reports. Set
+  every required field of the error relay's schema in each `SEND TO ... SET`, because an arm that
+  leaves one unset is refused; an optional field left unset is null. Change
   single arms by the number `DESCRIBE` shows, with `ALTER ROUTE TO <relay> ADD <arm> AT <n>`, `DROP
   ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>`. See [Message
   errors](../../../docs/src/processors.md#message-errors).

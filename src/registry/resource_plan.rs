@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, CodecName, CreateUdf, CreateWasmProcessor, DomainClockPeriod, DomainName,
-    FieldName, FlushPolicy, GeneratorName, LookupName, Model, ModelKind, ModelName, RelayName,
-    ResolvedParametrization, ResourceId, ScheduledNode, ScheduledNodes, Unit,
+    DomainPlacement, FieldName, FlushPolicy, GeneratorName, LookupName, Model, ModelKind,
+    ModelName, NodePlacement, RelayName, ResolvedParametrization, ResourceId, ScheduledNodes, Unit,
 };
 use nervix_primitives::sync::Arc;
 use nervix_roto::UdfProgram;
@@ -105,9 +105,9 @@ pub(crate) struct PlannedNodeAssignment {
 }
 
 impl PlannedNodeAssignment {
-    fn from_scheduled(node: &ScheduledNode) -> Self {
+    fn from_placement(placement: &NodePlacement) -> Self {
         Self {
-            units: node
+            units: placement
                 .units
                 .iter()
                 .map(|(unit, assignment)| {
@@ -233,10 +233,12 @@ impl ResourceExecutionPlans {
     pub(crate) fn from_scheduled_nodes(
         domain: &DomainName,
         nodes: &ScheduledNodes,
+        placement: &DomainPlacement,
         activation: &DomainActivationPlan,
     ) -> error_stack::Result<Self, ResourcePlanError> {
         let mut plans = Self::default();
-        for node in nodes.values() {
+        for (identity, node) in nodes {
+            let units = placement.of(identity);
             match node.config.as_ref() {
                 Model::Lookup(lookup) => {
                     if node.identifier != ModelName::from(&lookup.name) {
@@ -345,7 +347,7 @@ impl ResourceExecutionPlans {
                             source_parametrization: source.parametrization.clone(),
                             source_schema: source.schema.clone(),
                             routes,
-                            assignment: PlannedNodeAssignment::from_scheduled(node),
+                            assignment: PlannedNodeAssignment::from_placement(units),
                         },
                     );
                 }
@@ -365,7 +367,7 @@ impl ResourceExecutionPlans {
                             node: node.identifier.clone(),
                         }));
                     }
-                    if node
+                    if units
                         .units
                         .values()
                         .any(|unit| unit.wasm_state_generations.is_none())
@@ -378,7 +380,7 @@ impl ResourceExecutionPlans {
                         node.identifier.clone(),
                         PlannedWasmProcessor {
                             module: WasmModulePlan::from_model(domain, processor),
-                            assignment: PlannedNodeAssignment::from_scheduled(node),
+                            assignment: PlannedNodeAssignment::from_placement(units),
                         },
                     );
                 }
@@ -399,8 +401,8 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         CreateGenerator, CreateLookup, CreateUdf, MaterializedRelayState, NodeParametrization,
-        ParseAsType, ProcessorOutput, ProcessorOutputs, RelayParametrization, UdfArgument,
-        UdfLanguage, UdfReturn,
+        ParseAsType, ProcessorOutput, ProcessorOutputs, RelayParametrization, ScheduledDomain,
+        UdfArgument, UdfLanguage, UdfReturn,
     };
 
     use super::*;
@@ -413,10 +415,18 @@ mod tests {
         models: Vec<Model>,
     ) -> error_stack::Result<ResourceExecutionPlans, ResourcePlanError> {
         let domain = named("orders");
-        let nodes = unplaced_schedule(models);
-        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = unplaced_schedule(models);
+        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
             .assured("the fixture declares all referenced schemas and relays");
-        ResourceExecutionPlans::from_scheduled_nodes(&domain, &nodes, &activation)
+        ResourceExecutionPlans::from_scheduled_nodes(
+            &domain,
+            &schedule.nodes,
+            &placement,
+            &activation,
+        )
     }
 
     fn planned(models: Vec<Model>) -> ResourceExecutionPlans {
@@ -642,7 +652,10 @@ mod tests {
     #[test]
     fn lookup_plan_rejects_an_unresolved_key_before_runtime_loading() {
         let domain = named("orders");
-        let nodes = unplaced_schedule(vec![
+        let ScheduledDomain {
+            schedule,
+            placement,
+        } = unplaced_schedule(vec![
             schema("payload"),
             syslog_codec("records", "payload"),
             Model::Lookup(CreateLookup {
@@ -655,11 +668,16 @@ mod tests {
                 decode_using_codec: named("records"),
             }),
         ]);
-        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &schedule.nodes)
             .assured("the codec and schema are present");
 
-        let error = ResourceExecutionPlans::from_scheduled_nodes(&domain, &nodes, &activation)
-            .expect_err("the codec has no field for the lookup key");
+        let error = ResourceExecutionPlans::from_scheduled_nodes(
+            &domain,
+            &schedule.nodes,
+            &placement,
+            &activation,
+        )
+        .expect_err("the codec has no field for the lookup key");
         assert!(matches!(
             error.current_context(),
             ResourcePlanError::MissingLookupKey { lookup, field, .. }

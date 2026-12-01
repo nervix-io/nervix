@@ -901,6 +901,51 @@ Feature: Coordinated WASM processor state reset
       """
     Then the relay subscription does not receive a payload within "1500ms"
 
+  # Only the runs that hold a reset's gate can activate it. A node that restarted holds it no longer,
+  # so publishing the reset would leave its branch without a usable lifetime.
+  Scenario: A reset whose gate a restarted node no longer holds preserves the current lifetime
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And entity gate deadline is configured as "120s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a node-1-owned parametrized state-counting WASM reset graph is running
+    When leadership is transferred to node "node-1"
+    And http payload is posted to node "node-1" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When node "node-3" is stopped
+    And node "node-3" is started
+    Then node "node-1" eventually reports interconnect to "node-3" as "connected"
+    And within "60s" node "node-1" eventually describes the current run of node "node-3" as recorded
+    When the entity gate pause for domain "{{domain}}" is released
+    Then the background Plexus execution fails with "run of node 'node-3' changed: the change counts on it"
+    When http payload is posted to node "node-1" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
+      """
+    And http payload is posted to node "node-1" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+
   Scenario: One request reference cannot select two reset scopes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 1 node nervix cluster is started

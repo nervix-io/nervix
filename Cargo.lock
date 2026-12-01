@@ -10763,7 +10763,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1409f140c6409b9868c70d903ddfe58d6461e2f9"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10780,7 +10780,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1409f140c6409b9868c70d903ddfe58d6461e2f9"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
 dependencies = [
  "aws-lc-sys",
  "cmake",

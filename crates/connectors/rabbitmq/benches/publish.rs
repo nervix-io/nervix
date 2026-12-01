@@ -238,6 +238,11 @@ impl<'runtime> PublicationBenchmark<'runtime> {
                 require(require(timeout(WAIT, emitter.resume()).await)),
                 EmitterResume::Ready
             );
+            // The host verifies the queue before it publishes, and a channel publishes only then.
+            let verification = emitter
+                .verify_entity()
+                .assured("a resumed queue emitter has its queue to look up");
+            require(require(timeout(WAIT, verification).await));
             Publication {
                 broker,
                 connection,

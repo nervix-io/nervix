@@ -238,16 +238,16 @@ impl Runtime {
             .executions
             .get(&placement.domain)
             .ok_or_else(stale)?;
+        let ingestor = NodeRef::new(placement.kind, placement.identifier.clone());
+        let ownership = execution
+            .revision
+            .ownership_base(&NodeUnitRef::new(ingestor.clone(), placement.unit));
         if execution.start_version != request.generation
-            || execution.revision.ownership_handoff_fingerprint != request.ownership_fingerprint
+            || ownership != request.ownership_fingerprint
         {
             return Err(stale());
         }
-        let node = execution
-            .revision
-            .nodes
-            .get(&NodeRef::new(placement.kind, placement.identifier.clone()))
-            .ok_or_else(stale)?;
+        let node = execution.revision.nodes.get(&ingestor).ok_or_else(stale)?;
         if !node
             .ownership_state_components
             .contains(&OwnershipStateComponent::KafkaOffsets)
@@ -559,11 +559,8 @@ impl Runtime {
             .executions
             .get(&placement.domain)
             .ok_or_else(stale)?;
-        let node = execution
-            .revision
-            .nodes
-            .get(&NodeRef::new(placement.kind, placement.identifier.clone()))
-            .ok_or_else(stale)?;
+        let ingestor = NodeRef::new(placement.kind, placement.identifier.clone());
+        let node = execution.revision.nodes.get(&ingestor).ok_or_else(stale)?;
         let coordinator_unit = node.units.get(&Unit::FIRST_INSTANCE).ok_or_else(stale)?;
         let coordinator = coordinator_unit.primary_node.clone().ok_or_else(stale)?;
         let request = KafkaStartRequest {
@@ -573,7 +570,9 @@ impl Runtime {
                 dispatcher.local_node_incarnation(),
             ),
             generation,
-            ownership_fingerprint: execution.revision.ownership_handoff_fingerprint,
+            ownership_fingerprint: execution
+                .revision
+                .ownership_base(&NodeUnitRef::new(ingestor, placement.unit)),
             action,
         };
         drop(execution);

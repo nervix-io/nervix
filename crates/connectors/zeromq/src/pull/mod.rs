@@ -157,15 +157,16 @@ impl IngestorConnector for ZeroMqPullIngestor {
 
     type Plan = ZeroMqPullIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         _host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            socket: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move { Ok(Self { plan, socket: None }) }
     }
 
     fn needs_resume(&mut self) -> bool {

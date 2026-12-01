@@ -490,6 +490,8 @@ impl PersistentCommandRequest {
             // stop it is already in, refusing it while another execution holds the domain, so a
             // second STOP joins the first rather than waiting for a lease the stop never releases.
             Statement::StopDomain(_) => BTreeSet::new(),
+            // A command that ends a waiting operation acts on a domain the operation already owns.
+            Statement::ResolveOperation(_) => BTreeSet::new(),
             statement if statement.requires_domain_mutation_ownership() => {
                 self.domain.iter().cloned().collect()
             }
@@ -845,8 +847,17 @@ impl SessionServiceImpl {
                     source: source.clone(),
                     stop: stop.clone(),
                     start_version: current.start_version,
+                    withdrawn: None,
                 }
             }
+            PersistentCommandRequestBody::Statement {
+                source: _,
+                statement: Statement::ResolveOperation(resolve),
+            } => CommandExecutionEffect::ResolveOperation {
+                operation: resolve.operation.clone(),
+                resolution: resolve.resolution,
+                outcome: None,
+            },
             PersistentCommandRequestBody::Statement { source, statement }
                 if is_queueable_transaction_statement(statement) =>
             {
@@ -1088,6 +1099,11 @@ impl SessionServiceImpl {
                 start_version,
                 ..
             } => Box::pin(self.execute_stop(execution, stop, start_version)).await,
+            CommandExecutionEffect::ResolveOperation {
+                operation,
+                resolution,
+                ..
+            } => Box::pin(self.execute_resolve_operation(execution, operation, resolution)).await,
             CommandExecutionEffect::StartDomain { start, .. } => {
                 Box::pin(self.execute_start(execution, start)).await
             }

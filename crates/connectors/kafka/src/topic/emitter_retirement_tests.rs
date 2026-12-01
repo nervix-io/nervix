@@ -1,11 +1,11 @@
 //! A Kafka producer is destroyed on a connector worker, whoever lets its last handle go.
 //!
 //! Outside the layer order: a harness.
-//! - **Owns.** Causal regressions for each owner that can hold a producer's last handle (an emitter its
-//!   host drops before it publishes or once it finished it, an emitter dropped while its broker holds
-//!   the answers to the records it sent, a flush that outlives the finish that started it), for a
-//!   destruction that waits for the producer's polling thread or meets a busy connector worker, and
-//!   for the charge a producer holds for its own retirement.
+//! - **Owns.** Causal regressions for each way an emitter lets its producer's last handle go (its host
+//!   drops it before it publishes or once it finished it, or drops it while its broker holds the
+//!   answers to the records it sent, also after it stopped waiting for a finish), for a destruction
+//!   that waits for the producer's polling thread or meets a busy connector worker, and for the
+//!   charge a producer holds for its own retirement.
 //! - **Depends on.** The connector contract and its scripted host, the bounded executor and
 //!   librdkafka's mock broker.
 //! - **Must not know.** Runtime graph ownership, registry Models or cluster placement.
@@ -189,13 +189,12 @@ async fn an_emitter_dropped_while_its_broker_holds_its_records_destroys_its_prod
     .await;
 }
 
-/// A finish flushes on the runtime's blocking pool through a handle of its own, which keeps the
-/// producer for as long as the flush runs, also after the host stopped waiting for the finish and
-/// dropped the emitter. The flush then lets the last handle go, and a connector job destroys the
-/// producer rather than the flush's thread.
+/// A finish flushes through its emitter's own producer, so a finish its host stopped waiting for
+/// keeps nothing: dropping the emitter lets the last handle go, and a connector job destroys the
+/// producer although its broker still holds the answers to the records it sent.
 #[nervix_primitives::test]
-async fn a_flush_that_outlives_its_finish_destroys_the_producer_on_a_connector_worker_once_it_ends()
-{
+async fn an_emitter_dropped_after_its_host_stopped_waiting_for_its_finish_destroys_its_producer_on_a_connector_worker()
+ {
     let cluster = cluster(1, 1);
     let executor = Executor::default();
     let mut emitter = connected_emitter(&cluster, &executor).await;
@@ -205,32 +204,15 @@ async fn a_flush_that_outlives_its_finish_destroys_the_producer_on_a_connector_w
     let first_poll = poll_fn(|context| Poll::Ready(finishing.as_mut().poll(context))).await;
     assert!(
         first_poll.is_pending(),
-        "the flush waits for the answers the broker holds"
+        "the finish waits for the answers the broker holds"
     );
     drop(finishing);
 
     drop(emitter);
-    // The flush cannot end while the broker holds every answer, so it still holds the producer.
-    assert_eq!(
-        executor.snapshot().connector_storage.admitted,
-        before.admitted,
-        "nothing destroys the producer the running flush holds"
-    );
-    // Closing the broker's connections ends the held requests, and the broker answers the records
-    // librdkafka sends it again at once, which ends the flush.
-    cluster
-        .broker_down(1)
-        .assured("the test broker can close its connections");
-    cluster
-        .broker_round_trip_time(1, Duration::ZERO)
-        .assured("the test releases its broker's later replies");
-    cluster
-        .broker_up(1)
-        .assured("the test broker accepts connections again");
 
     connector_workers_reach(
         &executor,
-        "the producer the flush held last is destroyed by a connector job once the flush ends",
+        "the producer holding unanswered records is destroyed by a connector job",
         |workers| {
             workers.admitted == before.admitted + 1 && workers.completed == before.completed + 1
         },

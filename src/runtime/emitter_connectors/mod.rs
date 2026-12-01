@@ -14,6 +14,12 @@
 )]
 
 mod broker_publication;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod broker_publication_properties;
 mod clickhouse;
 mod client;
 mod composition;
@@ -123,7 +129,9 @@ impl EmitterConnectorStarter {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_connector::{EmitterOpenError, ParsedRetryPolicy, ResolvedClientConfig};
+    use nervix_connector::{
+        EmitterOpenError, EmitterStartResult, ParsedRetryPolicy, ResolvedClientConfig,
+    };
     use nervix_connector_fake::{EmitterLifecycleOperation, FakeEmitter, Records, Rows};
     use nervix_models::ClientConfigEntry;
     use nervix_primitives::sync::blocking::Mutex;
@@ -205,6 +213,44 @@ mod tests {
         assert!(EmitterConnectorStarter::check_client_config(&unchecked).is_ok());
     }
 
+    /// A Sentry client whose DSN names no project makes no plan, so nothing of its connector opens,
+    /// and the host judges it as the connector would: a configuration it never opens again.
+    #[nervix_primitives::test]
+    async fn a_dsn_that_names_no_project_is_refused_before_its_connector_opens() {
+        let unopenable = SentryEventEmitterPlan {
+            client: client(&[
+                ("dsn", "https://private-key@sentry.invalid/"),
+                ("timeout_ms", "1000"),
+            ]),
+            batch: None,
+            platform: nervix_models::SENTRY_DEFAULT_PLATFORM.to_string(),
+        };
+        let Err(error) = open(&unopenable, None).await else {
+            panic!("a DSN that names no project makes no plan");
+        };
+        assert_eq!(
+            *error.current_context(),
+            EmitterRuntimeError::InitializeConnector
+        );
+        assert_eq!(
+            error.downcast_ref::<EmitterOpenError>(),
+            Some(&EmitterOpenError::InvalidConfiguration {
+                connector: "sentry"
+            })
+        );
+        assert!(
+            crate::runtime::emitter_publishing::EmitterConnectorState::refuses_configuration(
+                &error
+            )
+        );
+        let reason = emitter_error_message(&error);
+        assert_eq!(reason, "invalid sentry emitter configuration");
+        assert!(
+            !format!("{error:#}").contains("private-key"),
+            "a refused DSN is never shown: {error:#}"
+        );
+    }
+
     /// A record emitter's start plan whose scripted connector the test keeps the observations of.
     struct ScriptedRecords(Mutex<Option<FakeEmitter<Records>>>);
 
@@ -222,11 +268,12 @@ mod tests {
             &self,
             _unit: &EmitterUnit<'_>,
             _input: &EncodedRecords,
-        ) -> FakeEmitter<Records> {
-            self.0
+        ) -> EmitterStartResult<FakeEmitter<Records>> {
+            Ok(self
+                .0
                 .lock()
                 .take()
-                .assured("each test opens its scripted plan once")
+                .assured("each test opens its scripted plan once"))
         }
     }
 
@@ -250,11 +297,12 @@ mod tests {
             &self,
             _unit: &EmitterUnit<'_>,
             _input: &MappedRows,
-        ) -> FakeEmitter<Rows> {
-            self.emitter
+        ) -> EmitterStartResult<FakeEmitter<Rows>> {
+            Ok(self
+                .emitter
                 .lock()
                 .take()
-                .assured("each test opens its scripted plan once")
+                .assured("each test opens its scripted plan once"))
         }
     }
 

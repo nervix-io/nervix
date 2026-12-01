@@ -1163,8 +1163,8 @@ mod tests {
             branch_schema_with_types, client_model, codec, deduplicator, ingestor_with_params,
             junction, named, parametrized_by, parametrizer_name_for_relay, processor, reingestor,
             relay, relay_parametrized_by, relay_parametrized_by_relay_branch,
-            relay_parametrized_like, scheduled_node, schema, temp_db_path, unparametrized_ingestor,
-            wire_schema, with_inherit_all, with_output_branch, with_processor_parametrization,
+            relay_parametrized_like, schema, temp_db_path, unparametrized_ingestor, wire_schema,
+            with_inherit_all, with_output_branch, with_processor_parametrization,
         },
     };
 
@@ -2139,7 +2139,10 @@ mod tests {
                 ]),
             )
             .assured("the fixture topology resolves");
-        let deduped = scheduled_node(&schedule, ModelKind::Relay, "deduped");
+        let deduped = &schedule.schedule.nodes[&NodeRef::new(
+            ModelKind::Relay,
+            named::<nervix_models::ModelName>("deduped"),
+        )];
         assert_eq!(
             deduped
                 .resolved_parametrization

@@ -958,8 +958,8 @@ mod tests {
         mutation::RegistryMutation,
         storage::Registry,
         test_fixtures::{
-            client_model, endpoint, full_graph_batch, ingestor, named, placement, relay,
-            relay_parametrized_like, scheduled_node, syslog_client, temp_db_path, vhost,
+            client_model, endpoint, full_graph_batch, ingestor, named, node_placement, placement,
+            relay, relay_parametrized_like, syslog_client, temp_db_path, vhost,
         },
     };
 
@@ -1598,23 +1598,23 @@ mod tests {
                 ]),
             )
             .assured("the fixture topology resolves");
-        let owner = scheduled_node(&schedule, ModelKind::Ingestor, "ing")
+        let owner = node_placement(&schedule, ModelKind::Ingestor, "ing")
             .assigned_single_node()
             .expect("ingestor should be assigned");
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Deduplicator, "p99_proc").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Deduplicator, "p99_proc").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Relay, "notifications").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Relay, "notifications").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Relay, "p99").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Relay, "p99").assigned_single_node(),
             Some(owner)
         );
         assert_eq!(
-            scheduled_node(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
+            node_placement(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
             Some(owner)
         );
 

@@ -346,12 +346,13 @@ pub trait IngestorConnector: Send + Sized + 'static {
             reason = "the host installs one driver before admitting ingestor work"
         )
     )]
-    /// Opens the instance `instance_index` of `plan`, reaching its node only through `host`.
-    async fn open(
-        plan: &Self::Plan,
+    /// Opens the instance `instance_index` from its prepared plan and reaches its node through
+    /// `host`. The connector can move the parts it keeps into the instance.
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self>;
+    ) -> impl Future<Output = IngestorResult<Self>> + Send;
 
     fn needs_resume(&mut self) -> bool {
         false

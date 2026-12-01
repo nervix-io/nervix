@@ -78,7 +78,7 @@ async fn a_read_that_waits_out_its_batch_deadline_keeps_its_record_poll_for_the_
     }
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(plan, &host, 0)
         .await
         .assured("the held consumer accepts its group configuration");
     let resumed = ingestor

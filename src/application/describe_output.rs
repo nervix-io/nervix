@@ -31,10 +31,10 @@ use nervix_models::{
     CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms, FieldPath,
     HeaderModel, IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
     KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName,
-    NodeParametrization, NodeRef, NodeUnitRef, PlacementName, PlacementPolicy, ProcessorInputs,
-    ProcessorOutputs, RequestedResourceVersion, ResourceDescription, ResourceEntryContent,
-    ResourceManifestEntry, ResourceUsage, ResourceVersionEntries, ScheduledNode, Unit, UnitKind,
-    WasmUnitStateInspection, expression_to_plexus,
+    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName, PlacementPolicy,
+    ProcessorInputs, ProcessorOutputs, RequestedResourceVersion, ResourceDescription,
+    ResourceEntryContent, ResourceManifestEntry, ResourceUsage, ResourceVersionEntries, Unit,
+    UnitKind, WasmUnitStateInspection, expression_to_plexus,
 };
 use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
 use sorted_vec::SortedSet;
@@ -346,7 +346,7 @@ pub(in crate::application) fn format_endpoint_describe_output(
 pub(in crate::application) fn format_ingestor_describe_output(
     name: impl Into<ModelName>,
     ingestor: &CreateIngestor,
-    ingestor_node: &ScheduledNode,
+    ingestor_node: &NodeSchedule,
     unit: Unit,
     summary: &RuntimeIngestorDescribe,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
@@ -357,6 +357,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
     ];
     if let nervix_models::UnitKind::Instance(index) = unit.kind() {
         let owner = match ingestor_node
+            .placement
             .unit(unit)
             .and_then(|placement| placement.execution_node())
         {
@@ -418,6 +419,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
         format!(
             "owner: {}",
             match ingestor_node
+                .placement
                 .unit(unit)
                 .and_then(|placement| placement.execution_node())
             {
@@ -559,7 +561,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
         } else if let KafkaOffsetMode::Domain = offset_mode {
             lines.push("kafka observed partitions: -".to_string());
             lines.push("kafka rebalance epoch: 0".to_string());
-            for instance_idx in 0..ingestor_node.units.len() {
+            for instance_idx in 0..ingestor_node.placement.units.len() {
                 lines.push(format!("kafka instance {instance_idx} partitions: -"));
             }
         }
@@ -691,7 +693,7 @@ pub(in crate::application) fn append_metrics_lines(
 pub(in crate::application) fn format_relay_describe_output(
     relay: &nervix_models::CreateRelay,
     parametrization: &nervix_models::ResolvedParametrization,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> String {
     let mut lines = vec![
         format!("relay: {}", relay.name.as_str()),
@@ -738,15 +740,16 @@ pub(in crate::application) fn format_relay_describe_output(
     lines.join("\n")
 }
 
-fn format_schedule_placement_lines(scheduled_node: Option<&ScheduledNode>) -> Vec<String> {
+fn format_schedule_placement_lines(scheduled_node: Option<&NodeSchedule>) -> Vec<String> {
     if let Some(scheduled_node) = scheduled_node
-        && scheduled_node.is_partitioned()
+        && scheduled_node.placement.is_partitioned()
     {
         return format_partition_placement_lines(scheduled_node);
     }
-    let owner = placement_owner(scheduled_node.and_then(ScheduledNode::execution_node));
-    let replicas = match scheduled_node {
-        Some(scheduled_node) => scheduled_node.replica_nodes(),
+    let placed = scheduled_node.map(NodeSchedule::placed);
+    let owner = placement_owner(placed.and_then(|placed| placed.execution_node()));
+    let replicas = match placed {
+        Some(placed) => placed.placement.replica_nodes(),
         None => Vec::new(),
     };
     let replicas = placement_replicas(replicas, ", ");
@@ -780,13 +783,14 @@ pub(in crate::application) fn placement_replicas<'a>(
 
 /// The partition count of a partitioned relay, then one line per partition naming its owner and
 /// its state replicas, in partition order.
-fn format_partition_placement_lines(scheduled_node: &ScheduledNode) -> Vec<String> {
-    let mut lines = vec![format!("partitions: {}", scheduled_node.units.len())];
-    for (unit, scheduled) in &scheduled_node.units {
+fn format_partition_placement_lines(scheduled_node: &NodeSchedule) -> Vec<String> {
+    let units = &scheduled_node.placement.units;
+    let mut lines = vec![format!("partitions: {}", units.len())];
+    for (unit, scheduled) in units {
         let nervix_models::UnitKind::Partition(partition) = unit.kind() else {
             continue;
         };
-        let owner = placement_owner(scheduled_node.unit_execution_node(*unit));
+        let owner = placement_owner(scheduled_node.placed().unit_execution_node(*unit));
         let replicas = placement_replicas(scheduled.replica_nodes(), ",");
         lines.push(format!(
             "partition {partition}: owner={owner} replicas={replicas}"
@@ -873,7 +877,7 @@ fn processor_input_names(inputs: &ProcessorInputs) -> String {
 
 pub(in crate::application) fn format_lookup_describe_output(
     name: impl Into<ModelName>,
-    scheduled_node: &ScheduledNode,
+    scheduled_node: &NodeSchedule,
     summary: &LookupDescribeEnvelope,
 ) -> String {
     let name = name.into();
@@ -893,7 +897,7 @@ pub(in crate::application) fn format_lookup_describe_output(
         format!("codec: {}", summary.decode_using_codec.as_str()),
         format!("entries: {}", summary.entry_count),
     ]);
-    append_entity_label_lines(&mut lines, scheduled_node.config.labels());
+    append_entity_label_lines(&mut lines, scheduled_node.node.config.labels());
     lines.join("\n")
 }
 
@@ -910,7 +914,7 @@ fn format_expression_list(expressions: &[nervix_models::Expression]) -> String {
 pub(in crate::application) fn format_deduplicator_describe_output(
     name: impl Into<ModelName>,
     deduplicator: &CreateDeduplicator,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -955,7 +959,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
 pub(in crate::application) fn format_junction_describe_output(
     name: impl Into<ModelName>,
     junction: &CreateJunction,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -988,7 +992,7 @@ pub(in crate::application) fn format_junction_describe_output(
 pub(in crate::application) fn format_reingestor_describe_output(
     name: impl Into<ModelName>,
     reingestor: &CreateReingestor,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1016,7 +1020,7 @@ pub(in crate::application) fn format_reingestor_describe_output(
 pub(in crate::application) fn format_correlator_describe_output(
     name: impl Into<ModelName>,
     correlator: &CreateCorrelator,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1078,7 +1082,7 @@ fn format_correlation_timeout_action(action: &nervix_models::CorrelationTimeoutA
 pub(in crate::application) fn format_reorderer_describe_output(
     name: impl Into<ModelName>,
     reorderer: &CreateReorderer,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1167,7 +1171,7 @@ pub(in crate::application) fn format_emitter_describe_output(
     name: impl Into<ModelName>,
     emitter: &CreateEmitter,
     payload: &EmitterPayloadPresentation,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
     status: Option<&DataflowNodeStatusEnvelope>,
     instances: &[EmitterInstanceSummary],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
@@ -1304,7 +1308,7 @@ pub(in crate::application) fn format_window_processor_describe_output(
     name: impl Into<ModelName>,
     processor: &CreateWindowProcessor,
     aggregate: &WindowAggregateProgram,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1340,7 +1344,7 @@ pub(in crate::application) fn format_window_processor_describe_output(
 pub(in crate::application) fn format_wasm_processor_describe_output(
     name: impl Into<ModelName>,
     processor: &nervix_models::CreateWasmProcessor,
-    scheduled_node: Option<&ScheduledNode>,
+    scheduled_node: Option<&NodeSchedule>,
     summaries: &[(Unit, WasmUnitStateInspection)],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
@@ -1969,7 +1973,7 @@ mod tests {
             ),
         ] {
             let mut scheduled = scheduled_node("samples", ModelKind::Ingestor);
-            let Model::Ingestor(ingestor) = scheduled.config.as_mut() else {
+            let Model::Ingestor(ingestor) = scheduled.node.config.as_mut() else {
                 panic!("the fixture constructs an ingestor");
             };
             let IngestorInput::Transport(input) = &mut ingestor.input else {
@@ -1986,7 +1990,7 @@ mod tests {
                 quiesce: IngestQuiesceMode::Suspend,
             }
             .into();
-            let Model::Ingestor(ingestor) = scheduled.config.as_ref() else {
+            let Model::Ingestor(ingestor) = scheduled.node.config.as_ref() else {
                 panic!("the fixture constructs an ingestor");
             };
 
@@ -2017,7 +2021,7 @@ mod tests {
 
         let scheduled = scheduled_node("intake", ModelKind::Ingestor);
         assert_eq!(
-            placement_members(std::slice::from_ref(scheduled.config.as_ref())),
+            placement_members(std::slice::from_ref(scheduled.node.config.as_ref())),
             vec![placement_member("intake", ModelKind::Ingestor)]
         );
 
@@ -2048,7 +2052,7 @@ mod tests {
             .into(),
         ];
         for source in sources {
-            let mut model = scheduled.config.clone();
+            let mut model = scheduled.node.config.clone();
             let Model::Ingestor(ingestor) = model.as_mut() else {
                 panic!("the fixture constructs an ingestor");
             };

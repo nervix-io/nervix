@@ -201,9 +201,9 @@ pub(super) struct IngestorStart {
     /// The resource mounts the connector's resolved configuration reads its files from, held for
     /// as long as an instance runs.
     pub(super) client_mounts: Option<Arc<ClientResourceMounts>>,
-    /// The originator a domain-offset Kafka ingestor commits through, which schedule application
-    /// replaces while the ingestor keeps running here; absent for every other ingestor.
-    pub(super) domain_offsets: Option<StdArc<KafkaOffsetOriginatorSlot>>,
+    /// The originator the unit commits its domain offsets through, which a rebind of the offsets
+    /// replaces while the unit keeps running here; absent for a unit that keeps none.
+    pub(super) domain_offsets: Option<StdArc<UnitOffsetOriginator>>,
     /// The handle the instance was opened with, which its loop hands to every resume and read and
     /// whose instance ends when the loop lets it go.
     pub(super) connector_host: IngestorConnectorHost,
@@ -423,8 +423,8 @@ impl IngestorStatus {
 /// connector reports beneath it, such as a refused connection or a conflicting client identity, is
 /// what the ingestor's transient status shows.
 fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
-    if let Some(verification) = error.downcast_ref::<EntityVerificationError>() {
-        return verification.to_string();
+    if let Some(verification) = EntityVerificationError::description(error) {
+        return verification;
     }
     let mut cause = None;
     for frame in error.frames() {
