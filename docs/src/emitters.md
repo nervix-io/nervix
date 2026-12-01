@@ -812,9 +812,10 @@ CREATE HTTP CLIENT partner CONFIG {
 A flush sends its requests in order and stops at the first one whose outcome is unresolved. That
 request and every request prepared after it stay retained, and records admitted while they wait
 queue behind them. A delivered request completes exactly its own record, and a rejected one resolves
-its record through the error arms; neither is sent again, even when its flush held other records
-that are retried. The retry resends the unresolved requests exactly as they were first sent, ahead
-of any request prepared later.
+its record through the error arms, each as its response arrives and before the next request is sent;
+neither is sent again, even when its flush held other records that are retried or a stop cuts the
+rest of it. The retry resends the unresolved requests exactly as they were first sent, ahead of any
+request prepared later.
 
 Transient retries start at `BACKOFF` and grow up to `MAX`. A `403` waits `MAX` from the first
 failure. A completed flush resets the backoff. The emitter retains unresolved work until it
@@ -2273,6 +2274,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Redis error prefix: the upper-case word the server's error reply begins with; for example `ERR` |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
 | Buffers | connections the command pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | checking out a connection, the PING that tests it and a new one's name resolution, connection, TLS and Redis setup included: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
 | Driver limits | A payload above the server's proto-max-bulk-len is rejected, and Redis then closes the connection that sent it.<br>The pool tries again to open a connection that failed, after 400 ms and then twice as long each time, at most half of connect_timeout_ms, and stops at the first failure after connect_timeout_ms has passed since its first try. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
@@ -2297,15 +2299,17 @@ rates under `destination:`; `/metrics` exports it as
 one or more receivers leaves the counter unchanged. This observation changes no acknowledgement,
 retry or subscriber-delivery guarantee. See [Connector-declared events](metrics-and-observability.md#connector-declared-events).
 
-Nervix tells a rejected record from a failed publish by the text of Redis's error reply: a reply
-that contains `Protocol error: invalid bulk length` or `string exceeds maximum allowed size`
-rejects that record through the error arms as `destination_limit`, since both refuse a value
-larger than Redis takes. Redis answers a payload above its
-`proto-max-bulk-len` with the first and then closes the connection that sent it; the pool replaces
-that connection at its next checkout. Every other error reply, such as an ACL's `NOPERM` refusal,
-`OOM` or a replica's `READONLY`, and every connection failure fails the publish as transient: the
-emitter retries the undelivered records on its `RETRY POLICY` for as long as Redis keeps refusing
-them.
+Redis reports a refused login or missing permission as `NOAUTH`, `WRONGPASS` or `NOPERM`.
+`DESCRIBE EMITTER` shows the refusal under `misconfigured`, and the emitter waits the
+`RETRY POLICY` maximum before its next attempt. This covers both opening command connections
+and publishing. A checkout that reaches its deadline can show a refusal Redis sent during the
+wait if the pool has no established connection. Other pool and network failures and replies such
+as `OOM` or `READONLY` use the ordinary retry schedule.
+
+When Redis sends a generic error containing `Protocol error: invalid bulk length` or
+`string exceeds maximum allowed size`, the error arms receive the affected record as
+`destination_limit`. Redis sends the first reply when a payload exceeds `proto-max-bulk-len` and
+closes that connection. The pool replaces it when publishing another record.
 
 A `REDIS CLIENT` declares its connection-pool bounds; see
 [Database Client Connection Pools](database-client-pools.md). Every publish checks a command
@@ -3066,8 +3070,8 @@ Each envelope carries exactly one `event` item: an envelope header with the even
 an item header with the event's byte length, and the event, each followed by a newline. Nervix
 sends no other item; Sentry's transaction, attachment, session and check-in items are not
 offered. The envelope is prepared once per payload, before the first publish attempt, and
-retained: every retry sends the same bytes, the event id and the defaults included, even after
-the host reopens the connector following a failed request.
+retained: every retry sends the same bytes, the event id and the defaults included. A failed
+request keeps the HTTP client the emitter opened with, which read its TLS files once.
 
 An event is limited to 1,000,000 bytes, Sentry's decompressed event limit. The limit counts the
 serialized event after the defaults are added; the envelope header, the item header and the

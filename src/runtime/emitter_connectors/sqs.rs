@@ -10,6 +10,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_sqs::{SqsQueueEmitter, SqsQueueEmitterConfig};
 
 use super::{
@@ -30,11 +31,11 @@ impl EmitterComposition for SqsQueueEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> SqsQueueEmitterConfig {
-        SqsQueueEmitterConfig {
+    ) -> EmitterStartResult<SqsQueueEmitterConfig> {
+        Ok(SqsQueueEmitterConfig {
             config: self.client.config.entries.clone(),
             queue: self.queue.clone(),
             send: self.send,
-        }
+        })
     }
 }

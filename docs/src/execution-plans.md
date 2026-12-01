@@ -243,8 +243,9 @@ division; the host applies no second Iceberg batching policy.
 
 A Sentry event plan carries the effective platform as a required string. Planning resolves an
 omitted `PLATFORM` from the entity's declared default once; composition passes that value into
-the connector configuration. Preparation uses it only when the codec omits `platform`. The
-runtime neither reads the Sentry Model nor selects its own default.
+the connector's plan, beside the project the rendered client's `dsn` names and the client's other
+settings. Preparation uses the platform only when the codec omits `platform`. The runtime neither
+reads the Sentry Model nor selects its own default.
 
 A Kafka ingestor also takes the node's executor from its handle. Partition inspectors used by
 scheduling and the host's partition watch use that same node executor. The connector interprets

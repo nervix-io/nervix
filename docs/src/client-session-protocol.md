@@ -2851,12 +2851,12 @@ the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
 steps a node had in hand and the batches it had queued, collected or buffered for a route,
 `RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
 batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
-held to publish, the records of a publish on the wire included, and `PublishOnTheWire` the publish
-attempts on the wire. An enforced stop can carry each of them, and a completed one
-`RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain had rested. The
-other kinds are held work that has no saved form yet and an ingestor's discarded pause buffer. Each
-kind names what its count is, and the counts of the states of motion overlap: one record whose
-publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
+held to publish and its connector had not confirmed, the records of a publish on the wire included,
+and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them, and
+a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain
+had rested. The other kinds are held work that has no saved form yet and an ingestor's discarded
+pause buffer. Each kind names what its count is, and the counts of the states of motion overlap: one
+record whose publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
 `PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
 different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
 state counts.

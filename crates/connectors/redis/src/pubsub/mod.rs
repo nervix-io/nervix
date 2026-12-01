@@ -66,6 +66,7 @@ mod counting_redis;
 )]
 mod event_tests;
 mod ingestor;
+mod outcomes;
 mod pool_minimum;
 #[cfg(test)]
 #[cfg_attr(
@@ -85,17 +86,18 @@ pub use ingestor::{
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError, HostTrustReading,
-    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RecordEmitter,
-    optional_client_config_value,
+    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
+    HostTrustReading, PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease,
+    RecordEmitter, optional_client_config_value,
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
     ClientConfigEntry, ClientConfigSchema, ClientDeadline, ClientPoolBounds, ConnectorKind,
-    ExternalErrorCode, RedisChannelName,
+    ConnectorOutcome, ExternalErrorCode, RedisChannelName,
 };
 use nervix_primitives::{
-    sync::Arc,
+    publication::ArcSwapOption,
+    sync::{Arc, StdArc},
     task::{AbortOnDropHandle, spawn},
     time::{Instant, timeout},
 };
@@ -104,8 +106,7 @@ use pool_minimum::{
     Restoration,
 };
 use redis::{
-    AsyncCommands, AsyncConnectionConfig, ErrorKind as RedisErrorKind, RedisFuture,
-    ServerErrorKind,
+    AsyncCommands, AsyncConnectionConfig, ErrorKind as RedisErrorKind, RedisError, RedisFuture,
     aio::{ConnectionLike, MultiplexedConnection},
 };
 
@@ -245,6 +246,46 @@ struct RedisCommandPoolShared {
 struct CommandConnections {
     connections: bb8::Pool<RedisCommandManager>,
     connect_timeout: ConfiguredDeadline,
+    refusals: CommandConnectionRefusals,
+}
+
+/// bb8 reports the errors of its background opens and connection checks to its sink and answers
+/// the waiting checkout with a timeout. The sink and the checkout share one latest observation.
+#[derive(Clone, Default)]
+struct CommandConnectionRefusals(Arc<ArcSwapOption<RedisError>>);
+
+impl fmt::Debug for CommandConnectionRefusals {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandConnectionRefusals")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CommandConnectionRefusals {
+    fn latest(&self) -> Option<StdArc<RedisError>> {
+        self.0.load_full()
+    }
+
+    fn since(&self, previous: Option<&StdArc<RedisError>>) -> Option<StdArc<RedisError>> {
+        let latest = self.latest()?;
+        if previous.is_some_and(|previous| StdArc::ptr_eq(previous, &latest)) {
+            return None;
+        }
+        Some(latest)
+    }
+}
+
+impl bb8::ErrorSink<Report<RedisClientError>> for CommandConnectionRefusals {
+    fn sink(&self, error: Report<RedisClientError>) {
+        // A newer transient pool failure replaces the previous authorization observation.
+        let refusal = outcomes::misconfiguration(&error).cloned();
+        self.0.store(refusal.map(StdArc::new));
+    }
+
+    fn boxed_clone(&self) -> Box<dyn bb8::ErrorSink<Report<RedisClientError>>> {
+        Box::new(self.clone())
+    }
 }
 
 impl CommandConnections {
@@ -358,16 +399,19 @@ impl RedisCommandPool {
         // failure, so without it a checkout would still wait out the whole deadline, only with one
         // open instead of several. The publish that checkout serves fails once when it ends
         // without a connection, and the emitter's `RETRY POLICY` decides the next attempt.
+        let refusals = CommandConnectionRefusals::default();
         let connections = bb8::Pool::builder()
             .max_size(bounds.maximum().get())
             .connection_timeout(connect_timeout.bound())
             .retry_connection(true)
+            .error_sink(Box::new(refusals.clone()))
             .idle_timeout(Some(lifetimes.idle))
             .max_lifetime(Some(lifetimes.maximum))
             .build_unchecked(manager);
         let commands = CommandConnections {
             connections,
             connect_timeout,
+            refusals,
         };
         let minimum = match NonZeroU32::new(bounds.minimum()) {
             None => None,
@@ -467,7 +511,14 @@ impl PooledClient for RedisCommandPool {
         host: &PooledClientHost,
     ) -> Result<Self, Report<RedisClientError>> {
         let established = Self::establish(config, bounds, host).await;
-        established.map_err(described)
+        let Err(error) = established else {
+            return established;
+        };
+        if outcomes::misconfiguration(&error).is_some() {
+            return Err(described(error)
+                .attach(EmitterOpenError::DestinationMisconfigured { connector: REDIS }));
+        }
+        Err(described(error))
     }
 }
 
@@ -513,7 +564,19 @@ impl RedisPubSubEmitter {
     /// hands none over within the client's `connect_timeout_ms` fails the publish naming it.
     async fn connection(&self) -> Result<RedisPooledConnection<'_>, Report<EmitterWriteError>> {
         let commands = &self.pool.client().shared.commands;
+        let previous_refusal = commands.refusals.latest();
         let borrowed = self.pool.checkout(commands.connections.get()).await;
+        // A checkout can use a healthy connection that opens while it waits. Report a new
+        // refusal after the wait only when the pool has no established connections.
+        if let Err(bb8::RunError::TimedOut) = &borrowed
+            && commands.connections.state().connections == 0
+            && let Some(cause) = commands.refusals.since(previous_refusal.as_ref())
+        {
+            return Err(Self::publish_error(
+                (*cause).clone(),
+                ConnectorOutcome::Misconfiguration,
+            ));
+        }
         borrowed.map_err(|error| Self::publish_pool_error(error, commands.connect_timeout))
     }
 
@@ -524,18 +587,6 @@ impl RedisPubSubEmitter {
         ExternalErrorCode::new(code)
     }
 
-    fn is_record_failure(error: &redis::RedisError) -> bool {
-        if !matches!(
-            error.kind(),
-            RedisErrorKind::Server(ServerErrorKind::ResponseError)
-        ) {
-            return false;
-        }
-        let detail = error.detail().unwrap_or_default().to_ascii_lowercase();
-        detail.contains("protocol error: invalid bulk length")
-            || detail.contains("string exceeds maximum allowed size")
-    }
-
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -543,9 +594,21 @@ impl RedisPubSubEmitter {
                       ownership is inferred"
         )
     )]
-    fn publish_error(error: impl std::fmt::Display) -> Report<EmitterWriteError> {
-        Report::new(EmitterWriteError::Publish { connector: REDIS })
-            .attach_printable(error.to_string())
+    fn publish_error(error: RedisError, outcome: ConnectorOutcome) -> Report<EmitterWriteError> {
+        let context = if outcome == ConnectorOutcome::Misconfiguration {
+            EmitterWriteError::Misconfigured { connector: REDIS }
+        } else {
+            EmitterWriteError::Publish { connector: REDIS }
+        };
+        let code = Self::server_code(&error);
+        let message = error.to_string();
+        let mut failure = Report::new(error)
+            .change_context(context)
+            .attach_printable(message);
+        if let Some(code) = code {
+            failure = failure.attach(code);
+        }
+        failure
     }
 
     fn publish_pool_error(
@@ -609,26 +672,20 @@ impl RecordEmitter for RedisPubSubEmitter {
                     }
                     outcome.deliver(record.id);
                 }
-                // Every reply Redis refuses one record with refuses its size: a payload above
-                // proto-max-bulk-len.
-                Err(error) if Self::is_record_failure(&error) => {
-                    outcome.reject(
-                        record.over_destination_limit(
-                            format!("{error:#}"),
-                            Self::server_code(&error),
-                        ),
-                    );
-                }
                 Err(error) => {
-                    // The server's error prefix stays with the failure, so a record the emitter
-                    // gives up on names it as `error.external_code`.
-                    let code = Self::server_code(&error);
-                    let mut failure = Self::publish_error(error);
-                    if let Some(code) = code {
-                        failure = failure.attach(code);
+                    let classification = outcomes::classify(&error);
+                    match classification {
+                        ConnectorOutcome::RecordRejection => {
+                            outcome.reject(record.over_destination_limit(
+                                format!("{error:#}"),
+                                Self::server_code(&error),
+                            ));
+                        }
+                        ConnectorOutcome::Transient | ConnectorOutcome::Misconfiguration => {
+                            outcome.fail(Self::publish_error(error, classification));
+                            break;
+                        }
                     }
-                    outcome.fail(failure);
-                    break;
                 }
             }
         }
@@ -650,6 +707,7 @@ mod tests {
     use nervix_models::{ClientConfigSchemaError, DeadlineKey};
     use nervix_primitives::net::TcpListener;
     use nervix_test_environment::dns_authority::DnsAnswer;
+    use redis::ServerErrorKind;
 
     use super::*;
     use crate::{
@@ -679,9 +737,15 @@ mod tests {
         ));
         let disconnected = redis::RedisError::from((RedisErrorKind::Io, "connection interrupted"));
 
-        assert!(RedisPubSubEmitter::is_record_failure(&rejected));
-        assert!(!RedisPubSubEmitter::is_record_failure(&ambiguous));
-        assert!(!RedisPubSubEmitter::is_record_failure(&disconnected));
+        assert_eq!(
+            outcomes::classify(&rejected),
+            ConnectorOutcome::RecordRejection
+        );
+        assert_eq!(outcomes::classify(&ambiguous), ConnectorOutcome::Transient);
+        assert_eq!(
+            outcomes::classify(&disconnected),
+            ConnectorOutcome::Transient
+        );
 
         // The server's error prefix is the code; a failure no server answered has none.
         let denied = redis::RedisError::from((
@@ -698,6 +762,37 @@ mod tests {
             ExternalErrorCode::new("NOPERM")
         );
         assert_eq!(RedisPubSubEmitter::server_code(&disconnected), None);
+    }
+
+    #[test]
+    fn a_checkout_reports_only_a_new_redis_misconfiguration() {
+        use bb8::ErrorSink as _;
+
+        let refusals = CommandConnectionRefusals::default();
+        let login = || {
+            Report::new(RedisError::from((
+                RedisErrorKind::AuthenticationFailed,
+                "Password authentication failed",
+            )))
+            .change_context(RedisClientError::CommandSetup)
+        };
+        refusals.sink(login());
+        let previous = refusals.latest().expect("the refusal reached the pool");
+        assert!(refusals.since(Some(&previous)).is_none());
+
+        refusals.sink(login());
+        let current = refusals
+            .since(Some(&previous))
+            .expect("a new refused login");
+        assert_eq!(current.kind(), RedisErrorKind::AuthenticationFailed);
+        assert!(
+            current.code().is_none(),
+            "the driver supplied no server prefix"
+        );
+
+        let disconnected = RedisError::from((RedisErrorKind::Io, "connection interrupted"));
+        refusals.sink(Report::new(disconnected).change_context(RedisClientError::CommandSetup));
+        assert!(refusals.since(Some(&current)).is_none());
     }
 
     /// A manager of command connections to the server at `addr`, which closes nothing it counts.

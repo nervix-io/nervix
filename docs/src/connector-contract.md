@@ -103,7 +103,9 @@ connector's plan, opens the connector, and pairs it with the host loop and the i
 [declares](#ingestor-host-policy). A plan that pairs its entity with a loop the entity does not
 declare fails compilation. An emitter's path prepares the input the host hands the connector, which
 is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
-client its entity shares, converts its start plan, opens the connector, and pairs it with that input.
+client its entity shares, converts its start plan to its connector's plan, opens the connector, and
+pairs it with that input. Either conversion can refuse a plan its connector could never open with,
+before anything of that connector opens.
 A plan that prepares another input than the body its entity declares fails compilation too.
 A step that fails ends the composition before the next one runs, and an ingestor unit is registered
 only after the last, so one that cannot start leaves nothing running.
@@ -2827,7 +2829,11 @@ retains its ordered source relay edges and lowered source predicates, and lowers
 request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
 also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
 A Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the composition root
-converts them to the confirmation its connector publishes under.
+converts them to the confirmation its connector publishes under. A Sentry emitter's plan keeps its
+client and its effective platform, and the composition root converts the rendered client to the
+project its `dsn` names, read by Sentry's own parser, beside the client's other settings in their
+order. A `dsn` that names no project makes no plan: the conversion refuses it as a configuration the
+emitter could never open with, and never shows it.
 Initial startup, reassignment and an entity swap use that same plan. A swap publishes new ingestor and
 remote consumer edges from the new plan; it does not reconstruct the emitter from a Model in the
 host. The host resolves resource mounts and binds the lowered VM programs to installed schemas and
@@ -2932,7 +2938,9 @@ normalized on the client's origin, the application headers after case-insensitiv
 the exact body bytes the codec produced or no body at all. The host evaluates `VALUES` once per
 batch and excludes rows with mapping errors before calling a row emitter or a row request emitter. It
 retains the ACKs of the source rows every record, mapped row or request carries, so no runtime ACK
-map enters the connector. Each publish is one call per write, never a virtual call per row.
+map enters the connector. Each publish is one call per write, never a virtual call per row. An HTTP
+request emitter's write is one request: the host resolves its record from the response before it
+hands over the next request.
 
 The host compiles a row or row request emitter's `VALUES` projection before opening that emitter. A failed VM
 inference or compilation retains its typed VM report beneath a `MappedValuesError` that names the
@@ -3049,18 +3057,20 @@ exactly one request or refused, every request must carry a row, and every member
 members of the requests before it in source order, so the retained requests are sent in the order
 the connector prepared them. A preparation that breaks any of these fails the attempt without a
 retry and retains nothing, because the same connector would prepare the same rows the same way
-again. The host
-applies the answers to the corresponding ACK roots and error arms. The emitter task owns its buffer,
-maximum batch size, flush cadence, the commit cadence of the rows a staging emitter holds, retry
-schedule, fault injection, stop deadline, and metrics. The connector owns the external
-operation and its completion point. A receiver's back-off hint, which a connector attaches to a
-transient failure as described in [Back-off hints](#back-off-hints), can extend, but cannot
-shorten, the host's retry backoff, and extends it only up to the retry policy's `MAX`; the backoff
-sequence advances as it would without it. A connector's own `EmitterResume::Waiting` delay is no
-hint: it bounds the next attempt from below whatever `MAX` says, and one whose end the host's
-monotonic clock cannot represent leaves the backoff alone. Every emitter retains its instance across
-transient failures; lifecycle recovery never discards staged work, a persistent session or the
-transient failure its pending work is still waiting out.
+again. The host applies the answers to the corresponding ACK roots and error arms. They are all it
+knows of a delivery: a record is delivered once the connector answers that it is, whatever the
+connector and its driver waited for, and a stop counts as undelivered every record the emitter holds
+that is neither delivered nor rejected. The emitter task owns its buffer, maximum batch size, flush
+cadence, the commit cadence of the rows a staging emitter holds, retry schedule, fault injection,
+stop deadline, and metrics. The connector owns the external operation and its completion point. A
+receiver's back-off hint, which a connector attaches to a transient failure as described in
+[Back-off hints](#back-off-hints), can extend, but cannot shorten, the host's retry backoff, and
+extends it only up to the retry policy's `MAX`; the backoff sequence advances as it would without it.
+A connector's own `EmitterResume::Waiting` delay is no hint: it bounds the next attempt from below
+whatever `MAX` says, and one whose end the host's monotonic clock cannot represent leaves the backoff
+alone. Every emitter retains its instance across transient failures; lifecycle recovery never
+discards staged work, a persistent session or the transient failure its pending work is still waiting
+out.
 
 Every `EmitterWriteError` is retried on the emitter's declared retry policy, `Misconfigured`
 included: a destination that refuses the write as the emitter is configured says nothing about the
@@ -3411,9 +3421,9 @@ only when the field is absent, and fills an absent `timestamp` from the batch's 
 An absent `platform` takes the typed plan's platform, resolved from the entity's `PLATFORM` option
 or its declared `other` default. A codec-supplied platform is preserved. The strict Sentry client
 schema requires a positive request timeout, and its native DSN parser runs at the existing
-pre-commit offline boundary without network I/O. Both the
-envelope header and the event carry that identity, and every attempt sends the retained envelope
-byte for byte, including after the host resumes the emitter. Preparation checks the final event
+pre-commit offline boundary without network I/O, and again when the emitter's plan is converted.
+Both the envelope header and the event carry that identity, and every attempt sends the retained
+envelope byte for byte, including after the host resumes the emitter. Preparation checks the final event
 against the vocabulary-owned 1 MB decompressed event limit. It writes every other member with the value it
 read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
 their transport and service failures retain their existing retry boundaries.
@@ -3526,8 +3536,10 @@ The shared client owns that file through its last clone; its final drop deletes 
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
-bytes; the one- and three-node Sentry scenarios qualify those bytes through a resumed connector
-after a mock endpoint's `503` response. See
+bytes, and `sentry-emitter-plan` the plan the composition root converts a client and its platform
+to. The one- and three-node Sentry scenarios qualify those bytes through a resumed connector after
+a mock endpoint's `503` response, and the client that sends them, whose TLS files are removed before
+the retry, as the one the emitter opened with. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#behavioral-properties).
 
 Iceberg is a row emitter. It appends every staged batch as its own Arrow IPC record-batch message

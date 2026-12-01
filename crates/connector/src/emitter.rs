@@ -814,6 +814,9 @@ pub enum EmitterOpenError {
     InvalidConfiguration { connector: &'static str },
     #[error("failed to initialize {connector} emitter")]
     Initialize { connector: &'static str },
+    /// The destination refused the connection as configured. A later open can succeed after repair.
+    #[error("the external setup for the {connector} emitter prevents it from opening")]
+    DestinationMisconfigured { connector: &'static str },
     /// Nervix creates nothing in an external system, so an entity an emitter writes to has to exist
     /// before it starts. A connector reports the entity it looked for rather than creating one.
     #[error("{entity}")]
@@ -837,9 +840,9 @@ impl EmitterOpenError {
 
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::InvalidConfiguration { .. } | Self::MissingExternalEntity { .. } => {
-                ConnectorOutcome::Misconfiguration
-            }
+            Self::InvalidConfiguration { .. }
+            | Self::DestinationMisconfigured { .. }
+            | Self::MissingExternalEntity { .. } => ConnectorOutcome::Misconfiguration,
             Self::Initialize { .. } => ConnectorOutcome::Transient,
         }
     }
@@ -1182,7 +1185,8 @@ pub trait RecordEmitter: EmitterLifecycle {
 pub trait HttpRequestEmitter: EmitterLifecycle {
     /// Sends `requests` in the order they are handed over and answers for each of them by its
     /// identity. A request the connector leaves unanswered stays with the host, which sends it
-    /// again unchanged.
+    /// again unchanged. The host hands over one request per publish, so it resolves a request's
+    /// record from the response before it sends the next one.
     async fn publish(
         &mut self,
         requests: Vec<EmitterHttpRequest>,
