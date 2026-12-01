@@ -770,34 +770,32 @@ impl PulsarSubscriptionRemoval {
                 (index, attempt)
             })
             .collect::<FuturesUnordered<_>>();
-        let mut ended = BTreeMap::new();
-        let mut refused = BTreeMap::new();
+        let mut ended = Vec::new();
+        let mut refused = Vec::new();
         while let Some((index, attempt)) = attempts.next().await {
             nervix_primitives::task::consume_budget().await;
             match attempt {
-                Ok(RemovalAttempt::Removed) => {
-                    ended.insert(index, Ok(()));
-                }
+                Ok(RemovalAttempt::Removed) => ended.push((index, Ok(()))),
                 Ok(RemovalAttempt::Refused { removal, refusal }) => {
-                    refused.insert(index, (removal, refusal));
+                    refused.push((index, removal, refusal));
                 }
-                Err(failure) => {
-                    ended.insert(index, Err(failure));
-                }
+                Err(failure) => ended.push((index, Err(failure))),
             }
         }
         // Every other removal has ended, and with it whatever the broker refused for, unless it is a
         // consumer of someone else's.
-        for (index, (removal, refusal)) in refused {
+        refused.sort_by_key(|(index, ..)| *index);
+        for (index, removal, refusal) in refused {
             nervix_primitives::task::consume_budget().await;
             let tried_again = if alone {
                 Err(refusal.change_context(removal.time.failure()))
             } else {
                 removal.attempt_again().await
             };
-            ended.insert(index, tried_again);
+            ended.push((index, tried_again));
         }
-        ended.into_values().collect()
+        ended.sort_by_key(|(index, _)| *index);
+        ended.into_iter().map(|(_, outcome)| outcome).collect()
     }
 
     /// Joins the subscription with a durable consumer and unsubscribes it, within what is left of

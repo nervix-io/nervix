@@ -212,6 +212,48 @@ enum ServedConnections {
     Handshake,
 }
 
+impl ServedConnections {
+    /// Whether the broker answers nothing after a connection's handshake.
+    fn stops_answering(&self) -> bool {
+        matches!(self, Self::Handshake)
+    }
+
+    /// Records that `consumer` joined the subscription, when its consumers occupy it.
+    async fn joined(&self, consumer: (u64, u64)) {
+        if let Self::Occupied { occupants, .. } = self {
+            occupants.join(consumer).await;
+        }
+    }
+
+    /// Records that `consumer` left the subscription, when its consumers occupy it.
+    async fn left(&self, consumer: (u64, u64)) {
+        if let Self::Occupied { occupants, .. } = self {
+            occupants.leave(consumer).await;
+        }
+    }
+
+    /// How the broker answers `consumer`'s unsubscribe, when it refuses one while another consumer is
+    /// connected; otherwise `answer`.
+    async fn unsubscribe_answer(
+        &self,
+        consumer: (u64, u64),
+        answer: CommandAnswer,
+    ) -> CommandAnswer {
+        let Self::Occupied { joins, occupants } = self else {
+            return answer;
+        };
+        occupants.joined(*joins).await;
+        if occupants.occupied_beside(consumer).await {
+            return CommandAnswer::Refuse(
+                PulsarServerError::MetadataError,
+                "Unconnected or shared consumer attempting to unsubscribe",
+            );
+        }
+        occupants.leave(consumer).await;
+        answer
+    }
+}
+
 /// The message a loopback delivery carries before a real consumer id is selected.
 #[derive(Clone)]
 struct Delivery {
@@ -401,7 +443,7 @@ impl LoopbackBroker {
             let mut replies = Vec::new();
             if command.connect.is_some() {
                 replies.push(Self::connected());
-            } else if matches!(served, ServedConnections::Handshake) {
+            } else if served.stops_answering() {
                 // Nothing is answered after the handshake.
             } else if let Some(request) = command.partition_metadata {
                 replies.push(Self::unpartitioned(request.request_id));
@@ -427,11 +469,9 @@ impl LoopbackBroker {
                     }
                     (true, _) => {
                         durable_consumers.insert(request.consumer_id);
-                        if let ServedConnections::Occupied { occupants, .. } = &served {
-                            occupants
-                                .join((observed.connection, request.consumer_id))
-                                .await;
-                        }
+                        served
+                            .joined((observed.connection, request.consumer_id))
+                            .await;
                         CommandAnswer::Accept
                     }
                 };
@@ -444,19 +484,10 @@ impl LoopbackBroker {
                 {
                     return;
                 }
-                let mut unsubscribe = subscriptions.unsubscribe;
-                if let ServedConnections::Occupied { joins, occupants } = &served {
-                    occupants.joined(*joins).await;
-                    let consumer = (observed.connection, request.consumer_id);
-                    if occupants.occupied_beside(consumer).await {
-                        unsubscribe = CommandAnswer::Refuse(
-                            PulsarServerError::MetadataError,
-                            "Unconnected or shared consumer attempting to unsubscribe",
-                        );
-                    } else {
-                        occupants.leave(consumer).await;
-                    }
-                }
+                let consumer = (observed.connection, request.consumer_id);
+                let unsubscribe = served
+                    .unsubscribe_answer(consumer, subscriptions.unsubscribe)
+                    .await;
                 replies.push(Self::answer(request.request_id, unsubscribe));
             } else if let Some(flow) = command.flow {
                 if !delivered && durable_consumers.contains(&flow.consumer_id) {
@@ -506,11 +537,9 @@ impl LoopbackBroker {
                 {
                     return;
                 }
-                if let ServedConnections::Occupied { occupants, .. } = &served {
-                    occupants
-                        .leave((observed.connection, request.consumer_id))
-                        .await;
-                }
+                served
+                    .left((observed.connection, request.consumer_id))
+                    .await;
                 replies.push(Self::success(request.request_id));
             } else if command.ping.is_some() {
                 replies.push(Self::pong());
