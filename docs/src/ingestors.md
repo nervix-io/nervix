@@ -3306,6 +3306,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`bad_data`: misconfigured<br>`timeout`: transient<br>`canceled`: transient<br>`unavailable`: transient<br>`internal`: transient<br>`execution`: transient |
 | Buffers | the query response: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>samples the host takes in as one intake batch: at most 1024 samples; when full, holds back what fills it |
 | Network waits | a query: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused. |

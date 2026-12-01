@@ -6,13 +6,14 @@
 //!   entries, which checks the API root once. The one HTTP client an instance sends through. Each
 //!   poll's instant query: its URL and evaluation instant, the bounded read of its response, the
 //!   back-off hint read as that response arrives, the metadata its messages share and the instant
-//!   they are observed at. Why a query or one of its samples failed. Reading an answer into samples
-//!   belongs to the `answer` module.
+//!   they are observed at. Why a query or one of its samples failed, and whether only an operator
+//!   repairs it, as the entity declares the answer that refused it. Reading an answer into samples
+//!   belongs to the `answer` module, and what a refusal says to the `rejection` module.
 //! - **Depends on.** The connector contract's paced ingestor, host handle, shared HTTP client
 //!   configuration, outward TLS policy, back-off hint and physical time, the vocabulary's client
-//!   entries, API root, response bound, unsupported results and timestamps, the node's DNS
-//!   resolver, the primitives boundary's cooperative budget, `async-trait`, `error-stack`,
-//!   `meticulous`, `thiserror`, `reqwest` and `url`.
+//!   entries, API root, response bound, unsupported results, declared outcomes, string literals and
+//!   timestamps, the node's DNS resolver, the primitives boundary's cooperative budget,
+//!   `async-trait`, `error-stack`, `meticulous`, `thiserror`, `reqwest` and `url`.
 //! - **Must not know.** How a name is looked up, a connection secured or a `Retry-After` read, the
 //!   domain clock, when the host polls or what it makes of a failed poll, runtime collectors,
 //!   relays, branches, schedules, registry state, placement computation, or another connector

@@ -3,12 +3,13 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Reading one answer: whether it holds samples at all, what the API refused, with the
-//!   back-off hint a refusal asking to slow down carries, or what it held instead of a vector, and
-//!   each float sample as the object the vocabulary declares, including the exact instant the
-//!   API's decimal seconds name.
+//!   query a refusal only an operator repairs names and the back-off hint a transient one keeps, or
+//!   what it held instead of a vector, and each float sample as the object the vocabulary declares,
+//!   including the exact instant the API's decimal seconds name.
 //! - **Depends on.** The vocabulary's sample contract and timestamps, the connector contract's
-//!   back-off hint, the failures of the query module above, `reqwest`'s status code, `serde` and
-//!   `serde_json` for the API's JSON, `error-stack` and `meticulous`.
+//!   back-off hint, the failures of the query module above with what a refusal means there,
+//!   `reqwest`'s status code, `serde` and `serde_json` for the API's JSON, `error-stack` and
+//!   `meticulous`.
 //! - **Must not know.** How a query is sent or a response is read, the domain cadence, or the codec
 //!   that judges a delivered sample.
 

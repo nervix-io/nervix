@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** What a refusal says: the status of its answer, the API's `errorType` and its message,
 //!   each as the answer states it.
-//! - **Depends on.** The error types the Prometheus vocabulary declares.
+//! - **Depends on.** The error types the Prometheus vocabulary declares and `reqwest`'s status code.
 //! - **Must not know.** How an answer is read, what a refusal means for its poll, or how the host
 //!   waits after one.
 

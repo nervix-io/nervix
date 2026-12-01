@@ -2199,8 +2199,9 @@ of a held transport's service is published the same way and waits on a copy of t
 starts with the hold, so the hold's own end neither advances nor resets the loop's.
 
 A paced ingestor's polls keep their `EVERY` beats: a failed poll is followed by the next beat, or by
-the instant of a [back-off hint](#back-off-hints). `IngestorResume::Waiting` is no failure. It names
-its own delay because the connector waits for an assignment only the cluster can make.
+the instant of a [back-off hint](#back-off-hints). A misconfigured poll is followed by a wait of `MAX`
+first, and the beats missed meanwhile coalesce. `IngestorResume::Waiting` is no failure. It names its
+own delay because the connector waits for an assignment only the cluster can make.
 
 A driver's retries do not stand beneath the cadence. A connector turns off every connection or
 request its driver would repeat by itself, or gives the driver the policy its plan carries, so the
@@ -4138,19 +4139,23 @@ answer:
   and the query and evaluation instant as metadata, one copy of which all messages of the poll
   share. A sample whose value or instant that object cannot hold goes to
   `IngestorPoll::undecodable`, and the samples beside it are delivered. Any other failure ends the
-  whole poll beneath `IngestorError::Read`, which is transient, with the
-  [back-off hint](#back-off-hints) a `429` or `503` states. The connector sends no failed query
-  again. The host drops a poll that a stop or a quiesce change meets, and nothing of its answer
-  enters the graph. Reading the TLS files and decoding an answer still run on the host's
-  asynchronous task rather than on the
+  whole poll. What a refusal means is the entity's [declaration](#failure-and-observation), which the
+  connector reads by the answer's HTTP status, or else by the `errorType` of the API's own words: a
+  `401`, a `403` and a `bad_data` end the poll beneath `IngestorError::Misconfigured`, and the failure
+  of such an answer in the API's words names the query. Every other failure ends it beneath
+  `IngestorError::Read`, which is transient, with the [back-off hint](#back-off-hints) a `429` or
+  `503` states. The connector sends no failed query again. The host drops a poll that a stop or a
+  quiesce change meets, and nothing of its answer enters the graph. Reading the TLS files and
+  decoding an answer still run on the host's asynchronous task rather than on the
   [node's bounded executor](#blocking-work-and-the-nodes-executor).
 
   The entity declares that the node a unit is scheduled on runs it, that the host polls it on the
   domain cadence its `EVERY` names, for the first time one period after that cadence binds, that a
   poll's samples enter the graph in batches of at most 1024, and that the node's resolver is
-  required. `NO ACK` is its only mode, and its position class and acknowledgement confirmation are
-  `none`. Of its two quiesce modes, `BUFFER` keeps the host polling while the ingestor is paused and
-  `SUSPEND` does not. [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
+  required. It declares the outcomes of `401`, `403` and the API's `errorType` values. `NO ACK` is its
+  only mode, and its position class and acknowledgement confirmation are `none`. Of its two quiesce
+  modes, `BUFFER` keeps the host polling while the ingestor is paused and `SUSPEND` does not.
+  [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;
@@ -4382,10 +4387,10 @@ affected work.
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
 reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
-SQLSTATE, or identified text where a driver provides only text, as AMQP does for a message above
-RabbitMQ's `max_message_size`. The capability matrix projects these mappings as `External
-outcomes`. The connector classifies the answer where it still has
-the transport type. Runtime scheduling, inspection and metrics consume that typed classification.
+SQLSTATE or a Prometheus `errorType`, or identified text where a driver provides only text, as AMQP
+does for a message above RabbitMQ's `max_message_size`. The capability matrix projects these
+mappings as `External outcomes`. The connector classifies the answer where it still has the
+transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
 ### Verification of provisioned entities
 
