@@ -63,8 +63,8 @@ impl HeldJunction {
             "CREATE SCHEMA event ( id I64 );",
             "CREATE RELAY inbound SCHEMA event UNPARAMETRIZED;",
             "CREATE RELAY outbound SCHEMA event UNPARAMETRIZED;",
-            "CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED TO outbound INHERIT ALL FLUSH \
-             IMMEDIATE;",
+            "CREATE JUNCTION moving_route FROM inbound UNPARAMETRIZED TO outbound INHERIT ALL \
+             FLUSH IMMEDIATE;",
         ] {
             let result = service
                 .test_command(

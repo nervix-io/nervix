@@ -1504,7 +1504,7 @@ mod tests {
         ));
         assert!(error.contains::<nervix_interconnect::RequestError>());
         let error = service
-            .release_entity_gate_on_node(&peer, &coordination, &domain)
+            .release_entity_gate_on_node(&peer, &coordination, &domain, HoldRelease::AtOnce)
             .await
             .expect_err("the participant cannot acknowledge the release");
         assert!(matches!(
@@ -1584,7 +1584,7 @@ mod tests {
             .await
             .expect("the engaged scope can be observed");
         let error = service
-            .release_entity_gate_on_node(local, &coordination, &wrong_domain)
+            .release_entity_gate_on_node(local, &coordination, &wrong_domain, HoldRelease::AtOnce)
             .await
             .expect_err("a release must name the held domain");
         assert!(
@@ -1603,7 +1603,12 @@ mod tests {
                 .runtime
                 .entity_gate_operation_is_held(&coordination)
         );
-        let mut gate = ClusterEntityGate::new(&service, coordination.clone(), &domain);
+        let mut gate = ClusterEntityGate::new(
+            &service,
+            coordination.clone(),
+            &domain,
+            EntityGatePurpose::ModelAlteration,
+        );
         gate.record_attempt(local.clone());
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
@@ -1669,7 +1674,12 @@ mod tests {
                     .runtime
                     .entity_gate_operation_is_held(&coordination)
             );
-            let mut gate = ClusterEntityGate::new(&service, coordination.clone(), &domain);
+            let mut gate = ClusterEntityGate::new(
+                &service,
+                coordination.clone(),
+                &domain,
+                EntityGatePurpose::ModelAlteration,
+            );
             gate.record_attempt(service.inner.consensus.local_node_id().clone());
             gates.push(gate);
             coordinations.push(coordination);

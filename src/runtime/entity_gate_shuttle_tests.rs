@@ -1028,9 +1028,7 @@ fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor
 #[test]
 fn shuttle_taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused() {
     let anchor = Instant::now();
-    explore(move || {
-        taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor)
-    });
+    explore(move || taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor));
 }
 
 fn an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release(anchor: Instant) {
@@ -1049,9 +1047,8 @@ fn an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release(anchor: Instant
             let operation = operation.clone();
             async move { operation.take_up() }
         });
-        let ends = [operation.clone(), operation.clone()].map(|operation| {
-            nervix_primitives::task::spawn(async move { operation.begin_end() })
-        });
+        let ends = [operation.clone(), operation.clone()]
+            .map(|operation| nervix_primitives::task::spawn(async move { operation.begin_end() }));
 
         let mut asked = 0_usize;
         for end in ends {
@@ -1075,7 +1072,10 @@ fn an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release(anchor: Instant
         operation.end_lease();
         lease.await.assured(CHECK_TASK_JOINS);
         assert!(!operation.lease_runs_at(anchor));
-        assert!(!operation.begin_end(), "a hold that ended has no end to ask for");
+        assert!(
+            !operation.begin_end(),
+            "a hold that ended has no end to ask for"
+        );
     });
 }
 
