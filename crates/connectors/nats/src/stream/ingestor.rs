@@ -497,16 +497,22 @@ impl IngestorConnector for NatsStreamIngestor {
 
     type Plan = NatsStreamIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            executor: host.executor(),
-            pull: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Ok(Self {
+                plan,
+                executor: host.executor(),
+                pull: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -720,7 +726,7 @@ mod tests {
         connection.reply(&settlement, "").await;
     }
 
-    async fn opened(plan: &NatsStreamIngestorPlan, host: &IngestorHost) -> NatsStreamIngestor {
+    async fn opened(plan: NatsStreamIngestorPlan, host: &IngestorHost) -> NatsStreamIngestor {
         let mut ingestor = NatsStreamIngestor::open(plan, host, 0)
             .await
             .assured("opening a NATS STREAM ingestor connects nothing");
@@ -774,7 +780,7 @@ mod tests {
             let script = nervix_primitives::task::spawn(async move {
                 answer_lookup(&server, &answer).await;
             });
-            let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+            let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
                 .await
                 .assured("opening a NATS STREAM ingestor connects nothing");
             let error = timeout(OBSERVATION_BOUND, ingestor.resume(&host))
@@ -825,7 +831,7 @@ mod tests {
             let script = nervix_primitives::task::spawn(async move {
                 answer_lookup(&server, &consumer_info(config)).await;
             });
-            let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+            let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
                 .await
                 .assured("opening a NATS STREAM ingestor connects nothing");
             let error = timeout(OBSERVATION_BOUND, ingestor.resume(&host))
@@ -859,7 +865,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
 
         let first = read(&mut ingestor, &host, SEQUENTIAL).await;
         assert_eq!(payloads(&first), vec![b"first".to_vec()]);
@@ -907,7 +913,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let parallel = IngestorBatchRequest {
             max_messages: NonZeroUsize::new(3).assured("a fixed window of three is positive"),
             batch_timeout: Some(OBSERVATION_BOUND),
@@ -950,7 +956,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let parallel = IngestorBatchRequest {
             max_messages: NonZeroUsize::new(3).assured("a fixed window of three is positive"),
             batch_timeout: Some(OBSERVATION_BOUND),
@@ -1012,7 +1018,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let parallel = IngestorBatchRequest {
             max_messages: NonZeroUsize::new(3).assured("a fixed window of three is positive"),
             batch_timeout: Some(Duration::from_millis(50)),
@@ -1050,7 +1056,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let read = timeout(
             OBSERVATION_BOUND,
             ingestor.next_batch(&host, SEQUENTIAL, &IngestorReadCancellation::new()),
@@ -1100,7 +1106,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         // A read whose host cancelled it sends its pull request and then ends at once.
         let cancellation = IngestorReadCancellation::new();
         cancellation.cancel();
@@ -1164,7 +1170,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let cancellation = IngestorReadCancellation::new();
         let cancelled_once_pulled = async {
             pull_sent.await.assured("the script sees the pull request");
@@ -1209,7 +1215,7 @@ mod tests {
     async fn an_instance_without_a_pull_reads_nothing_and_settles_nothing() {
         let plan = plan("nats://127.0.0.1:4222");
         let host = host();
-        let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
             .await
             .assured("opening a NATS STREAM ingestor connects nothing");
         let batch = ingestor
@@ -1277,7 +1283,7 @@ mod tests {
             NatsConsumerName::try_from("nervix").assured("a fixed consumer name is valid"),
         );
         let host = FakeIngestorHost::on(executor.clone()).host();
-        let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
             .await
             .assured("opening a NATS STREAM ingestor connects nothing");
 

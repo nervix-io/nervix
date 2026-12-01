@@ -310,18 +310,24 @@ impl IngestorConnector for RedisPubSubIngestor {
 
     type Plan = RedisPubSubIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let subscriber = Subscriber::open(plan, host)
-            .await
-            .change_context(IngestorError::Open { connector: REDIS })?;
-        Ok(Self {
-            subscriber,
-            stream: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let subscriber = Box::pin(Subscriber::open(&plan, host))
+                .await
+                .change_context(IngestorError::Open { connector: REDIS })?;
+            Ok(Self {
+                subscriber,
+                stream: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -494,7 +500,7 @@ mod tests {
     }
 
     /// Why an instance of `plan` does not open.
-    async fn refusal(plan: &RedisPubSubIngestorPlan) -> Report<IngestorError> {
+    async fn refusal(plan: RedisPubSubIngestorPlan) -> Report<IngestorError> {
         let host = nervix_connector_fake::FakeIngestorHost::on(Executor::default()).host();
         let error = match RedisPubSubIngestor::open(plan, &host, 0).await {
             Ok(_) => panic!("the fixture's plan opens no instance"),
@@ -642,7 +648,7 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn an_instance_refuses_a_client_it_cannot_open_and_names_the_cause() {
-        let missing = refusal(&RedisPubSubIngestorPlan::new(Vec::new(), events())).await;
+        let missing = refusal(RedisPubSubIngestorPlan::new(Vec::new(), events())).await;
         assert!(matches!(
             missing.downcast_ref::<RedisClientError>(),
             Some(RedisClientError::MissingConfig { key: "addr" })
@@ -657,7 +663,7 @@ mod tests {
                 ],
                 events(),
             );
-            let invalid = refusal(&plan).await;
+            let invalid = refusal(plan).await;
             assert!(
                 matches!(
                     invalid.downcast_ref::<RedisClientError>(),
@@ -673,7 +679,7 @@ mod tests {
                 entry("idle_timeout_ms", "30000"),
             ];
             entries.retain(|entry| entry.key != key);
-            let omitted = refusal(&RedisPubSubIngestorPlan::new(entries, events())).await;
+            let omitted = refusal(RedisPubSubIngestorPlan::new(entries, events())).await;
             assert!(
                 matches!(
                     omitted.downcast_ref::<RedisPubSubIngestorError>(),
@@ -700,13 +706,13 @@ mod tests {
                 events(),
             )
         };
-        let refused = refusal(&plan("rediss://redis.nervix.test:6380")).await;
+        let refused = refusal(plan("rediss://redis.nervix.test:6380")).await;
         assert!(matches!(
             refused.downcast_ref::<TlsClientConfigError>(),
             Some(TlsClientConfigError::ReadCaCertificate { path }) if *path == missing
         ));
         let host = nervix_connector_fake::FakeIngestorHost::on(Executor::default()).host();
-        RedisPubSubIngestor::open(&plan("redis://redis.nervix.test:6379"), &host, 0)
+        RedisPubSubIngestor::open(plan("redis://redis.nervix.test:6379"), &host, 0)
             .await
             .map(|_| ())
             .assured("a plaintext address reads no TLS file");
@@ -842,7 +848,7 @@ mod tests {
     async fn an_ingestor_on_a_node_without_its_resolver_fails_to_resume_and_names_the_resolver() {
         let host = nervix_connector_fake::FakeIngestorHost::on(Executor::default()).host();
         let plan = plan("redis://redis.nervix.test:6379");
-        let mut ingestor = RedisPubSubIngestor::open(&plan, &host, 0)
+        let mut ingestor = RedisPubSubIngestor::open(plan, &host, 0)
             .await
             .expect("opening the ingestor dials nothing");
         assert!(ingestor.needs_resume());
@@ -878,7 +884,7 @@ mod tests {
         );
         let host = fixture.ingestor_host();
         let plan = plan(&format!("redis://{name}:6379"));
-        let mut ingestor = RedisPubSubIngestor::open(&plan, &host, 0)
+        let mut ingestor = RedisPubSubIngestor::open(plan, &host, 0)
             .await
             .expect("opening the ingestor dials nothing");
 

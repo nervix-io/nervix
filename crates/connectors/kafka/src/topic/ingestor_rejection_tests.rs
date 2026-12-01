@@ -75,7 +75,7 @@ async fn a_group_keeps_uncommitted_partitions_unread_until_its_replacement_opens
         )));
         let executor = Executor::default();
         let first_host = host_on(&executor);
-        let mut first = KafkaTopicIngestor::open(&plan, &first_host, 0)
+        let mut first = KafkaTopicIngestor::open(plan.clone(), &first_host, 0)
             .await
             .assured("the first reader opens");
         first
@@ -174,7 +174,7 @@ async fn a_group_keeps_uncommitted_partitions_unread_until_its_replacement_opens
         )));
         *start_at = IngestStartPosition::Latest;
         let replacement_host = host_on(&executor);
-        let mut replacement = KafkaTopicIngestor::open(&plan, &replacement_host, 0)
+        let mut replacement = KafkaTopicIngestor::open(plan, &replacement_host, 0)
             .await
             .assured("the replacement opens");
         replacement
@@ -349,7 +349,7 @@ async fn latest_group_ingestor(
         entry("session.timeout.ms", "6000"),
         entry("heartbeat.interval.ms", "500"),
     ]);
-    let mut ingestor = KafkaTopicIngestor::open(&plan, host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(plan, host, 0)
         .await
         .assured("librdkafka accepts the test consumer configuration");
     let resumed = ingestor
@@ -682,7 +682,7 @@ async fn domain_ingestor(
             resets: Arc::clone(&resets),
         }))
         .host();
-    let ingestor = KafkaTopicIngestor::open(&plan, &host, 0)
+    let ingestor = KafkaTopicIngestor::open(plan, &host, 0)
         .await
         .assured("librdkafka accepts the test consumer configuration");
     DomainIngestor {
@@ -711,7 +711,7 @@ async fn a_domain_offset_ingestor_whose_host_keeps_no_domain_offsets_fails_to_op
     // offsets for it.
     let host = host_on(&Executor::default());
 
-    let opened = KafkaTopicIngestor::open(&plan, &host, 0).await;
+    let opened = KafkaTopicIngestor::open(plan, &host, 0).await;
 
     let Err(error) = opened else {
         panic!("a domain-offset ingestor keeps its positions in the offsets its host keeps");

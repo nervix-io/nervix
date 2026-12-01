@@ -83,16 +83,22 @@ where
 
     type Plan = FakeIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let ingestor = FakeIngestor::open(plan, host, instance_index).await?;
-        Ok(Self {
-            ingestor,
-            entity: PhantomData,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let ingestor = FakeIngestor::open(plan, host, instance_index).await?;
+            Ok(Self {
+                ingestor,
+                entity: PhantomData,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {

@@ -290,12 +290,16 @@ impl IngestorConnector for GatheringIngestor {
 
     type Plan = ();
 
-    async fn open(
-        _plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
         _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        panic!("the tests install their ingestor directly")
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move { panic!("the tests install their ingestor directly") }
     }
 
     async fn suspend(&mut self) -> IngestorResult<()> {

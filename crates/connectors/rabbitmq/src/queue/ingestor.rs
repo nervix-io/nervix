@@ -396,16 +396,22 @@ impl IngestorConnector for RabbitMqQueueIngestor {
 
     type Plan = RabbitMqQueueIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         _host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            instance_index,
-            consumer: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Ok(Self {
+                plan,
+                instance_index,
+                consumer: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -751,7 +757,7 @@ mod tests {
             let host = nervix_connector_fake::FakeIngestorHost::default()
                 .with_dns(dns.clone())
                 .host();
-            let mut ingestor = RabbitMqQueueIngestor::open(&plan, &host, 0)
+            let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
                 .await
                 .expect("opening a RabbitMQ ingestor connects nothing");
             let error = ingestor
@@ -790,7 +796,7 @@ mod tests {
             },
         );
         let host = nervix_connector_fake::FakeIngestorHost::default().host();
-        let mut ingestor = RabbitMqQueueIngestor::open(&plan, &host, 0)
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
             .await
             .expect("opening a RabbitMQ ingestor connects nothing and takes nothing from its node");
 
@@ -827,7 +833,7 @@ mod tests {
         );
         // Opening, acknowledging and rejecting take nothing from the node.
         let host = nervix_connector_fake::FakeIngestorHost::default().host();
-        let mut ingestor = RabbitMqQueueIngestor::open(&plan, &host, 0)
+        let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
             .await
             .expect("opening connects nothing");
         let delivery = Delivery::mock(1, "".into(), "orders".into(), false, vec![1]);

@@ -119,14 +119,20 @@ impl IngestorConnector for ConfirmingIngestor {
 
     type Plan = ();
 
-    async fn open(
-        _plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
         _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Err(Report::new(IngestorError::Open {
-            connector: "confirming",
-        }))
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Err(Report::new(IngestorError::Open {
+                connector: "confirming",
+            }))
+        }
     }
 
     async fn close(&mut self) -> IngestorResult<()> {

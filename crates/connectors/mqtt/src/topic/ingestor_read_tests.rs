@@ -363,7 +363,7 @@ fn on_receipt() -> super::IngestorAcknowledgement {
 /// An ingestor of `plan`, opened and resumed with `host`, that `broker` granted its subscription at
 /// QoS 1, and the broker's end of the ingestor's connection.
 async fn subscribed(
-    plan: &MqttTopicIngestorPlan,
+    plan: MqttTopicIngestorPlan,
     host: &IngestorHost,
     broker: &ScriptedBroker,
 ) -> (MqttTopicIngestor, ScriptedConnection) {
@@ -373,7 +373,7 @@ async fn subscribed(
 /// An ingestor of `plan`, opened and resumed with `host`, that `broker` granted its subscription at
 /// the QoS `granted`, and the broker's end of the ingestor's connection.
 async fn subscribed_at(
-    plan: &MqttTopicIngestorPlan,
+    plan: MqttTopicIngestorPlan,
     host: &IngestorHost,
     broker: &ScriptedBroker,
     granted: u8,
@@ -397,7 +397,7 @@ async fn cancelled_reads_through_the_client_hand_over_every_publish_the_broker_s
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     connection.write_publish(1, b"1").await;
     connection.write_publish(2, b"2").await;
 
@@ -454,7 +454,7 @@ async fn oversized_publishes_are_counted_and_acknowledged_before_the_next_publis
         if !manual {
             plan.acknowledgement = on_receipt();
         }
-        let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+        let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
         let maximum = default_admission_bytes();
         // The payload fills the admission bound, so its complete packet exceeds it.
         connection.write_publish(1, &vec![b'x'; maximum]).await;
@@ -507,7 +507,7 @@ async fn a_declared_max_packet_size_admits_a_publish_above_the_default_bound() {
         },
     ]]
     .into();
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     // The payload alone fills the default bound, so only the declared one admits its packet.
     let payload = vec![b'x'; default_admission_bytes()];
     connection.write_publish(1, &payload).await;
@@ -530,7 +530,7 @@ async fn an_oversized_publish_splits_a_parallel_batch_without_losing_its_neighbo
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), nonzero_ext::nonzero!(3_u64));
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     let maximum = default_admission_bytes();
     connection.write_publish(1, b"1").await;
     connection.write_publish(2, &vec![b'x'; maximum]).await;
@@ -589,7 +589,7 @@ async fn a_connection_the_broker_closes_fails_the_read_and_is_dropped() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     connection.write_publish(1, b"1").await;
     drop(connection);
 
@@ -680,7 +680,7 @@ async fn an_acknowledged_batch_has_written_every_puback_it_asks_for() {
     let broker = ScriptedBroker::start().await;
     let window = NonZeroU64::new(3).assured("three is non-zero");
     let plan = acknowledged_plan(&broker.addr(), window);
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     for packet_id in 1..=3_u16 {
         connection.write_publish(packet_id, b"x").await;
     }
@@ -741,7 +741,7 @@ async fn an_acknowledged_exactly_once_batch_has_written_every_pubrec_and_complet
     let broker = ScriptedBroker::start().await;
     let window = NonZeroU64::new(3).assured("three is non-zero");
     let plan = acknowledged_plan_at(&broker.addr(), window, MqttQos::Qos2);
-    let (mut ingestor, mut connection) = subscribed_at(&plan, &host, &broker, 2).await;
+    let (mut ingestor, mut connection) = subscribed_at(plan, &host, &broker, 2).await;
     for packet_id in 1..=3_u16 {
         connection.write_publish_exactly_once(packet_id, b"x").await;
     }
@@ -778,7 +778,7 @@ async fn a_subscription_asks_the_broker_to_keep_the_retain_flag_its_publisher_wr
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("an MQTT ingestor opens without connecting");
     let subscribing = async {
@@ -810,7 +810,7 @@ async fn a_rejected_publish_is_read_again_with_the_row_its_packet_arrived_with()
     let broker = ScriptedBroker::start().await;
     let window = NonZeroU64::new(2).assured("two is non-zero");
     let plan = acknowledged_plan(&broker.addr(), window);
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     connection.write_publish(7, b"first delivery").await;
     connection
         .write_duplicate_retained_publish(8, b"delivered again")
@@ -855,7 +855,7 @@ async fn a_rejected_exactly_once_publish_is_read_again_and_recorded_once_it_is_a
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan_at(&broker.addr(), NonZeroU64::MIN, MqttQos::Qos2);
-    let (mut ingestor, mut connection) = subscribed_at(&plan, &host, &broker, 2).await;
+    let (mut ingestor, mut connection) = subscribed_at(plan, &host, &broker, 2).await;
     connection.write_publish_exactly_once(7, b"retried").await;
     let first = read_whole_batch(&mut ingestor, &host, 1).await;
     let first_positions = positions(&first);
@@ -890,7 +890,7 @@ async fn a_connection_sends_its_keep_alive_while_its_ingestor_reads_nothing() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("an MQTT ingestor opens without connecting");
     let grant = async {
@@ -922,7 +922,7 @@ async fn a_batch_of_a_whole_window_of_publishes_is_acknowledged_without_waiting_
     let broker = ScriptedBroker::start().await;
     let window = NonZeroU64::new(1_500).assured("1,500 is non-zero");
     let plan = acknowledged_plan(&broker.addr(), window);
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     for packet_id in 1..=1_500_u16 {
         connection.write_publish(packet_id, b"x").await;
     }
@@ -949,7 +949,7 @@ async fn an_acknowledgement_after_its_connection_ended_fails_and_drops_the_conne
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let (mut ingestor, mut connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     connection.write_publish(1, b"x").await;
     let read = read_whole_batch(&mut ingestor, &host, 1).await;
     drop(connection);
@@ -1016,7 +1016,7 @@ async fn every_downgraded_subscription_fails_before_the_ingestor_is_ready() {
             if !manual {
                 plan.acknowledgement = on_receipt();
             }
-            let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+            let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
                 .await
                 .assured("opening does not connect");
             let grant = async {
@@ -1087,7 +1087,7 @@ async fn cancelled_connection_setup_before_connack_releases_startup_resources() 
         let host = resolving_host(&fixture);
         let broker = ScriptedBroker::start().await;
         let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-        let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+        let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
             .await
             .assured("opening does not connect");
         if replacement {
@@ -1146,7 +1146,7 @@ async fn cancelled_subscription_setup_keeps_a_replacement_refusal() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
     let refusal = async {
@@ -1213,7 +1213,7 @@ async fn cancelled_subscription_setup_keeps_a_granted_publish() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
     let (mut connection, packet_id) =
@@ -1267,7 +1267,7 @@ async fn closing_pending_subscription_setup_releases_its_connection() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
     let mut connection = {
@@ -1303,7 +1303,7 @@ async fn an_accepted_retained_subscription_delivers_its_queued_publish() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let (mut ingestor, connection) = subscribed(&plan, &host, &broker).await;
+    let (mut ingestor, connection) = subscribed(plan, &host, &broker).await;
     ingestor
         .suspend()
         .await
@@ -1337,7 +1337,7 @@ async fn a_refused_subscription_cannot_become_ready_from_a_retained_session() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
     let refusal = async {
@@ -1388,7 +1388,7 @@ async fn a_refused_subscription_retires_before_a_new_grant() {
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
     let refusal = async {
@@ -1440,7 +1440,7 @@ async fn a_downgraded_subscription_retires_its_session_before_another_attempt() 
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
     let refused = async {
@@ -1533,7 +1533,7 @@ async fn an_instance_owing_its_session_a_retirement_retires_it_before_it_first_s
     let retirement = MqttSessionRetirement::outstanding();
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
         .with_first_connection_retirement(retirement.clone());
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
 
@@ -1565,7 +1565,7 @@ async fn an_instance_whose_session_owes_no_retirement_subscribes_on_its_first_co
     retirement.complete();
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
         .with_first_connection_retirement(retirement.clone());
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
 
@@ -1591,7 +1591,7 @@ async fn a_session_retirement_an_instance_could_not_finish_passes_to_the_next_in
     let retirement = MqttSessionRetirement::outstanding();
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
         .with_first_connection_retirement(retirement.clone());
-    let mut first = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut first = MqttTopicIngestor::open(plan.clone(), &host, 0)
         .await
         .assured("opening does not connect");
 
@@ -1615,7 +1615,7 @@ async fn a_session_retirement_an_instance_could_not_finish_passes_to_the_next_in
         .await
         .assured("closing an instance always succeeds");
 
-    let mut next = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut next = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
     assert!(matches!(
@@ -1645,7 +1645,7 @@ async fn a_subscription_setup_lost_after_retirement_retires_the_session_again() 
     let retirement = MqttSessionRetirement::outstanding();
     let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
         .with_first_connection_retirement(retirement.clone());
-    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
 

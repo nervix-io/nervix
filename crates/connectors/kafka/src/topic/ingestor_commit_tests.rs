@@ -111,7 +111,7 @@ pub(super) async fn subscribed_ingestor(
     host: &IngestorHost,
     commit: KafkaGroupCommit,
 ) -> KafkaTopicIngestor {
-    let mut ingestor = KafkaTopicIngestor::open(&plan(cluster, commit), host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(plan(cluster, commit), host, 0)
         .await
         .assured("librdkafka accepts the test consumer configuration");
     let resumed = ingestor
