@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
     ClientPooling, EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError,
-    RuntimeCapability,
+    IngestorEntityKind, KafkaIngestorEntity, RuntimeCapability,
 };
 
 #[rstest]
@@ -324,6 +324,51 @@ fn assert_emitter_buffers(bounds: DeclaredBounds) {
             overflow: BufferOverflow::Backpressure,
         }
     );
+}
+
+/// The answers the broker gives both sides mean the same there, and only an emitter has records the
+/// broker can refuse.
+#[test]
+fn each_entity_declares_what_the_brokers_answers_mean_to_it() {
+    let outcome = |answer, outcome| ExternalOutcomeDeclaration { answer, outcome };
+    let refused_access = outcome(
+        ExternalResponseCode::Number(403),
+        ConnectorOutcome::Misconfiguration,
+    );
+    let not_found = outcome(
+        ExternalResponseCode::Number(404),
+        ConnectorOutcome::Misconfiguration,
+    );
+    for declaration in [
+        RabbitMqQueueEmitter::CAPABILITIES,
+        RabbitMqExchangeEmitter::CAPABILITIES,
+    ] {
+        assert_eq!(declaration.external_code, Some(RABBITMQ_REPLY_CODES));
+    }
+    assert_eq!(
+        RABBITMQ_REPLY_CODES.outcomes,
+        &[
+            outcome(
+                ExternalResponseCode::Number(311),
+                ConnectorOutcome::RecordRejection,
+            ),
+            outcome(
+                ExternalResponseCode::Number(312),
+                ConnectorOutcome::RecordRejection,
+            ),
+            refused_access,
+            not_found,
+            outcome(
+                ExternalResponseCode::Text("PRECONDITION_FAILED - message size"),
+                ConnectorOutcome::RecordRejection,
+            ),
+        ]
+    );
+
+    let queue = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
+    assert_eq!(queue.external_outcomes(), &[refused_access, not_found]);
+    let undeclared = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic);
+    assert!(undeclared.external_outcomes().is_empty());
 }
 
 #[test]

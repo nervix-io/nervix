@@ -494,6 +494,29 @@ pub struct ExternalOutcomeDeclaration {
     pub outcome: ConnectorOutcome,
 }
 
+impl ExternalOutcomeDeclaration {
+    /// Returns the first outcome `declared` gives the driver's answer. Named and numeric codes
+    /// compare exactly. A text-only driver matches a declared fragment within its answer.
+    #[inline]
+    pub fn outcome_of(
+        declared: &[Self],
+        answer: ExternalResponseCode<'_>,
+    ) -> Option<ConnectorOutcome> {
+        for rule in declared {
+            let matches = match (rule.answer, answer) {
+                (ExternalResponseCode::Text(fragment), ExternalResponseCode::Text(text)) => {
+                    text.contains(fragment)
+                }
+                (declared, actual) => declared == actual,
+            };
+            if matches {
+                return Some(rule.outcome);
+            }
+        }
+        None
+    }
+}
+
 /// The codes an emitter's outside system answers a refused record or a failed write with, which
 /// the emitter's error route reads as `error.external_code`, in that system's own spelling.
 ///
@@ -512,22 +535,11 @@ pub struct ExternalCodeDeclaration {
 }
 
 impl ExternalCodeDeclaration {
-    /// Returns the first declared outcome for the driver's answer. Named and numeric codes
-    /// compare exactly. A text-only driver matches a declared fragment within its answer.
+    /// Returns the first declared outcome for the driver's answer, as
+    /// [`ExternalOutcomeDeclaration::outcome_of`] finds it.
     #[inline]
     pub fn outcome_of(self, answer: ExternalResponseCode<'_>) -> Option<ConnectorOutcome> {
-        for rule in self.outcomes {
-            let matches = match (rule.answer, answer) {
-                (ExternalResponseCode::Text(fragment), ExternalResponseCode::Text(text)) => {
-                    text.contains(fragment)
-                }
-                (declared, actual) => declared == actual,
-            };
-            if matches {
-                return Some(rule.outcome);
-            }
-        }
-        None
+        ExternalOutcomeDeclaration::outcome_of(self.outcomes, answer)
     }
 }
 

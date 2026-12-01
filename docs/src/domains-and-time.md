@@ -214,8 +214,16 @@ stop waits. Each count has its own unit:
 | `steps and batches in hand` | Steps a node was running, and batches it had queued, collected or buffered for a route |
 | `batches being delivered` | Batches a relay held for consumers that take them; a batch waiting for attached and for detached consumers counts once for each of the two |
 | `a relay admitting a batch` | The relay itself, once, when it took a batch while its node looked at what the domain held |
-| `records still to publish` | Records an emitter held to publish, the records of a publish on the wire included; a batch published in part counts whole until the rest of it is published |
+| `records still to publish` | Records an emitter held to publish and its connector had not confirmed, the records of a publish on the wire included |
 | `publishes on the wire` | Publish attempts an emitter had on the wire, each one attempt however many records it carries |
+
+An emitter's records are counted one by one, as `records still to publish` and as the undelivered
+records of a retry alike. A record counts until its connector confirms it as delivered, however much
+of its batch is left. A rejected record counts until its message error is handled, and a record a
+connector staged counts until its commit ends. What confirms a record is its connector's own, and a
+stop looks no further: an HTTP emitter confirms each record with its successful response, and a
+broker's emitter with what its `MODE` and its client wait for. A `DROP` of the emitter counts its
+undelivered records the same way.
 
 The counts of these states overlap. A record whose publish is on the wire is still to be published
 and is still part of the step that publishes it, so `STOP ENFORCE AFTER 0s;` can answer `cut by

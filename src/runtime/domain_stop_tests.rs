@@ -482,7 +482,7 @@ async fn one_record_on_the_wire_is_named_by_each_state_it_is_in() {
     runtime
         .inner
         .emitter_buffers
-        .insert(key.clone(), Arc::new(AtomicUsize::new(1)));
+        .insert(key.clone(), Arc::new(EmitterHeldMessages::counting(1, 1)));
     let _publish = EmitterConfirmationWaitGuard::begin(&runtime.emitter_confirmation_counter(&key));
 
     let enforced = StopTeardown {
@@ -523,7 +523,7 @@ async fn an_entity_has_one_count_of_each_kind_across_its_units() {
     for (unit, records) in [(Unit::SINGLE, 3), (Unit::FIRST_INSTANCE, 4)] {
         runtime.inner.emitter_buffers.insert(
             emitter_unit(&emitter, unit),
-            Arc::new(AtomicUsize::new(records)),
+            Arc::new(EmitterHeldMessages::counting(records, records)),
         );
     }
     let cut = |kind, items| StopCut {
@@ -548,5 +548,111 @@ async fn an_entity_has_one_count_of_each_kind_across_its_units() {
             cut(StopCutKind::EmitterRecordsInMotion, 4),
             cut(StopCutKind::EmitterUndelivered, 3),
         ]
+    );
+}
+
+/// A record its connector confirmed is no record the emitter holds, whatever else of its batch is
+/// left: neither ending of a stop counts it as cut.
+#[nervix_primitives::test]
+async fn a_stop_counts_only_the_records_an_emitter_has_not_delivered() {
+    use nervix_models::{EmitterName, StopCut, StopCutKind};
+
+    use super::super::emitter_supervision::EmitterRetryKind;
+
+    let runtime = Runtime::default();
+    let name = named::<EmitterName>("published");
+    let emitter = NodeRef::new(nervix_models::ModelKind::Emitter, name.clone());
+    runtime.inner.emitter_buffers.insert(
+        emitter_unit(&emitter, Unit::SINGLE),
+        Arc::new(EmitterHeldMessages::counting(3, 2)),
+    );
+    let cut = |kind| StopCut {
+        entity: emitter.clone(),
+        kind,
+        items: 2,
+    };
+    let teardown = |enforced| StopTeardown {
+        start_version: 1,
+        enforced,
+    };
+
+    let moving = runtime.teardown_cuts(&domain(DOMAIN), teardown(true));
+    assert_eq!(moving.list(), [cut(StopCutKind::EmitterRecordsInMotion)]);
+
+    runtime.record_emitter_retry_with_backoff(
+        &domain(DOMAIN),
+        &name,
+        "unreachable",
+        std::time::Duration::from_secs(60),
+        EmitterRetryKind::Infrastructure,
+    );
+    for enforced in [false, true] {
+        let held = runtime.teardown_cuts(&domain(DOMAIN), teardown(enforced));
+        assert_eq!(held.list(), [cut(StopCutKind::EmitterUndelivered)]);
+    }
+}
+
+/// An emitter whose batch has no undelivered record left still has to finish it. Until then it
+/// holds the stop's drain open, and no ending counts a record of it.
+#[nervix_primitives::test]
+async fn an_emitter_holds_the_drain_open_until_it_finished_a_batch_of_delivered_records() {
+    use nervix_interconnect::domain_stop::{StopWaitEntry, StopWaitKind};
+    use nervix_models::EmitterName;
+
+    use super::super::emitter_supervision::EmitterRetryKind;
+
+    let runtime = Runtime::default();
+    let name = named::<EmitterName>("published");
+    let emitter = NodeRef::new(nervix_models::ModelKind::Emitter, name.clone());
+    let counts = |held| {
+        runtime.inner.emitter_buffers.insert(
+            emitter_unit(&emitter, Unit::SINGLE),
+            Arc::new(EmitterHeldMessages::counting(held, 0)),
+        );
+    };
+    let teardown = |enforced| StopTeardown {
+        start_version: 1,
+        enforced,
+    };
+
+    counts(3);
+    let view = runtime.observe_stopping_domain(&domain(DOMAIN));
+    assert!(view.moving(), "the batch is not finished");
+    assert_eq!(
+        view.entries,
+        [StopWaitEntry {
+            entity: Some(emitter.clone()),
+            kind: StopWaitKind::EmitterBuffer,
+            items: 0,
+        }]
+    );
+    for enforced in [false, true] {
+        assert!(
+            runtime
+                .teardown_cuts(&domain(DOMAIN), teardown(enforced))
+                .is_empty()
+        );
+    }
+
+    // What a retry holds is no motion, so a retry with nothing undelivered is nothing to report.
+    runtime.record_emitter_retry_with_backoff(
+        &domain(DOMAIN),
+        &name,
+        "unreachable",
+        std::time::Duration::from_secs(60),
+        EmitterRetryKind::Infrastructure,
+    );
+    let view = runtime.observe_stopping_domain(&domain(DOMAIN));
+    assert!(!view.moving());
+    assert!(view.entries.is_empty());
+
+    let runtime = Runtime::default();
+    runtime.inner.emitter_buffers.insert(
+        emitter_unit(&emitter, Unit::SINGLE),
+        Arc::new(EmitterHeldMessages::default()),
+    );
+    assert!(
+        !runtime.observe_stopping_domain(&domain(DOMAIN)).moving(),
+        "an emitter that holds nothing is at rest"
     );
 }

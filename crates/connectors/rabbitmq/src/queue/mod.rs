@@ -4,9 +4,9 @@
 //!
 //! - **Owns.** The queue ingestor: the consumer and prefetch window it reads through, the AMQP
 //!   headers it reads and per-delivery acknowledgement and requeue; and the queue emitter, which
-//!   publishes through the shared publisher to the default exchange.
+//!   publishes through the shared publisher to the default exchange and looks its queue up.
 //! - **Depends on.** The connector contract, vocabulary values, the node resolver, the crate's
-//!   connection and publisher, `error-stack`, Tokio and `lapin`.
+//!   connection, answer owner and publisher, `error-stack`, Tokio and `lapin`.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 

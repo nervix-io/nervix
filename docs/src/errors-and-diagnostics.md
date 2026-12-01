@@ -1039,15 +1039,29 @@ broker host where one is involved. An overdue step keeps the elapsed `connect_ti
 typed cause. The address refusal never repeats the address, which can carry credentials, and the
 CREATE-time check of the same address keeps the same typed reason beneath the client's key error. A step of opening the entity's channel that fails or runs out of the same deadline is
 reported beneath the ingestor's or emitter's own context for that step, with the elapsed deadline as its
-typed cause and its text leading the report. The ingestor keeps these beneath its connect and resume
-contexts, so `DESCRIBE INGESTOR` shows the deepest cause, such as the resolver's own lookup error or
-the deadline that ran out. The emitter changes them into a configuration failure for an invalid
-address, CA file, client identity or deadline key and an initialization failure otherwise, leading
-with the failure's chain, down to a `connect_timeout_ms` it ran out of, which `DESCRIBE EMITTER`
-shows. Neither
+typed cause and its text leading the report. A handshake or a channel step the broker ended with an
+answer, by closing the connection or the channel, keeps that answer, a `BrokerAnswer` with its reply
+code and text, as the typed cause beneath the step. The ingestor keeps these beneath its connect and
+resume contexts, so `DESCRIBE INGESTOR` shows the deepest cause, such as the resolver's own lookup
+error, the deadline that ran out or the broker's answer. The emitter changes them into a
+configuration failure for an invalid address, CA file, client identity or deadline key and an
+initialization failure otherwise, leading with the failure's chain, down to the broker's answer or a
+`connect_timeout_ms` it ran out of, which `DESCRIBE EMITTER` shows. Neither
 attaches credentials from the address. A `NO ACK` round trip that runs out of the client's
 `timeout_ms` fails the write as a publish failure with the elapsed deadline as its typed cause and
 its text leading the report.
+
+The crate reads every answer of the broker once, against the outcomes RabbitMQ's vocabulary
+declares, and changes it into the contract's own classification where the answer still has its type.
+A 403 or 404 close is `IngestorError::Misconfigured`, `EmitterLifecycleError::ResumeMisconfigured`
+or `EmitterWriteError::Misconfigured`, and any other close keeps the operation's own failure, so a
+virtual host the broker does not have or does not let the user into, 530 `NOT_ALLOWED`, is a resume
+failure. A queue or an exchange the broker answers a lookup for is `EntityVerificationError`:
+`Missing` for 404, `Refused` for 403 and `Unavailable` for anything else, an elapsed deadline
+included, each naming the entity and keeping its cause. A queue ingestor's consumer is that lookup,
+and an answer that decides nothing stays its `RabbitMqQueueIngestorError::Consume`. A publish
+answered with 404 keeps `MissingExternalEntity` beneath its misconfigured write, naming the exchange.
+A resume or a write the broker answered carries the reply code as its external code.
 
 RabbitMQ consumption keeps a failed Lapin receive, ACK or NACK as the typed cause beneath
 `RabbitMqQueueIngestorError`; the host reports that chain through its ordinary ingestor-failure boundary.
@@ -1062,9 +1076,14 @@ A RabbitMQ publish that ends with the broker closing the emitter's channel is cl
 broker's own reason, which the emitter reads from its connection. A refusal of a message body larger
 than `max_message_size` is a `RabbitMqRecordError`, owned by the RabbitMQ emitter, which carries the
 body size and the limit as typed fields and becomes a record rejection of that message with class
-`refused` and operation `publish`, reaching every member of a batch message. Any other close, a
+`destination_limit` and operation `publish`, reaching every member of a batch message. Its close
+carries the 406 of every failed precondition, so the declared reply text is what identifies it. A
+close with 403 or 404 fails the attempt as a misconfiguration, which the emitter retries after its
+policy's `MAX`. Any other close, a
 lost connection, and a close whose reason never arrives fail the attempt as an infrastructure
-failure, which the emitter retries on its backoff.
+failure, which the emitter retries on its backoff. A write the broker answered keeps that
+`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RabbitMQ answered 403:
+ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`.
 
 A message the broker returns unrouted under `MANDATORY`, carried by a publisher confirm under `ACK` or
 before the round trip that ends a `NO ACK` write, is a record rejection with class `refused` and
@@ -1078,11 +1097,13 @@ across the bounded confirmation window rather than to the confirm carrying them.
 return keeps its reply code and text in `RabbitMqConfirmationError`; a nack or disabled confirms
 uses that same typed owning context. No payload is included. An incomplete mandatory attribution
 is an infrastructure failure, including during size-refusal recovery, so an unresolved positive
-answer cannot disappear when the publisher replaces its channel. An exchange emitter whose passive check
-finds no exchange fails to open with `EmitterOpenError::MissingExternalEntity`, naming the exchange
-and keeping the broker's `NOT_FOUND` answer, a `lapin::Error`, as its typed cause; `DESCRIBE EMITTER`
-shows it as `RabbitMQ exchange '<name>' does not exist`. Any other failure of that check is an
-initialization failure. Both are retried on the emitter's backoff.
+answer cannot disappear when the publisher replaces its channel. An emitter whose passive check
+finds no queue or exchange fails its verification with `EntityVerificationError::Missing`, naming it
+and keeping the broker's `NOT_FOUND` answer, a `BrokerAnswer`, as its typed cause; `DESCRIBE EMITTER`
+shows it as `RabbitMQ queue '<name>' does not exist` or `RabbitMQ exchange '<name>' does not exist`
+on its `misconfigured:` line. A check that runs out of `connect_timeout_ms`, or that the connection
+fails, decides nothing and is retried on the emitter's backoff, and `DESCRIBE EMITTER` shows it with
+its cause.
 
 The registry refuses a `ROUTING KEY` that does not compute an exact, non-null, non-sensitive
 `STRING` as `ConnectorDeclarationIssue::EnvelopeValue`, the issue envelope values share, with the
