@@ -10,7 +10,7 @@
     nervix::layer(data_plane, reason = "owns the paced ingestor loop")
 )]
 
-use super::{super::super::reconnect_backoff::connector_retry_delay, *};
+use super::*;
 
 #[async_trait]
 #[cfg_attr(
@@ -30,13 +30,12 @@ pub(super) trait PacedIngestorLoopServices: IngestorLoopServices {
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<bool>;
     fn should_skip_poll(&self) -> bool;
-    fn maximum_retry_delay(&self) -> Duration;
+    /// What a scenario's test peer answers the next resume, absent while it refuses nothing.
     #[cfg(feature = "testing")]
-    fn refused_credentials(&self) -> bool {
-        false
+    fn resume_fault(&self) -> Option<crate::fault_injection::IngestorResumeFault> {
+        None
     }
-    /// Publishes a failed poll's or resume's `reason`, with the back-off hint a poll's answer
-    /// stated.
+    /// Publishes a failed poll's `reason`, with the back-off hint its answer stated.
     fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>);
 }
 
@@ -58,16 +57,12 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
         self.quiesce.should_skip_poll()
     }
 
-    fn maximum_retry_delay(&self) -> Duration {
-        self.runtime.inner.data_plane.reconnect_max()
-    }
-
     #[cfg(feature = "testing")]
-    fn refused_credentials(&self) -> bool {
+    fn resume_fault(&self) -> Option<crate::fault_injection::IngestorResumeFault> {
         self.runtime
             .inner
             .fault_injection
-            .ingestor_credentials_refused(&self.ingestor)
+            .ingestor_resume_fault(&self.ingestor)
     }
 
     fn record_poll_error(&self, reason: String, hint: Option<BackoffHint>) {
@@ -89,7 +84,7 @@ pub(super) async fn prepare_paced_ingestor<C, H>(
     ready: &mut bool,
     failed_poll: &mut bool,
     shutdown: &mut watch::Receiver<bool>,
-    error_retry: Duration,
+    retry: &mut IngestorRetryCadence,
 ) -> PacedIngestorAction
 where
     C: IngestorConnector,
@@ -127,12 +122,9 @@ where
         *failed_poll = false;
         flush_paced_ingestor(host).await;
         #[cfg(feature = "testing")]
-        let resumed = if host.refused_credentials() {
-            Err(crate::fault_injection::IngestorCredentialsRefused::report(
-                C::KIND,
-            ))
-        } else {
-            resume_ingestor(connector, connector_host).await
+        let resumed = match host.resume_fault() {
+            Some(fault) => Err(fault.report(C::KIND)),
+            None => resume_ingestor(connector, connector_host).await,
         };
         #[cfg(not(feature = "testing"))]
         let resumed = resume_ingestor(connector, connector_host).await;
@@ -155,16 +147,9 @@ where
             Err(error) => {
                 *ready = false;
                 host.mark_unready();
-                let misconfigured =
-                    error.current_context().outcome() == ConnectorOutcome::Misconfiguration;
-                let delay =
-                    connector_retry_delay(misconfigured, error_retry, host.maximum_retry_delay());
-                if misconfigured || error.contains::<EntityVerificationError>() {
-                    host.record_transport_failure(&error, delay);
-                    host.report_error(format!("{error:#}"));
-                } else {
-                    host.record_poll_error(format!("{error:#}"), None);
-                }
+                let delay = retry.take_wait().after(&error);
+                host.record_transport_failure(&error, delay);
+                host.report_error(format!("{error:#}"));
                 return if wait_for_paced_retry(host, shutdown, delay).await {
                     PacedIngestorAction::Restart
                 } else {
@@ -190,7 +175,7 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
     mut cadence: D,
     intake_batch: NonZeroUsize,
     mut shutdown: watch::Receiver<bool>,
-    error_retry: Duration,
+    mut retry: IngestorRetryCadence,
 ) where
     C: PacedIngestorConnector,
     H: PacedIngestorLoopServices,
@@ -218,7 +203,7 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
             &mut ready,
             &mut failed_poll,
             &mut shutdown,
-            error_retry,
+            &mut retry,
         )
         .await;
         match preparation {
@@ -298,13 +283,14 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 };
                 host.record_poll(outcome, elapsed);
                 failed_poll = false;
+                retry.reset();
                 poll
             }
             Err(error) => {
                 host.record_poll(IngestorReadOutcome::Failed, elapsed);
                 failed_poll = true;
                 if error.current_context().outcome() == ConnectorOutcome::Misconfiguration {
-                    let delay = host.maximum_retry_delay();
+                    let delay = retry.take_wait().after(&error);
                     host.record_transport_failure(&error, delay);
                     host.report_error(format!("{error:#}"));
                     if !wait_for_paced_retry(&mut host, &mut shutdown, delay).await {

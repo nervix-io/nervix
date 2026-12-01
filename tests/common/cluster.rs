@@ -4246,6 +4246,10 @@ impl Cluster {
         self.fault_injection.refuse_ingestor_credentials(ingestor);
     }
 
+    pub(crate) fn refuse_ingestor_connection_on_all_nodes(&self, ingestor: &str) {
+        self.fault_injection.refuse_ingestor_connection(ingestor);
+    }
+
     pub(crate) async fn wait_for_interconnect_status(
         &self,
         node_id: &str,

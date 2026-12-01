@@ -42,7 +42,7 @@ use super::{
     IngestorConnectorStartError, IngestorStartError,
     connector::{
         BrokerIngestorInstance, BrokerIngestorPolicy, IngestorInstance, IngestorIntakePolicy,
-        IngestorStart, PacedIngestorInstance,
+        IngestorStart, PacedIngestorInstance, cadence::IngestorRetryCadence,
     },
     connector_host::IngestorEntityServices,
 };
@@ -380,6 +380,7 @@ impl Runtime {
         Ok(IngestorStart {
             instance,
             intake: IngestorIntakePolicy::declared(declared, acknowledgement),
+            retry: IngestorRetryCadence::policy(acknowledgement, self.inner.data_plane),
             client_mounts,
             domain_offsets,
             connector_host,

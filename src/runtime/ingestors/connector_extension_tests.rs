@@ -51,6 +51,13 @@ pub(super) const PACED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::decl
     IngestorAckPolicy::None,
 );
 
+/// The policy the fixture's hosts service a held transport again by, whose every wait is shorter
+/// than a tenth of a second.
+const HELD_TRANSPORT_POLICY: ParsedRetryPolicy = ParsedRetryPolicy {
+    backoff: Duration::from_millis(10),
+    max_backoff: Duration::from_millis(40),
+};
+
 /// A running domain whose endpoint ingestor `event_source` unfolds every payload on the extension
 /// workers of a single-worker executor, and a subscriber to the relay `events` it feeds.
 pub(super) struct UnfoldingDomain {
@@ -209,6 +216,7 @@ impl UnfoldingDomain {
                 Unit::SINGLE,
             ),
             intake,
+            retry: super::tests::cadence_of(HELD_TRANSPORT_POLICY),
             general_error_policy: plan.ingestor.general_error_policy.clone(),
             rate_limit,
             connector_host,
@@ -1114,4 +1122,125 @@ async fn a_pause_meets_a_composed_units_waiting_intake_as_its_entity_declares() 
         fixture.finish().await;
     }
     for_every_composed_intake!(check);
+}
+
+/// Session control of a transport whose every service fails, which records when each started.
+pub(super) struct FailingHold {
+    pub(super) services: watch::Sender<Vec<Instant>>,
+}
+
+#[async_trait]
+impl IngestorReadHold for FailingHold {
+    async fn maintain(&mut self, _until: Option<Instant>) -> Report<IngestorError> {
+        self.services
+            .send_modify(|services| services.push(Instant::now()));
+        Report::new(IngestorError::Read { connector: "fake" })
+    }
+}
+
+/// Asserts that the services of a failing hold waited on the fixture's policy, and that `status`
+/// shows the failure with the policy's longest wait.
+fn assert_serviced_on_the_cadence(services: &[Instant], status: &IngestorStatus) {
+    for (pair, wait) in services.windows(2).zip([10, 20, 40, 40]) {
+        let waited = pair[1].duration_since(pair[0]);
+        assert!(
+            waited >= Duration::from_millis(wait),
+            "a service started {waited:?} after the failed one before it, below {wait} ms"
+        );
+    }
+    let shown = status
+        .connection
+        .snapshot()
+        .assured("a failed service is shown until a batch is confirmed");
+    assert_eq!(shown.error, "failed to read from fake ingestor");
+    let retry = shown
+        .retry
+        .as_ref()
+        .assured("a failed service is shown with the wait before the next one");
+    assert_eq!(retry.reconnect.backoff, HELD_TRANSPORT_POLICY.max_backoff);
+    assert_eq!(retry.outcome, ConnectorOutcome::Transient);
+}
+
+/// A failed service of the transport judged nothing of the batch that waits for the extension
+/// workers, so the batch waits on and the host services the transport again on the ingestor's retry
+/// cadence, showing each failure with the wait before the next service.
+#[nervix_primitives::test]
+async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_and_shown() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+    let status = host.status.clone();
+    let (services, mut serviced) = watch::channel(Vec::new());
+
+    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let taken_in = nervix_primitives::task::spawn(async move {
+        let mut hold = FailingHold { services };
+        let payload = br#"{"user_id":7}"#.to_vec();
+        let intake = host
+            .intake_unacknowledged(
+                vec![IngestorIntakeMessage {
+                    payload: &payload,
+                    metadata: IngestMetadataRow::headers(
+                        &NoIngestHeaders,
+                        &nervix_connector::NoIngestMetadata(0),
+                    ),
+                }],
+                Some(&mut hold),
+            )
+            .await;
+        (host, intake)
+    });
+    let services = nervix_primitives::time::timeout(
+        Duration::from_secs(10),
+        serviced.wait_for(|services| services.len() >= 5),
+    )
+    .await
+    .expect("the host services the transport again after each failure")
+    .expect("the hold publishes its services while the intake runs")
+    .clone();
+    assert_serviced_on_the_cadence(&services, &status);
+
+    filled.release().await;
+    let (_host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
+        .await
+        .expect("the batch is unfolded once the extension workers have room")
+        .expect("the intake task does not panic");
+    assert!(
+        matches!(intake, Ok(())),
+        "a failed service fails nothing of the batch: {intake:?}"
+    );
+    assert_eq!(
+        fixture.delivered_user_ids(1).await,
+        vec![Some(RuntimeValue::I64(7))]
+    );
+    fixture.finish().await;
+}
+
+/// A hold for the unit's allowance services the transport again on the same cadence, and lasts as
+/// long as the allowance needs whatever the services answered.
+#[nervix_primitives::test]
+async fn a_failed_service_of_an_allowance_hold_is_tried_again_on_the_cadence_and_shown() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+    let status = host.status.clone();
+    let (services, serviced) = watch::channel(Vec::new());
+    let mut hold = FailingHold { services };
+
+    let until = Instant::now() + Duration::from_secs(1);
+    let held = host.hold_intake(until, Some(&mut hold)).await;
+    assert!(
+        matches!(held, Ok(())),
+        "a failed service ends no hold: {held:?}"
+    );
+    assert!(Instant::now() >= until);
+    let services = serviced.borrow().clone();
+    assert!(
+        services.len() >= 5,
+        "the transport is serviced again for as long as the hold lasts: {services:?}"
+    );
+    assert_serviced_on_the_cadence(&services, &status);
+    fixture.finish().await;
 }

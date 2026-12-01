@@ -4,13 +4,18 @@
 //!
 //! - **Owns.** Reading the server a client's entries name: its address, the settings Redis is set
 //!   up with, its TLS and the `connect_timeout_ms` that bounds opening a connection. Opening one
-//!   connection to it: the name's lookup, the address attempts and TLS. Why a client or one of its
-//!   connections could not be opened.
+//!   connection to it: the name's lookup, the address attempts, in turn or all at once as the
+//!   caller asks, and TLS. Why a client or one of its connections could not be opened.
 //! - **Depends on.** The connector contract's client configuration, deadlines and replacement-CA
-//!   TLS, the node's DNS resolver and bounded executor, the Redis driver's address parser and
-//!   connection settings, `tokio-rustls`, and the primitive boundary's sockets and timers.
+//!   TLS, the node's DNS resolver, bounded executor and outward TLS policy, the Redis driver's
+//!   address parser and connection settings, `tokio-rustls`, `error-stack`, `futures-util`'s race
+//!   of address attempts, Tokio's I/O traits, and the primitives boundary's sockets and timers.
 //! - **Must not know.** Subscriptions, command connections, the pool that keeps them, the host, or
 //!   what Redis's protocol carries on a connection.
+//!
+//! Current boundary violation: `RedisClientError` also carries the command pool's own failures,
+//! `MissingNodeResolver`, `InvalidPoolLifetime`, `CommandSetup` and `CommandCheck`. The pool's
+//! module decides what they mean, so they belong to an error of that module above this one.
 
 #![cfg_attr(
     nervix_lint,

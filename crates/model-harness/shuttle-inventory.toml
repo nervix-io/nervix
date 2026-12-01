@@ -275,6 +275,7 @@ checks = [
   "runtime::ingestors::connector::tests::shuttle_individual_settlement_keeps_admitted_graph_work_until_transport_recovery",
   "runtime::ingestors::connector::shuttle_tests::shuttle_an_instance_handoff_leaves_a_sibling_running_and_cannot_release_its_replacement",
   "runtime::ingestors::connector::shuttle_tests::shuttle_broker_ingestor_observes_engagement_during_dispatch",
+  "runtime::ingestors::connector::shuttle_tests::shuttle_every_failed_attempt_waits_on_the_one_cadence_beside_quiesce_changes_and_a_stop",
   "runtime::ingestors::connector::shuttle_tests::shuttle_paced_ingestor_observes_engagement_during_dispatch",
   "runtime::ingestors::connector::shuttle_tests::shuttle_request_ingestor_observes_engagement_during_dispatch",
   "runtime::kafka_offset_state::tests::shuttle_checks::shuttle_a_committed_offset_proceeds_while_the_assignment_barrier_is_held",

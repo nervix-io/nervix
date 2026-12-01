@@ -5,9 +5,12 @@
 //! - **Owns.** Protocol setup, the channel or pattern subscription and Redis's confirmation of it,
 //!   the sole RESP reader and the messages it parses, its bounded message handoff, idle probes on
 //!   the same socket, and ending the reader before its ingestor resumes another connection.
-//! - **Depends on.** Redis's command encoder and asynchronous RESP parser, validated deadlines,
-//!   and the primitive boundary's bounded channel, task and timers.
-//! - **Must not know.** Runtime hosts, graph state, quiesce policy, branches or Plexus.
+//! - **Depends on.** An open stream to the server, Redis's command encoder and asynchronous RESP
+//!   parser with its `combine` decoder, the vocabulary's subscription target, validated deadlines,
+//!   the operation budget an idle interval is spent from, `error-stack`, the recovery classes,
+//!   Tokio's I/O traits, and the primitives boundary's bounded channel, task and timers.
+//! - **Must not know.** How its stream was resolved, dialled or secured, runtime hosts, graph
+//!   state, quiesce policy, branches or Plexus.
 
 #![cfg_attr(
     nervix_lint,

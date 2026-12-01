@@ -888,6 +888,93 @@ Feature: Resource version bindings
       | 1            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
       | 3            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
 
+  Scenario Outline: A signaling protocol is refused before it is stored when its version does not describe its messages on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "described" containing
+      """
+      {
+        "signaling.proto": "syntax = \"proto3\";\npackage nervix.test;\n\nmessage Subscribe {\n  uint32 id = 1;\n}\n\nmessage Ack {\n  uint32 id = 1;\n}\n"
+      }
+      """
+    And node "node-1" has resource directory "undescribed" containing
+      """
+      {
+        "signaling.proto": "syntax = \"proto3\";\npackage nervix.test;\n\nmessage Subscribe {\n  uint32 id = 1;\n}\n"
+      }
+      """
+    And node "node-1" has resource directory "malformed" containing
+      """
+      {
+        "signaling.proto": "message without a body"
+      }
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE proto_bundle;
+      UPLOAD RESOURCE proto_bundle VERSION '{{described}}';
+      UPLOAD RESOURCE proto_bundle VERSION '{{undescribed}}';
+      UPLOAD RESOURCE proto_bundle VERSION '{{malformed}}';
+      """
+    And these Plexus commands fail with "invalid SIGNALING PROTOCOL 'protobuf_subscribe' in domain '{{domain}}': failed to load the protobuf descriptors of signaling protocol 'protobuf_subscribe': protobuf message 'nervix.test.Ack' was not found"
+      """
+      CREATE SIGNALING PROTOCOL protobuf_subscribe
+        FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 2
+          CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+          SEND MESSAGE 'nervix.test.Subscribe'
+          WAIT MESSAGE 'nervix.test.Ack'
+        ON CONNECT
+        SEND JAQ '{id: 1}'
+        WAIT JAQ '.id == 1'
+        TIMEOUT 5s;
+      """
+    And these Plexus commands fail with "invalid SIGNALING PROTOCOL 'protobuf_subscribe' in domain '{{domain}}': failed to load the protobuf descriptors of signaling protocol 'protobuf_subscribe': failed to compile protobuf resource 'proto_bundle' version 3"
+      """
+      CREATE SIGNALING PROTOCOL protobuf_subscribe
+        FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 3
+          CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+          SEND MESSAGE 'nervix.test.Subscribe'
+          WAIT MESSAGE 'nervix.test.Ack'
+        ON CONNECT
+        SEND JAQ '{id: 1}'
+        WAIT JAQ '.id == 1'
+        TIMEOUT 5s;
+      """
+    # Nothing of the refused statements was stored, so the name is still free.
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SIGNALING PROTOCOL protobuf_subscribe
+        FORMAT PROTOBUF USING RESOURCE proto_bundle VERSION 1
+          CONFIG {'file' = 'signaling.proto', 'include' = '.'}
+          SEND MESSAGE 'nervix.test.Subscribe'
+          WAIT MESSAGE 'nervix.test.Ack'
+        ON CONNECT
+        SEND JAQ '{id: 1}'
+        WAIT JAQ '.id == 1'
+        TIMEOUT 5s;
+      START;
+      """
+    And these Plexus commands fail with "invalid SIGNALING PROTOCOL 'protobuf_subscribe' in domain '{{domain}}': failed to load the protobuf descriptors of signaling protocol 'protobuf_subscribe': protobuf message 'nervix.test.Ack' was not found"
+      """
+      REBIND RESOURCE proto_bundle TO VERSION 2 FOR SIGNALING PROTOCOL protobuf_subscribe;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE SIGNALING PROTOCOL protobuf_subscribe;
+      """
+    Then the last command output contains
+      """
+      PROTOBUF USING RESOURCE proto_bundle VERSION 1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @slots_3
   Scenario Outline: Pinned bindings keep their version through uploads, dynamic alterations and a cluster restart
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

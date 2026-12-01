@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Loopback servers, plain, secure and silent, the authority and certificate a secure
 //!   one presents, and the algorithms it offers.
-//! - **Depends on.** The connector's DNS fixture, rcgen, rustls's server side and Tokio's sockets.
+//! - **Depends on.** The connector's DNS fixture, the outward policy's algorithm names, rcgen,
+//!   rustls's server side, and the primitives boundary's sockets and tasks.
 //! - **Must not know.** Subscriptions, the command pool, or a real Redis server.
 
 use std::{

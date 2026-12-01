@@ -3,10 +3,12 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** An echo dependency behind the proxy, a stand-in Pulsar broker that answers one topic
-//!   lookup, the clients that reach them, and when the dependency read what they wrote.
+//!   lookup or writes the frames a test gives it, the clients that reach them, and when the
+//!   dependency read what they wrote.
 //! - **Depends on.** The stallable TCP proxy, Tokio's TCP sockets and codecs, the Pulsar frame
 //!   codec and the primitives boundary's monotonic clock.
-//! - **Must not know.** Scenario state or any connector's protocol beyond a Pulsar topic lookup.
+//! - **Must not know.** Scenario state or any connector's protocol beyond a Pulsar topic lookup and
+//!   what a broker says of a producer it created or closed.
 
 use std::{
     io,
@@ -26,8 +28,8 @@ use nervix_primitives::{
 use pulsar::message::{
     Codec as PulsarCodec, Message as PulsarFrame,
     proto::{
-        BaseCommand, CommandLookupTopic, CommandLookupTopicResponse, CommandProducerSuccess,
-        base_command::Type as CommandType,
+        BaseCommand, CommandCloseProducer, CommandLookupTopic, CommandLookupTopicResponse,
+        CommandProducerSuccess, base_command::Type as CommandType,
         command_lookup_topic_response::LookupType as TopicLookupType,
     },
 };
@@ -518,30 +520,115 @@ async fn a_pulsar_proxy_advertises_itself_in_topic_lookup_answers() {
         .assured("the stand-in broker answers without panicking");
 }
 
-#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pulsar_pause_waits_for_the_ready_reply_to_reach_the_client() {
-    struct BrokerPort(u16);
-    impl Drop for BrokerPort {
-        fn drop(&mut self) {
-            release_test_ports(&[self.0]);
+/// The port of a stand-in broker, held from the pool until the test ends.
+struct BrokerPort(u16);
+
+impl Drop for BrokerPort {
+    fn drop(&mut self) {
+        release_test_ports(&[self.0]);
+    }
+}
+
+/// One client connected through a Pulsar proxy to a stand-in broker, which writes what its test
+/// gives it.
+struct PulsarConnection {
+    proxy: StallableTcpProxy,
+    broker: Framed<TcpStream, PulsarCodec>,
+    client: Framed<TcpStream, PulsarCodec>,
+    _port: BrokerPort,
+}
+
+impl PulsarConnection {
+    async fn open() -> Self {
+        let port =
+            BrokerPort(crate::port_pool::next_port().assured("the broker reserves its port"));
+        let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, port.0))
+            .await
+            .assured("the stand-in broker binds");
+        let address = broker
+            .local_addr()
+            .assured("the bound broker has an address");
+        let proxy = StallableTcpProxy::start_pulsar(address.ip().to_string(), address.port())
+            .await
+            .assured("the Pulsar proxy starts");
+        let client = TcpStream::connect(proxy.local_addr())
+            .await
+            .assured("the client connects to the proxy");
+        let (upstream, _) = broker.accept().await.assured("the proxy connects upstream");
+        Self {
+            proxy,
+            broker: Framed::new(upstream, PulsarCodec),
+            client: Framed::new(client, PulsarCodec),
+            _port: port,
         }
     }
-    let port = BrokerPort(crate::port_pool::next_port().assured("the broker reserves its port"));
-    let broker = TcpListener::bind((Ipv4Addr::LOCALHOST, port.0))
+}
+
+/// A scenario writes its next record only once its client can know that the broker closed the
+/// producer, so the close counts from when the proxy wrote it to a client that is still connected.
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pulsar_producer_close_is_observed_once_it_reached_a_connected_client() {
+    let PulsarConnection {
+        proxy,
+        mut broker,
+        mut client,
+        _port,
+    } = PulsarConnection::open().await;
+    let closed = proxy.pulsar_producer_closed(OUTCOME_BOUND);
+    tokio::pin!(closed);
+    assert!(
+        futures_util::poll!(&mut closed).is_pending(),
+        "the broker closed no producer yet"
+    );
+
+    let close = PulsarFrame {
+        command: BaseCommand {
+            r#type: i32::from(CommandType::CloseProducer),
+            close_producer: Some(CommandCloseProducer {
+                producer_id: 3,
+                request_id: u64::MAX,
+            }),
+            ..Default::default()
+        },
+        payload: None,
+    };
+    broker
+        .send(close.clone())
         .await
-        .assured("the stand-in broker binds");
-    let address = broker
-        .local_addr()
-        .assured("the bound broker has an address");
-    let proxy = StallableTcpProxy::start_pulsar(address.ip().to_string(), address.port())
+        .assured("the broker closes the producer");
+    closed
+        .as_mut()
         .await
-        .assured("the Pulsar proxy starts");
-    let client = TcpStream::connect(proxy.local_addr())
+        .assured("the close reaches the connected client");
+    let observed = timeout(OUTCOME_BOUND, client.next())
         .await
-        .assured("the client connects to the proxy");
-    let (upstream, _) = broker.accept().await.assured("the proxy connects upstream");
-    let mut broker = Framed::new(upstream, PulsarCodec);
-    let mut client = Framed::new(client, PulsarCodec);
+        .assured("the close was written to the client")
+        .assured("the proxy remains connected")
+        .assured("the close remains a complete frame");
+    assert_eq!(
+        observed.command, close.command,
+        "a close retains every command field"
+    );
+
+    drop(client);
+    drop(broker);
+    timeout(OUTCOME_BOUND, first_connection_ended(&proxy))
+        .await
+        .assured("the proxy records the end of a connection both peers closed");
+    assert!(
+        proxy.pulsar_producer_closed(Duration::ZERO).await.is_err(),
+        "a client that left has no producer to register again"
+    );
+}
+
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pulsar_pause_waits_for_the_ready_reply_to_reach_the_client() {
+    let PulsarConnection {
+        proxy,
+        mut broker,
+        mut client,
+        _port,
+    } = PulsarConnection::open().await;
     let pause = proxy.pause_pulsar_after_producer_ready(OUTCOME_BOUND);
     tokio::pin!(pause);
     assert!(

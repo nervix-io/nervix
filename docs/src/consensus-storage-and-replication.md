@@ -612,8 +612,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_5b01c1954612d929_logs`, `raft_5b01c1954612d929_meta`, `raft_5b01c1954612d929_state` and
-`raft_5b01c1954612d929_snapshots`, named by the stored-shape marker `5b01c1954612d929` ([Keyspace
+`raft_f29950670612b236_logs`, `raft_f29950670612b236_meta`, `raft_f29950670612b236_state` and
+`raft_f29950670612b236_snapshots`, named by the stored-shape marker `f29950670612b236` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -655,7 +655,7 @@ host, membership, runtime, shutdown, operational (trace export and web console p
 announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
 and the leader term that recorded it. Its state metadata
-requires the current `ClusterState` encoding, 69. The state carries the runtime publication
+requires the current `ClusterState` encoding, 70. The state carries the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster

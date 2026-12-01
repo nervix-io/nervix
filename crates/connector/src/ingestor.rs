@@ -294,6 +294,9 @@ pub enum IngestorError {
     Suspend { connector: &'static str },
     #[error("failed to resume {connector} ingestor")]
     Resume { connector: &'static str },
+    /// A read found no transport to read from, so the host takes it up again before the next one.
+    #[error("the {connector} ingestor lost its transport and has to take it up again")]
+    ResumeRequired { connector: &'static str },
     #[error("failed to close {connector} ingestor")]
     Close { connector: &'static str },
     /// The external setup prevents this operation. The report retains the typed cause.
@@ -312,6 +315,7 @@ impl IngestorError {
             | Self::Reject { .. }
             | Self::Suspend { .. }
             | Self::Resume { .. }
+            | Self::ResumeRequired { .. }
             | Self::Close { .. } => ConnectorOutcome::Transient,
         }
     }
