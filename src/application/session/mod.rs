@@ -177,6 +177,29 @@ enum RoutedRequest {
     Concurrent(ConcurrentRequest),
 }
 
+impl RoutedRequest {
+    /// A command that is one `CANCEL '<id>'` or `ENFORCE '<id>'` alone runs beside the ordered lane,
+    /// and every other command on it.
+    fn for_command(command: CommandRequest) -> Self {
+        let resolves_operation = command.expected_transaction_position.is_none()
+            && single_operation_command(&command.query).is_some();
+        if resolves_operation {
+            return Self::Concurrent(ConcurrentRequest::ResolveOperation(command));
+        }
+        Self::Ordered(OrderedRequest::Command(command))
+    }
+
+    /// The execution reference of the command whose wait this request's progress reports name.
+    fn waiting_command(&self) -> Option<CommandExecutionReference> {
+        match self {
+            Self::Ordered(OrderedRequest::Command(command)) => {
+                Some(command.execution_reference.clone())
+            }
+            Self::Ordered(_) | Self::Concurrent(_) => None,
+        }
+    }
+}
+
 /// An ordered request and the admission decision it is served under.
 struct OrderedWork {
     request_id: RequestId,
@@ -1017,13 +1040,7 @@ async fn accept_frame(
         ClientRequest::CloseEmitter(close) => {
             RoutedRequest::Concurrent(ConcurrentRequest::CloseEmitter(close))
         }
-        ClientRequest::Command(command)
-            if command.expected_transaction_position.is_none()
-                && single_operation_command(&command.query).is_some() =>
-        {
-            RoutedRequest::Concurrent(ConcurrentRequest::ResolveOperation(command))
-        }
-        ClientRequest::Command(command) => RoutedRequest::Ordered(OrderedRequest::Command(command)),
+        ClientRequest::Command(command) => RoutedRequest::for_command(command),
         ClientRequest::AttachTransaction(attach) => {
             RoutedRequest::Ordered(OrderedRequest::Attach(attach))
         }
@@ -1053,12 +1070,7 @@ async fn accept_frame(
             RoutedRequest::Concurrent(ConcurrentRequest::Inspect(inspect))
         }
     };
-    let command = match &routed {
-        RoutedRequest::Ordered(OrderedRequest::Command(command)) => {
-            Some(command.execution_reference.clone())
-        }
-        RoutedRequest::Ordered(_) | RoutedRequest::Concurrent(_) => None,
-    };
+    let command = routed.waiting_command();
     let admission = match shared.register(request_id, InFlightKind::Request, progress, command) {
         Ok(admission) => admission,
         Err(rejection) => {
