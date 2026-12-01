@@ -464,11 +464,7 @@ impl RelayPeerOwner {
         state.retire_resolved_predecessor(attempt);
         if state.can_follow(attempt, retention) {
             RelayGrantPosition::Next
-        } else if attempt.sequence != 0
-            && state.watermarks.get(&attempt.channel).is_none()
-            && !state.watermarks.is_forgotten(&attempt.channel, retention)
-            && !RelayPeerProtocol::holds_attempt(&state.attempts, &attempt.channel)
-        {
+        } else if state.never_opened(attempt, retention) {
             RelayGrantPosition::Unopened
         } else {
             RelayGrantPosition::OutOfOrder
@@ -594,6 +590,11 @@ impl RelayPeerOwner {
     }
 
     /// Answer a status or cancellation request for `attempt`, whose delivery captured `retention`.
+    ///
+    /// A request about a continuation of a channel this run never opened is answered for good,
+    /// without recording anything: this run holds nothing of that delivery and can never grant it.
+    /// An earlier run of this node may have admitted it, so it is answered indeterminate rather than
+    /// cancelled.
     pub(super) fn control(
         &self,
         attempt: &RelayAttemptKey,
@@ -628,6 +629,9 @@ impl RelayPeerOwner {
         }
         if let Some(status) = state.retired_status(attempt, retention) {
             return RelayControlAnswer::status(status);
+        }
+        if state.never_opened(attempt, retention) {
+            return RelayControlAnswer::status(RelayAdmissionStatus::Indeterminate);
         }
         let Some(fence) = fence else {
             return RelayControlAnswer::status(RelayAdmissionStatus::Unknown);
@@ -895,6 +899,16 @@ impl RelayPeerProtocol {
             return attempt.sequence == 0 && !self.forgotten(&attempt.channel, retention);
         };
         watermark.sequence.checked_add(1) == Some(attempt.sequence)
+    }
+
+    /// Whether `attempt` continues a channel this run never opened: the owner holds neither a
+    /// watermark nor an attempt of the channel, and did not forget it for a delivery that captured
+    /// `retention`. Only the channel's position zero opens it, so this run can never grant `attempt`.
+    fn never_opened(&self, attempt: &RelayAttemptKey, retention: RelayChannelRetention) -> bool {
+        attempt.sequence != 0
+            && self.watermarks.get(&attempt.channel).is_none()
+            && !self.watermarks.is_forgotten(&attempt.channel, retention)
+            && !Self::holds_attempt(&self.attempts, &attempt.channel)
     }
 
     /// Whether `attempt`'s channel still has an unadmitted batch. A channel whose batch was

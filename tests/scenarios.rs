@@ -14785,6 +14785,42 @@ async fn then_terminal_teardown_is_on_step(
     }
 }
 
+/// Waits until a stopping node ended every step of terminal teardown before the named one: it is on
+/// that step, on a later one, or it has ended.
+#[then(expr = "within {string} the terminal teardown of node {string} reaches the step {string}")]
+async fn then_terminal_teardown_reaches_step(
+    world: &mut ScenarioWorld,
+    limit: String,
+    node_id: String,
+    teardown_step: String,
+) {
+    let limit = parse_duration_text(&limit).expect("step duration must be a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    let expected = teardown_step
+        .parse::<TerminalTeardownStep>()
+        .unwrap_or_else(|error| {
+            panic!("unknown terminal teardown step '{teardown_step}': {error}")
+        });
+    let deadline = Instant::now() + limit;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let Some(progress) = world.cluster().node_stop_progress(&node_id) else {
+            return;
+        };
+        if let Some(step) = progress.teardown_step
+            && step >= expected
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' was expected to reach the terminal teardown step '{expected}' \
+             within {limit:?}, but its shutdown stood {progress:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[when("all nodes are gracefully stopped")]
 async fn when_all_nodes_are_gracefully_stopped(world: &mut ScenarioWorld) {
     assert!(
