@@ -76,8 +76,8 @@ Feature: Redis emission
       | 1            | 0             | Orders:EU/*       |
       | 3            | 0             | Orders:EU/*       |
 
-  @redis_publish_refusal
-  Scenario Outline: A Redis emitter whose user may publish to no channel gives up its row with the server's error prefix
+  @redis_publish_refusal @redis_outcome
+  Scenario Outline: A Redis emitter without channel permission reports misconfiguration and keeps the server's error prefix if it gives up
     Given Redis is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -129,9 +129,6 @@ Feature: Redis emission
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
-    # The server answers every publish of the user with a NOPERM error, which the emitter retries
-    # as a failure of its destination until GIVE UP AFTER passes. The row then fails as unavailable
-    # and names the prefix of the last error the server answered.
     And http payload is posted to host "redis-refusal-{{test_id}}.example.com" path "/events"
       """
       [{"seq":1}]
@@ -139,6 +136,133 @@ Feature: Redis emission
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
       "seq":1 | "error_code":"unavailable" | "operation":"publish" | "external_code":"NOPERM"
+      """
+    And within "30s" DESCRIBE EMITTER "refused" on the leader node contains
+      """
+      owner:
+      """
+    And the last command output owner is saved as placeholder "redis_emitter_owner"
+    And node "{{redis_emitter_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually reaches at least 1
+      """
+      emitter="refused"
+      connector="REDIS"
+      entity="PUBSUB"
+      operation="publish"
+      outcome="misconfigured"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @redis_outcome
+  Scenario Outline: A Redis emitter with a pool minimum of <pool_min> reports a refused login as misconfigured
+    Given Redis is running
+    And a Redis login with the wrong password is saved as placeholder "wrong_redis_addr"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge redis-login-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN <pool_min> MAX 1 CONFIG {
+        'addr' = '{{wrong_redis_addr}}',
+        'connect_timeout_ms' = '1000'
+      };
+      CREATE REDIS PUBSUB EMITTER refused FROM events
+        TO redis_main CHANNEL 'login_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 2s ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "redis-login-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1}]
+      """
+    Then within "20s" DESCRIBE EMITTER "refused" on the leader node contains
+      """
+      misconfigured: Password authentication failed
+      """
+    And the last command output contains
+      """
+      reconnect backoff: 2s
+      """
+
+    Examples:
+      | cluster_size | pool_min |
+      | 1            | 0        |
+      | 3            | 0        |
+      | 1            | 1        |
+      | 3            | 1        |
+
+  @redis_outcome
+  Scenario Outline: Nervix routes a row over the Redis bulk limit to the error relay and publishes the next row
+    Given Redis with a one-MiB bulk limit is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Redis channel "bulk_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64, note STRING );
+      CREATE SCHEMA failed_event ( seq I64, error_code STRING, external_code STRING OPTIONAL );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer, note string );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge redis-bulk-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 8MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events INHERIT ALL
+        SET note = CASE WHEN message.seq = 1 THEN repeat('x', 1048576) ELSE message.note END
+        UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
+        'addr' = '{{redis_addr}}'
+      };
+      CREATE REDIS PUBSUB EMITTER published FROM events
+        TO redis_main CHANNEL 'bulk_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 2s ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events
+          SET seq = input.seq, error_code = error.class, external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    And http payload is posted to host "redis-bulk-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1,"note":""},{"seq":2,"note":"small"}]
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1 | "error_code":"destination_limit" | "external_code":"ERR"
+      """
+    And the observed broker receives a payload
+      """
+      {"seq":2,"note":"small"}
       """
 
     Examples:

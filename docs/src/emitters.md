@@ -812,9 +812,10 @@ CREATE HTTP CLIENT partner CONFIG {
 A flush sends its requests in order and stops at the first one whose outcome is unresolved. That
 request and every request prepared after it stay retained, and records admitted while they wait
 queue behind them. A delivered request completes exactly its own record, and a rejected one resolves
-its record through the error arms; neither is sent again, even when its flush held other records
-that are retried. The retry resends the unresolved requests exactly as they were first sent, ahead
-of any request prepared later.
+its record through the error arms, each as its response arrives and before the next request is sent;
+neither is sent again, even when its flush held other records that are retried or a stop cuts the
+rest of it. The retry resends the unresolved requests exactly as they were first sent, ahead of any
+request prepared later.
 
 Transient retries start at `BACKOFF` and grow up to `MAX`. A `403` waits `MAX` from the first
 failure. A completed flush resets the backoff. The emitter retains unresolved work until it
@@ -2028,7 +2029,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
-| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return or channel close; for example `312` |
+| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
+| External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the queue check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection. |
@@ -2072,7 +2074,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
-| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return or channel close; for example `312` |
+| External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
+| External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the exchange check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection.<br>A routing key longer than the 255 bytes an AMQP short string carries is not sent; its record is rejected. |
@@ -2167,10 +2170,21 @@ envelope fields. The same operations apply to an `EXCHANGE` emitter. `SHOW CREAT
 
 #### Unroutable messages and publishing outcomes
 
-Nervix never declares an exchange or a binding. When an exchange emitter opens, it checks that its
-exchange exists with a passive declaration; while it is missing, the emitter stays unavailable with
-`RabbitMQ exchange '<name>' does not exist` as its [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle), confirms nothing, so its input
-stays unacknowledged, and opens on its `RETRY POLICY` backoff once the exchange is declared.
+Nervix never declares a queue, an exchange or a binding. Whenever it connects, the emitter checks
+that its queue or its exchange exists with a passive declaration before it publishes. While the
+broker has none of that name, `DESCRIBE EMITTER` shows `RabbitMQ queue '<name>' does not exist` or
+`RabbitMQ exchange '<name>' does not exist` on its
+[`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), and the
+emitter publishes nothing: it confirms nothing, so its input stays unacknowledged, and checks again
+after its `RETRY POLICY`'s `MAX` until the operator provisions it. An exchange deleted beneath the
+emitter is answered to its next publish. The broker takes no message published after the deletion,
+and the emitter names the exchange the same way and keeps the records it could not publish.
+
+A login the broker refuses, a publish the client's user has no write access for, and a destination
+the user may not look up are setup problems too. The broker answers each with `ACCESS_REFUSED`,
+which `DESCRIBE EMITTER` shows on the same line, and the emitter keeps its records and tries again
+after `MAX` until the operator repairs it. Under `GIVE UP AFTER`, a record the emitter gives up on
+carries the broker's reply code, such as `403`, as `error.external_code`.
 
 A message no binding routes, such as one whose key no binding of a direct exchange names or one for
 a queue deleted under a `RABBITMQ QUEUE` emitter, is the broker's to drop unless the emitter writes
@@ -2233,7 +2247,8 @@ an IPv6 address in brackets, is connected to as written. Resolution, the TCP con
 under `ACK` and checking the queue or the exchange share the client's `connect_timeout_ms`, 30 seconds when it is
 left out; the broker certificate must name the host `addr` names. A connection that fails or runs
 out of that deadline, including a name that does not resolve, leaves the emitter unavailable with
-the failure as its transient error; it confirms nothing, so its input stays unacknowledged, and it
+the failure as its transient error, unless the broker refused the login or the destination; it
+confirms nothing, so its input stays unacknowledged, and it
 reopens on its `RETRY POLICY` backoff. The emitter reads the client's `addr`, trusts its
 `tls_ca_file` and presents its `tls_cert_file` and `tls_key_file` as a RabbitMQ ingestor does; see
 [RabbitMQ](./ingestors.md#rabbitmq). A broker that refuses the TLS session leaves the emitter
@@ -2273,6 +2288,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Redis error prefix: the upper-case word the server's error reply begins with; for example `ERR` |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
 | Buffers | connections the command pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | checking out a connection, the PING that tests it and a new one's name resolution, connection, TLS and Redis setup included: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
 | Driver limits | A payload above the server's proto-max-bulk-len is rejected, and Redis then closes the connection that sent it.<br>The pool tries again to open a connection that failed, after 400 ms and then twice as long each time, at most half of connect_timeout_ms, and stops at the first failure after connect_timeout_ms has passed since its first try. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
@@ -2297,15 +2313,17 @@ rates under `destination:`; `/metrics` exports it as
 one or more receivers leaves the counter unchanged. This observation changes no acknowledgement,
 retry or subscriber-delivery guarantee. See [Connector-declared events](metrics-and-observability.md#connector-declared-events).
 
-Nervix tells a rejected record from a failed publish by the text of Redis's error reply: a reply
-that contains `Protocol error: invalid bulk length` or `string exceeds maximum allowed size`
-rejects that record through the error arms as `destination_limit`, since both refuse a value
-larger than Redis takes. Redis answers a payload above its
-`proto-max-bulk-len` with the first and then closes the connection that sent it; the pool replaces
-that connection at its next checkout. Every other error reply, such as an ACL's `NOPERM` refusal,
-`OOM` or a replica's `READONLY`, and every connection failure fails the publish as transient: the
-emitter retries the undelivered records on its `RETRY POLICY` for as long as Redis keeps refusing
-them.
+Redis reports a refused login or missing permission as `NOAUTH`, `WRONGPASS` or `NOPERM`.
+`DESCRIBE EMITTER` shows the refusal under `misconfigured`, and the emitter waits the
+`RETRY POLICY` maximum before its next attempt. This covers both opening command connections
+and publishing. A checkout that reaches its deadline can show a refusal Redis sent during the
+wait if the pool has no established connection. Other pool and network failures and replies such
+as `OOM` or `READONLY` use the ordinary retry schedule.
+
+When Redis sends a generic error containing `Protocol error: invalid bulk length` or
+`string exceeds maximum allowed size`, the error arms receive the affected record as
+`destination_limit`. Redis sends the first reply when a payload exceeds `proto-max-bulk-len` and
+closes that connection. The pool replaces it when publishing another record.
 
 A `REDIS CLIENT` declares its connection-pool bounds; see
 [Database Client Connection Pools](database-client-pools.md). Every publish checks a command
@@ -3066,8 +3084,8 @@ Each envelope carries exactly one `event` item: an envelope header with the even
 an item header with the event's byte length, and the event, each followed by a newline. Nervix
 sends no other item; Sentry's transaction, attachment, session and check-in items are not
 offered. The envelope is prepared once per payload, before the first publish attempt, and
-retained: every retry sends the same bytes, the event id and the defaults included, even after
-the host reopens the connector following a failed request.
+retained: every retry sends the same bytes, the event id and the defaults included. A failed
+request keeps the HTTP client the emitter opened with, which read its TLS files once.
 
 An event is limited to 1,000,000 bytes, Sentry's decompressed event limit. The limit counts the
 serialized event after the defaults are added; the envelope header, the item header and the

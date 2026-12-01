@@ -103,7 +103,9 @@ connector's plan, opens the connector, and pairs it with the host loop and the i
 [declares](#ingestor-host-policy). A plan that pairs its entity with a loop the entity does not
 declare fails compilation. An emitter's path prepares the input the host hands the connector, which
 is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
-client its entity shares, converts its start plan, opens the connector, and pairs it with that input.
+client its entity shares, converts its start plan to its connector's plan, opens the connector, and
+pairs it with that input. Either conversion can refuse a plan its connector could never open with,
+before anything of that connector opens.
 A plan that prepares another input than the body its entity declares fails compilation too.
 A step that fails ends the composition before the next one runs, and an ingestor unit is registered
 only after the last, so one that cannot start leaves nothing running.
@@ -698,9 +700,10 @@ then hands the established transport to Lapin through `Connection::connector`. L
 reconnection stays off, so it asks that hook for a transport exactly once and runs the AMQP
 handshake over it, within what remains of the same budget. The ingestor then opens its channel, sets
 its prefetch window and starts its consumer, and the emitter opens its channel, selects publisher
-confirms under `ACK` and checks its queue, within the rest. `connect_timeout_ms` therefore bounds
-every step before the entity is ready, and a step that runs out of it is reported naming the key
-and its bound. The URI's `connection_timeout` query parameter has no effect.
+confirms under `ACK` and, when the host verifies it, looks up its queue or its exchange, within the
+rest. `connect_timeout_ms` therefore bounds every step before the entity is ready, and a step that
+runs out of it is reported naming the key and its bound. The URI's `connection_timeout` query
+parameter has no effect.
 
 Lapin's `hickory-dns` feature is deliberately not selected. It resolves through one process-wide
 async-rs resolver built on first use from the host's `/etc/resolv.conf`, which ignores the node's
@@ -718,10 +721,14 @@ a client certificate and receives none, is `TlsRefused`, naming the host and the
 1.3 that alert can arrive after the client's side of the handshake completed, on the first read of
 the AMQP handshake, and it is classified the same way there. A channel step that fails or runs out
 of the budget is reported beneath the ingestor's or emitter's own context for that step, with the
-elapsed deadline as its typed cause. An ingestor reports the failure as a resume failure and retries on
-its declared `RETRY POLICY`. An emitter reports an invalid address, CA file, client certificate,
-private key or deadline key as a configuration failure and every other connection failure as an
-resume failure, and the emitter host resumes the retained publisher on its backoff. Neither path
+elapsed deadline as its typed cause. A handshake or a channel step the broker answers by closing the
+connection or the channel keeps that answer, its reply code and text, as its typed cause, and the
+[declared outcome](#failure-and-observation) of its reply code decides how the entity waits: a
+refused login or a user without access is a misconfiguration, and any other answer a resume failure.
+An ingestor reports every other failure as a resume failure and retries on its declared `RETRY
+POLICY`. An emitter reports an invalid address, CA file, client certificate, private key or deadline
+key as a configuration failure when it opens and every other connection failure as a resume failure,
+and the emitter host resumes the retained publisher on its backoff. Neither path
 acknowledges undelivered data: an ingestor that cannot connect holds no delivery, and an emitter that
 cannot connect confirms nothing, so the input stays unacknowledged until a later connection
 delivers it.
@@ -729,10 +736,11 @@ delivers it.
 Lapin runs a connection's IO on a thread of its own from the start of the AMQP handshake, and that
 thread ends only once its socket fails or the broker closes the connection. Before it hands the
 transport over, the connector therefore takes a second handle on the connection's TCP socket. Until
-the entity's channel is open, dropping that handle shuts the socket down, whether the budget ran
-out, a step failed or the caller stopped waiting, as a stopped resume or emitter start does; Lapin's
-loop then fails every read and write, ends with its thread, and closes the socket. A connection that
-opened lets the handle go. A connection that fails before its AMQP handshake has started no Lapin
+the ingestor's consumer has started or the emitter's destination is verified, dropping that handle
+shuts the socket down, whether the budget ran out, a step failed or the caller stopped waiting, as a
+stopped resume or emitter start does; Lapin's loop then fails every read and write, ends with its
+thread, and closes the socket. A connection that opened lets the handle go. A connection that fails
+before its AMQP handshake has started no Lapin
 thread. An established connection is not closed because its host's answer changed or expired; the
 next connection uses the new answer.
 
@@ -1261,8 +1269,8 @@ or scenario registration, but neither substitutes for observing the transport.
 
 | Side | What the entity declares |
 | --- | --- |
-| Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
-| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there and an example, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
+| Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
+| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
 | Client | Whether it is pooled and bounds its pool with `POOL SIZE`, who reads its `CONFIG` keys (Nervix, the driver, or Nervix while the driver reads the address URL's query or the object store's and catalog's property namespaces), and the options its statement writes, such as a WebSocket client's signaling protocol. Every client declares its CONFIG key names, required or optional presence, value type, confidentiality, file role and Nervix or driver ownership, and which of its entities read each key: every ingestor and emitter that references the client, or only its ingestors or only its emitters. Only a client both sides reference declares a key for one side; a SYSLOG client does. The registry enforces that declaration where a statement binds a client, at `CREATE` and at every alteration that changes the client: an entity refuses a client that sets a key only the other side reads, naming the key and the side that reads it. A key may also be conditioned on another key's declared choice, as a SYSLOG TLS file is on `protocol`, which `CREATE CLIENT` holds it to. What an entity demands of a client beyond those declarations is the entity's own rule, which it applies at the same binding: a SYSLOG LISTENER binds only a literal socket address, requires a TLS identity, and refuses `connect_timeout_ms` where it performs no handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
@@ -2041,11 +2049,13 @@ The host runs four ingestor loop families, with a listener using the broker loop
 | Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
 | Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
 
-The host hands a plan prepared for one instance to `IngestorConnector::open_owned`. A connector
-can move the parts it needs for the instance's lifetime out of the plan. The host uses
-`IngestorConnector::open` when several instances share the plan. The Prometheus query plan carries the
-validated API root and the query into the paced ingestor. The HTTP client takes its resolver and
-outward TLS policy from `IngestorHost` when it opens.
+The composition path opens every unit through `IngestorConnector::open_owned`, handing over the plan
+it converted for that unit alone. The contract's own `open_owned` lends that plan to `open`. A
+connector that keeps parts of its plan for as long as its instance lives implements `open_owned` and
+moves them out of the plan instead, as the [Prometheus query](#integration-specific-boundaries)
+ingestor does. Units whose configuration their node renders once for all of them, as
+[MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
+entries.
 
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
@@ -2825,7 +2835,11 @@ retains its ordered source relay edges and lowered source predicates, and lowers
 request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
 also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
 A Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the composition root
-converts them to the confirmation its connector publishes under.
+converts them to the confirmation its connector publishes under. A Sentry emitter's plan keeps its
+client and its effective platform, and the composition root converts the rendered client to the
+project its `dsn` names, read by Sentry's own parser, beside the client's other settings in their
+order. A `dsn` that names no project makes no plan: the conversion refuses it as a configuration the
+emitter could never open with, and never shows it.
 Initial startup, reassignment and an entity swap use that same plan. A swap publishes new ingestor and
 remote consumer edges from the new plan; it does not reconstruct the emitter from a Model in the
 host. The host resolves resource mounts and binds the lowered VM programs to installed schemas and
@@ -2875,8 +2889,9 @@ A partitioned topic has one producer for each partition. The emitter publishes w
 any of them, and each other partition registers with the next message routed to it, so one
 unavailable partition does not hold the others back.
 
-RabbitMQ isolates an uncertain publish's connection and channel before recovery and repeats its
-passive destination-existence check under the original connect budget. This is readiness validation,
+RabbitMQ isolates an uncertain publish's connection and channel before recovery, and the host's
+verification repeats its passive destination-existence check within the new connection's budget.
+This is readiness validation,
 not repeating configuration or resolving an SQS queue URL. A missing queue or exchange must still
 refuse recovery before the next write; otherwise an unrouteable `NO ACK` write could be discarded.
 
@@ -2930,7 +2945,9 @@ normalized on the client's origin, the application headers after case-insensitiv
 the exact body bytes the codec produced or no body at all. The host evaluates `VALUES` once per
 batch and excludes rows with mapping errors before calling a row emitter or a row request emitter. It
 retains the ACKs of the source rows every record, mapped row or request carries, so no runtime ACK
-map enters the connector. Each publish is one call per write, never a virtual call per row.
+map enters the connector. Each publish is one call per write, never a virtual call per row. An HTTP
+request emitter's write is one request: the host resolves its record from the response before it
+hands over the next request.
 
 The host compiles a row or row request emitter's `VALUES` projection before opening that emitter. A failed VM
 inference or compilation retains its typed VM report beneath a `MappedValuesError` that names the
@@ -3047,18 +3064,20 @@ exactly one request or refused, every request must carry a row, and every member
 members of the requests before it in source order, so the retained requests are sent in the order
 the connector prepared them. A preparation that breaks any of these fails the attempt without a
 retry and retains nothing, because the same connector would prepare the same rows the same way
-again. The host
-applies the answers to the corresponding ACK roots and error arms. The emitter task owns its buffer,
-maximum batch size, flush cadence, the commit cadence of the rows a staging emitter holds, retry
-schedule, fault injection, stop deadline, and metrics. The connector owns the external
-operation and its completion point. A receiver's back-off hint, which a connector attaches to a
-transient failure as described in [Back-off hints](#back-off-hints), can extend, but cannot
-shorten, the host's retry backoff, and extends it only up to the retry policy's `MAX`; the backoff
-sequence advances as it would without it. A connector's own `EmitterResume::Waiting` delay is no
-hint: it bounds the next attempt from below whatever `MAX` says, and one whose end the host's
-monotonic clock cannot represent leaves the backoff alone. Every emitter retains its instance across
-transient failures; lifecycle recovery never discards staged work, a persistent session or the
-transient failure its pending work is still waiting out.
+again. The host applies the answers to the corresponding ACK roots and error arms. They are all it
+knows of a delivery: a record is delivered once the connector answers that it is, whatever the
+connector and its driver waited for, and a stop counts as undelivered every record the emitter holds
+that is neither delivered nor rejected. The emitter task owns its buffer, maximum batch size, flush
+cadence, the commit cadence of the rows a staging emitter holds, retry schedule, fault injection,
+stop deadline, and metrics. The connector owns the external operation and its completion point. A
+receiver's back-off hint, which a connector attaches to a transient failure as described in
+[Back-off hints](#back-off-hints), can extend, but cannot shorten, the host's retry backoff, and
+extends it only up to the retry policy's `MAX`; the backoff sequence advances as it would without it.
+A connector's own `EmitterResume::Waiting` delay is no hint: it bounds the next attempt from below
+whatever `MAX` says, and one whose end the host's monotonic clock cannot represent leaves the backoff
+alone. Every emitter retains its instance across transient failures; lifecycle recovery never
+discards staged work, a persistent session or the transient failure its pending work is still waiting
+out.
 
 Every `EmitterWriteError` is retried on the emitter's declared retry policy, `Misconfigured`
 included: a destination that refuses the write as the emitter is configured says nothing about the
@@ -3409,9 +3428,9 @@ only when the field is absent, and fills an absent `timestamp` from the batch's 
 An absent `platform` takes the typed plan's platform, resolved from the entity's `PLATFORM` option
 or its declared `other` default. A codec-supplied platform is preserved. The strict Sentry client
 schema requires a positive request timeout, and its native DSN parser runs at the existing
-pre-commit offline boundary without network I/O. Both the
-envelope header and the event carry that identity, and every attempt sends the retained envelope
-byte for byte, including after the host resumes the emitter. Preparation checks the final event
+pre-commit offline boundary without network I/O, and again when the emitter's plan is converted.
+Both the envelope header and the event carry that identity, and every attempt sends the retained
+envelope byte for byte, including after the host resumes the emitter. Preparation checks the final event
 against the vocabulary-owned 1 MB decompressed event limit. It writes every other member with the value it
 read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
 their transport and service failures retain their existing retry boundaries.
@@ -3524,8 +3543,10 @@ The shared client owns that file through its last clone; its final drop deletes 
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
-bytes; the one- and three-node Sentry scenarios qualify those bytes through a resumed connector
-after a mock endpoint's `503` response. See
+bytes, and `sentry-emitter-plan` the plan the composition root converts a client and its platform
+to. The one- and three-node Sentry scenarios qualify those bytes through a resumed connector after
+a mock endpoint's `503` response, and the client that sends them, whose TLS files are removed before
+the retry, as the one the emitter opened with. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#behavioral-properties).
 
 Iceberg is a row emitter. It appends every staged batch as its own Arrow IPC record-batch message
@@ -3992,8 +4013,15 @@ answer:
 - **RabbitMQ emitter.** `RABBITMQ QUEUE` and `RABBITMQ EXCHANGE` share one publisher, which writes a
   queue emitter's messages to the default exchange under the queue's name and an exchange emitter's
   to its exchange under each record's evaluated routing key, and refuses a key longer than an AMQP
-  short string as a rejection of its record. Each checks its queue or exchange with a passive
-  declaration when it opens, and a missing exchange is `EmitterOpenError::MissingExternalEntity`.
+  short string as a rejection of its record. Each looks its queue or exchange up with a passive
+  declaration in `verify_entity`, on the channel it is about to publish through, and the connection
+  stays in its opening state until the broker has answered it. `EntityVerificationError::Missing`
+  names a queue or an exchange the broker does not have, and `Refused` one its user may not look up.
+  Every close the broker sends is read once, by the crate's answer owner, against the
+  [outcomes](#failure-and-observation) the RabbitMQ vocabulary declares: 403 and 404 are
+  misconfigurations, the reply text of the size refusal is a rejection of its message, and every
+  other close is transient. A publish the broker answers with 404 names its exchange beneath the
+  misconfigured write, whose records stay unresolved for the host's retry.
   A record whose envelope carries `MANDATORY` is published mandatory, and a message the broker
   returns unrouted rejects its record in either mode. Under `ACK`, the driver can attach a return
   to another message's confirm. The shared `ConfirmationWindow` retains at most `MAX` messages
@@ -4027,7 +4055,8 @@ answer:
   reason from its connection's events, once for every channel it loses. The size refusal leaves the
   connection open, and the emitter opens its next channel on it; a message the broker had not
   confirmed ahead of the refused one may be in its queue, so the attempt then fails for the host's
-  retry. Any other loss is an infrastructure failure, and the host resumes the emitter. Lapin logs
+  retry. A close with 403 or 404 is a misconfiguration and any other loss an infrastructure failure;
+  after either the host resumes the emitter and verifies its destination again. Lapin logs
   every message the broker returns at `warn` with the whole message, its body and properties
   included, so the node drops that event beneath every trace filter
   ([The Node's Log](./errors-and-diagnostics.md#the-nodes-log)), and what the log carries about a
@@ -4094,6 +4123,46 @@ answer:
   The manual sections of [Redis ingestion](./ingestors.md#redis-pubsub) and
   [emission](./emitters.md#redis-pubsub) define the public behavior, and
   [Database client pools](./database-client-pools.md) the bounds.
+- **Prometheus query.** `PROMETHEUS QUERY` is an ingestor; the crate has no emitter. It implements
+  `IngestorConnector` and `PacedIngestorConnector`. Its plan carries configuration only: the API
+  root its client's `addr` names, the statement's query and `MAX BODY SIZE`, and the client's other
+  resolved entries. The composition root makes that plan with
+  `PrometheusQueryIngestorPlan::from_rendered_config`, which reads `addr` once, through the
+  vocabulary's `PrometheusApiRoot`, the owner of the rule the registry and the pre-commit check hold
+  the same client to. Entries that break the rule fail the ingestor's start, with the broken rule as
+  the typed cause, and no poll parses an address again. `open_owned` moves the root, the query and
+  the bound out of the unit's plan into its instance. The ingestor declares the two services it
+  reaches, its node's resolver and outward TLS policy. It takes both as it opens, and a poll takes
+  nothing from the handle it is given.
+
+  Opening builds the one HTTP client the instance sends through, with the shared `HttpClientConfig`
+  that [HTTP client transport](#http-client-transport) describes. It reads the host's trust store
+  and the client's TLS files, and a file it cannot use fails the start. It makes no lookup and no
+  connection. The instance keeps that HTTP client, whose own pool holds the connections, for as long
+  as it lives. It therefore has none to acquire, end or repair, and keeps the contract's defaults
+  for `resume`, `suspend`, `close`, `needs_resume` and `verify_entity`: it is ready before the API
+  has answered anything, an API it cannot reach shows as failed polls, and a failed poll leaves it
+  ready for the next.
+
+  A poll sends one instant query, evaluated at the instant the host scheduled the poll for, and
+  reads the answer within the client's `timeout_ms` and the statement's `MAX BODY SIZE`. Each float
+  sample becomes one message: the object the vocabulary declares as `PrometheusSample`, no headers,
+  and the query and evaluation instant as metadata, one copy of which all messages of the poll
+  share. A sample whose value or instant that object cannot hold goes to
+  `IngestorPoll::undecodable`, and the samples beside it are delivered. Any other failure ends the
+  whole poll beneath `IngestorError::Read`, which is transient, with the
+  [back-off hint](#back-off-hints) a `429` or `503` states. The connector sends no failed query
+  again. The host drops a poll that a stop or a quiesce change meets, and nothing of its answer
+  enters the graph. Reading the TLS files and decoding an answer still run on the host's
+  asynchronous task rather than on the
+  [node's bounded executor](#blocking-work-and-the-nodes-executor).
+
+  The entity declares that the node a unit is scheduled on runs it, that the host polls it on the
+  domain cadence its `EVERY` names, for the first time one period after that cadence binds, that a
+  poll's samples enter the graph in batches of at most 1024, and that the node's resolver is
+  required. `NO ACK` is its only mode, and its position class and acknowledgement confirmation are
+  `none`. Of its two quiesce modes, `BUFFER` keeps the host polling while the ingestor is paused and
+  `SUSPEND` does not. [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;
@@ -4322,9 +4391,12 @@ affected work.
   ingestor and a broker ingestor without a declared retry policy use the node's
   `runtime-reconnect-max`.
 
-An entity's external-code declaration can map numeric statuses, named codes such as SQLSTATE,
-and identified text matches where a driver provides only text. The capability matrix projects
-these mappings as `External outcomes`. The connector classifies the answer where it still has
+An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
+rows: an emitter in its external-code declaration, beside the code space `error.external_code`
+reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
+SQLSTATE, or identified text where a driver provides only text, as AMQP does for a message above
+RabbitMQ's `max_message_size`. The capability matrix projects these mappings as `External
+outcomes`. The connector classifies the answer where it still has
 the transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
 ### Verification of provisioned entities
@@ -4336,10 +4408,16 @@ lookup through its retained transport and existing deadline. The lookup never cr
 entity. Each readiness attempt records one connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
-its configured name. The host reports the misconfiguration in `DESCRIBE` and waits the retry
-policy's maximum delay. An outage during lookup leaves the entity's existence unknown and uses the
-transient retry schedule. The same instance retries until the lookup can succeed. An emitter's
-`GIVE UP AFTER` still applies to the work it holds.
+its configured name. When it refuses the lookup itself, such as for a user without permission, the
+typed cause names the entity the same way and says that access to it was refused. The host reports
+either misconfiguration in `DESCRIBE` and waits the retry policy's maximum delay. An outage during
+lookup leaves the entity's existence unknown and uses the transient retry schedule. `DESCRIBE`
+shows a refused or undecided lookup with the cause beneath it. The same instance retries until the
+lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.
+
+An ingestor whose `resume` is itself the lookup performs no separate one, and keeps the same typed
+cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer there, which
+the broker answers with the missing queue or the refused access.
 
 If a write reports that an entity disappeared, the connector retains a typed
 `MissingExternalEntity` cause in the failure report. The next attempt runs through readiness

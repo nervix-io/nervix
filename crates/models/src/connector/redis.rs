@@ -31,14 +31,15 @@ use super::{
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
-    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse,
-    PositionClass,
+    AcknowledgementConfirmation, ClientName, ConnectorKind, ConnectorOutcome, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    ExternalResponseCode, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
+    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReference, IngestorReferenceKind, IntakeFlush, LocatorDeclaration, LocatorName,
+    NodeResolverUse, PositionClass,
 };
 
 configured_client!(Redis: pooled, config CLIENT_CONFIG, CreateClientRedis => RedisConfigEntry);
@@ -361,6 +362,35 @@ pub struct RedisPubSubEmitter {
     pub channel: RedisChannelName,
 }
 
+/// Redis Pub/Sub uses these replies to classify failures on both sides of a channel.
+pub const REDIS_PUBSUB_EXTERNAL_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "Redis error prefix",
+    form: "the upper-case word the server's error reply begins with",
+    example: "ERR",
+    outcomes: &[
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("NOAUTH"),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("WRONGPASS"),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("NOPERM"),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Text("protocol error: invalid bulk length"),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Text("string exceeds maximum allowed size"),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+    ],
+};
+
 impl EmitterDeclaration for RedisPubSubEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::new(&[crate::ConnectorEvent::PublishedWithoutSubscribers]),
@@ -378,12 +408,7 @@ impl EmitterDeclaration for RedisPubSubEmitter {
         options: &[],
         envelope: &[],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "Redis error prefix",
-            form: "the upper-case word the server's error reply begins with",
-            example: "ERR",
-            outcomes: &[],
-        }),
+        external_code: Some(REDIS_PUBSUB_EXTERNAL_CODES),
         bounds: REDIS_EMITTER_BOUNDS,
     };
 }

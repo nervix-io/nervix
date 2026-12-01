@@ -730,12 +730,14 @@ that measurement. Structured message errors and existing error-relay traffic rem
 evidence; payload counters do not define a second error classification or count those rows as sent.
 
 Work states overlap. `buffered` counts rows of Arrow carriers the host still holds, including rows
-already prepared or partly answered until those carriers leave the buffer. `prepared` counts the
-source members of retained payloads. `in_flight` counts source rows handed to a connector in an
-active write; a native row write can have in-flight rows without host-retained prepared bytes.
-`staged` counts rows waiting for a separate commit. Do not sum these states. Owner destruction
-withdraws its gauge contribution, including cancellation and terminal teardown, while counters keep
-their process-local history across task restarts.
+already prepared or partly answered until those carriers leave the buffer, so a [stop's
+report](./domains-and-time.md#stopping-a-domain), which counts only the rows among them that are not
+delivered, can name fewer. `prepared` counts the source members of retained payloads. `in_flight`
+counts source rows handed to a connector in an active write, which is one request for an HTTP
+emitter; a native row write can have in-flight rows without host-retained prepared bytes. `staged`
+counts rows waiting for a separate commit. Do not sum these states. Owner destruction withdraws its
+gauge contribution, including cancellation and terminal teardown, while counters keep their
+process-local history across task restarts.
 
 ### Ingestor Source Interactions
 

@@ -5,9 +5,11 @@
 //!   request an HTTP emitter admitted each row with, what the error route of a row that fails after
 //!   the emitter's route ran reads (the source row the route built it from, the record it built and
 //!   the materialized state its batch was admitted with) and the bound on what the buffer keeps for
-//!   it, message and byte accounting, where every row stands in its publication and which rows its
-//!   emitter delivered, what a flush reports as sent, the batch payloads, HTTP requests and prepared
-//!   row requests retained for the rows they carry, and flush cadence.
+//!   it, message and byte accounting, the two counts of what the emitter holds that its node reads
+//!   (the messages every wait for the emitter reads, and the ones a stop reports as undelivered),
+//!   where every row stands in its publication and which rows its emitter delivered, what a flush
+//!   reports as sent, the batch payloads, HTTP requests and prepared row requests retained for the
+//!   rows they carry, and flush cadence.
 //! - **Depends on.** Relay batches and their acknowledgements, the emitter's flush policy, and the
 //!   domain clock its cadence is resolved against.
 //! - **Must not know.** Which connector publishes the batches, how their rows are encoded or
@@ -24,56 +26,208 @@ use nervix_connector::{RecordEnvelope, physical_time::PhysicalDeadline};
 use super::{emitter_task::branch_retention::EmitterBranchRetirements, *};
 use crate::metrics::{EmitterWork, EmitterWorkKind};
 
-/// What one emitter still holds: the batches its own buffer collected, and the rows an emitter that
-/// publishes on its commit boundary staged out of that buffer.
+/// What one emitter unit holds, as its task publishes it for the rest of its node.
+///
+/// The two counts answer different questions about the same batches, so each is read on its own
+/// and nothing relies on reading both at one instant.
+#[derive(Debug, Default)]
+pub(in crate::runtime) struct EmitterHeldMessages {
+    held: AtomicUsize,
+    undelivered: AtomicUsize,
+}
+
+impl EmitterHeldMessages {
+    /// What every wait for the emitter reads: the messages of each batch the emitter has not
+    /// finished, and the messages its connector staged for a commit. It is zero only while the
+    /// emitter holds nothing.
+    ///
+    /// A batch counts whole until the emitter lets it go, because a row that is resolved still
+    /// belongs to a batch the emitter has to finish: only then does it report what it sent and free
+    /// the batch. A drain, an entity gate and the emitter's own loop therefore never find the
+    /// emitter at rest while a batch of it is unfinished.
+    pub(in crate::runtime) fn held(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+
+    /// What a stop reports: the messages the emitter holds that are neither delivered nor
+    /// rejected. A message its connector confirmed as delivered leaves this count at once, and one
+    /// it rejected once its message error is handled, while the rest of their batch stays. A
+    /// message the connector staged is not delivered before its commit ends, so it stays until
+    /// then.
+    pub(in crate::runtime) fn undelivered(&self) -> usize {
+        self.undelivered.load(Ordering::Acquire)
+    }
+
+    /// The counts of an emitter that holds `held` messages, `undelivered` of them undelivered.
+    #[cfg(test)]
+    pub(in crate::runtime) fn counting(held: usize, undelivered: usize) -> Self {
+        Self {
+            held: AtomicUsize::new(held),
+            undelivered: AtomicUsize::new(undelivered),
+        }
+    }
+}
+
+/// The bound every message count in this module relies on.
+const MESSAGES_IN_MEMORY: &str =
+    "every count totals messages of batches this node already holds in memory";
+
+/// What one emitter task still holds: the batches its own buffer collected, where their rows
+/// stand, and the rows an emitter that publishes on its commit boundary staged out of that buffer.
+///
+/// Only the emitter's task changes it, through its buffer and the batches the buffer holds, and
+/// each change publishes the totals.
 #[derive(Debug)]
 pub(super) struct EmitterBufferedMessages {
-    reported: Arc<AtomicUsize>,
+    /// The node's registry holds the same counts, and keeps them between two tasks of one unit.
+    published: Arc<EmitterHeldMessages>,
+    /// The messages of the batches the buffer holds, each batch counted whole.
     buffered: AtomicUsize,
+    /// The messages of those batches the emitter has neither resolved nor handed to its connector
+    /// to stage.
+    unresolved: AtomicUsize,
+    /// The messages the connector staged since it last said how many it holds, which that number
+    /// does not include yet.
+    staging: AtomicUsize,
+    /// The messages the connector staged and has not committed, as it last said.
     staged: AtomicUsize,
 }
 
 impl EmitterBufferedMessages {
-    pub(super) fn new(reported: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(published: Arc<EmitterHeldMessages>) -> Self {
         Self {
-            reported,
+            published,
             buffered: AtomicUsize::new(0),
+            unresolved: AtomicUsize::new(0),
+            staging: AtomicUsize::new(0),
             staged: AtomicUsize::new(0),
         }
     }
 
     fn set_buffered(&self, messages: usize) {
-        self.buffered.store(messages, Ordering::Release);
-        self.report_total();
+        self.buffered.store(messages, Ordering::Relaxed);
+        self.publish();
     }
 
+    /// Counts `messages` more that the emitter has not resolved, which a batch brings into its
+    /// buffer. The batch publishes them with the whole it counts.
+    fn add_unresolved(&self, messages: usize) {
+        let unresolved = self
+            .unresolved
+            .load(Ordering::Relaxed)
+            .checked_add(messages)
+            .assured(MESSAGES_IN_MEMORY);
+        self.unresolved.store(unresolved, Ordering::Relaxed);
+    }
+
+    /// Takes back `messages` the emitter had not resolved when their batch left its buffer. The
+    /// buffer publishes what is left with the whole it counts.
+    fn remove_unresolved(&self, messages: usize) {
+        let unresolved = self
+            .unresolved
+            .load(Ordering::Relaxed)
+            .checked_sub(messages)
+            .assured(
+                "each message was counted when its batch entered the buffer, and is taken back \
+                 once",
+            );
+        self.unresolved.store(unresolved, Ordering::Relaxed);
+    }
+
+    /// Takes back every message the emitter had not resolved, because every batch left its buffer.
+    fn remove_every_unresolved(&self) {
+        self.unresolved.store(0, Ordering::Relaxed);
+    }
+
+    /// One message of a buffered batch is delivered or rejected.
+    fn resolve(&self) {
+        self.remove_unresolved(1);
+        self.publish_undelivered();
+    }
+
+    /// The connector staged one message of a buffered batch. It stays undelivered, counted here
+    /// until the connector's own number includes it.
+    fn stage(&self) {
+        self.remove_unresolved(1);
+        let staging = self
+            .staging
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .assured(MESSAGES_IN_MEMORY);
+        self.staging.store(staging, Ordering::Relaxed);
+    }
+
+    /// The connector staged and has not committed `messages`, every one it staged so far included.
     fn set_staged(&self, messages: usize) {
-        self.staged.store(messages, Ordering::Release);
-        self.report_total();
+        self.staging.store(0, Ordering::Relaxed);
+        self.staged.store(messages, Ordering::Relaxed);
+        self.publish();
     }
 
-    /// Reports that the emitter holds nothing: its buffer and the rows its emitter staged are gone
-    /// with its task.
+    /// Publishes that the emitter holds nothing: its buffer and the rows its emitter staged are
+    /// gone with its task.
     fn clear(&self) {
-        self.buffered.store(0, Ordering::Release);
-        self.staged.store(0, Ordering::Release);
-        self.report_total();
+        self.buffered.store(0, Ordering::Relaxed);
+        self.unresolved.store(0, Ordering::Relaxed);
+        self.staging.store(0, Ordering::Relaxed);
+        self.staged.store(0, Ordering::Relaxed);
+        self.publish();
     }
 
-    fn report_total(&self) {
-        self.reported.store(
-            self.buffered
-                .load(Ordering::Acquire)
-                .checked_add(self.staged.load(Ordering::Acquire))
-                .assured("both counts total messages this node already holds in memory"),
-            Ordering::Release,
-        );
+    fn publish(&self) {
+        self.publish_undelivered();
+        let held = self
+            .buffered
+            .load(Ordering::Relaxed)
+            .checked_add(self.staged.load(Ordering::Relaxed))
+            .assured(MESSAGES_IN_MEMORY);
+        self.published.held.store(held, Ordering::Release);
+    }
+
+    fn publish_undelivered(&self) {
+        let undelivered = self
+            .unresolved
+            .load(Ordering::Relaxed)
+            .checked_add(self.staging.load(Ordering::Relaxed))
+            .assured(MESSAGES_IN_MEMORY)
+            .checked_add(self.staged.load(Ordering::Relaxed))
+            .assured(MESSAGES_IN_MEMORY);
+        self.published
+            .undelivered
+            .store(undelivered, Ordering::Release);
     }
 }
 
 impl Default for EmitterBufferedMessages {
     fn default() -> Self {
-        Self::new(Arc::new(AtomicUsize::new(0)))
+        Self::new(Arc::new(EmitterHeldMessages::default()))
+    }
+}
+
+/// The counts of the buffer that holds a batch, which the batch's rows leave as they resolve.
+#[derive(Debug, Default)]
+struct HoldingCounts(Option<Arc<EmitterBufferedMessages>>);
+
+impl Clone for HoldingCounts {
+    /// A buffer holds the batch it was given and no copy of it, so a copy counts nowhere.
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl HoldingCounts {
+    /// One row of the batch is delivered or rejected.
+    fn resolve_row(&self) {
+        if let Some(counts) = &self.0 {
+            counts.resolve();
+        }
+    }
+
+    /// The connector staged one row of the batch.
+    fn stage_row(&self) {
+        if let Some(counts) = &self.0 {
+            counts.stage();
+        }
     }
 }
 
@@ -98,6 +252,8 @@ pub(super) struct EmitterPublishBatch {
     error_route_inputs: Option<ErrorRouteInputs>,
     /// Where every row stands in its publication.
     rows: Vec<BufferedRow>,
+    /// The counts of the buffer this batch is in, which its rows leave as they resolve.
+    holding: HoldingCounts,
     /// When the emitter's `GIVE UP AFTER` stops retrying this batch.
     give_up: GiveUpClock,
 }
@@ -319,6 +475,7 @@ impl EmitterPublishBatch {
             http_requests: None,
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
+            holding: HoldingCounts::default(),
             give_up: GiveUpClock::NotStarted,
         }
     }
@@ -348,6 +505,7 @@ impl EmitterPublishBatch {
             http_requests: None,
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
+            holding: HoldingCounts::default(),
             give_up: GiveUpClock::NotStarted,
         })
     }
@@ -833,14 +991,17 @@ impl EmitterPublishBatch {
                 row_count: ack_rows,
             })
         })?;
-        let resolved = match acknowledgements {
+        match acknowledgements {
             DeliveredAcknowledgements::Host => {
                 acks.ack_success();
-                BufferedRow::Delivered
+                *state = BufferedRow::Delivered;
+                self.holding.resolve_row();
             }
-            DeliveredAcknowledgements::Connector => BufferedRow::Staged,
-        };
-        *state = resolved;
+            DeliveredAcknowledgements::Connector => {
+                *state = BufferedRow::Staged;
+                self.holding.stage_row();
+            }
+        }
         Ok(())
     }
 
@@ -855,6 +1016,7 @@ impl EmitterPublishBatch {
             return Ok(false);
         }
         *state = BufferedRow::Rejected;
+        self.holding.resolve_row();
         Ok(true)
     }
 
@@ -1059,8 +1221,8 @@ impl EmitterBatchBuffer {
         }
     }
 
-    /// Publishes what an emitter that commits separately still holds, which a drain reads together
-    /// with this buffer's own pending batches.
+    /// Publishes what an emitter that commits separately still holds, which a drain and a stop read
+    /// together with this buffer's own pending batches.
     pub(super) fn report_staged_messages(&mut self, messages: u64) {
         self.buffered_messages.set_staged(messages.arch_into());
         if let Some(work) = &mut self.observations {
@@ -1196,7 +1358,10 @@ impl EmitterBatchBuffer {
         Ok(())
     }
 
-    fn retain(&mut self, batch: EmitterPublishBatch) {
+    fn retain(&mut self, mut batch: EmitterPublishBatch) {
+        self.buffered_messages
+            .add_unresolved(batch.unresolved_messages().arch_into());
+        batch.holding = HoldingCounts(Some(self.buffered_messages.clone()));
         self.pending_messages = self
             .pending_messages
             .checked_add(batch.message_count())
@@ -1253,7 +1418,11 @@ impl EmitterBatchBuffer {
     /// Takes every batch back, together with the rows the retained payloads and requests carry,
     /// which are still unresolved in the batches returned.
     pub(super) fn drain_pending(&mut self) -> Vec<EmitterPublishBatch> {
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
+        for batch in &mut pending {
+            batch.holding = HoldingCounts::default();
+        }
+        self.buffered_messages.remove_every_unresolved();
         self.payloads.clear();
         self.client_payloads.clear();
         self.requests.clear();
@@ -1268,6 +1437,7 @@ impl EmitterBatchBuffer {
 
     pub(super) fn clear(&mut self) {
         self.pending.clear();
+        self.buffered_messages.remove_every_unresolved();
         self.payloads.clear();
         self.client_payloads.clear();
         self.requests.clear();
@@ -1333,6 +1503,7 @@ impl EmitterBatchBuffer {
                     observe_sent(&report);
                 }
                 batch.retire_unresolved();
+                buffered_messages.remove_unresolved(batch.unresolved_messages().arch_into());
                 *pending_messages = pending_messages
                     .checked_sub(batch.message_count())
                     .assured("retired messages were included when their batch entered this buffer");
@@ -1457,9 +1628,11 @@ impl EmitterBatchBuffer {
         let mut kept = Vec::with_capacity(pending.len());
         let mut given_up = Vec::new();
         let mut next = 0_usize;
-        for (batch, taken) in std::mem::take(pending).into_iter().zip(taken) {
+        for (mut batch, taken) in std::mem::take(pending).into_iter().zip(taken) {
             nervix_primitives::task::consume_budget().await;
             if taken {
+                buffered_messages.remove_unresolved(batch.unresolved_messages().arch_into());
+                batch.holding = HoldingCounts::default();
                 *pending_messages = pending_messages
                     .checked_sub(batch.message_count())
                     .assured("given-up messages were counted when their batch entered this buffer");

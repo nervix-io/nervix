@@ -2186,6 +2186,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
+| External outcomes | `403`: misconfigured<br>`404`: misconfigured |
 | Buffers | Lapin's existing consumer delivery queue; broker prefetch bounds it in acknowledged modes, but automatic acknowledgements do not apply that bound: unbounded<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
 | Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
 | Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch bound; auto-acknowledged deliveries can accumulate in Lapin's existing consumer queue while the host is not reading.<br>A frame above the negotiated frame_max ends the connection. |
@@ -2266,8 +2267,10 @@ A payload its codec refuses is consumed and acknowledged, and its decode rejecti
 
 Suspension cancels the consumer and RabbitMQ requeues unacknowledged in-flight deliveries. Other
 consumers on the same queue continue. Queue length, message TTL, overflow, and auto-expiry policies
-remain in force. If auto-expiry deletes the queue, resume reports an ingestor error until an operator
-re-provisions it; Nervix never creates it.
+remain in force. Nervix never creates a queue. While the broker has none of the configured name,
+because it was never provisioned or auto-expiry deleted it, `DESCRIBE INGESTOR` shows
+`RabbitMQ queue '<name>' does not exist` on its `misconfigured:` line, and the instance tries again
+after the longest wait of its [retry cadence](#retry-cadence) until the operator provisions it.
 
 A connection that closes while an acknowledged-mode delivery is still unacknowledged, because the broker restarted,
 closed it, or the network dropped it, also makes RabbitMQ requeue that delivery. The acknowledgement
@@ -2300,7 +2303,10 @@ handshake, opening the channel, setting the prefetch window and starting the con
 client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certificate must name the
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
 not resolve, is an ingestor error that `DESCRIBE INGESTOR` shows as the transient error, and the
-instance tries again on its [retry cadence](#retry-cadence), without acknowledging anything.
+instance tries again on its [retry cadence](#retry-cadence), without acknowledging anything. A login
+the broker refuses and a queue the client's user may not read are setup problems: the broker answers
+both with `ACCESS_REFUSED`, `DESCRIBE INGESTOR` shows its answer on the `misconfigured:` line, and
+the instance tries again after the longest wait of that cadence.
 
 The client's `addr` is an AMQP URI whose scheme is `amqp` or `amqps`, which names a host, and whose
 port, when it names one, is not 0. Lapin would take `localhost` for an address that names no host,
@@ -2420,6 +2426,10 @@ connection, which the client's command-pool lifetimes, `pool_idle_timeout_ms` an
 asynchronous DNS resolver on initial subscribe and every resume after a disconnect; it does not
 consume a pooled command connection. DNS and connection failures follow the ingestor's
 [retry cadence](#retry-cadence); Redis Pub/Sub does not replay messages missed while disconnected.
+
+When Redis refuses a login or subscription with `NOAUTH`, `WRONGPASS` or `NOPERM`,
+`DESCRIBE INGESTOR` shows the refusal under `misconfigured`. The ingestor waits its maximum
+reconnect interval before trying again.
 
 The subscription and an emitter's command connections of one client reach the server the same way.
 For `rediss://`, or `valkeys://`, TLS verifies the original hostname and negotiates only the

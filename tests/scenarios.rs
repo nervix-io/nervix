@@ -282,6 +282,7 @@ mod pulsar_producers;
 mod pulsar_readiness;
 mod pulsar_subscription_types;
 mod pulsar_subscriptions;
+mod rabbitmq_access;
 mod rabbitmq_envelope;
 mod rabbitmq_properties;
 mod redis_tls;
@@ -1459,6 +1460,17 @@ async fn given_redis_is_running(world: &mut ScenarioWorld) {
         .start_redis(&world.test_id)
         .await
         .expect("Redis test container should start");
+    refresh_dependency_configuration(world);
+}
+
+#[given("Redis with a one-MiB bulk limit is running")]
+async fn given_redis_with_small_bulk_limit_is_running(world: &mut ScenarioWorld) {
+    initialize_scenario_identity(world);
+    world
+        .dependencies
+        .start_redis_with_small_bulk_limit(&world.test_id)
+        .await
+        .expect("the Redis test container with a one-MiB bulk limit should start");
     refresh_dependency_configuration(world);
 }
 
@@ -11225,6 +11237,20 @@ async fn given_resource_directory_additionally_contains(
     }
 }
 
+/// Removes every file of a resource directory, so a connector that reads one of them again finds
+/// nothing. What a connector already read stays with it.
+#[when(expr = "the files of resource directory {string} are removed")]
+async fn when_resource_directory_files_are_removed(world: &mut ScenarioWorld, placeholder: String) {
+    let resource_dir = world
+        .placeholders
+        .get(&placeholder)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("resource directory placeholder '{placeholder}' must exist"));
+    if let Err(error) = std::fs::remove_dir_all(&resource_dir) {
+        panic!("failed to remove the files of resource directory '{placeholder}': {error}");
+    }
+}
+
 #[given(expr = "node {string} has resource directory {string} with file {string} of {int} MiB")]
 async fn given_node_has_large_resource_file(
     world: &mut ScenarioWorld,
@@ -17743,6 +17769,7 @@ fn fake_kafka_topic_for_emitter(
     let state = match state.as_str() {
         "available" => ProvisionedTopicState::Available,
         "missing" => ProvisionedTopicState::Missing,
+        "refused" => ProvisionedTopicState::Refused,
         "unreachable" => ProvisionedTopicState::Unreachable,
         other => panic!("unknown topic state '{other}'"),
     };
@@ -30725,6 +30752,19 @@ async fn given_redis_user_without_channels(world: &mut ScenarioWorld, placeholde
             .await
             .unwrap_or_else(|error| panic!("failed to create Redis user '{user}': {error}"));
     world.placeholders.insert(placeholder, address);
+}
+
+#[given(expr = "a Redis login with the wrong password is saved as placeholder {string}")]
+async fn given_redis_login_with_wrong_password(world: &mut ScenarioWorld, placeholder: String) {
+    given_redis_user_without_channels(world, placeholder.clone()).await;
+    let address = world
+        .placeholders
+        .get_mut(&placeholder)
+        .expect("the test user's address is saved");
+    let mut url = url::Url::parse(address).expect("the test user's address is a URL");
+    url.set_password(Some("deliberately-wrong-password"))
+        .expect("a Redis URL with a user supports a password");
+    *address = url.into();
 }
 
 #[given(expr = "Redis channel {string} is observed")]

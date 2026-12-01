@@ -11,6 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_mqtt::{MqttTopicEmitter, MqttTopicEmitterConfig};
 
 use super::{
@@ -31,8 +32,8 @@ impl EmitterComposition for MqttTopicEmitterPlan {
         &self,
         unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> MqttTopicEmitterConfig {
-        MqttTopicEmitterConfig {
+    ) -> EmitterStartResult<MqttTopicEmitterConfig> {
+        Ok(MqttTopicEmitterConfig {
             config: self.client.config.entries.clone(),
             topic: self.topic.clone(),
             mode: self.mode,
@@ -43,6 +44,6 @@ impl EmitterComposition for MqttTopicEmitterPlan {
                 unit.context.domain.as_str(),
                 unit.context.emitter.as_str()
             ),
-        }
+        })
     }
 }
