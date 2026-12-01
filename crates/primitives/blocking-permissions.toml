@@ -376,6 +376,13 @@ path = "src/runtime/kafka_offset_state.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
+bound = "Each model creates one finite participant beside its own thread for one case and joins it before it returns; the registered runner bounds exploration."
+items = ["thread::spawn"]
+owner = "Unit offset originator Shuttle checks."
+path = "src/runtime/kafka_offset_state/unit_originator.rs"
+reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
+
+[[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Materialized-state publication Shuttle checks."
