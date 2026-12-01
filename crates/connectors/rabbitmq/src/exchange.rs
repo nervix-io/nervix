@@ -3,11 +3,11 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The exchange emitter's entity identity and the exchange destination it hands the
-//!   shared publisher, which checks the exchange exists before the emitter publishes and routes
-//!   each message by its record's evaluated routing key.
-//! - **Depends on.** The connector contract, vocabulary values, the node resolver and the crate's
-//!   publisher.
+//! - **Owns.** The exchange emitter's entity identity, the plan it opens from and the exchange
+//!   destination it hands the shared publisher, which checks the exchange exists before the emitter
+//!   publishes and routes each message by its record's evaluated routing key.
+//! - **Depends on.** The connector contract and the host handle `open` takes the node resolver from,
+//!   vocabulary values and the crate's publisher.
 //! - **Must not know.** The routing key's expression, runtime batches, relays, branches,
 //!   schedules, registry state, or another connector implementation.
 

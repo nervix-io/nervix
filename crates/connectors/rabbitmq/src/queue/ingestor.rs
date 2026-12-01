@@ -1,4 +1,4 @@
-//! RabbitMQ ingestor transport.
+//! RabbitMQ queue ingestor.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -10,7 +10,7 @@
 //! - **Depends on.** The connector contract and the host handle through which an instance takes
 //!   the node resolver each time it connects, typed client configuration entries, the crate's
 //!   broker connection and answer owners, the outcomes the RabbitMQ vocabulary declares,
-//!   `error-stack`, Tokio and `lapin`.
+//!   `error-stack` and `lapin`, and the primitives boundary's cooperative budget.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(

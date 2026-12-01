@@ -6,7 +6,7 @@
 //!   headers it reads and per-delivery acknowledgement and requeue; and the queue emitter, which
 //!   publishes through the shared publisher to the default exchange and looks its queue up.
 //! - **Depends on.** The connector contract, vocabulary values, the node resolver, the crate's
-//!   connection, answer owner and publisher, `error-stack`, Tokio and `lapin`.
+//!   connection, answer and publisher owners, `error-stack` and `lapin`.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
 

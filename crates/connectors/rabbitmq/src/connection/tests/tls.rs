@@ -1,6 +1,13 @@
 //! The client identity an `amqps` connection presents, observed by local TLS listeners that stand
 //! in for a broker: one requires a certificate its own authority issued, the other requests none.
 //!
+//! Layer: test harness.
+//! - **Owns.** An authority that issues the broker's and the client's certificates, the files a client
+//!   names them by, and the certificates each listener must see.
+//! - **Depends on.** The connection owner and its check fixtures, rcgen, rustls's server side and
+//!   `tokio-rustls`.
+//! - **Must not know.** AMQP beyond its protocol header, a real broker or the host's retry policy.
+//!
 //! Each listener completes the TLS handshake, reads the AMQP protocol header Lapin sends and
 //! answers with bytes that are not AMQP, so each connection ends in the AMQP handshake once the
 //! listener has seen which certificates the client presented.
