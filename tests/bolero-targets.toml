@@ -4032,6 +4032,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__pulsar__properties__bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "pulsar-emitter-plan"
+invariant = "The plan a Pulsar emitter's connector opens with, read back, is what its statement declares: the client's entries in their order, the topic, PARTITION FROM BRANCH, and either NO ACK or the exact acknowledgement window and timeout, where ACK SEQUENTIAL and ACK PARALLEL MAX 1 declare the same window."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/pulsar_properties.rs"
+test = "runtime::emitter_connectors::pulsar::properties::bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/redis/src/pubsub/__fuzz__/pubsub__ingestor__tests__bolero_delivered_messages_keep_their_exact_bytes_and_metadata/corpus"
 domain_version = 1
 features = []

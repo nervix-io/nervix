@@ -357,18 +357,23 @@ impl EmitterGiveUpCause {
     /// The cause `error` names: its rendered chain, and the outside system's own code when the
     /// connector attached one to the failure.
     fn of(error: &Report<EmitterRuntimeError>) -> Self {
-        let mut external_code = None;
-        for frame in error.frames() {
-            if let Some(code) = frame.downcast_ref::<ExternalErrorCode>() {
-                external_code = Some(code.clone());
-                break;
-            }
-        }
         Self {
             reason: emitter_error_message(error),
-            external_code,
+            external_code: emitter_external_code(error),
         }
     }
+}
+
+/// The outside system's own code, when the connector attached one to the failure.
+pub(super) fn emitter_external_code(
+    error: &Report<EmitterRuntimeError>,
+) -> Option<ExternalErrorCode> {
+    for frame in error.frames() {
+        if let Some(code) = frame.downcast_ref::<ExternalErrorCode>() {
+            return Some(code.clone());
+        }
+    }
+    None
 }
 
 /// Everything an emitter gave up at once, and what the failure of each of its rows says.
@@ -446,11 +451,17 @@ impl EmitterGiveUp {
     }
 
     /// Records that the emitter holds `buffer`'s batches because it has no connector to publish
-    /// them through, for `reason`. Not reaching the destination fails every batch it holds.
-    pub(super) fn record_unavailable(&mut self, buffer: &mut EmitterBatchBuffer, reason: &str) {
+    /// them through, for `reason`, with the outside system's `external_code` for it where it gave
+    /// one. Not reaching the destination fails every batch it holds.
+    pub(super) fn record_unavailable(
+        &mut self,
+        buffer: &mut EmitterBatchBuffer,
+        reason: &str,
+        external_code: Option<ExternalErrorCode>,
+    ) {
         self.last_failure = Some(EmitterGiveUpCause {
             reason: reason.to_owned(),
-            external_code: None,
+            external_code,
         });
         if let Some(clock) = self.started_clock() {
             buffer.start_give_up_clocks(clock);
@@ -784,6 +795,35 @@ mod tests {
             buffer.publication_mut().payloads.is_empty(),
             "the payload the given-up batches carried is no longer retained"
         );
+    }
+
+    /// The outside system's code for what keeps the connector from publishing is the code of the
+    /// work given up meanwhile, and a later failure without one leaves none.
+    #[nervix_primitives::test]
+    async fn work_given_up_without_a_connector_names_the_outside_systems_code() {
+        let code =
+            ExternalErrorCode::new("ProducerBusy").assured("the fixture's code is not empty");
+        for external_code in [Some(code), None] {
+            let mut buffer = give_up_buffer(1);
+            let mut give_up = EmitterGiveUp::new(Some(Duration::ZERO));
+
+            give_up.record_unavailable(
+                &mut buffer,
+                "the broker refused the producer",
+                external_code.clone(),
+            );
+            give_up.collect(&mut buffer).await;
+
+            let given_up = give_up
+                .take_given_up()
+                .assured("the batch was held with no time to retry");
+            assert_eq!(given_up.batches.len(), 1);
+            assert_eq!(
+                given_up.message,
+                "gave up after 0s of retries: the broker refused the producer"
+            );
+            assert_eq!(given_up.external_code, external_code);
+        }
     }
 
     /// A destination's own delivery owner that gave a payload up after measuring the limit itself

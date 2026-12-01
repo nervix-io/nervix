@@ -97,8 +97,10 @@ fn bolero_destinations_preserve_key_bytes_presence_and_partition_modulo() {
         });
 }
 
+/// The live producer and the confirmation owner stay inline. The producer holds its registration as
+/// two pointers: the connection the broker took it on, and whether the broker closed it there.
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn the_driver_keeps_its_native_fixed_footprint() {
-    assert!(std::mem::size_of::<PulsarTopicEmitter>() <= 504);
+    assert!(std::mem::size_of::<PulsarTopicEmitter>() <= 512);
 }

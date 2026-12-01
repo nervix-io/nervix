@@ -7,11 +7,12 @@
 //!   accepted with its client's address, when it accepted it and when it stopped serving it, the
 //!   connections it forwards to its dependency or holds unanswered, the gate that pauses both
 //!   directions of every forwarded one, resetting them, and rewriting the broker address a Pulsar
-//!   topic lookup answers with, and when a ready producer-creation reply reached its client.
+//!   topic lookup answers with, and when a ready producer-creation reply or a broker's close of a
+//!   producer reached its client.
 //! - **Depends on.** Tokio's TCP sockets and codecs, the primitives boundary's watch channel and
 //!   cancellation, the harness port pool, and the Pulsar frame codec.
 //! - **Must not know.** DNS, Nervix, or the protocol a forwarded connection carries beyond Pulsar's
-//!   lookup and producer-creation answers.
+//!   lookup and producer-creation answers and a broker's close of a producer.
 //!
 //! # Why the port comes from the pool
 //!
@@ -69,6 +70,8 @@ pub(crate) struct AcceptedConnection {
     pub(crate) ended_at: Option<Instant>,
     /// The ready producer-creation reply was flushed to this client at this instant.
     pub(crate) pulsar_producer_ready_at: Option<Instant>,
+    /// The broker's close of a producer was flushed to this client at this instant.
+    pub(crate) pulsar_producer_closed_at: Option<Instant>,
 }
 
 /// Records when the proxy stops forwarding or holding one accepted connection, however its task
@@ -84,6 +87,17 @@ impl ConnectionEnd {
         self.accepted.send_modify(|accepted| {
             if let Some(connection) = accepted.get_mut(self.ordinal) {
                 connection.pulsar_producer_ready_at.get_or_insert(ready_at);
+            }
+        });
+    }
+
+    fn record_pulsar_producer_closed(&self) {
+        let closed_at = Instant::now();
+        self.accepted.send_modify(|accepted| {
+            if let Some(connection) = accepted.get_mut(self.ordinal) {
+                connection
+                    .pulsar_producer_closed_at
+                    .get_or_insert(closed_at);
             }
         });
     }
@@ -199,6 +213,7 @@ impl StallableTcpProxy {
                         peer,
                         ended_at: None,
                         pulsar_producer_ready_at: None,
+                        pulsar_producer_closed_at: None,
                     });
                 });
                 let ended = ConnectionEnd {
@@ -374,6 +389,28 @@ impl StallableTcpProxy {
         })?
         .map_err(io::Error::other)?;
         self.set_paused(true);
+        Ok(())
+    }
+
+    /// Waits until a broker's close of a producer has reached a client that is still connected.
+    pub(crate) async fn pulsar_producer_closed(&self, within: Duration) -> io::Result<()> {
+        let mut accepted = self.accepted.subscribe();
+        nervix_primitives::time::timeout(
+            within,
+            accepted.wait_for(|connections| {
+                connections.iter().any(|connection| {
+                    connection.ended_at.is_none() && connection.pulsar_producer_closed_at.is_some()
+                })
+            }),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no close of a Pulsar producer reached its client within {within:?}"),
+            )
+        })?
+        .map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -559,10 +596,14 @@ where
             .producer_success
             .as_ref()
             .is_some_and(|reply| reply.producer_ready.unwrap_or(true));
+        let producer_closed = message.command.close_producer.is_some();
         wait_for_proxy_resume(&mut paused, &cancellation).await?;
         writer.send(message).await.map_err(io::Error::other)?;
         if producer_ready {
             connection.record_pulsar_producer_ready();
+        }
+        if producer_closed {
+            connection.record_pulsar_producer_closed();
         }
     }
 }

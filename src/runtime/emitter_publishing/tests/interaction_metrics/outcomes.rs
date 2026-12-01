@@ -10,6 +10,7 @@
 
 use nervix_connector::{EmitterFinishError, EmitterLifecycleError, EmitterResume};
 use nervix_connector_fake::{FakeEmitter, PublishAnswer, Records};
+use nervix_models::ExternalErrorCode;
 
 use super::*;
 use crate::runtime::emitter_retry::{EmitterRetryDeferral, EmitterRetrySchedule};
@@ -102,6 +103,44 @@ async fn emitter_outcomes_count_failed_and_recovered_acquisitions_on_the_same_in
             nervix_connector_fake::EmitterLifecycleOperation::Resume,
         ]
     );
+}
+
+/// A record given up while the outside system refuses the connector names that refusal, so its
+/// code lasts for as long as the refused acquisition is what keeps the emitter from publishing.
+#[nervix_primitives::test]
+async fn emitter_outcomes_keep_the_code_of_a_refused_acquisition_until_one_succeeds() {
+    let context = emitter_context();
+    let code = ExternalErrorCode::new("ProducerBusy").assured("the fixture's code is not empty");
+    let mut driver = FakeEmitter::<Records>::new([]);
+    driver.resume_results.extend([
+        Err(Report::new(EmitterLifecycleError::Resume {
+            connector: "scripted",
+        })
+        .attach(code.clone())),
+        Err(Report::new(EmitterLifecycleError::Resume {
+            connector: "scripted",
+        })),
+        Err(Report::new(EmitterLifecycleError::Resume {
+            connector: "scripted",
+        })
+        .attach(code.clone())),
+        Ok(EmitterResume::Ready),
+    ]);
+    let mut connector = encoded_driver(driver);
+    let EmitterConnectorState::Open(open) = &mut connector else {
+        panic!("fixture owns its driver");
+    };
+    open.lifecycle = crate::runtime::emitter_lifecycle::EmitterLifecycleState::new(false);
+    assert_eq!(connector.unavailable_code(), None);
+    for expected in [Some(code.clone()), None, Some(code)] {
+        assert!(connector.resume_transport(&context).await.is_err());
+        assert_eq!(connector.unavailable_code(), expected);
+    }
+    connector
+        .resume_transport(&context)
+        .await
+        .assured("retained driver recovers");
+    assert_eq!(connector.unavailable_code(), None);
 }
 
 #[nervix_primitives::test]
