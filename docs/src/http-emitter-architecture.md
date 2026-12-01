@@ -194,11 +194,12 @@ bytes are frozen for local retries. Nondeterministic expressions and codecs do n
 Retained encoded bodies count toward node memory pressure; `FLUSH MAX BATCH SIZE` measures
 logical Arrow bytes and is not an encoded HTTP body limit.
 
-The connector sends prepared requests sequentially, with at most one awaiting final response
-headers per active emitter execution across its served relays and branches. Requests released by
-one flush preserve their publication order, and unresolved work stays ahead of later work. There
-is no total order across independent executions, relays, or branches, nor an ordering promise for
-effects an endpoint applies after a connection is lost. Each request uses a fresh connection, over
+The host hands the connector one prepared request at a time and resolves its record from the
+response before it hands over the next, so at most one request awaits final response headers per
+active emitter execution across its served relays and branches. Requests released by one flush
+preserve their publication order, and unresolved work stays ahead of later work. There is no total
+order across independent executions, relays, or branches, nor an ordering promise for effects an
+endpoint applies after a connection is lost. Each request uses a fresh connection, over
 which hyper speaks HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, closed after
 final headers, so an unread response body cannot become the next response. hyper's HTTP/2 client
 runs the connection itself, the request's body and the wait for its response as tasks of their
@@ -407,16 +408,18 @@ it does not move pending requests to a new endpoint. `DESCRIBE TRANSACTION` repo
 scope and actual engagement under [Transaction Quiescence And Impact Inspection](./transaction-quiescence.md).
 When a destination cannot be repaired in place, an operator can stop the domain, alter the
 stopped emitter, and start the domain again. The stop lets a request already on the wire run to its
-outcome and does not wait for records held for a retry: it cuts them and its answer lists them. That
-path discards volatile prepared attempts and relies on the ingestor's replay contract; it can repeat
-an effect the destination already applied.
+outcome and does not wait for records held for a retry: it cuts them and its answer counts them,
+without the records whose successful response arrived. That path discards volatile prepared attempts
+and relies on the ingestor's replay contract; it can repeat an effect the destination already
+applied.
 The [Control Plane](./control-plane.md) chapter owns mutation and drain decisions.
 
 Graceful node shutdown stops intake, force-flushes buffered HTTP work, and waits for eligible
 requests only within the existing physical drain deadline. Expiry or forced ending cancels an
-in-flight attempt without marking it delivered. Prepared method, target, headers, body, retry
-position, and ACK state are volatile. An attached acknowledged ingestor can redeliver after restart;
-an unacknowledged ingestor cannot recover a record it has lost. The
+in-flight request without marking it delivered; the requests answered before it stay resolved.
+Prepared method, target, headers, body, retry position, and ACK state are volatile. An attached
+acknowledged ingestor can redeliver after restart; an unacknowledged ingestor cannot recover a record
+it has lost. The
 [Shutdown And Recovery](./shutdown.md) chapter owns stop phases, the former-owner fence, and the
 ingestor recovery boundary; this chapter adds no alternate shutdown protocol.
 

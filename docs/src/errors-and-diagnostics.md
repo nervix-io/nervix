@@ -899,10 +899,10 @@ host as the caller wrote it and one `DnsLookupFailure`, the closed set that
 through one of the resolver's hooks receives the `DnsLookupError` itself and keeps it among the
 causes of its own connection error, where `DnsLookupError::find_in` recovers it. The HTTP request
 emitter, RabbitMQ, Syslog, WebSocket, Redis, MQTT, ClickHouse, SQS and the native session client keep
-it beneath their own failure, as the paragraphs below describe. HTTP polling keeps the Reqwest
-error and its causes beneath its own failure, so its diagnostic names the lookup failure as well,
-though no scenario asserts it. Prometheus, Sentry, OTEL and Iceberg report their failed request,
-export or catalog call without it, so their diagnostics do not name the lookup failure.
+it beneath their own failure, as the paragraphs below describe. HTTP polling and Prometheus keep the
+Reqwest error and its causes beneath their own failure, so their diagnostics name the lookup failure
+as well, though no scenario asserts it. Sentry, OTEL and Iceberg report their failed request, export
+or catalog call without it, so their diagnostics do not name the lookup failure.
 
 During cluster startup, a node that has recovered Raft peer endpoints logs a failed lookup of its
 configured bootstrap host at `warn` and continues with the recovered seeds. A node without recovered
@@ -1695,10 +1695,11 @@ client of another connector, or an endpoint of another kind, than its head's ent
 refused with a typed failure naming the domain, the ingestor, its connector and entity, the client
 or endpoint, and both connectors or both endpoint kind phrases, such as `KAFKA TOPIC ingestor 'orders_in'
 in domain 'shop' requires a KAFKA client, but client 'cache' is a REDIS client`. A `PROMETHEUS CLIENT`'s `CONFIG` is held to the keys the vocabulary declares for it when the client
-is created. The refusal names the connector, the client and the domain, with the vocabulary's
-`PrometheusClientConfigError` beneath it naming the key. Where the key's value breaks its address
-or timeout rule, that rule's error is beneath the key, such as `PROMETHEUS client 'prom_main' in
-domain 'shop' cannot use its CONFIG: 'addr' is not an API root: the URL has a query string`.
+is created, as every client's is. An `addr` that is a URL but not the root of an HTTP API is then
+refused under a context that names the connector, the client and the domain, with the vocabulary's
+`PrometheusClientConfigError` beneath it naming the key and the `PrometheusApiRootError` of the rule
+it breaks beneath that, such as `PROMETHEUS client 'prom_main' in domain 'shop' cannot use its
+CONFIG: invalid Prometheus client config key 'addr': the URL has a query string`.
 A `WEBSOCKETS CLIENT` uses the same validation boundary with
 `WebsocketsClientConfigError`: unknown/repeated keys, invalid endpoint, an endpoint with a fragment
 or user information, positive-duration or portable positive limit values, an unschedulable
@@ -2310,6 +2311,18 @@ message after `FILTER WHERE` and before event-time selection, and the message na
 The host keeps the rejected row's source metadata and ACK attached while each output route's arms
 handle it. Accepted rows from the same decoded group continue through their normal
 routes.
+
+The registry validates every list of error arms before the commit of every change of its domain's
+Models, so a change of the arms, of their node, or of a relay or schema they read or send to is
+refused when it would leave an arm that cannot run. An arm no error reaches is
+`RegistryError::UnreachableErrorArm`. A `WHERE` that is no condition over the scopes of its arm, and
+a `SEND TO` whose `SET` constructs no record of its relay, are `RegistryError::InvalidErrorArm`,
+which names the node, the route (for an emitter, the input relay whose rows the arm reads), the
+arm's position, and the `WHERE` or the error relay, with the cause beneath it. A `SET` that leaves
+required fields of the relay's schema unset is refused with `UnsetErrorRecordFields`, which names
+the schema and every such field in the schema's order; the other causes are the VM's own refusals.
+A record starts empty, so a field read before its assignment may be null, and a required field that
+would take it is refused as any value that may be null is.
 
 Before a domain execution or replacement becomes active, the registry plans every list of error
 arms: it resolves the schemas each list's programs read, the destination, parametrization and flush

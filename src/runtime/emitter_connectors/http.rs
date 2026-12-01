@@ -10,6 +10,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_http::{HttpRequestEmitter, HttpRequestEmitterConfig};
 
 use super::{
@@ -30,9 +31,9 @@ impl EmitterComposition for HttpRequestEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRequests,
-    ) -> HttpRequestEmitterConfig {
-        HttpRequestEmitterConfig {
+    ) -> EmitterStartResult<HttpRequestEmitterConfig> {
+        Ok(HttpRequestEmitterConfig {
             config: self.client.config.entries.clone(),
-        }
+        })
     }
 }

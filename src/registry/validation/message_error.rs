@@ -13,12 +13,15 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+use std::fmt;
+
 use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     Assignment, CreateSchema, DomainName, ErrorArmAction, ErrorArmPosition, ErrorArms, Expression,
-    Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodeRef, ParametrizerName,
-    ProcessorOutputs, RelayName, RouteConstruction, StructuredMessageError,
+    FieldName, Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodeRef,
+    ParametrizerName, ProcessorOutputs, RelayName, RouteConstruction, SchemaName,
+    StructuredMessageError,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -27,6 +30,7 @@ use nervix_vm::{
     program::{Program, SpannedNode},
 };
 use petgraph::{graph::DiGraph, prelude::NodeIndex};
+use thiserror::Error;
 
 use crate::registry::{
     error::{ErrorArmPart, RegistryError},
@@ -38,8 +42,8 @@ use crate::registry::{
         processor::processor_first_input_relay,
         schema::{
             all_optional_binding_for_internal_schema, arrow_schema_for_internal_schema,
-            compile_binding_with_internal_schema, expect_schema_model,
-            readonly_binding_for_internal_schema, schema_sensitivity_for_internal_schema,
+            expect_schema_model, readonly_binding_for_internal_schema,
+            schema_sensitivity_for_internal_schema,
         },
         vm::udf_compile_options,
         wire::{ingestor_input_schema, schema_for_ack_model, schema_for_codec_model},
@@ -100,6 +104,64 @@ impl ErrorArmSite<'_> {
             arm: self.arm,
             part,
         }
+    }
+}
+
+/// The required fields of an error relay's schema that the `SET` of a `SEND TO` leaves unset, in
+/// the order the schema declares them. A record of that schema cannot be built without them.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("SET leaves required {} of schema '{schema}' unset", QuotedFields(.fields))]
+struct UnsetErrorRecordFields {
+    schema: SchemaName,
+    fields: Vec<FieldName>,
+}
+
+impl UnsetErrorRecordFields {
+    /// What `assignments` leave unset of a record of `schema`, or none when they set every required
+    /// field. They leave none either when they write a field the schema does not declare: the VM
+    /// refuses that one by its name, which says more than the field a misspelled one leaves unset.
+    fn of(schema: &CreateSchema, assignments: &[Assignment]) -> Option<Self> {
+        let declared = schema
+            .fields
+            .iter()
+            .map(|field| &field.name)
+            .collect::<HashSet<_>>();
+        let set = assignments
+            .iter()
+            .map(|assignment| &assignment.target.field)
+            .collect::<HashSet<_>>();
+        if !set.is_subset(&declared) {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for field in &schema.fields {
+            if !field.optional && !set.contains(&field.name) {
+                fields.push(field.name.clone());
+            }
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        Some(Self {
+            schema: schema.name.clone(),
+            fields,
+        })
+    }
+}
+
+/// Fields as a refusal names them after the word `required`: "field 'id'", or "fields 'id',
+/// 'reason'".
+struct QuotedFields<'a>(&'a [FieldName]);
+
+impl fmt::Display for QuotedFields<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let noun = if self.0.len() == 1 { "field" } else { "fields" };
+        formatter.write_str(noun)?;
+        for (index, field) in self.0.iter().enumerate() {
+            let separator = if index == 0 { " " } else { ", " };
+            write!(formatter, "{separator}'{field}'")?;
+        }
+        Ok(())
     }
 }
 
@@ -409,8 +471,8 @@ fn validate_error_condition(
     )
 }
 
-/// Refuses a `SEND TO` whose relay cannot take the records of its branch, or whose `SET` does not
-/// construct one.
+/// Refuses a `SEND TO` whose relay cannot take the records of its branch, or whose `SET` constructs
+/// none: one that leaves a required field unset, or that the arm's scopes cannot run.
 fn validate_error_record(
     site: ErrorArmSite<'_>,
     models: &ModelIndex,
@@ -451,6 +513,9 @@ fn validate_error_record(
         })
     };
     let error_output = schema_for_ack_model(domain, identifier, models, relay)?;
+    if let Some(unset) = UnsetErrorRecordFields::of(error_output, assignments) {
+        return Err(Report::new(unset).change_context(refusal()));
+    }
     let lowered = lower_route_construction(
         &RouteConstruction {
             assignments: assignments.to_vec(),
@@ -491,7 +556,6 @@ fn compile_error_program(
     let MessageErrorValidationSite {
         domain, identifier, ..
     } = node;
-    // A condition constructs nothing, so its output namespace holds no field.
     let (output_schema, output_sensitivity) = match output {
         ErrorProgramOutput::Record(schema) => (
             arrow_schema_for_internal_schema(schema),
@@ -502,13 +566,13 @@ fn compile_error_program(
             SchemaSensitivity::default(),
         ),
     };
-    let output_binding = CompileBinding::writable("error_output", output_schema.clone());
-    let mut bindings = vec![match output {
-        ErrorProgramOutput::Record(schema) => {
-            compile_binding_with_internal_schema(output_binding, schema)
-        }
-        ErrorProgramOutput::Condition => output_binding,
-    }];
+    // The output namespace starts without a field. A record's are unset until the assignment that
+    // sets each has run, so a required field cannot take one that is not set yet; a condition
+    // constructs none.
+    let mut bindings = vec![CompileBinding::writable(
+        "error_output",
+        StdArc::new(arrow_schema::Schema::empty()),
+    )];
     if let Some(input) = schemas.input {
         bindings.push(readonly_binding_for_internal_schema("input", input));
     }
@@ -595,10 +659,15 @@ pub(in crate::registry) fn add_output_error_arm_edges(
 mod tests {
     use std::fs;
 
-    use nervix_models::{ParseAsType, SchemaField};
+    use nervix_models::{
+        AlterRelay, AlterRelayOperation, AlterSchema, AlterSchemaOperation, ParseAsType,
+        SchemaField,
+    };
+    use nervix_vm::{CompileError, CompileErrorCode};
 
     use super::*;
     use crate::registry::{
+        mutation::RegistryMutation,
         storage::Registry,
         test_fixtures::{
             branch, branch_schema, error_arms, explicitly_unparametrized_relay, named,
@@ -927,5 +996,313 @@ mod tests {
             assert_eq!(*arm, ErrorArmPosition::of_index(1), "{record}");
             assert_eq!(part.to_string(), "SEND TO 'audited'", "{record}");
         }
+    }
+
+    /// A node that writes error arms: the route its list stands on, which for an emitter is the
+    /// relay whose rows its arms read, and the statement that writes `{arms}` there.
+    struct ArmOwner {
+        kind: ModelKind,
+        route: &'static str,
+        statement: &'static str,
+    }
+
+    const JUNCTION: ArmOwner = ArmOwner {
+        kind: ModelKind::Junction,
+        route: "totals",
+        statement: "CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO totals INHERIT id, \
+                    amount FLUSH IMMEDIATE {arms};",
+    };
+
+    /// One node of every kind whose arms are validated.
+    const ARM_OWNERS: [ArmOwner; 11] = [
+        ArmOwner {
+            kind: ModelKind::Ingestor,
+            route: "totals",
+            statement: "CREATE CLIENT PRODUCER INGESTOR handling FROM SCHEMA reading MODE ACK \
+                        PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s ON \
+                        QUIESCE SUSPEND TIMESTAMP NOW TO totals INHERIT id, amount UNPARAMETRIZED \
+                        FLUSH IMMEDIATE {arms} ON GENERAL ERROR LOG;",
+        },
+        ArmOwner {
+            kind: ModelKind::Reingestor,
+            route: "totals",
+            statement: "CREATE REINGESTOR handling FROM readings TO totals INHERIT id, amount \
+                        UNPARAMETRIZED FLUSH IMMEDIATE {arms};",
+        },
+        JUNCTION,
+        ArmOwner {
+            kind: ModelKind::Deduplicator,
+            route: "totals",
+            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX \
+                        TIME 10m UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE \
+                        {arms};",
+        },
+        ArmOwner {
+            kind: ModelKind::Reorderer,
+            route: "totals",
+            statement: "CREATE REORDERER handling FROM readings BY input.id MAX TIME 10s \
+                        UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE {arms};",
+        },
+        ArmOwner {
+            kind: ModelKind::WindowProcessor,
+            route: "totals",
+            statement: "CREATE WINDOW PROCESSOR handling FROM readings WIDTH 1 MESSAGES STEP 1 \
+                        MESSAGES UNPARAMETRIZED TO totals SET id = FIRST(input.id), amount = \
+                        FIRST(input.amount) {arms};",
+        },
+        ArmOwner {
+            kind: ModelKind::Correlator,
+            route: "totals",
+            statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
+                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
+                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO totals SET id = left.id, \
+                        amount = right.amount FLUSH IMMEDIATE {arms};",
+        },
+        ArmOwner {
+            kind: ModelKind::Inferencer,
+            route: "totals",
+            statement: "CREATE INFERENCER handling FROM readings USING RESOURCE model VERSION 1 \
+                        FILE 'model.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
+                        TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { 'score' DENSE \
+                        TENSOR<F32>[1] } UNPARAMETRIZED TO totals SET id = 'scored', amount = 1 \
+                        FLUSH IMMEDIATE {arms};",
+        },
+        ArmOwner {
+            kind: ModelKind::WasmProcessor,
+            route: "totals",
+            statement: "CREATE WASM PROCESSOR handling FROM readings USING RESOURCE guest VERSION \
+                        1 FILE 'guest.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE \
+                        ELEMENTS 4096 UNPARAMETRIZED TO totals SET id = id, amount = amount \
+                        {arms} ON GLOBAL ERROR LOG;",
+        },
+        ArmOwner {
+            kind: ModelKind::Generator,
+            route: "totals",
+            statement: "CREATE GENERATOR handling USING MATERIALIZED STATE readings EACH 100ms \
+                        UNPARAMETRIZED TO totals SET id = relay_state.readings.id, amount = \
+                        relay_state.readings.amount FLUSH IMMEDIATE {arms};",
+        },
+        ArmOwner {
+            kind: ModelKind::Emitter,
+            route: "readings",
+            statement: "CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA total \
+                        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s \
+                        INHERIT id, amount BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE \
+                        {arms} ON GENERAL ERROR LOG;",
+        },
+    ];
+
+    /// The graph of `owner`, writing `arms`, whose error relay `stored` requires three fields and
+    /// leaves one optional.
+    fn owner_with(owner: &ArmOwner, arms: &str) -> Vec<Model> {
+        vec![
+            parsed("CREATE SCHEMA reading (id STRING, amount I64, vector ARRAY<F32, 2>);"),
+            parsed("CREATE SCHEMA total (id STRING, amount I64);"),
+            parsed(
+                "CREATE SCHEMA failure (id STRING, reason STRING, note STRING OPTIONAL, attempts \
+                 I64);",
+            ),
+            parsed(
+                "CREATE SCHEMA audited_failure (id STRING, reason STRING, note STRING OPTIONAL, \
+                 attempts I64, auditor STRING);",
+            ),
+            parsed(
+                "CREATE RELAY readings SCHEMA reading UNPARAMETRIZED WITH MATERIALIZED STATE LAST \
+                 BY TIMESTAMP;",
+            ),
+            parsed("CREATE RELAY references SCHEMA reading UNPARAMETRIZED;"),
+            parsed("CREATE RELAY totals SCHEMA total UNPARAMETRIZED;"),
+            parsed("CREATE RELAY stored SCHEMA failure UNPARAMETRIZED;"),
+            parsed(&owner.statement.replace("{arms}", arms)),
+        ]
+    }
+
+    #[test]
+    fn every_list_of_arms_names_each_required_field_a_record_leaves_unset() {
+        for owner in &ARM_OWNERS {
+            let kind = owner.kind.as_str();
+            applied(owner_with(
+                owner,
+                "ON ANY ERROR SEND TO stored SET attempts = 1, id = error.node, reason = \
+                 error.class",
+            ))
+            .unwrap_or_else(|error| panic!("{kind}: {error:#}"));
+
+            let error = applied(owner_with(
+                owner,
+                "ON LIMIT ERROR DROP ON ANY ERROR LOG SEND TO stored SET reason = error.class, \
+                 note = error.message",
+            ))
+            .expect_err("a record that leaves required fields unset must be refused");
+            let RegistryError::InvalidErrorArm {
+                domain,
+                node_kind,
+                node,
+                route,
+                arm,
+                part,
+            } = error.current_context()
+            else {
+                panic!("{kind}: expected a typed arm refusal: {error:?}");
+            };
+            assert_eq!(domain.as_str(), "default", "{kind}");
+            assert_eq!(*node_kind, owner.kind, "{kind}");
+            assert_eq!(node.as_str(), "handling", "{kind}");
+            assert_eq!(route.as_str(), owner.route, "{kind}");
+            assert_eq!(*arm, ErrorArmPosition::of_index(1), "{kind}");
+            assert_eq!(
+                part,
+                &ErrorArmPart::SendTo {
+                    relay: named("stored")
+                },
+                "{kind}"
+            );
+            let unset = error
+                .downcast_ref::<UnsetErrorRecordFields>()
+                .expect("the unset fields are named beneath the refusal");
+            assert_eq!(unset.schema.as_str(), "failure", "{kind}");
+            assert_eq!(unset.fields, [named("id"), named("attempts")], "{kind}");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "{kind} 'handling' route '{route}' in domain 'default' has an invalid SEND TO \
+                     'stored' in error arm 2: SET leaves required fields 'id', 'attempts' of \
+                     schema 'failure' unset"
+                ),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_field_the_relay_does_not_declare_is_refused_by_its_name() {
+        let error = applied(owner_with(
+            &JUNCTION,
+            "ON ANY ERROR SEND TO stored SET id = error.node, raeson = error.class, attempts = 1",
+        ))
+        .expect_err("the relay's schema declares no such field");
+        let RegistryError::InvalidErrorArm { part, .. } = error.current_context() else {
+            panic!("expected a typed arm refusal: {error:?}");
+        };
+        assert_eq!(part.to_string(), "SEND TO 'stored'");
+        let refusal = error
+            .downcast_ref::<CompileError>()
+            .expect("the VM's refusal is beneath the arm's");
+        assert_eq!(refusal.code, CompileErrorCode::UnknownSet);
+        assert!(refusal.message.contains("'raeson'"), "{refusal}");
+    }
+
+    #[test]
+    fn an_assignment_reads_a_record_field_only_once_it_is_set() {
+        for record in [
+            "SET id = error.node, reason = id, attempts = 1",
+            // An unset field reads as null, which an optional field takes and a function may
+            // replace.
+            "SET note = reason, id = error.node, reason = error.class, attempts = 1",
+            "SET id = coalesce(note, 'unknown'), reason = error.class, attempts = 1",
+            "SET id = coalesce(reason, 'unknown'), reason = error.class, attempts = 1",
+        ] {
+            applied(owner_with(
+                &JUNCTION,
+                &format!("ON ANY ERROR SEND TO stored {record}"),
+            ))
+            .unwrap_or_else(|error| panic!("{record}: {error:#}"));
+        }
+
+        for record in [
+            "SET id = reason, reason = error.class, attempts = 1",
+            "SET id = id, reason = error.class, attempts = 1",
+            "SET id = note, reason = error.class, attempts = 1",
+        ] {
+            let error = applied(owner_with(
+                &JUNCTION,
+                &format!("ON ANY ERROR SEND TO stored {record}"),
+            ))
+            .expect_err("a required field cannot take the value of an unset one");
+            let RegistryError::InvalidErrorArm { part, .. } = error.current_context() else {
+                panic!("{record}: expected a typed arm refusal: {error:?}");
+            };
+            assert_eq!(part.to_string(), "SEND TO 'stored'", "{record}");
+            let refusal = error
+                .downcast_ref::<CompileError>()
+                .expect("the VM's refusal is beneath the arm's");
+            assert_eq!(
+                refusal.code,
+                CompileErrorCode::NullForRequiredField,
+                "{record}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_of_an_error_relay_or_its_schema_is_refused_while_an_arm_leaves_a_field_unset() {
+        let domain = DomainName::parse("default").expect("valid domain");
+        let path = temp_db_path();
+        let registry = Registry::open(&path).expect("registry should open");
+        registry
+            .apply_batch(
+                &domain,
+                owner_with(
+                    &JUNCTION,
+                    "ON ANY ERROR SEND TO stored SET id = error.node, reason = error.class, \
+                     attempts = 1",
+                ),
+            )
+            .expect("the arm sets every required field");
+
+        let alter_failure = |operation: AlterSchemaOperation| {
+            RegistryMutation::AlterSchema(AlterSchema {
+                schema: named("failure"),
+                operations: vec![operation],
+            })
+        };
+        let auditor = |optional: bool| AlterSchemaOperation::AddField {
+            field: SchemaField {
+                name: named("auditor"),
+                ty: ParseAsType::String,
+                optional,
+                sensitive: false,
+            },
+        };
+        for (change, schema, unset_field) in [
+            (alter_failure(auditor(false)), "failure", "auditor"),
+            (
+                alter_failure(AlterSchemaOperation::SetFieldOptional {
+                    field: named("note"),
+                    optional: false,
+                }),
+                "failure",
+                "note",
+            ),
+            (
+                RegistryMutation::AlterRelay(AlterRelay {
+                    relay: named("stored"),
+                    operations: vec![AlterRelayOperation::SetSchema {
+                        schema: named("audited_failure"),
+                    }],
+                }),
+                "audited_failure",
+                "auditor",
+            ),
+        ] {
+            let error = registry
+                .apply_mutation_batch(&domain, vec![change])
+                .expect_err("the arm would leave a required field unset");
+            let RegistryError::InvalidErrorArm { node, route, .. } = error.current_context() else {
+                panic!("expected a typed arm refusal: {error:?}");
+            };
+            assert_eq!(node.as_str(), "handling");
+            assert_eq!(route.as_str(), "totals");
+            let unset = error
+                .downcast_ref::<UnsetErrorRecordFields>()
+                .expect("the unset field is named beneath the refusal");
+            assert_eq!(unset.schema.as_str(), schema);
+            assert_eq!(unset.fields, [named(unset_field)]);
+        }
+
+        registry
+            .apply_mutation_batch(&domain, vec![alter_failure(auditor(true))])
+            .expect("an optional field may stay unset");
+        let _ = fs::remove_dir_all(path);
     }
 }

@@ -1966,8 +1966,8 @@ enum StopCutKind : ubyte {
   /// A relay that took a batch while the node looked at what the domain held. The batch can also be
   /// counted among the relay's batches or in its consumer's work.
   RelayAdmitting,
-  /// Records an emitter held to publish, the records of a publish on the wire included. A batch
-  /// published in part counts whole until the rest of it is published.
+  /// Records an emitter held to publish, the records of a publish on the wire included. A record its
+  /// connector confirmed as delivered is not counted, however much of its batch is left.
   EmitterRecordsInMotion,
   /// Publish attempts of an emitter that were on the wire.
   PublishOnTheWire,
@@ -1979,7 +1979,7 @@ enum StopCutKind : ubyte {
   CorrelatorRecords,
   /// Messages a REQUIRED WAIT retains until their state is present.
   RequiredWaitMessages,
-  /// Records an emitter had not delivered.
+  /// Records an emitter had not delivered, without the ones its connector confirmed as delivered.
   EmitterUndelivered,
   /// The message an entry point holds at the limit of branches.
   BranchLimitEntry,

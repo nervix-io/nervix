@@ -1,15 +1,26 @@
-//! Prometheus paced ingestor connector.
+//! Prometheus query ingestor.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Prometheus client configuration interpretation, instant queries, the bounded read
-//!   of each response, the back-off hint an answer asking to slow down states, the metadata of a
-//!   poll and ingestor-boundary arrival observation. Reading an answer into samples belongs to
-//!   [`answer`].
-//! - **Depends on.** The connector contract, vocabulary configuration and the Prometheus HTTP
-//!   API.
-//! - **Must not know.** Domain clocks, runtime collectors, relays, branches, schedules, registry
-//!   state or placement computation.
+//! - **Owns.** The plan a query ingestor opens from and its conversion from a client's resolved
+//!   entries, which checks the API root once. The one HTTP client an instance sends through. Each
+//!   poll's instant query: its URL and evaluation instant, the bounded read of its response, the
+//!   back-off hint read as that response arrives, the metadata its messages share and the instant
+//!   they are observed at. Why a query or one of its samples failed. Reading an answer into samples
+//!   belongs to the `answer` module.
+//! - **Depends on.** The connector contract's paced ingestor, host handle, shared HTTP client
+//!   configuration, outward TLS policy, back-off hint and physical time, the vocabulary's client
+//!   entries, API root, response bound, unsupported results and timestamps, the node's DNS
+//!   resolver, the primitives boundary's cooperative budget, `async-trait`, `error-stack`,
+//!   `meticulous`, `thiserror`, `reqwest` and `url`.
+//! - **Must not know.** How a name is looked up, a connection secured or a `Retry-After` read, the
+//!   domain clock, when the host polls or what it makes of a failed poll, runtime collectors,
+//!   relays, branches, schedules, registry state, placement computation, or another connector
+//!   implementation.
+//!
+//! Current boundary violation: opening an instance reads its client's TLS files and the host's
+//! trust store, and a poll decodes its whole answer, on the host's asynchronous task. The connector
+//! contract gives such work to the node's bounded executor.
 
 #![cfg_attr(
     nervix_lint,

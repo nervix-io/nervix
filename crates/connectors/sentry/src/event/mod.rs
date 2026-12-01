@@ -54,19 +54,74 @@ use sentry_types::{Dsn, protocol::v7::Event};
 use thiserror::Error;
 
 const SENTRY: &str = "sentry";
+/// The client setting that names the project.
+const DSN: &str = "dsn";
 const SENTRY_AUTH_HEADER: &str = "x-sentry-auth";
 const SENTRY_ENVELOPE_CONTENT_TYPE: &str = "application/x-sentry-envelope";
 const SENTRY_CLIENT_AGENT: &str = concat!("nervix/", env!("CARGO_PKG_VERSION"));
 const SENTRY_RATE_LIMITS_HEADER: &str = "x-sentry-rate-limits";
 
-/// What one Sentry emitter sends with: the entries naming its project DSN and HTTP client settings.
+/// What one Sentry emitter opens with: the project its client's `dsn` names, the platform its
+/// events take when they carry none of their own, and the client's other settings, which its HTTP
+/// client is built from.
 ///
 /// The node resolver its client dials through and the outward TLS policy its handshakes take
 /// reach the emitter through its host handle.
 pub struct SentryEventEmitterConfig {
-    pub config: Vec<ClientConfigEntry>,
+    /// The project, read by Sentry's own parser. Its text holds the DSN's keys, so the plan has no
+    /// `Debug` and nothing prints it.
+    dsn: Dsn,
     /// The plan's resolved platform, used only when the encoded event omits its own.
-    pub platform: String,
+    platform: String,
+    /// The client's settings without its `dsn`, in the order the client gives them.
+    settings: Vec<ClientConfigEntry>,
+}
+
+impl SentryEventEmitterConfig {
+    /// Converts a client's rendered settings and the platform its events take to the plan the
+    /// emitter opens with.
+    ///
+    /// Settings without a `dsn` that names a Sentry project are a configuration the emitter can
+    /// never open with, so they are refused. The refusal keeps the parser's cause and never the
+    /// DSN's value.
+    pub fn from_rendered_config(
+        mut settings: Vec<ClientConfigEntry>,
+        platform: String,
+    ) -> EmitterStartResult<Self> {
+        let dsn = Self::dsn_of(&settings)
+            .change_context(EmitterOpenError::InvalidConfiguration { connector: SENTRY })?;
+        settings.retain(|entry| !entry.key.eq_ignore_ascii_case(DSN));
+        Ok(Self {
+            dsn,
+            platform,
+            settings,
+        })
+    }
+
+    /// The project the client's settings name.
+    pub fn dsn(&self) -> &Dsn {
+        &self.dsn
+    }
+
+    /// The platform an event takes when it carries none of its own.
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+
+    /// The client's settings without its `dsn`, in the order the client gives them.
+    pub fn settings(&self) -> &[ClientConfigEntry] {
+        &self.settings
+    }
+
+    /// The project `settings` name, read by Sentry's own parser.
+    fn dsn_of(
+        settings: &[ClientConfigEntry],
+    ) -> error_stack::Result<Dsn, OfflineClientConfigError> {
+        let dsn = client_config_value(settings, DSN, ConnectorKind::Sentry.keyword())
+            .change_context(OfflineClientConfigError::key(DSN))?;
+        dsn.parse::<Dsn>()
+            .change_context(OfflineClientConfigError::key(DSN))
+    }
 }
 
 pub struct SentryEventEmitter {
@@ -81,7 +136,7 @@ pub struct SentryEventEmitter {
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    SentryEventEmitter::dsn(config).map(|_| ())
+    SentryEventEmitterConfig::dsn_of(config).map(|_| ())
 }
 
 /// Why one record's payload is not a Sentry event this emitter can send.
@@ -132,19 +187,17 @@ impl SentryEventError {
 }
 
 impl SentryEventEmitter {
-    fn prepare(config: SentryEventEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
+    fn prepare(plan: SentryEventEmitterConfig, host: EmitterHost) -> EmitterStartResult<Self> {
         // A node without its resolver cannot open the emitter at all, so that is reported before
-        // anything its configuration says.
+        // anything its client's settings say. The project they name was read when the plan was
+        // converted.
         let dns = host
             .dns()
             .change_context(EmitterOpenError::Initialize { connector: SENTRY })?;
         let tls_policy = host.tls_policy();
-        let platform = config.platform;
-        let config = config.config.as_slice();
-        let dsn = Self::dsn(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: SENTRY })?;
         let client = {
-            let mapping_input = HttpClientConfig::new(config, "Sentry", &dns, &tls_policy).build();
+            let mapping_input =
+                HttpClientConfig::new(&plan.settings, "Sentry", &dns, &tls_policy).build();
             match mapping_input {
                 Ok(mapped_value) => Ok(mapped_value),
                 Err(error) => Err({
@@ -157,8 +210,8 @@ impl SentryEventEmitter {
                 }),
             }
         }?;
-        let envelope_url = dsn.envelope_api_url();
-        let auth = HeaderValue::from_str(&dsn.to_auth(Some(SENTRY_CLIENT_AGENT)).to_string())
+        let envelope_url = plan.dsn.envelope_api_url();
+        let auth = HeaderValue::from_str(&plan.dsn.to_auth(Some(SENTRY_CLIENT_AGENT)).to_string())
             .map_err(|error| {
                 Self::config_error(format!("invalid Sentry authentication header: {error}"))
             })?;
@@ -166,15 +219,8 @@ impl SentryEventEmitter {
             client,
             envelope_url,
             auth,
-            platform,
+            platform: plan.platform,
         })
-    }
-
-    fn dsn(config: &[ClientConfigEntry]) -> error_stack::Result<Dsn, OfflineClientConfigError> {
-        let dsn = client_config_value(config, "dsn", ConnectorKind::Sentry.keyword())
-            .change_context(OfflineClientConfigError::key("dsn"))?;
-        dsn.parse::<Dsn>()
-            .change_context(OfflineClientConfigError::key("dsn"))
     }
 
     fn config_error(error: impl std::fmt::Display) -> Report<EmitterOpenError> {
@@ -692,15 +738,86 @@ mod tests {
         }
     }
 
+    /// One of a client's settings.
+    fn setting(key: &str, value: &str) -> ClientConfigEntry {
+        ClientConfigEntry {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
     /// What an emitter of the fixture project opens with. Opening connects nowhere, so the project
     /// its DSN names does not have to exist.
     fn event_config() -> SentryEventEmitterConfig {
-        SentryEventEmitterConfig {
-            config: vec![ClientConfigEntry {
-                key: "dsn".to_owned(),
-                value: "https://key@sentry.invalid/42".to_owned(),
-            }],
-            platform: PLATFORM.to_owned(),
+        SentryEventEmitterConfig::from_rendered_config(
+            vec![setting("dsn", "https://key@sentry.invalid/42")],
+            PLATFORM.to_owned(),
+        )
+        .expect("the fixture's DSN names a project")
+    }
+
+    #[test]
+    fn a_plan_holds_its_project_and_every_other_setting_in_the_client_s_order() {
+        let plan = SentryEventEmitterConfig::from_rendered_config(
+            vec![
+                setting("timeout_ms", "5000"),
+                setting(
+                    "DSN",
+                    "https://key:secret@sentry.invalid:9000/behind/a-proxy/42",
+                ),
+                setting("tls_ca_file", "/ca.pem"),
+            ],
+            "python".to_owned(),
+        )
+        .expect("the DSN names a project");
+
+        assert_eq!(plan.platform(), "python");
+        assert_eq!(
+            plan.settings(),
+            [
+                setting("timeout_ms", "5000"),
+                setting("tls_ca_file", "/ca.pem")
+            ],
+            "the plan keeps the settings its HTTP client reads and not the DSN"
+        );
+        let dsn = plan.dsn();
+        assert_eq!(dsn.public_key(), "key");
+        assert_eq!(dsn.secret_key(), Some("secret"));
+        assert_eq!(dsn.project_id().value(), "42");
+        assert_eq!(
+            dsn.envelope_api_url().as_str(),
+            "https://sentry.invalid:9000/behind/a-proxy/api/42/envelope/"
+        );
+    }
+
+    #[test]
+    fn settings_that_name_no_project_make_no_plan() {
+        let refused = [
+            vec![setting("timeout_ms", "5000")],
+            vec![setting("dsn", "not a URL")],
+            vec![setting("dsn", "https://private-key@sentry.invalid/")],
+            vec![setting("dsn", "https://sentry.invalid/42")],
+            vec![setting("dsn", "ftp://private-key@sentry.invalid/42")],
+        ];
+        for settings in refused {
+            let Err(refusal) =
+                SentryEventEmitterConfig::from_rendered_config(settings, PLATFORM.to_owned())
+            else {
+                panic!("settings that name no project must make no plan");
+            };
+            assert_eq!(
+                refusal.current_context(),
+                &EmitterOpenError::InvalidConfiguration { connector: SENTRY }
+            );
+            assert!(matches!(
+                refusal.downcast_ref::<OfflineClientConfigError>(),
+                Some(OfflineClientConfigError::InvalidKey { key }) if key == "dsn"
+            ));
+            let reported = format!("{refusal:#}");
+            assert!(
+                !reported.contains("private-key"),
+                "a refused DSN is never shown: {reported}"
+            );
         }
     }
 
@@ -726,6 +843,49 @@ mod tests {
                 .frames()
                 .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
             Some(&nervix_connector::HostServiceError::DnsNotInstalled)
+        );
+    }
+
+    /// An emitter's HTTP client is built once, when it opens, so a TLS file its settings name that
+    /// cannot be read then is a configuration it cannot open with.
+    #[nervix_primitives::test]
+    async fn an_emitter_whose_client_names_an_unreadable_tls_file_cannot_open() {
+        let dns = nervix_dns::DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .expect("the host's resolver configuration loads");
+        let plan = SentryEventEmitterConfig::from_rendered_config(
+            vec![
+                setting("dsn", "https://key@sentry.invalid/42"),
+                setting("tls_ca_file", "/does/not/exist/ca.pem"),
+            ],
+            PLATFORM.to_owned(),
+        )
+        .expect("the DSN names a project");
+
+        let opened = <SentryEventEmitter as nervix_connector::EmitterConnector>::open(
+            plan,
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(dns)
+                .host(),
+        )
+        .await;
+
+        let Err(refusal) = opened else {
+            panic!("an unreadable TLS file leaves nothing to open");
+        };
+        assert_eq!(
+            refusal.current_context(),
+            &EmitterOpenError::InvalidConfiguration { connector: SENTRY }
+        );
+        assert!(
+            matches!(
+                refusal.downcast_ref::<nervix_connector::HttpClientConfigError>(),
+                Some(nervix_connector::HttpClientConfigError::Tls { label: "Sentry" })
+            ),
+            "the refusal keeps the cause of the client that could not be built: {refusal:#}"
         );
     }
 

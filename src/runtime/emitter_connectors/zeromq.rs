@@ -10,6 +10,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::EmitterStartResult;
 use nervix_connector_zeromq::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig};
 
 use super::{
@@ -30,9 +31,9 @@ impl EmitterComposition for ZeroMqPushEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> ZeroMqPushEmitterConfig {
-        ZeroMqPushEmitterConfig {
+    ) -> EmitterStartResult<ZeroMqPushEmitterConfig> {
+        Ok(ZeroMqPushEmitterConfig {
             config: self.client.config.entries.clone(),
-        }
+        })
     }
 }
