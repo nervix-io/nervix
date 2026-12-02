@@ -1205,6 +1205,70 @@ mod tests {
         ));
     }
 
+    /// Taking rows out as messages moves only those rows' acknowledgements, and a batch with a row
+    /// it cannot address, or with misaligned sidecars, keeps every acknowledgement it holds.
+    #[test]
+    fn taking_messages_moves_only_their_acknowledgements_and_leaves_a_refused_batch_whole() {
+        let schema = test_schema();
+        let mut batch = test_batch(&schema, &[10, 20, 30]);
+        let mut completions = Vec::new();
+        for acks in &mut batch.acks {
+            let (root, completion) = AckSet::root();
+            *acks = root;
+            completions.push(completion);
+        }
+
+        let messages = batch
+            .take_messages(&[1])
+            .expect("a row of the batch is taken out");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].record.row_index(), 1);
+        assert!(!messages[0].acks.is_empty());
+        assert!(!batch.acks[0].is_empty());
+        assert!(
+            batch.acks[1].is_empty(),
+            "the taken row leaves its acknowledgements with its message"
+        );
+        assert!(!batch.acks[2].is_empty());
+
+        let unaddressed = batch
+            .take_messages(&[0, 3])
+            .expect_err("a row outside the batch cannot be addressed");
+        assert!(matches!(
+            unaddressed.current_context(),
+            RelayRecordBatchError::MetadataRowOutOfBounds {
+                row: 3,
+                metadata_rows: 3,
+            }
+        ));
+        assert!(
+            !batch.acks[0].is_empty(),
+            "a batch with a row it cannot address keeps every acknowledgement"
+        );
+        assert!(!batch.acks[2].is_empty());
+
+        batch.keys.pop();
+        let misaligned = batch
+            .take_messages(&[0])
+            .expect_err("misaligned sidecars are refused before any row is taken");
+        assert!(matches!(
+            misaligned.current_context(),
+            RelayRecordBatchError::SidecarCount {
+                arrow_rows: 3,
+                metadata_rows: 3,
+                branch_keys: 2,
+                ack_sets: 3,
+            }
+        ));
+        assert!(!batch.acks[0].is_empty());
+
+        for acks in &batch.acks {
+            acks.ack_success();
+        }
+        messages[0].acks.ack_success();
+        drop(completions);
+    }
+
     #[test]
     fn relay_batch_reordering_reports_indices_and_returns_the_batch() {
         let schema = test_schema();
