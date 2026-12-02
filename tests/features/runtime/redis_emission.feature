@@ -197,7 +197,7 @@ Feature: Redis emission
       """
     Then within "20s" DESCRIBE EMITTER "refused" on the leader node contains
       """
-      misconfigured: Password authentication failed
+      misconfigured: "WRONGPASS": invalid username-password pair or user is disabled.
       """
     And the last command output contains
       """
@@ -269,3 +269,92 @@ Feature: Redis emission
       | cluster_size |
       | 1            |
       | 3            |
+
+  @redis_outcome @redis_refused_connection
+  Scenario Outline: A Redis emitter with a pool minimum of <pool_min> refused for its <refusal> stays misconfigured and opens few connections
+    Given a Redis client refused for its "<refusal>" connects at placeholder "refused_redis_addr"
+    And a stallable endpoint "counted_redis_addr" stands in front of "refused_redis_addr"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE SCHEMA failed_event (
+        seq I64,
+        error_code STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge redis-connect-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN <pool_min> MAX 2 CONFIG {
+        'addr' = '{{counted_redis_addr}}',
+        'connect_timeout_ms' = '1000'
+      };
+      CREATE REDIS PUBSUB EMITTER refused FROM events
+        TO redis_main CHANNEL 'connect_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 6s
+          ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events
+          SET seq = input.seq,
+              error_code = error.class,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    And http payload is posted to host "redis-connect-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1}]
+      """
+    Then within "20s" DESCRIBE EMITTER "refused" on the leader node contains
+      """
+      misconfigured: <failure>
+      """
+    And the last command output contains
+      """
+      reconnect backoff: 500ms
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1 | "error_code":"unavailable" | "external_code":"<external_code>"
+      """
+    And cluster observability metric "nervix_emitter_publish_attempts_total" with labels eventually totals 0
+      """
+      emitter="refused"
+      connector="REDIS"
+      entity="PUBSUB"
+      operation="publish"
+      outcome="transient"
+      """
+    And the stallable endpoint "counted_redis_addr" accepts no connection beyond 100 within "1s"
+
+    Examples:
+      | refusal           | pool_min | cluster_size | external_code | failure                            |
+      | missing password  | 0        | 1            | NOAUTH        | "NOAUTH": Authentication required. |
+      | missing password  | 0        | 3            | NOAUTH        | "NOAUTH": Authentication required. |
+      | missing password  | 1        | 1            | NOAUTH        | "NOAUTH": Authentication required. |
+      | missing password  | 1        | 3            | NOAUTH        | "NOAUTH": Authentication required. |
+      | PING permission   | 0        | 1            | NOPERM        | NoPerm: User                       |
+      | PING permission   | 0        | 3            | NOPERM        | NoPerm: User                       |
+      | PING permission   | 1        | 1            | NOPERM        | NoPerm: User                       |
+      | SELECT permission | 0        | 1            | NOPERM        | NoPerm: User                       |
+      | SELECT permission | 0        | 3            | NOPERM        | NoPerm: User                       |
+      | SELECT permission | 1        | 1            | NOPERM        | NoPerm: User                       |
+      | needless password | 0        | 1            | ERR           | ResponseError: AUTH                |
+      | needless password | 0        | 3            | ERR           | ResponseError: AUTH                |
+      | needless password | 1        | 1            | ERR           | ResponseError: AUTH                |

@@ -12,7 +12,9 @@ use nervix_connector::{
     EmitterConnector as _, EmitterRecord, EmitterRecordId, UndeclaredConnectorEvent,
 };
 use nervix_connector_fake::{FakeEmitterHost, FakePooledClientWaits};
-use nervix_models::{ConnectorEvent, MessageErrorOperation, RejectedErrorClass, Timestamp};
+use nervix_models::{
+    ConnectorEvent, ExternalErrorCode, MessageErrorOperation, RejectedErrorClass, Timestamp,
+};
 
 use super::{counting_redis::CountingRedis, test_fixture::Fixture, *};
 

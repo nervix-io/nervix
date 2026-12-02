@@ -332,6 +332,8 @@ pub(super) enum EmitterConnectorState {
     /// backoff, and until then a publish attempt fails as one without a client.
     Unavailable {
         reason: String,
+        /// The outside system's own code, when the failure to open carried one.
+        external_code: Option<ExternalErrorCode>,
         retry_open: Option<EmitterRetryKind>,
     },
 }
@@ -499,6 +501,7 @@ impl EmitterConnectorState {
             biased;
             _ = wait_for_emitter_work_cancel(work_cancel_rx) => Self::Unavailable {
                 reason: "emitter connector initialization canceled while stopping".to_string(),
+                external_code: None,
                 retry_open: None,
             },
             connector = Self::open(plan, context, input_schema, output_schema, codec) => connector,
@@ -553,7 +556,11 @@ impl EmitterConnectorState {
                 };
                 attempt.finish(outcome);
                 let retry_open = (!refuses_configuration).then_some(kind);
-                Self::Unavailable { reason, retry_open }
+                Self::Unavailable {
+                    reason,
+                    external_code: super::emitter_retry::emitter_external_code(&error),
+                    retry_open,
+                }
             }
         }
     }
@@ -644,7 +651,7 @@ impl EmitterConnectorState {
                 .resume_failure
                 .as_ref()
                 .and_then(|failure| failure.external_code.clone()),
-            Self::Unavailable { .. } => None,
+            Self::Unavailable { external_code, .. } => external_code.clone(),
         }
     }
 
@@ -2218,6 +2225,7 @@ mod tests {
         let mut connector = EmitterConnectorState::Unavailable {
             retry_open: None,
             reason: "test emitter intentionally has no client".to_string(),
+            external_code: None,
         };
         let mut buffer = EmitterBatchBuffer::default();
         buffer.set_flush_policy(RuntimeFlushPolicy::Each {
