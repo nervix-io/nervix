@@ -1,5 +1,5 @@
 [package]
-description = "The Kafka emitter connector for Nervix"
+description = "Kafka topic ingestion and publishing for Nervix"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-connector-kafka"

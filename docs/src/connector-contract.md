@@ -3812,11 +3812,23 @@ scheduled, so a capped hint reads shorter there.
 
 ## Integration-specific boundaries
 
-- **Kafka ingestor.** The driver inspects topic partitions and reads or commits Kafka offsets.
-  Every consumer it creates, the ingestor's own and both partition inspectors, sets
-  `allow.auto.create.topics` to `false` after the client's pass-through entries, and the registry
-  refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting ever creates
-  a topic. A topic the broker does not have is the typed missing-topic failure, from the
+- **Kafka connector.** The `KAFKA TOPIC` ingestor and emitter each open from a typed plan and
+  receive services through their [host handles](#host-handles-and-declared-services). The
+  connector owns the Kafka consumer and producer. The ingestor reads records and manages their
+  offsets. In `OFFSET BY DOMAIN` mode it uses the `DomainOffsets` service from `IngestorHost`,
+  backed by state that Nervix stores and replicates. The emitter publishes records, interprets
+  Kafka's delivery reports, and uses the executor from `EmitterHost` for its partition lookups
+  and producer retirement.
+
+  The cluster leader runs the partition watch independently of either entity. It opens a
+  `TopicPartitionInspector`, which takes the executor for Kafka metadata lookups and consumer
+  retirement from `PartitionInspectorHost`. Nervix commits the partition changes it observes
+  and uses them to plan ingestor units. The ingestor follows the committed partition plan.
+
+- **Kafka ingestor.** The connector sets `allow.auto.create.topics` to `false` on the ingestor's
+  consumer and both partition inspectors after applying the client's pass-through entries. The
+  registry refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting
+  ever creates a topic. A topic the broker does not have is the typed missing-topic failure, from the
   subscription's error or from the topic's metadata, and the host shows it as the ingestor's
   transient error until the topic is provisioned.
   Partition inspectors preserve that typed outcome across their admitted control call so their
