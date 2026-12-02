@@ -174,7 +174,7 @@ Feature: Database client connection pool bounds
         };
       """
 
-  @deloxide_stress
+  @mongodb_pool_wait
   Scenario Outline: A MongoDB emitter reports a wait for the shared pool's only connection
     Given a <nodes> node nervix cluster is started
     And a dedicated MongoDB server with collection "pool_writes_{{test_id}}" is running
