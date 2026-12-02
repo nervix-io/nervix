@@ -2,8 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The node's shared MySQL pool and how its driver counts and hands over the
-//!   connections the keeper of its declared minimum restores, the multi-row insert every write
+//! - **Owns.** The MySQL driver pool and how it counts and hands over connections for the
+//!   host's minimum maintenance, the multi-row insert every write
 //!   becomes under the emitter's `BATCH` limits and the placeholders one statement binds, its bind
 //!   parameters and their exact encoded size, the `ON DUPLICATE KEY` clause of a conflict action,
 //!   TLS file installation, configured operation deadlines and server-error classification.
@@ -33,7 +33,7 @@
     )
 )]
 
-use std::{num::NonZeroUsize, ops::Range};
+use std::{future::Future, num::NonZeroUsize, ops::Range, time::Duration};
 
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array,
@@ -52,9 +52,10 @@ use mysql_async::{
 use nervix_connector::{
     ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
     EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, MappedEmitterMember, MappedEmitterRows, MeasuredRequest,
-    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
-    RowEmitter, RowRequest, RowRequestLimits, client_config_value, client_tls_paths,
+    EmitterWriteError, EmitterWriteResult, KeptPool, MappedEmitterMember, MappedEmitterRows,
+    MeasuredRequest, PerRecordOutcome, PoolMinimum, PooledClient, PooledClientHost,
+    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
+    client_config_value, client_tls_paths,
 };
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, EmitterBatchPolicy, ExternalErrorCode,
@@ -66,7 +67,6 @@ use nervix_primitives::{
 };
 use tracing::{debug, trace};
 
-mod pool_minimum;
 mod pool_policy;
 
 impl nervix_connector::EmitterConnector for MySqlTableEmitter {
@@ -81,7 +81,6 @@ impl nervix_connector::EmitterConnector for MySqlTableEmitter {
 #[path = "client_tests.rs"]
 mod client_tests;
 
-use pool_minimum::{KeptPool, PoolMinimum, PoolMinimumError};
 use pool_policy::MySqlPoolPolicy;
 
 const MYSQL: &str = "mysql";
@@ -92,11 +91,11 @@ const MEASURED_REQUEST: &str = "MySQL insert";
 /// What separates one row's placeholders from the next in a multi-row insert.
 const ROW_SEPARATOR: &str = ", ";
 
-/// The node's shared MySQL pool, with the task that keeps it at its declared minimum.
+/// The node's shared MySQL pool and its configured minimum-connection policy.
 pub struct MySqlPool {
     pool: ConfiguredPool,
-    /// Stopped when the shared client closes, together with the pool it keeps.
-    _minimum: PoolMinimum,
+    minimum: Option<NonZeroUsize>,
+    maintenance_interval: Duration,
 }
 
 /// One connection borrowed from the shared pool, returned to it when this is dropped.
@@ -199,6 +198,14 @@ impl PooledClient for MySqlPool {
         _host: &PooledClientHost,
     ) -> EmitterStartResult<Self> {
         Self::open(config, bounds).await
+    }
+
+    fn minimum_maintenance(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let minimum = self.minimum?;
+        // The driver retains returned idle connections up to MIN. The host runs the additional
+        // checkouts that bring an idle pool below MIN back to its declared size.
+        let maintenance = PoolMinimum::new(self.pool.clone(), minimum, self.maintenance_interval);
+        Some(maintenance.run())
     }
 }
 
@@ -386,7 +393,9 @@ const ER_NET_PACKET_TOO_LARGE: u16 = 1153;
 
 /// The driver's pool as the keeper of its declared minimum counts and draws on it.
 impl KeptPool for ConfiguredPool {
+    const CONNECTOR: ConnectorKind = MySqlPool::CONNECTOR;
     type Checkout = Conn;
+    type CheckoutError = MySqlWriteError;
 
     /// The driver counts a connection from the moment it starts opening it until it closes it,
     /// whether the connection is idle, checked out or being recycled.
@@ -398,10 +407,8 @@ impl KeptPool for ConfiguredPool {
     }
 
     /// The driver hands over a connection it holds idle before it opens a new one.
-    async fn check_out(&self) -> Result<Conn, Report<PoolMinimumError>> {
-        self.connection()
-            .await
-            .change_context(PoolMinimumError::CheckOut)
+    async fn check_out(&self) -> Result<Conn, Report<MySqlWriteError>> {
+        self.connection().await
     }
 }
 
@@ -461,10 +468,10 @@ impl MySqlPool {
             None => validation.await,
         };
         validated.change_context(initialized())?;
-        let kept_minimum = PoolMinimum::keep(pool.clone(), minimum, policy.maintenance_interval());
         Ok(Self {
             pool,
-            _minimum: kept_minimum,
+            minimum: NonZeroUsize::new(minimum),
+            maintenance_interval: policy.maintenance_interval(),
         })
     }
 
@@ -1855,9 +1862,22 @@ mod tests {
             checkout: policy.checkout(None),
         };
         MySqlPool {
-            _minimum: PoolMinimum::keep(pool.clone(), 0, policy.maintenance_interval()),
             pool,
+            minimum: None,
+            maintenance_interval: policy.maintenance_interval(),
         }
+    }
+
+    #[test]
+    fn mysql_supplies_maintenance_only_for_a_positive_minimum() {
+        let zero_minimum = refused_pool();
+        assert!(zero_minimum.minimum_maintenance().is_none());
+
+        let positive_minimum = MySqlPool {
+            minimum: Some(NonZeroUsize::MIN),
+            ..zero_minimum
+        };
+        assert!(positive_minimum.minimum_maintenance().is_some());
     }
 
     fn table_config() -> MySqlTableEmitterConfig {
@@ -1956,7 +1976,7 @@ mod tests {
         };
 
         assert!(
-            matches!(report.current_context(), PoolMinimumError::CheckOut),
+            matches!(report.current_context(), MySqlWriteError::CheckOut),
             "the checkout names its own failure: {report:?}"
         );
         assert!(

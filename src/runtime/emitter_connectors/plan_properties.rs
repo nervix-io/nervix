@@ -225,22 +225,69 @@ fn bolero_mongodb_conflict_plan() {
 
 #[test]
 fn bolero_mysql_conflict_plan() {
-    use nervix_models::MySqlConflictAction as Declared;
+    use std::num::NonZeroU32;
+
+    use nervix_connector_mysql::MySqlTableEmitterConfig;
+    use nervix_models::{
+        BatchMessageLimit, ClientPoolBounds, EmitterBatchPolicy, EmitterValueMapping,
+        MySqlConflictAction as Declared,
+    };
+
+    let mapping = MappedValuesPlan::decide(
+        &named("output"),
+        &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::MySql),
+        &[EmitterValueMapping {
+            column: "value".to_string(),
+            expression: crate::runtime::test_fixtures::expression("input.value"),
+        }],
+    )
+    .assured("the fixed MySQL value mapping lowers");
+    let pool = ClientPoolBounds::new(0, NonZeroU32::MIN)
+        .assured("the fixed pool has a positive maximum and an ordered minimum");
+    let client = EmitterClientSpec {
+        name: named("database"),
+        config: ResolvedClientConfig {
+            entries: Vec::new(),
+            mounts: None,
+        },
+    };
     bolero::check!()
         .with_iterations(CASES)
         .with_max_len(CASE_BYTES)
         .for_each(|input| {
             let mut generator = Arbitrary::new(input, Domain::Vocabulary);
-            let policy =
-                generator
-                    .entropy()
-                    .pick([Declared::None, Declared::DoNothing, Declared::DoUpdate]);
-            let read_back = match MySqlTableEmitterPlan::connector_conflict_action(&policy) {
-                MySqlAction::None => Declared::None,
-                MySqlAction::DoNothing => Declared::DoNothing,
-                MySqlAction::DoUpdate => Declared::DoUpdate,
+            let table = generator.mysql_table_name();
+            let messages = generator
+                .entropy()
+                .boundary_biased(1..=u64::from(BatchMessageLimit::MAX));
+            let batch = EmitterBatchPolicy {
+                max_messages: BatchMessageLimit::try_from(messages)
+                    .assured("the generated message count is inside the batch limit's range"),
+                max_size: generator.payload_size_limit(),
             };
-            assert_eq!(read_back, policy);
+            for policy in [Declared::None, Declared::DoNothing, Declared::DoUpdate] {
+                let plan = MySqlTableEmitterPlan {
+                    client: client.clone(),
+                    pool,
+                    table: table.clone(),
+                    mapping: mapping.clone(),
+                    conflict_action: policy,
+                    batch,
+                };
+                let MySqlTableEmitterConfig {
+                    table,
+                    conflict_action,
+                    batch,
+                } = plan.connector_config();
+                let read_back = match conflict_action {
+                    MySqlAction::None => Declared::None,
+                    MySqlAction::DoNothing => Declared::DoNothing,
+                    MySqlAction::DoUpdate => Declared::DoUpdate,
+                };
+                assert_eq!(table, plan.table);
+                assert_eq!(batch, plan.batch);
+                assert_eq!(read_back, plan.conflict_action);
+            }
         });
 }
 
