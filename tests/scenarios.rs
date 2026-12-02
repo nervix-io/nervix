@@ -30874,6 +30874,21 @@ async fn given_redis_channel_is_observed(world: &mut ScenarioWorld, channel: Str
     );
 }
 
+#[given(expr = "Redis channel {string} is observed on Redis with a one-MiB bulk limit")]
+async fn given_redis_channel_is_observed_on_redis_with_small_bulk_limit(
+    world: &mut ScenarioWorld,
+    channel: String,
+) {
+    let channel = expand_placeholders(world, &channel);
+    world.broker_observer = Some(
+        world
+            .cluster()
+            .observe_redis_with_small_bulk_limit(&channel)
+            .await
+            .expect("failed to observe the channel on Redis with a one-MiB bulk limit"),
+    );
+}
+
 #[given(expr = "MQTT topic {string} is observed")]
 async fn given_mqtt_topic_is_observed(world: &mut ScenarioWorld, topic: String) {
     let topic = expand_placeholders(world, &topic);
