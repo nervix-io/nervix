@@ -46,19 +46,13 @@ impl EmitterComposition for PostgresTableEmitterPlan {
         _unit: &EmitterUnit<'_>,
         _input: &MappedRows,
     ) -> EmitterStartResult<PostgresTableEmitterConfig> {
-        Ok(PostgresTableEmitterConfig {
-            table: self.table.clone(),
-            conflict_action: Self::connector_conflict_action(&self.conflict_action),
-            batch: self.batch,
-        })
+        Ok(self.connector_config())
     }
 }
 
 impl PostgresTableEmitterPlan {
-    pub(super) fn connector_conflict_action(
-        action: &nervix_models::PostgresConflictAction,
-    ) -> PostgresConflictAction {
-        match action {
+    pub(super) fn connector_config(&self) -> PostgresTableEmitterConfig {
+        let conflict_action = match &self.conflict_action {
             nervix_models::PostgresConflictAction::None => PostgresConflictAction::None,
             nervix_models::PostgresConflictAction::DoNothing { target } => {
                 PostgresConflictAction::DoNothing {
@@ -70,6 +64,11 @@ impl PostgresTableEmitterPlan {
                     target: target.clone(),
                 }
             }
+        };
+        PostgresTableEmitterConfig {
+            table: self.table.clone(),
+            conflict_action,
+            batch: self.batch,
         }
     }
 }
