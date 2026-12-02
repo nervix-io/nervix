@@ -141,6 +141,48 @@ fn bolero_nats_stream_emitter_plan() {
 }
 
 #[test]
+fn bolero_clickhouse_table_emitter_plan() {
+    // The mapping is the host's and never reaches the connector's plan, so one lowered column
+    // serves every case.
+    let emitter: nervix_models::EmitterName = named("warehouse_rows");
+    let mapping = MappedValuesPlan::decide(
+        &emitter,
+        &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::ClickHouse),
+        &[nervix_models::EmitterValueMapping {
+            column: "id".to_string(),
+            expression: nervix_plexus::parse_expression("input.id")
+                .expect("input.id is a valid expression"),
+        }],
+    )
+    .expect("one mapped column lowers");
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let entries = generator.config_entries();
+            let table = generator.clickhouse_table_name();
+            let batch = generator.batch_policy();
+            let opened = ClickHouseTableEmitterPlan {
+                client: EmitterClientSpec {
+                    name: named("warehouse"),
+                    config: ResolvedClientConfig {
+                        entries: entries.clone(),
+                        mounts: None,
+                    },
+                },
+                table: table.clone(),
+                mapping: mapping.clone(),
+                batch,
+            }
+            .connector_config();
+            assert_eq!(opened.config, entries);
+            assert_eq!(opened.table, table);
+            assert_eq!(opened.batch, batch);
+        });
+}
+
+#[test]
 fn bolero_iceberg_commit_plan() {
     bolero::check!()
         .with_iterations(CASES)
