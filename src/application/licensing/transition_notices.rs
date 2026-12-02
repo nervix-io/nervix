@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use nervix_licensing_protocol::documents::AffectedConditions;
 use nervix_licensing_vocabulary::Quota;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::CancellationToken;
@@ -39,29 +40,87 @@ struct LicensingNotice {
 struct LicensingNoticeParameters {
     transition_id: Uuid,
     condition: String,
-    previous: Quota,
-    target: Quota,
-    affected_usage: u64,
+    change: ConditionChange,
     deadline: Timestamp,
+}
+
+/// What a transition changed about its condition.
+#[derive(Clone, Copy)]
+enum ConditionChange {
+    /// A quota reduced below the usage it had when the reduction arrived.
+    QuotaReduced {
+        previous: Quota,
+        target: Quota,
+        affected_usage: u64,
+    },
+    /// A capability removed while it was enabled.
+    CapabilityRemoved,
 }
 
 impl std::fmt::Display for LicensingNotice {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params = &self.params;
-        write!(
-            formatter,
-            "Nervix licensing: {}. Transition {} changed {} from {:?} to {:?}; affected usage {}, \
-             deadline {}. Existing usage is protected until the deadline; growth follows the \
-             target quota. Licensing removes nothing. Reduce usage, restore the plan, or contact \
-             the organization administrator.",
-            self.code.as_str(),
-            params.transition_id,
-            params.condition,
-            params.previous,
-            params.target,
-            params.affected_usage,
-            params.deadline,
-        )
+        match params.change {
+            ConditionChange::QuotaReduced {
+                previous,
+                target,
+                affected_usage,
+            } => write!(
+                formatter,
+                "Nervix licensing: {}. Transition {} changed {} from {:?} to {:?}; affected usage \
+                 {}, deadline {}. Existing usage is protected until the deadline; growth follows \
+                 the target quota. Licensing removes nothing. Reduce usage, restore the plan, or \
+                 contact the organization administrator.",
+                self.code.as_str(),
+                params.transition_id,
+                params.condition,
+                previous,
+                target,
+                affected_usage,
+                params.deadline,
+            ),
+            ConditionChange::CapabilityRemoved => write!(
+                formatter,
+                "Nervix licensing: {}. Transition {} removed the capability {}; deadline {}. Its \
+                 existing uses stay permitted until the deadline, and the capability is disabled \
+                 from then on. Licensing removes nothing. Restore the plan, or contact the \
+                 organization administrator.",
+                self.code.as_str(),
+                params.transition_id,
+                params.condition,
+                params.deadline,
+            ),
+        }
+    }
+}
+
+/// One condition a transition affects, with what it changed.
+struct AffectedCondition {
+    condition: String,
+    change: ConditionChange,
+}
+
+/// The conditions one transition affects, each with what it changed.
+fn condition_changes(affected: AffectedConditions) -> Vec<AffectedCondition> {
+    match affected {
+        AffectedConditions::Quotas(quotas) => quotas
+            .into_iter()
+            .map(|affected| AffectedCondition {
+                change: ConditionChange::QuotaReduced {
+                    previous: affected.previous,
+                    target: affected.target,
+                    affected_usage: affected.usage,
+                },
+                condition: affected.condition,
+            })
+            .collect(),
+        AffectedConditions::Capabilities(capabilities) => capabilities
+            .into_iter()
+            .map(|affected| AffectedCondition {
+                condition: affected.condition,
+                change: ConditionChange::CapabilityRemoved,
+            })
+            .collect(),
     }
 }
 
@@ -88,7 +147,9 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
         let mut current = BTreeMap::new();
         if let Some(initialized) = &policy.snapshot.initialized {
             for (transition, until, acknowledged) in policy.transitions() {
-                for affected in transition.affected {
+                for AffectedCondition { condition, change } in
+                    condition_changes(transition.affected)
+                {
                     let state = if initialized.record.licensing_time < until {
                         TransitionNoticeState::Active
                     } else {
@@ -99,7 +160,7 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
                         acknowledged,
                         state,
                     };
-                    let key = (transition.transition_id, affected.condition.clone());
+                    let key = (transition.transition_id, condition.clone());
                     let code = notice_code(announced.get(&key), observation);
                     current.insert(key, observation);
                     if let Some(code) = code {
@@ -107,10 +168,8 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
                             code,
                             params: LicensingNoticeParameters {
                                 transition_id: transition.transition_id,
-                                condition: affected.condition,
-                                previous: affected.previous,
-                                target: affected.target,
-                                affected_usage: affected.usage,
+                                condition,
+                                change,
                                 deadline: until,
                             },
                         };

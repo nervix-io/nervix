@@ -1517,7 +1517,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         suite_drop(license_outcome);
         uint64_t license_branches = 0, license_rows = 0, license_bytes = 0;
         REQUIRE(nx_inspection_counts(license_inspection, &license_branches, &license_rows, &license_bytes));
-        REQUIRE(license_branches == 0 && license_rows == 2 && license_bytes > 0);
+        REQUIRE(license_branches == 0 && license_rows == 3 && license_bytes > 0);
         nx_schema *license_facts = NULL; /* the `summary` section's columns, one per fact */
         suite_check(nx_inspection_schema(license_inspection, 0, 0, &license_facts));
         HOLD(nx_schema, license_facts);

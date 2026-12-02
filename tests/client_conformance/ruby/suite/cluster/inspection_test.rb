@@ -41,7 +41,7 @@ module RubySuite
         assert_nil license_inspection.entity_name
         assert_equal 'LICENSE', license_inspection.entity_kind
         assert_nil license_inspection.rejection
-        assert_equal 2, license_inspection.counts.rows
+        assert_equal 3, license_inspection.counts.rows
         summary, _, transitions = license_inspection.units.fetch(0).sections
         facts = (summary.schema.fields + transitions.schema.fields).to_h { |field| [field.name, field.type] }
         assert_equal NX::FieldType::STRING, facts.fetch('policy')

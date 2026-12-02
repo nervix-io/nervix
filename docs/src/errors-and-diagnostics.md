@@ -4459,11 +4459,14 @@ queue activation and retains the prior generation unchanged.
 
 Nervix emits licensing Warning notices for `transition_started`, `transition_acknowledged` and
 `transition_extended`. The typed notice is rendered for native clients and the console with the
-transition identity, changed condition, previous and target quota, affected usage and effective
-deadline. It explains that growth follows the target and that remediation means reducing usage,
-restoring the plan or contacting the organization administrator. Licensing does not remove
-existing work at the deadline. The current catalog declares no cluster quota, so no transition
-starts until a capability's own limit brings one.
+transition identity, the changed condition and its effective deadline. A quota's notice also names
+the previous and target quota and the affected usage, and explains that growth follows the target
+and that remediation means reducing usage, restoring the plan or contacting the organization
+administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
+its existing uses stay permitted until the deadline, that the capability is disabled from then on,
+and that remediation means restoring the plan or contacting the organization administrator.
+Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the
 activation's offline allowance. Only a signed acknowledgement or administrator extension can move
