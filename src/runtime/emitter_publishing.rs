@@ -26,8 +26,8 @@ use nervix_connector::{
 use nervix_models::{ConnectorOutcome, ExternalErrorCode};
 
 use super::{
-    emitter_buffer::GiveUpClock, emitter_retry::EmitterGiveUp,
-    emitter_supervision::EmitterConfirmationWaitGuard, *,
+    emitter_retry::EmitterGiveUp, emitter_supervision::EmitterConfirmationWaitGuard,
+    internal_batch::GiveUpClock, *,
 };
 
 pub(super) struct EmitterPublishControl<'a> {
@@ -971,7 +971,7 @@ impl EmitterConnectorState {
                                 control.shutdown_rx,
                                 &acks,
                             ) => waited,
-                            () = EmitterGiveUp::until_run_out(give_up_at) => true,
+                            () = GiveUpClock::until_run_out(give_up_at) => true,
                         }
                     };
                     let waited = await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
@@ -1284,7 +1284,7 @@ impl EmitterConnectorState {
                     control.shutdown_rx,
                     acks,
                 ) => waited,
-                () = EmitterGiveUp::until_run_out(give_up_at) => true,
+                () = GiveUpClock::until_run_out(give_up_at) => true,
             }
         };
         await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
@@ -1377,7 +1377,7 @@ impl OpenEmitterConnector {
         give_up: &mut EmitterGiveUp,
         buffer: &mut EmitterBatchBuffer,
     ) -> bool {
-        if !EmitterGiveUp::has_run_out(self.staged_give_up) {
+        if !self.staged_give_up.has_run_out() {
             return false;
         }
         let acks = self.connector.lifecycle_mut().abandon_staged().await;
@@ -1732,8 +1732,9 @@ mod tests {
         }];
         let mapping = crate::emitter_start_plan::MappedValuesPlan::decide(
             &emitter,
-            "ClickHouse",
-            "clickhouse",
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
             &values,
         )
         .assured("the fixture maps its integer input unchanged");

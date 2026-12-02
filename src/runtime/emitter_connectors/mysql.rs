@@ -12,7 +12,9 @@
 )]
 
 use nervix_connector::{EmitterHost, EmitterStartResult};
-use nervix_connector_mysql::{MySqlPool, MySqlTableEmitter, MySqlTableEmitterConfig};
+use nervix_connector_mysql::{
+    MySqlConflictAction, MySqlPool, MySqlTableEmitter, MySqlTableEmitterConfig,
+};
 
 use super::{
     super::*,
@@ -46,8 +48,20 @@ impl EmitterComposition for MySqlTableEmitterPlan {
     ) -> EmitterStartResult<MySqlTableEmitterConfig> {
         Ok(MySqlTableEmitterConfig {
             table: self.table.clone(),
-            conflict_action: self.conflict_action,
+            conflict_action: Self::connector_conflict_action(&self.conflict_action),
             batch: self.batch,
         })
+    }
+}
+
+impl MySqlTableEmitterPlan {
+    pub(super) fn connector_conflict_action(
+        action: &nervix_models::MySqlConflictAction,
+    ) -> MySqlConflictAction {
+        match action {
+            nervix_models::MySqlConflictAction::None => MySqlConflictAction::None,
+            nervix_models::MySqlConflictAction::DoNothing => MySqlConflictAction::DoNothing,
+            nervix_models::MySqlConflictAction::DoUpdate => MySqlConflictAction::DoUpdate,
+        }
     }
 }

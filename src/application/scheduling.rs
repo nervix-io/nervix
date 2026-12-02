@@ -44,8 +44,9 @@ use super::{
     domain_lifecycle::DomainAlterError,
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
-        AssignmentRelocation, DrainMove, PlannedOwnershipHandoff, format_planned_ownership_move,
-        mark_complete_ownership_transitions, planned_move_change, planned_ownership_moves,
+        AssignmentRelocation, DrainMove, PlannedMoveCommit, PlannedOwnershipHandoff,
+        format_planned_ownership_move, mark_complete_ownership_transitions, planned_move_change,
+        planned_ownership_moves,
     },
     placement_groups::PlacementGroupIndex,
     schedule_planning::{DomainSchedulePlanningSnapshot, SchedulePlanningStale},
@@ -1265,15 +1266,21 @@ impl SessionServiceImpl {
                     }
                 };
                 if let Err(error) = self
-                    .inner
-                    .consensus
-                    .change_domain_schedule(change, domain_mutation.as_ref())
+                    .change_schedule_of_planned_move(
+                        handoff.as_ref(),
+                        change,
+                        domain_mutation.as_ref(),
+                    )
                     .await
                 {
                     let message = ConsensusError::report_message(&error);
                     if let Some(handoff) = handoff.take() {
-                        self.abort_planned_ownership_handoff(&domain, handoff, None)
-                            .await;
+                        self.abort_planned_ownership_handoff(
+                            handoff,
+                            None,
+                            PlannedMoveCommit::of_failed_write(&error),
+                        )
+                        .await;
                     }
                     if let ConsensusError::LeadershipLost { .. } = error.current_context() {
                         return self

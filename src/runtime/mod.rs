@@ -76,10 +76,10 @@ use nervix_models::{
     OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
     RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
     RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ResourceId, ResourceName, RetryPolicy, RouteConstruction,
-    SchemaFingerprint, SignalingProtocolName, SignalingWireFormat, StructuredMessageError,
-    SubscriptionName, Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy,
-    WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope, message_error_scope,
+    ResolvedParametrizerPartitions, ResourceId, ResourceName, RouteConstruction, SchemaFingerprint,
+    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
+    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateResetScope, message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(
@@ -234,7 +234,6 @@ mod domain_clock;
 mod domain_execution;
 mod domain_rebuild;
 mod domain_stop;
-mod emitter_batch_packing;
 mod emitter_buffer;
 mod emitter_client;
 mod emitter_connectors;
@@ -291,6 +290,9 @@ mod ingestion_time;
 mod ingestor_quiesce;
 mod ingestor_start;
 mod ingestors;
+mod internal_batch;
+mod internal_batch_packing;
+mod internal_batch_payloads;
 mod kafka_offset_state;
 mod kafka_offset_transfer;
 mod kafka_start;
@@ -448,8 +450,9 @@ use correlator::{
     evaluate_correlator_output_batch, handle_correlator_timeout_action,
 };
 use deduplicator::{
-    CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
-    PublishedDeduplicatorKey, ReplicatedDeduplicatorState, compile_deduplicator_key_program,
+    AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
+    PublishedDeduplicatorKey, ReplicatedDeduplicatorState, RowAdmission,
+    compile_deduplicator_key_program,
 };
 pub(crate) use deduplicator_archive::{
     ArchivedDeduplicatorKeys, CapturedDeduplicatorKeyspace, DeduplicatorArchiveError,
@@ -486,8 +489,8 @@ use emitter_publishing::{
     emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records,
 };
 use emitter_record_writes::{
-    CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayload, PreparedPayloads,
-    PreparedWrite, RowAnswers, RowPreparationViolation, RowRequestBody,
+    CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
+    RowPreparationViolation, RowRequestBody,
 };
 use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
@@ -565,6 +568,7 @@ use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
 };
 use ingestor_start::IngestorRuntime;
+use internal_batch_payloads::{PreparedPayload, PreparedWrite};
 use kafka_offset_state::{
     CommittedUnitOffset, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
     KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
@@ -686,7 +690,9 @@ use relay_transit::{
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{ReordererFlushContext, flush_branch_reorderer_output, reorder_key_part};
+use reorderer::{
+    ReordererFlushContext, RowKey, flush_branch_reorderer_output, reorder_key_part, row_key,
+};
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
@@ -737,9 +743,9 @@ use test_fixtures::{
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
-    CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyProjectionKind,
-    MaterializedFieldInterest, MaterializedLookupKeyMode, compile_emitter_filter_map_program,
-    compile_key_projection_program,
+    CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyPartErrors,
+    KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
+    compile_emitter_filter_map_program, compile_key_projection_program,
 };
 use vm_compile::{
     CompiledMessageErrorSite, CompiledMessageErrorSites, GeneratorSetProgramSchemas,
@@ -1066,6 +1072,7 @@ pub mod subscription_predicate_capability_compile_tests {
 pub use entity_gate::branch_task_stop_timeout;
 pub(crate) use entity_gate::{
     EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
+    EntityGateOperationError, OwnershipHold,
 };
 pub(crate) use error::{ApplicationWait, RuntimeError};
 pub(crate) use events::RuntimeEvent;

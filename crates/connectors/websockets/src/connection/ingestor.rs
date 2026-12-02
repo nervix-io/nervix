@@ -60,7 +60,7 @@ use nervix_models::{
 use nervix_primitives::{
     net::TcpStream,
     sync::Arc,
-    time::{Instant, timeout},
+    time::{Instant, error::Elapsed, timeout},
 };
 use thiserror::Error;
 use tokio_tungstenite::{
@@ -156,6 +156,15 @@ enum WebsocketsConnectionIngestorFailure {
     SubprotocolNotOffered,
     #[error("WebSocket peer selected a subprotocol although the upgrade offered none")]
     SubprotocolNotRequested,
+}
+
+impl WebsocketsConnectionIngestorFailure {
+    /// The report of one of this client's own bounded steps that ran out of its budget. The
+    /// timer's expiry is a fieldless signal: it stays attached for typed inspection, and this
+    /// failure, which names the budget, stays the deepest context a status shows.
+    fn expired(self, elapsed: Elapsed) -> Report<Self> {
+        Report::new(self).attach(elapsed)
+    }
 }
 
 /// The transport fails an upgrade whose answer contradicts the request's subprotocol offer (RFC
@@ -393,17 +402,22 @@ impl WebsocketsConnectionIngestor {
                     connector: WEBSOCKETS.keyword(),
                 }))
             }
-            Err(error) => {
+            Err(elapsed) => {
                 self.connection = None;
-                Err(Report::new(error)
-                    .change_context(WebsocketsConnectionIngestorFailure::PingTimeout {
-                        budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
-                    })
-                    .change_context(IngestorError::Read {
-                        connector: WEBSOCKETS.keyword(),
-                    }))
+                Err(Self::ping_timed_out(elapsed))
             }
         }
+    }
+
+    /// The read failure of a ping the transport did not take within its control-frame budget.
+    fn ping_timed_out(elapsed: Elapsed) -> Report<IngestorError> {
+        WebsocketsConnectionIngestorFailure::PingTimeout {
+            budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
+        }
+        .expired(elapsed)
+        .change_context(IngestorError::Read {
+            connector: WEBSOCKETS.keyword(),
+        })
     }
 
     /// The deadline the attempts of one opening ran out of, if they did.
@@ -448,12 +462,11 @@ impl WebsocketsConnectionIngestor {
         };
         timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, closing)
             .await
-            .map_err(|error| {
-                Report::new(error).change_context(
-                    WebsocketsConnectionIngestorFailure::CloseTimeout {
-                        budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
-                    },
-                )
+            .map_err(|elapsed| {
+                WebsocketsConnectionIngestorFailure::CloseTimeout {
+                    budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
+                }
+                .expired(elapsed)
             })?
     }
 
@@ -877,7 +890,8 @@ impl BrokerIngestorConnector for WebsocketsConnectionIngestor {
 mod tests {
     use std::{net::IpAddr, time::Duration};
 
-    use nervix_connector::HostServiceError;
+    use error_stack::FrameKind;
+    use nervix_connector::{HostServiceError, NoIngestHeaders};
     use nervix_connector_fake::FakeIngestorHost;
     use nervix_dns::{DnsConfiguration, NameServers};
     use nervix_primitives::net::TcpListener;
@@ -1320,6 +1334,26 @@ mod tests {
                 .err()
                 .assured("a peer that never reads cannot answer the Close");
             assert!(format!("{error:#}").contains("close handshake"));
+            let failure = error
+                .downcast_ref::<WebsocketsConnectionIngestorFailure>()
+                .assured("the close keeps its typed failure");
+            assert!(
+                matches!(
+                    failure,
+                    WebsocketsConnectionIngestorFailure::CloseTimeout { budget }
+                        if *budget == WEBSOCKETS_CONTROL_FRAME_BUDGET
+                ),
+                "unexpected close failure: {failure}"
+            );
+            assert!(
+                error.contains::<Elapsed>(),
+                "the timer's expiry stays attached"
+            );
+            assert_eq!(
+                deepest_context(&error),
+                Some(failure.to_string()),
+                "the budget, not the bare expiry, is the deepest cause"
+            );
             assert_eq!(ingestor.pending.len(), usize::from(suspend));
             if suspend {
                 let batch = ingestor
@@ -1388,6 +1422,154 @@ mod tests {
                 .is_some()
         );
         assert!(ingestor.needs_resume());
+    }
+
+    /// The deepest context of `error`: the cause an ingestor's status shows.
+    fn deepest_context<C>(error: &Report<C>) -> Option<String> {
+        let mut deepest = None;
+        for frame in error.frames() {
+            if let FrameKind::Context(context) = frame.kind() {
+                deepest = Some(context.to_string());
+            }
+        }
+        deepest
+    }
+
+    /// An ingestor opened against an endpoint it has not connected to.
+    async fn unconnected() -> (WebsocketsConnectionIngestor, DnsFixture) {
+        let fixture = DnsFixture::start().await;
+        let plan = WebsocketsConnectionIngestorPlan::new(
+            endpoint("ws://websocket.nervix.test/events".to_string()),
+            WebsocketsUpgradeHeaders::default(),
+        )
+        .assured("the endpoint is valid");
+        let ingestor = WebsocketsConnectionIngestor::open(plan, &fixture.host(), 0)
+            .await
+            .assured("the ingestor opens");
+        (ingestor, fixture)
+    }
+
+    fn one_message() -> IngestorBatchRequest {
+        IngestorBatchRequest {
+            max_messages: std::num::NonZeroUsize::MIN,
+            batch_timeout: None,
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_ping_the_transport_did_not_take_in_time_names_its_budget_as_the_deepest_cause() {
+        let elapsed = timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .err()
+            .assured("a future that never finishes outlasts no time at all");
+
+        let error = WebsocketsConnectionIngestor::ping_timed_out(elapsed);
+
+        assert!(matches!(
+            error.current_context(),
+            IngestorError::Read { .. }
+        ));
+        assert!(
+            error.contains::<Elapsed>(),
+            "the timer's expiry stays attached"
+        );
+        assert_eq!(
+            deepest_context(&error),
+            Some(format!(
+                "WebSocket ping could not be written within {WEBSOCKETS_CONTROL_FRAME_BUDGET:?}"
+            )),
+            "the budget, not the bare expiry, is the deepest cause"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_read_before_any_connection_asks_the_host_for_a_resume() {
+        let (mut ingestor, _fixture) = unconnected().await;
+
+        let batch = ingestor
+            .next_batch(&host(), one_message(), &IngestorReadCancellation::new())
+            .await
+            .assured("a read without a connection is no failure");
+
+        assert!(
+            matches!(batch, IngestorBatch::ResumeRequired),
+            "the host resumes an ingestor that holds no connection before it reads"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn closing_an_ingestor_without_a_connection_drops_what_it_held() {
+        let (mut ingestor, _fixture) = unconnected().await;
+        let headers = Arc::new(RetainedIngestHeaders::capture(&NoIngestHeaders));
+        ingestor
+            .pending
+            .push_back(WebsocketsConnectionIngestorMessage::new(
+                WebsocketDataFrame::Text("accepted while signaling".to_string()),
+                headers,
+            ));
+
+        ingestor
+            .close()
+            .await
+            .assured("a close without a connection has no handshake to fail");
+
+        assert!(ingestor.pending.is_empty());
+        assert!(ingestor.needs_resume());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_close_whose_transport_failed_keeps_the_drivers_cause() {
+        let (mut ingestor, peer) = connected_pair().await;
+        drop(peer);
+
+        let error = ingestor
+            .close()
+            .await
+            .err()
+            .assured("a peer that is gone cannot finish the close handshake");
+
+        assert!(matches!(
+            error.current_context(),
+            IngestorError::Close { .. }
+        ));
+        assert!(
+            matches!(
+                error.downcast_ref::<WebsocketsConnectionIngestorFailure>(),
+                Some(WebsocketsConnectionIngestorFailure::CloseTransport)
+            ),
+            "unexpected close failure: {error:#}"
+        );
+        assert!(
+            error
+                .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+                .is_some(),
+            "the driver's failure is the cause beneath: {error:#}"
+        );
+        assert!(ingestor.needs_resume());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_read_passes_over_a_pong_to_the_data_frame_after_it() {
+        use futures_util::SinkExt as _;
+
+        let (mut ingestor, mut peer) = connected_pair().await;
+        peer.send(Message::Pong(b"unsolicited".to_vec()))
+            .await
+            .assured("the peer sends a pong");
+        peer.send(Message::Text("after the pong".into()))
+            .await
+            .assured("the peer sends a frame");
+
+        let batch = ingestor
+            .next_batch(&host(), one_message(), &IngestorReadCancellation::new())
+            .await
+            .assured("a pong is no failure");
+
+        let IngestorBatch::Messages(messages) = batch else {
+            panic!("the read returns the data frame after the pong");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload(), b"after the pong");
     }
 
     pub(super) struct DnsFixture {

@@ -45,7 +45,7 @@ Feature: Typed state inspection through the native host libraries
     Then within "180s" the client probe reports
       """
       INSPECTION nodes names=node-1
-      INSPECTION license rows=2
+      INSPECTION license rows=3
       INSPECTION license summary mode STRING required public
       INSPECTION license summary transitions_active U64 required public
       INSPECTION license summary policy STRING required public
@@ -67,7 +67,7 @@ Feature: Typed state inspection through the native host libraries
       INSPECTION license transitions previous_value U64 nullable public
       INSPECTION license transitions target_kind STRING required public
       INSPECTION license transitions target_value U64 nullable public
-      INSPECTION license transitions usage_at_start U64 required public
+      INSPECTION license transitions usage_at_start U64 nullable public
       INSPECTION license transitions acknowledged BOOL required public
       INSPECTION page rows=0
       INSPECTION refused not_materialized

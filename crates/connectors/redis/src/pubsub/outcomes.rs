@@ -12,14 +12,17 @@
 
 use error_stack::Report;
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, ExternalResponseCode, REDIS_PUBSUB_EXTERNAL_CODES,
+    ConnectorOutcome, ExternalErrorCode, ExternalOutcomeDeclaration, ExternalResponseCode,
 };
 use redis::{ErrorKind, RedisError, ServerErrorKind};
 
-pub(super) fn classify(error: &RedisError) -> ConnectorOutcome {
+pub(super) fn classify(
+    declared: &[ExternalOutcomeDeclaration],
+    error: &RedisError,
+) -> ConnectorOutcome {
     if let Some(code) = error.code()
         && let Some(outcome) =
-            REDIS_PUBSUB_EXTERNAL_CODES.outcome_of(ExternalResponseCode::Code(code))
+            ExternalOutcomeDeclaration::outcome_of(declared, ExternalResponseCode::Code(code))
     {
         return outcome;
     }
@@ -31,7 +34,7 @@ pub(super) fn classify(error: &RedisError) -> ConnectorOutcome {
     {
         let detail = detail.to_ascii_lowercase();
         if let Some(outcome) =
-            REDIS_PUBSUB_EXTERNAL_CODES.outcome_of(ExternalResponseCode::Text(&detail))
+            ExternalOutcomeDeclaration::outcome_of(declared, ExternalResponseCode::Text(&detail))
         {
             return outcome;
         }
@@ -46,11 +49,12 @@ pub(super) fn server_code(error: &RedisError) -> Option<ExternalErrorCode> {
     ExternalErrorCode::new(code)
 }
 
-pub(super) fn misconfiguration<C: error_stack::Context>(
-    failure: &Report<C>,
-) -> Option<&RedisError> {
+pub(super) fn misconfiguration<'a, C: error_stack::Context>(
+    declared: &[ExternalOutcomeDeclaration],
+    failure: &'a Report<C>,
+) -> Option<&'a RedisError> {
     let cause = failure.downcast_ref::<RedisError>()?;
-    if classify(cause) == ConnectorOutcome::Misconfiguration {
+    if classify(declared, cause) == ConnectorOutcome::Misconfiguration {
         return Some(cause);
     }
     None
@@ -62,9 +66,13 @@ pub(super) fn misconfiguration<C: error_stack::Context>(
     nervix::layer(harness, reason = "checks the Redis reply projection")
 )]
 mod tests {
+    use nervix_connector::IngestorConnector;
     use redis::Value;
 
-    use super::*;
+    use super::{
+        super::{EMITTER_OUTCOMES, ingestor::RedisPubSubIngestor},
+        *,
+    };
 
     fn server_reply(code: &str, detail: &str) -> RedisError {
         let encoded = format!("-{code} {detail}\r\n");
@@ -77,6 +85,7 @@ mod tests {
 
     #[test]
     fn a_login_to_a_server_without_a_password_is_a_misconfiguration() {
+        let ingestor = RedisPubSubIngestor::KIND.external_outcomes();
         // As Redis 7.4 and 8 answer, and as Redis 5 does.
         for detail in [
             "AUTH <password> called without any password configured for the default user. Are you \
@@ -84,44 +93,59 @@ mod tests {
             "Client sent AUTH, but no password is set",
         ] {
             let reply = server_reply("ERR", detail);
-            assert_eq!(
-                classify(&reply),
-                ConnectorOutcome::Misconfiguration,
-                "{reply}"
-            );
+            for declared in [ingestor, EMITTER_OUTCOMES] {
+                assert_eq!(
+                    classify(declared, &reply),
+                    ConnectorOutcome::Misconfiguration,
+                    "{reply}"
+                );
+            }
             assert_eq!(server_code(&reply), ExternalErrorCode::new("ERR"));
         }
     }
 
     #[test]
     fn bolero_redis_replies_follow_their_declared_outcomes() {
+        let ingestor = RedisPubSubIngestor::KIND.external_outcomes();
         bolero::check!().for_each(|bytes: &[u8]| {
             let context: String = bytes
                 .iter()
                 .take(128)
                 .map(|byte| char::from(b'a' + byte % 26))
                 .collect();
-            for rule in REDIS_PUBSUB_EXTERNAL_CODES.outcomes {
-                let reply = match rule.answer {
-                    ExternalResponseCode::Code(code) => server_reply(
-                        code,
-                        &format!("{context} string exceeds maximum allowed size"),
-                    ),
-                    ExternalResponseCode::Text(fragment) => {
-                        let fragment = fragment.to_ascii_uppercase();
-                        server_reply("ERR", &format!("{context}: {fragment}: {context}"))
-                    }
-                    ExternalResponseCode::Number(number) => {
-                        panic!("Redis does not use numeric error codes: {number}");
-                    }
-                };
-                assert_eq!(classify(&reply), rule.outcome, "{reply}");
-            }
             let busy = server_reply(
                 "BUSY",
-                &format!("{context} string exceeds maximum allowed size"),
+                &format!(
+                    "{context} client sent auth, but no password is set: string exceeds maximum \
+                     allowed size"
+                ),
             );
-            assert_eq!(classify(&busy), ConnectorOutcome::Transient, "{busy}");
+            for declared in [ingestor, EMITTER_OUTCOMES] {
+                assert_eq!(classify(declared, &busy), ConnectorOutcome::Transient);
+                for rule in declared {
+                    let reply = match rule.answer {
+                        ExternalResponseCode::Code(code) => server_reply(
+                            code,
+                            &format!("{context} string exceeds maximum allowed size"),
+                        ),
+                        ExternalResponseCode::Text(fragment) => {
+                            let fragment = fragment.to_ascii_uppercase();
+                            server_reply("ERR", &format!("{context}: {fragment}: {context}"))
+                        }
+                        ExternalResponseCode::Number(number) => {
+                            panic!("Redis does not use numeric error codes: {number}");
+                        }
+                    };
+                    assert_eq!(classify(declared, &reply), rule.outcome, "{reply}");
+                    if rule.outcome == ConnectorOutcome::RecordRejection {
+                        assert_eq!(
+                            classify(ingestor, &reply),
+                            ConnectorOutcome::Transient,
+                            "{reply}"
+                        );
+                    }
+                }
+            }
         });
     }
 }

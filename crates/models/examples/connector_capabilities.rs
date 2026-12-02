@@ -18,12 +18,12 @@ use nervix_models::{
     ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
     ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind, DeclaredBounds,
     DeclaredPolls, EmitterBatchLegality, EmitterBodyForm, EmitterEntityCapabilities,
-    EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalCodeDeclaration,
-    ExternalOutcomeDeclaration, HeaderModel, IngestorDrive, IngestorEntityCapabilities,
-    IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind, LocatorDeclaration, LocatorName,
-    OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity,
-    OtelValueField, PollIntakeBatch, RateLimitDeclaration, SYSLOG_FRAME_LIMITS,
-    SyslogEmitterEntity, WaitBound,
+    EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalAnswers,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, IngestorDrive,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind,
+    LocatorDeclaration, LocatorName, OmittedDeadline, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
+    RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -233,6 +233,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "position": position_class.as_ref(),
         "confirmation": acknowledgement_confirmation.as_ref(),
         "external_outcomes": external_outcomes(kind.external_outcomes()),
+        "answers": external_answers(kind.external_answers()),
         "bounds": bounds(declared_bounds), "template": template,
     })
 }
@@ -454,6 +455,7 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         "batch_transformation": requires_batch_transformation,
         "envelope": envelope, "properties": properties,
         "external_code": external_code.map(external_code_declaration),
+        "answers": external_answers(kind.external_answers()),
         "bounds": bounds(declared_bounds), "template": emitter_template(kind, body),
         "value_contract": otel_value_contract(kind), "frame_limits": frame_limits(kind),
     })
@@ -465,6 +467,12 @@ fn external_code_declaration(declared: ExternalCodeDeclaration) -> Value {
         "space": declared.space, "form": declared.form, "example": declared.example,
         "outcomes": external_outcomes(declared.outcomes),
     })
+}
+
+/// Whether an entity's outside system answers its connector at all, with what that means for a
+/// failure as the matrix states it.
+fn external_answers(declared: ExternalAnswers) -> Value {
+    json!({"class": declared.as_ref(), "meaning": declared.meaning()})
 }
 
 /// The outcomes an entity declares for specific answers of its outside system, in their order.

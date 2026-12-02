@@ -2375,6 +2375,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured |
 | Buffers | messages read ahead of intake: set by subscription_buffer_messages; when full, holds back what fills it |
 | Network waits | subscription: name resolution, address attempts, TLS, Redis setup and SUBSCRIBE or PSUBSCRIBE: `connect_timeout_ms`; 30s when omitted<br>idle subscription activity, including its PING probe: `idle_timeout_ms`; required |
 | Driver limits | Redis closes a subscription whose unsent messages pass the server's client-output-buffer-limit for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60 seconds; the messages it held are lost. |
@@ -2488,10 +2489,10 @@ expected payload sizes.
 On its connection the ingestor logs in with `AUTH`, or with `HELLO` over RESP3, sends `SELECT` when
 `addr` names a database other than 0, subscribes with `SUBSCRIBE` or `PSUBSCRIBE`, and later sends the
 idle `PING`. Redis refuses any of them with an error reply: a prefix, such as `NOPERM`, then a text.
-The three prefixes and the two texts of an `ERR` reply that the
-[`REDIS PUBSUB` emitter declares](connector-capabilities.md#redis-pubsub-emit) as misconfigured mean
-the same to an ingestor, and every other reply is transient. No reply rejects a record, because a
-subscription sends none.
+The ingestor classifies the three prefixes and the two `ERR` texts below as misconfigured. It reads
+the declaration that also supplies the **External outcomes** row in the [Redis Pub/Sub ingest
+table](connector-capabilities.md#redis-pubsub-ingest). Other replies are transient. The subscription
+only receives records, so these failures describe its connection to Redis.
 
 | What the subscription met | Shown as | `<failure>` |
 | --- | --- | --- |
@@ -3038,9 +3039,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | the frame a peer is sending: unbounded |
 | Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat. |
+| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
@@ -3068,13 +3070,21 @@ headers nor peer identity or a position to acknowledge.
 
 The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
 only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
-refused connection on its own, without limit and at most about five seconds apart, and waits for
-the peer's ZMTP handshake without a deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the
-ingestor not ready, and the refused attempts are not reported as a transient error. Any other
-failure to bind or connect, such as another socket holding the address or a host name that does
-not resolve, is the ingestor's transient error. The ingestor then opens a new socket on its
-[retry cadence](#retry-cadence), the node's reconnect policy. A stop or a quiesce change ends a
-connection attempt that is still waiting.
+refused connection on its own, without limit, about 1.4 s after the first refusal and then at most
+about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP handshake without a
+deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not ready, and the refused
+attempts are not reported as a transient error. Any other failure to bind or connect, such as
+another socket holding the address or a host name that does not resolve, is the ingestor's
+transient error. The ingestor then opens a new socket on its [retry cadence](#retry-cadence), the
+node's reconnect policy. A stop or a quiesce change ends a connection attempt that is still waiting.
+
+A ZeroMQ peer answers nothing, and the ingestor declares that as its **External outcomes** in the
+table above. No answer refuses a message or reports a misconfiguration, so every bind, connect or
+receive failure the ingestor reports is its transient error, and `DESCRIBE INGESTOR` never shows
+the ingestor as misconfigured because of its peer. A payload the codec refuses is the ingestor's own
+decode rejection, never an answer of the peer. The address locates a peer socket rather than a
+queue or topic, so the ingestor looks nothing up before it reads; see [Verification of provisioned
+entities](connector-contract.md#verification-of-provisioned-entities).
 
 The driver has no heartbeat and never reconnects. A bound socket accepts every peer that connects,
 including one that reconnects after its connection ended. When several peers push to it, the driver
@@ -3411,7 +3421,7 @@ Prometheus server never answers such a sample, but another server that answers t
 The ingestor consumes it as a [decode rejection](#when-the-codec-refuses-a-payload) of its connector
 under `ON GENERAL ERROR`: it is counted in `nervix_ingestor_decode_rejections_total`, `DESCRIBE
 INGESTOR` shows it as the last decode rejection, such as `connector PROMETHEUS refused the payload:
-prometheus ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
+PROMETHEUS ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
 the samples beside it are delivered. The next poll reads it, and refuses it, again.
 
 `WIRE JSON` declares no nested object, so a codec that reads a label is a JAQ codec, as in the
@@ -3445,7 +3455,7 @@ so its instant stays a gap in the series, and the next query that succeeds clear
 the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query runs:
 
 - A failure a later query can get past is the ingestor's transient error, in the form
-  `transient error: failed to read from prometheus ingestor: <failure>`. The next query runs at the
+  `transient error: failed to read from PROMETHEUS ingestor: <failure>`. The next query runs at the
   next due instant.
 - A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
   answers every query the same way until then, so the next one first waits the longest wait of the

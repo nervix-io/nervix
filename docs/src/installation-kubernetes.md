@@ -72,6 +72,14 @@ spec:
   image: ghcr.io/nervix-io/nervix:debian-latest
   replicas: 3
   clusterId: nervix-kube
+  nodeTags:
+    pool: general
+    zone: local
+  nodes:
+    - name: node-2
+      tags:
+        pool: analytics
+        role: data jobs
   initialClusterParameters:
     replicaCount: 2
   initialDefaultUserPasswordSecretRef:
@@ -119,10 +127,9 @@ limits of its container, as [Sizing A Node](sizing.md#the-two-inputs) describes:
   a request sets no CPU quota. A CPU limit, from a LimitRange for example, becomes the node's CPU
   count, rounded down to whole CPUs and at least one.
 
-The operator's startup command passes only each node's identity, addresses, interconnect TLS files,
-database path and bootstrap options, plus the log filter `spec.logFilter` gives as `RUST_LOG`, and
-`NervixCluster` has no field for any node setting. Every node therefore runs with the defaults its
-settings declare and the capacity it detects.
+The operator's startup command supplies each node's identity, addresses, interconnect TLS files,
+database path, shutdown timeout, node tags and bootstrap options. `spec.logFilter` sets `RUST_LOG`.
+The node uses its detected capacity to size its execution budgets.
 `DESCRIBE CLUSTER` and `SHOW NODES` report each node's committed CPU count and memory.
 
 With the default 3 GiB limit, a node derives 1,435 MiB of execution budgets, 192 MiB of client
@@ -135,6 +142,23 @@ The volume, `spec.storage`, must be at least as large as each resource quota, 4 
 archive and 16 GiB for its extracted files by default, and the node's restore-staging quota follows
 the volume. The default 20 GiB holds both, and a volume below a quota refuses the pod's start.
 [Capacity Planning](capacity-planning.md#what-a-node-needs-to-start) gives the rules.
+
+## Node Tags
+
+`spec.nodeTags` sets tags for every Nervix node in the cluster. Each entry in `spec.nodes` adds
+or replaces tags for one named Nervix node. A pod whose name ends in `-0` runs `node-1`.
+The second pod runs `node-2` and receives `pool=analytics` and `role=data jobs` in this example.
+All three nodes keep `zone=local`, and the first and third nodes keep `pool=general`.
+
+The operator checks the [server's tag rules](node-settings.md#tags) before applying the pod
+template. If a tag fails validation, the `NodeTagsValid` condition is `False` and its message
+identifies the problem. An existing StatefulSet keeps its current template until the resource is
+corrected. Read the committed tags with `SHOW NODES FORMAT JSON;`.
+
+After upgrading an existing Helm installation, apply the updated
+`charts/nervix-k8s-operator/crds/nervixclusters.nervix.io.yaml` from the operator checkout before
+using either new field. The standalone example under `kube/resources/nervix.yaml` sets
+`NERVIX_NODE_TAGS` in the pod template to give each pod the same tags.
 
 ## Cluster Parameters
 
@@ -241,13 +265,12 @@ the save keeps and cuts, and what each ending preserves.
 
 ## Rolling Updates
 
-A change to `spec.image` or `spec.resources` changes the pods' template, and Kubernetes rolls the
-StatefulSet: it restarts one pod at a time, from the highest ordinal, and waits for each restarted
-pod to be ready before the next. A pod is ready when its `/readyz` answers 200, once its node has
-installed the cluster's committed parameters and knows a leader, so the roll moves on only after
-the restarted node has rejoined. [Rolling Changes](sizing.md#rolling-changes) gives the guarantees,
-and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-during-a-roll) shows
-how to follow each step.
+A change to `spec.image`, `spec.resources` or the effective node tags changes the pod template.
+Kubernetes rolls the StatefulSet by restarting one pod at a time, from the highest ordinal, and
+waits for each restarted pod to be ready before the next. A pod is ready when its `/readyz` answers
+200, once its node has installed the cluster's committed parameters and knows a leader, so the
+roll moves on only after the restarted node has rejoined. See [Rolling Changes](sizing.md#rolling-changes)
+and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-during-a-roll).
 
 - **Cluster parameters.** The pods carry no option that seeds a parameter, so a roll changes no
   parameter, and every restarted node installs the committed record before it becomes ready. Run
@@ -287,15 +310,16 @@ image. It waits for user initialization, all three pods running that exact image
 three Raft voters reported by `SHOW CLUSTER STATUS` through the bootstrap NodePort. The CLI comes
 from the tested server image. Through `DESCRIBE CLUSTER`, the check requires the example's replica
 count of 2 to be committed and running at its committed revision on all three nodes. It then
-deletes the bootstrap pod, waits for a new pod identity on the same persistent volume claim and
-for all three pods to be ready on the tested image, and verifies the three-voter membership and
-the same replica policy revision again. A missing request, unapplied value or changed revision
-fails the check.
+reads `SHOW NODES FORMAT JSON;` and compares every live node's committed tags with the merged
+common and per-node tags in the example. It deletes the bootstrap pod and waits for a new pod
+identity on the same persistent volume claim and all three pods ready on the tested image. It
+checks three-voter membership, the same replica policy revision and the same tags again. A missing
+node, missing or different tag, unapplied parameter value or changed policy revision fails the check.
 
-Image identities, Kubernetes observations, policy descriptions before and after the restart,
-the recorded revision and pod and volume claim identities, command output and current and
-previous pod logs are retained as workflow artifacts. The check deletes its own minikube profile
-after success, failure or cancellation.
+The workflow retains image identities, Kubernetes observations, policy descriptions and node tag
+reports before and after the restart, the expected tags, the recorded revision and pod and volume
+claim identities, command output, and current and previous pod logs. The check deletes its
+minikube profile after success, failure or cancellation.
 
 This qualifies the default deployment's startup command, interconnect certificates, memory limits
 and initialization sequence, and retention of the committed replica policy across the bootstrap

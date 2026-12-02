@@ -23,9 +23,8 @@ use nervix_model_harness::shuttle::check_interleavings;
 
 use super::*;
 use crate::runtime::{
-    emitter_batch_packing::BatchEnvelope,
-    emitter_buffer::EmitterBufferedMessages,
-    emitter_record_writes::{EncodedPayload, PreparedPayload},
+    emitter_buffer::EmitterBufferedMessages, emitter_envelope::BatchEnvelope,
+    emitter_record_writes::EncodedPayload, internal_batch_payloads::PreparedPayload,
     test_fixtures::input_schema,
 };
 

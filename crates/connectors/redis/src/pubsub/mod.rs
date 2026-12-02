@@ -94,7 +94,7 @@ use nervix_connector::{
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
     ClientConfigEntry, ClientConfigSchema, ClientDeadline, ClientPoolBounds, ConnectorKind,
-    ConnectorOutcome, RedisChannelName,
+    ConnectorOutcome, ExternalOutcomeDeclaration, REDIS_PUBSUB_EXTERNAL_CODES, RedisChannelName,
 };
 use nervix_primitives::{
     publication::ArcSwapOption,
@@ -114,6 +114,9 @@ use session::CommandSetup;
 use thiserror::Error;
 
 use crate::connection::{Dialling, RedisServer};
+
+/// The Redis replies the emitter and its command pool classify.
+const EMITTER_OUTCOMES: &[ExternalOutcomeDeclaration] = REDIS_PUBSUB_EXTERNAL_CODES.outcomes;
 
 /// Why the command pool could not open or establish a usable connection.
 #[derive(Debug, Error)]
@@ -330,7 +333,7 @@ impl CommandConnectionRefusals {
 
     /// Keep the refusal `failure` carries, or none where it is a failure of another kind.
     fn record(&self, failure: &Report<RedisCommandPoolError>) {
-        let refusal = outcomes::misconfiguration(failure).cloned();
+        let refusal = outcomes::misconfiguration(EMITTER_OUTCOMES, failure).cloned();
         self.0.store(refusal.map(StdArc::new));
     }
 
@@ -571,7 +574,7 @@ impl PooledClient for RedisCommandPool {
             Some(answer) => outcomes::server_code(answer),
             None => None,
         };
-        let misconfigured = outcomes::misconfiguration(&error).is_some();
+        let misconfigured = outcomes::misconfiguration(EMITTER_OUTCOMES, &error).is_some();
         let mut error = RedisCommandPoolError::described(error);
         if let Some(code) = code {
             error = error.attach(code);
@@ -732,7 +735,7 @@ impl RecordEmitter for RedisPubSubEmitter {
                     outcome.deliver(record.id);
                 }
                 Err(error) => {
-                    let classification = outcomes::classify(&error);
+                    let classification = outcomes::classify(EMITTER_OUTCOMES, &error);
                     match classification {
                         ConnectorOutcome::RecordRejection => {
                             outcome.reject(record.over_destination_limit(
@@ -797,12 +800,15 @@ mod tests {
         let disconnected = redis::RedisError::from((RedisErrorKind::Io, "connection interrupted"));
 
         assert_eq!(
-            outcomes::classify(&rejected),
+            outcomes::classify(EMITTER_OUTCOMES, &rejected),
             ConnectorOutcome::RecordRejection
         );
-        assert_eq!(outcomes::classify(&ambiguous), ConnectorOutcome::Transient);
         assert_eq!(
-            outcomes::classify(&disconnected),
+            outcomes::classify(EMITTER_OUTCOMES, &ambiguous),
+            ConnectorOutcome::Transient
+        );
+        assert_eq!(
+            outcomes::classify(EMITTER_OUTCOMES, &disconnected),
             ConnectorOutcome::Transient
         );
 

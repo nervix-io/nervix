@@ -31,7 +31,9 @@ use tracing::{debug, info, warn};
 use super::{
     command_result::CommandResult,
     model_mutation::command_error,
-    ownership_handoff::{mark_complete_ownership_transitions, planned_move_change},
+    ownership_handoff::{
+        PlannedMoveCommit, mark_complete_ownership_transitions, planned_move_change,
+    },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
@@ -291,7 +293,7 @@ impl SessionServiceImpl {
         };
         if let Err(error) = validated {
             if let Some(handoff) = handoff {
-                self.abort_planned_ownership_handoff(domain, handoff, None)
+                self.abort_planned_ownership_handoff(handoff, None, PlannedMoveCommit::NotRecorded)
                     .await;
             }
             return Ok(StartPlacementMove::Deferred(error.change_context(moving())));
@@ -307,14 +309,16 @@ impl SessionServiceImpl {
             .await;
         let lease = self.inner.consensus.current_domain_mutation(domain).await;
         if let Err(error) = self
-            .inner
-            .consensus
-            .change_domain_schedule(change, lease.as_ref())
+            .change_schedule_of_planned_move(handoff.as_ref(), change, lease.as_ref())
             .await
         {
             if let Some(handoff) = handoff {
-                self.abort_planned_ownership_handoff(domain, handoff, None)
-                    .await;
+                self.abort_planned_ownership_handoff(
+                    handoff,
+                    None,
+                    PlannedMoveCommit::of_failed_write(&error),
+                )
+                .await;
             }
             return Ok(StartPlacementMove::Deferred(error.change_context(moving())));
         }

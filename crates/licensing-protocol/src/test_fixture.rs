@@ -64,12 +64,33 @@ pub fn fixture_transition(trigger: TransitionTrigger) -> Transition {
         deadline: at(100),
         trigger,
         reason: TransitionReason::PlanChanged,
-        affected: vec![AffectedQuota {
+        affected: AffectedConditions::Quotas(vec![AffectedQuota {
             condition: FIXTURE_QUOTA.to_owned(),
             previous: Quota::Unlimited,
             target: Quota::Bounded { value: 3 },
             usage: 7,
-        }],
+        }]),
+    }
+}
+
+/// The fixture transition's twin that keeps `storage.encryption` after its removal.
+pub fn capability_transition(trigger: TransitionTrigger) -> Transition {
+    Transition {
+        transition_id: id(91),
+        affected: AffectedConditions::Capabilities(vec![AffectedCapability {
+            condition: STORAGE_ENCRYPTION.to_owned(),
+        }]),
+        ..fixture_transition(trigger)
+    }
+}
+
+/// The quota entries of a transition that reduces quotas.
+pub fn quota_entries(transition: &Transition) -> &[AffectedQuota] {
+    match &transition.affected {
+        AffectedConditions::Quotas(quotas) => quotas,
+        AffectedConditions::Capabilities(_) => {
+            panic!("the transition removes capabilities, not quotas: {transition:?}")
+        }
     }
 }
 

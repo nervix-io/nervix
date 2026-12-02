@@ -16,7 +16,7 @@
 )]
 
 use futures_util::SinkExt as _;
-use nervix_jaq::JaqNativeFormat;
+use nervix_jaq::{JaqNativeFormat, StatefulJaqProgram};
 use nervix_models::SignalingProtocolName;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::{
@@ -36,11 +36,31 @@ use tokio_tungstenite::{
 
 use super::{connection::ConnectionEnding, *};
 use crate::{
-    SignalingPlan, SignalingPlanStep, SignalingPlanWait, SignalingWire, WebsocketSignalingError,
+    SignalingPlan, SignalingPlanStep, SignalingPlanWait, SignalingProgram,
+    SignalingRejectionReason, SignalingWire, UnsatisfiedMatchers, WebsocketSignalingError,
 };
 
 /// How long a handshake may take whose failure is not its time limit.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The program `source` compiled, as the protocol holds it.
+fn compiled_program(source: &str) -> Arc<StatefulJaqProgram> {
+    Arc::new(StatefulJaqProgram::compile(source).assured("the fixture program compiles"))
+}
+
+/// The program `source`, as a failure names it.
+fn program(source: &str) -> SignalingProgram {
+    SignalingProgram::of(&compiled_program(source))
+}
+
+/// The text of each matcher a timeout names, in order.
+fn sources(matchers: &UnsatisfiedMatchers) -> Vec<&str> {
+    let mut sources = Vec::new();
+    for matcher in matchers.programs() {
+        sources.push(matcher.source());
+    }
+    sources
+}
 
 /// The handshake the peer fails, compiled as the host compiles a planned protocol.
 fn compiled(plan: SignalingPlan) -> Arc<CompiledSignalingProtocol> {
@@ -166,7 +186,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
                 matches!(
                     cause,
                     WebsocketSignalingError::Rejected { matcher, reason }
-                        if matcher == ".error" && reason == "subscription refused"
+                        if matcher.source() == ".error" && reason.text() == "subscription refused"
                 )
             },
             messages: 1,
@@ -184,7 +204,7 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
                 matches!(
                     cause,
                     WebsocketSignalingError::Timeout { unsatisfied, .. }
-                        if unsatisfied == &[".ready".to_string()]
+                        if sources(unsatisfied) == [".ready"]
                 )
             },
             messages: 1,
@@ -257,7 +277,8 @@ fn failed_handshakes() -> Vec<FailedHandshake> {
             cause: |cause| {
                 matches!(
                     cause,
-                    WebsocketSignalingError::Capture { capture, .. } if capture == ".session"
+                    WebsocketSignalingError::CaptureNotObject { capture }
+                        if capture.source() == ".session"
                 )
             },
             messages: 1,
@@ -607,7 +628,8 @@ async fn a_failed_handshake_never_waits_for_a_transport_that_cannot_take_its_clo
     assert!(
         matches!(
             report.downcast_ref::<WebsocketSignalingError>(),
-            Some(WebsocketSignalingError::Timeout { unsatisfied, .. }) if unsatisfied.is_empty()
+            Some(WebsocketSignalingError::Timeout { unsatisfied, .. })
+                if unsatisfied.programs().is_empty()
         ),
         "{report:#}"
     );
@@ -679,31 +701,27 @@ fn every_handshake_failure_names_the_close_it_earns() {
         ),
         (
             WebsocketSignalingError::Rejected {
-                matcher: ".error".to_string(),
-                reason: "subscription refused".to_string(),
+                matcher: program(".error"),
+                reason: SignalingRejectionReason::of(&serde_json::json!("subscription refused")),
             },
             CloseCode::Policy,
         ),
         (
             WebsocketSignalingError::Timeout {
                 timeout: Duration::from_secs(1),
-                unsatisfied: vec![".ready".to_string()],
+                unsatisfied: UnsatisfiedMatchers::waited_for(&[&compiled_program(".ready")]),
             },
             CloseCode::Away,
         ),
         // This client's own programs failed the handshake.
         (
-            WebsocketSignalingError::SendProgram {
-                index: 1,
-                reason: "the program produced no value".to_string(),
-            },
+            WebsocketSignalingError::SendProgram { index: 1 },
             CloseCode::Error,
         ),
         (
             WebsocketSignalingError::SendEncode {
                 index: 1,
                 format: "RAW",
-                reason: "RAW frames carry strings".to_string(),
             },
             CloseCode::Error,
         ),
@@ -717,8 +735,13 @@ fn every_handshake_failure_names_the_close_it_earns() {
         ),
         (
             WebsocketSignalingError::Capture {
-                capture: ".session".to_string(),
-                reason: "CAPTURE program must produce an object".to_string(),
+                capture: program(".session"),
+            },
+            CloseCode::Error,
+        ),
+        (
+            WebsocketSignalingError::CaptureNotObject {
+                capture: program(".session"),
             },
             CloseCode::Error,
         ),

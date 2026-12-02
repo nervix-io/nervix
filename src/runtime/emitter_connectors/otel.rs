@@ -13,8 +13,10 @@
 
 use nervix_connector::EmitterStartResult;
 use nervix_connector_otel::{
-    OtelExportConfig, OtelLogsEmitter, OtelLogsEmitterConfig, OtelMetricsEmitter,
-    OtelMetricsEmitterConfig, OtelTracesEmitter, OtelTracesEmitterConfig,
+    OtelAggregationTemporality, OtelExportConfig, OtelLiteral, OtelLogsEmitter,
+    OtelLogsEmitterConfig, OtelMetric, OtelMetricKind, OtelMetricsEmitter,
+    OtelMetricsEmitterConfig, OtelResourceAttribute, OtelScope, OtelTracesEmitter,
+    OtelTracesEmitterConfig,
 };
 
 use super::{
@@ -45,9 +47,82 @@ impl OtelExportPlan {
             batch: self.batch,
             values: self.values.clone(),
             attributes: self.attributes.clone(),
-            resource: self.resource.clone(),
-            scope: self.scope.clone(),
+            resource: self
+                .resource
+                .iter()
+                .map(OtelResourcePlan::connector_attribute)
+                .collect(),
+            scope: self.scope.as_ref().map(Self::connector_scope),
             mapped_schema: input.projection.mapped_schema().clone(),
+        }
+    }
+
+    pub(super) fn connector_scope(scope: &nervix_models::OtelScope) -> OtelScope {
+        OtelScope {
+            name: scope.name.clone(),
+            version: scope.version.clone(),
+        }
+    }
+}
+
+impl OtelResourcePlan {
+    pub(super) fn connector_attribute(&self) -> OtelResourceAttribute {
+        OtelResourceAttribute {
+            key: self.key.clone(),
+            value: self.value.connector_literal(),
+        }
+    }
+}
+
+impl OtelResourceValue {
+    fn connector_literal(&self) -> OtelLiteral {
+        match self {
+            Self::I64(value) => OtelLiteral::I64(*value),
+            Self::F64(value) => OtelLiteral::F64(*value),
+            Self::Bool(value) => OtelLiteral::Bool(*value),
+            Self::String(value) => OtelLiteral::String(value.clone()),
+            Self::Array(items) => {
+                OtelLiteral::Array(items.iter().map(Self::connector_literal).collect())
+            }
+            Self::Null => OtelLiteral::Null,
+        }
+    }
+}
+
+impl OtelMetricsEmitterPlan {
+    pub(super) fn connector_metric(metric: &nervix_models::OtelMetric) -> OtelMetric {
+        fn temporality(
+            value: nervix_models::OtelAggregationTemporality,
+        ) -> OtelAggregationTemporality {
+            match value {
+                nervix_models::OtelAggregationTemporality::Delta => {
+                    OtelAggregationTemporality::Delta
+                }
+                nervix_models::OtelAggregationTemporality::Cumulative => {
+                    OtelAggregationTemporality::Cumulative
+                }
+            }
+        }
+        let kind = match metric.kind {
+            nervix_models::OtelMetricKind::Gauge => OtelMetricKind::Gauge,
+            nervix_models::OtelMetricKind::Sum {
+                monotonic,
+                temporality: value,
+            } => OtelMetricKind::Sum {
+                monotonic,
+                temporality: temporality(value),
+            },
+            nervix_models::OtelMetricKind::Histogram { temporality: value } => {
+                OtelMetricKind::Histogram {
+                    temporality: temporality(value),
+                }
+            }
+        };
+        OtelMetric {
+            name: metric.name.clone(),
+            unit: metric.unit.clone(),
+            description: metric.description.clone(),
+            kind,
         }
     }
 }
@@ -111,7 +186,7 @@ impl EmitterComposition for OtelMetricsEmitterPlan {
     ) -> EmitterStartResult<OtelMetricsEmitterConfig> {
         Ok(OtelMetricsEmitterConfig {
             export: self.export.export_config(input),
-            metric: self.metric.clone(),
+            metric: Self::connector_metric(&self.metric),
         })
     }
 }
