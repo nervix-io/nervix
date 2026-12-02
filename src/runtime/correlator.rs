@@ -2510,6 +2510,67 @@ mod tests {
             });
     }
 
+    #[test]
+    fn an_answer_that_leaves_waiting_records_unanswered_fails_the_arriving_record_alone() {
+        let now = Timestamp::now();
+        let (first, mut first_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::U32(0))]);
+        let (second, mut second_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::U32(1))]);
+        let (incoming, mut incoming_completion) =
+            observed_pending(now, vec![("id", RuntimeValue::U32(2))]);
+        let mut state = CorrelatorBranchState {
+            pending_left: vec![first, second],
+            pending_right: Vec::new(),
+        };
+        let candidates = take_correlator_opposite_pending(&mut state, CorrelatorSide::Right);
+
+        // One answer for two waiting records, which only Nervix breaking its contract gives.
+        let outcome = state.settle_comparison(
+            CorrelatorSide::Right,
+            CorrelatorMatchPolicy::Earliest,
+            incoming,
+            candidates,
+            Ok(BooleanBuffer::new_set(1)),
+        );
+
+        let failure = failure_of(outcome);
+        let CorrelatorComparisonCause::Internal(error) = &failure.cause else {
+            panic!(
+                "an answer that misses a waiting record is Nervix's own failure: {:?}",
+                failure.cause
+            );
+        };
+        assert!(
+            matches!(
+                error.current_context(),
+                CorrelatorError::MatchAnswerCount {
+                    answers: 1,
+                    candidates: 2
+                }
+            ),
+            "the failure names the answers and the waiting records: {error:?}"
+        );
+        assert_eq!(
+            (
+                record_identity(&failure.incoming),
+                waiting_identities(&state.pending_left)
+            ),
+            (2, vec![0, 1]),
+            "the arriving record fails alone, and both waiting records stay in their order"
+        );
+        for (record, completion) in [
+            (0, &mut first_completion),
+            (1, &mut second_completion),
+            (2, &mut incoming_completion),
+        ] {
+            assert!(
+                !answered(completion),
+                "record {record} is answered only by its pair, its timeout or its node's report"
+            );
+        }
+    }
+
     #[nervix_primitives::test]
     async fn accepted_work_correlator_output_keeps_all_matched_pairs_while_waiting() {
         let left_schema = test_schema(&[("id", ParseAsType::U32)]);
