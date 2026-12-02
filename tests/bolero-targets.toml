@@ -4228,10 +4228,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_otel_emitter_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "otel-emitter-plan"
-invariant = "The OpenTelemetry plan preserves scope name and version, resource attribute keys and recursive typed literal values, floating-point bits, and the complete metric kind, temporality and metadata."
+invariant = "The plans that open OpenTelemetry logs, traces and metrics preserve the client entries, batch limits, mapped schema, column order, scope, resource literals and their floating-point bits, and the complete metric declaration."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
