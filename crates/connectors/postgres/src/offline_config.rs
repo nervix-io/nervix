@@ -22,7 +22,7 @@ use nervix_models::{ClientConfigEntry, ConnectorKind};
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::Postgres.keyword())
+    let address = client_config_value(config, "addr", ConnectorKind::Postgres)
         .change_context(OfflineClientConfigError::key("addr"))?;
     // Keep sqlx's typed URL refusal beneath the public key context before applying the
     // connector's stricter TLS policy through its existing options builder.

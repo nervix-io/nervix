@@ -22,9 +22,6 @@ use error_stack::ResultExt as _;
 
 use super::{filter_map::ExecutedFilterMap, vm_compile::EmitterFilterMapScope, *};
 
-/// The column a compiled ordering-group expression writes each row's group into.
-const ORDERING_GROUP_FIELD: &str = "ordering_group";
-
 /// How the host evaluates the ordering group of an emitter whose plan declares one.
 #[derive(Debug, Clone)]
 pub(super) enum CompiledOrderingGroup {
@@ -90,7 +87,7 @@ impl CompiledOrderingGroup {
         branch_binding: Option<VmCompileBinding>,
     ) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
         let output_schema = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            ORDERING_GROUP_FIELD,
+            EmitterOrderingGroupPlan::FIELD,
             ArrowDataType::Utf8,
             false,
         )]));
@@ -266,7 +263,7 @@ impl EvaluatedOrderingGroups {
     ) -> PlannedGeneralResult<Self> {
         let row_count = batch.batch.batch().num_rows();
         let evaluated = executed.batch;
-        let Ok(column_index) = evaluated.schema().index_of(ORDERING_GROUP_FIELD) else {
+        let Ok(column_index) = evaluated.schema().index_of(EmitterOrderingGroupPlan::FIELD) else {
             return Err(Report::new(PlannedGeneralError::OrderingGroupColumn));
         };
         let column = evaluated.column(column_index).to_array_ref();
@@ -710,7 +707,7 @@ mod tests {
                 .collect(),
         );
         let nullable_group =
-            arrow_schema::Field::new(ORDERING_GROUP_FIELD, ArrowDataType::Utf8, true);
+            arrow_schema::Field::new(EmitterOrderingGroupPlan::FIELD, ArrowDataType::Utf8, true);
 
         let groups = EvaluatedOrderingGroups::from_executed(
             &batch,
@@ -740,7 +737,11 @@ mod tests {
                 "produced no ordering group column",
             ),
             (
-                arrow_schema::Field::new(ORDERING_GROUP_FIELD, ArrowDataType::Int64, false),
+                arrow_schema::Field::new(
+                    EmitterOrderingGroupPlan::FIELD,
+                    ArrowDataType::Int64,
+                    false,
+                ),
                 VmTypedArray::Int64(arrow_array::Int64Array::from(vec![1_i64; 3])),
                 nervix_vm::RowSelection::All(3),
                 PlannedGeneralError::OrderingGroupType {

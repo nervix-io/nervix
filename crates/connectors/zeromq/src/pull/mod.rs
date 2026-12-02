@@ -99,7 +99,7 @@ impl ZeroMqPullIngestorPlan {
     }
 
     fn addr_from_config(config: &[ClientConfigEntry]) -> ZeroMqPullIngestorResult<String> {
-        client_config_value(config, "addr", ZEROMQ.keyword())
+        client_config_value(config, "addr", ZEROMQ)
             .change_context(ZeroMqPullIngestorError::ClientConfig)
     }
 

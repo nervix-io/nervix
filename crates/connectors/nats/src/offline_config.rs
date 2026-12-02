@@ -22,7 +22,7 @@ use nervix_models::{ClientConfigEntry, ConnectorKind};
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::Nats.keyword())
+    let address = client_config_value(config, "addr", ConnectorKind::Nats)
         .change_context(OfflineClientConfigError::key("addr"))?;
     address
         .parse::<async_nats::ServerAddr>()

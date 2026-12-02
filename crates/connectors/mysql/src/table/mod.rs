@@ -484,7 +484,8 @@ impl MySqlPool {
     /// Preserve the URL's TLS policy while installing the explicitly declared files.
     fn options(config: &[ClientConfigEntry]) -> EmitterStartResult<OptsBuilder> {
         let invalid = || EmitterOpenError::InvalidConfiguration { connector: MYSQL };
-        let address = client_config_value(config, "addr", MYSQL).change_context(invalid())?;
+        let address =
+            client_config_value(config, "addr", ConnectorKind::MySql).change_context(invalid())?;
         let options = Opts::from_url(&address).change_context(invalid())?;
         let paths = client_tls_paths(config);
         if paths.is_empty() {
