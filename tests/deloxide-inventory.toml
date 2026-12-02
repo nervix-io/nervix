@@ -3555,7 +3555,7 @@ scenario = "A NATS STREAM emitter retries a lost PubAck with the same message ID
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress, a connect-mode ZeroMQ emitter on one and three nodes runs out of connect_timeout_ms while resuming against a port that refuses every connection. The retained connector resumes once a peer listens, beside the tracked locks of the Plexus commands, the HTTP endpoint intake and the cluster's teardown. Socket creation, the driver's connection attempts, the connect deadline and the emitter's retry wait are untracked."
+coverage = "Under scheduling stress: a connect-mode ZeroMQ emitter on one and three nodes runs out of connect_timeout_ms while resuming against a port that refuses every connection. The retained connector resumes once a peer listens, beside the tracked locks of the Plexus commands, the HTTP endpoint intake and the cluster's teardown. Socket creation, the driver's connection attempts, the connect deadline and the emitter's retry wait are untracked."
 examples = 2
 feature = "tests/features/runtime/zeromq_emission.feature"
 id = "stress.zeromq-emitter-open-deadline"
