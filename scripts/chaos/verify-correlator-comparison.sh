@@ -7,9 +7,10 @@ set -euo pipefail
 # its incoming records could not be compared. Every symptom of the strict verdict stands, and two
 # more join it:
 #
-#   unreported-failures  the correlator counted fewer EVALUATION errors of the operation correlate
-#                        than there were incoming records whose comparison cannot be computed
-#   extra-failures       it counted more of them than that
+#   unreported-failures        the correlator counted fewer EVALUATION errors of the operation
+#                              correlate than there were incoming records whose comparison cannot
+#                              be computed
+#   unexpected-message-errors  it counted more of them than that
 #
 # A record whose comparison cannot be computed fails alone, so it pairs with nothing: a pair of one
 # is an unexpected record of the strict verdict, and a waiting record it took away shows as the
@@ -62,7 +63,7 @@ jq -n --slurpfile delivery "${delivery}" --argjson failing "${failing}" --argjso
        + [if $reported < $failing
           then {name: "unreported-failures", failing: $failing, reported: $reported} else empty end,
           if $reported > $failing
-          then {name: "extra-failures", failing: $failing, reported: $reported} else empty end]) as $symptoms
+          then {name: "unexpected-message-errors", failing: $failing, reported: $reported} else empty end]) as $symptoms
     | {verdict: (if ($symptoms | length) == 0 then "pass" else "fail" end),
        symptoms: $symptoms,
        comparison_failures: {failing: $failing, reported: $reported},

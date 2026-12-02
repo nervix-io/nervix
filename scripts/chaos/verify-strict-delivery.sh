@@ -7,8 +7,8 @@ set -euo pipefail
 # changed record. Two optional inputs join the verdict: the negative-outcome counters of the
 # domain's ingestors and emitters (negative-outcomes.sh), which may not increase, and the error-event
 # observers' transcripts (events-observer.sh), which may hold no error event inside their window.
-# An event whose text holds an --expected-event TEXT is one the scenario expects, such as the report
-# of a failure it injects: it is counted apart and is no error event.
+# An error event whose text contains an --expected-error-event TEXT is one the scenario expects, such
+# as the report of a failure it injects: it is counted apart, and every other one still counts.
 #
 # Each source's ledger is verify-ledger.sh without --allow-replay-duplicates, over the output records
 # whose event_id the source accepted. An output record no source accepted is unexpected. The verdict
@@ -22,7 +22,7 @@ usage: verify-strict-delivery.sh --output OBSERVED_NDJSON --result RESULT_JSON
            --source NAME=ACCEPTED_NDJSON [--source NAME=ACCEPTED_NDJSON]...
            [--negative-outcomes BEFORE_JSON AFTER_JSON]
            [--events-window WINDOW_JSON --events TRANSCRIPT [--events TRANSCRIPT]...
-            [--expected-event TEXT]...]
+            [--expected-error-event TEXT]...]
 EOF
     exit 2
 }
@@ -44,19 +44,18 @@ while [[ "$#" -gt 0 ]]; do
         --negative-outcomes) [[ "$#" -ge 3 ]] || usage; outcomes_before="$2"; outcomes_after="$3"; shift 3 ;;
         --events-window) [[ "$#" -ge 2 ]] || usage; events_window="$2"; shift 2 ;;
         --events) [[ "$#" -ge 2 ]] || usage; transcripts+=("$2"); shift 2 ;;
-        --expected-event) [[ "$#" -ge 2 && -n "$2" ]] || usage; expected_events+=("$2"); shift 2 ;;
+        --expected-error-event) [[ "$#" -ge 2 && -n "$2" ]] || usage; expected_events+=("$2"); shift 2 ;;
         *) usage ;;
     esac
 done
 [[ -n "${observed}" && -n "${result}" && "${#sources[@]}" -gt 0 ]] || usage
 if [[ -n "${events_window}" && "${#transcripts[@]}" -eq 0 ]] \
-    || [[ -z "${events_window}" && "${#transcripts[@]}" -gt 0 ]] \
-    || [[ -z "${events_window}" && "${#expected_events[@]}" -gt 0 ]]; then
+    || [[ -z "${events_window}" && "${#transcripts[@]}" -gt 0 ]]; then
     usage
 fi
-expected_events_json='[]'
-if ((${#expected_events[@]} > 0)); then
-    expected_events_json="$(printf '%s\n' "${expected_events[@]}" | jq -R . | jq -c -s .)"
+# An expected error event is judged only among the events the observers saw inside their window.
+if [[ -z "${events_window}" && "${#expected_events[@]}" -gt 0 ]]; then
+    usage
 fi
 
 mkdir -p "$(dirname "${result}")"
@@ -127,34 +126,36 @@ events_json=null
 if [[ -n "${events_window}" ]]; then
     jq -e '(.start_ns | type == "number") and (.end_ns | type == "number") and .end_ns >= .start_ns' \
         "${events_window}" >/dev/null 2>&1 || invalid "the error-event window ${events_window} has no start and end"
+    expected_texts="$(printf '%s\n' ${expected_events[@]+"${expected_events[@]}"} | jq -R . | jq -s -c 'map(select(length > 0))')"
     observers='{}'
     for transcript in "${transcripts[@]}"; do
         [[ -e "${transcript}" ]] || invalid "the error-event transcript ${transcript} does not exist"
         observer="$(basename "${transcript}" .log)"
         observers="$(jq -c --arg observer "${observer}" --slurpfile window "${events_window}" \
-            --rawfile transcript "${transcript}" --argjson expected "${expected_events_json}" '
+            --argjson expected_texts "${expected_texts}" --rawfile transcript "${transcript}" '
             $window[0] as $w
             | ($transcript | split("\n") | map(select(length > 0)
                 | capture("^(?<ns>[0-9]+) (?<text>.*)$")? // {ns: null, text: .}
                 | .ns |= (if . == null then null else tonumber end))) as $lines
             | ($lines | map(select(.ns != null and .ns >= $w.start_ns and .ns <= $w.end_ns))) as $inside
             | [$inside[] | select((.text | startswith("[events] runtime "))
-                                  or (.text | test("^\\[events\\] control plane (WARN|ERROR): ")))] as $notices
-            | .[$observer] = {
+                                  or (.text | test("^\\[events\\] control plane (WARN|ERROR): ")))] as $seen
+            | def expected: .text as $text | any($expected_texts[]; . as $named | $text | contains($named));
+            .[$observer] = {
                 attached_before_window: any($lines[]; .ns != null and .ns <= $w.start_ns
                                             and (.text | contains("listening for events from relay"))),
                 unstamped_lines: ($lines | map(select(.ns == null)) | length),
                 gaps: [$inside[] | select((.text | startswith("observer: the notice follow ended"))
                                          or (.text | startswith("[events] notice: ")))],
-                events: [$notices[] | select(. as $notice | any($expected[]; . as $text | $notice.text | contains($text)) | not)],
-                expected: [$notices[] | select(. as $notice | any($expected[]; . as $text | $notice.text | contains($text)))]
+                events: [$seen[] | select(expected | not)],
+                expected_events: ([$seen[] | select(expected)] | length)
               }' <<<"${observers}")"
     done
     events_json="$(jq -c --slurpfile window "${events_window}" '
         {window: $window[0], observers: .,
          count: ([.[].events[]] | length),
          distinct: ([.[].events[].text] | unique),
-         expected_count: ([.[].expected[]] | length),
+         expected_count: ([.[].expected_events] | add // 0),
          complete: all(.[]; .attached_before_window and (.gaps | length) == 0 and .unstamped_lines == 0)}
         ' <<<"${observers}")"
     if [[ "$(jq -r '.count' <<<"${events_json}")" -eq 0 && "$(jq -r '.complete' <<<"${events_json}")" != true ]]; then
@@ -203,6 +204,6 @@ printf 'strict delivery verdict: %s\n' "${verdict}"
 jq -r '.sources | to_entries[] | "\(.key): expected \(.value.expected_records), observed \(.value.observed_records), duplicates \(.value.duplicate_records), missing \(.value.missing_ids | length), changed \(.value.incorrect_content | length)"' "${result}"
 jq -r '"unexpected records: \(.unexpected.records)"' "${result}"
 jq -r 'if .negative_outcomes == null then empty else "negative acknowledgements: \(.negative_outcomes.negative_acknowledgements), emitter failures: \(.negative_outcomes.emitter_failures)" end' "${result}"
-jq -r 'if .error_events == null then empty else "error events: \(.error_events.count), expected events: \(.error_events.expected_count)" end' "${result}"
+jq -r 'if .error_events == null then empty else "error events: \(.error_events.count), expected: \(.error_events.expected_count)" end' "${result}"
 jq -r '.symptoms[] | "symptom: \(.name)"' "${result}"
 [[ "${verdict}" == pass ]] || exit 1

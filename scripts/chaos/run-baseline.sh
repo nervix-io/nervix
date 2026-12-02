@@ -121,7 +121,7 @@ declare -A scenario_verdict_symptoms=(
     [alteration-handover]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events alteration-refused domain-rebuilt'
     [correlator-comparison]='duplicate-records missing-records changed-records unexpected-records
-        negative-acknowledgements emitter-failures error-events unreported-failures extra-failures'
+        negative-acknowledgements emitter-failures error-events unreported-failures unexpected-message-errors'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.
@@ -2662,7 +2662,8 @@ elif [[ "${scenario}" == graceful-stop ]]; then
 elif [[ "${scenario}" == alteration-handover ]]; then
     scenario_topics=(chaos_alter_acked_input chaos_alter_unacked_input chaos_alter_output)
 elif [[ "${scenario}" == correlator-comparison ]]; then
-    scenario_topics=(chaos_correlate_orders_input chaos_correlate_payments_input chaos_correlate_output)
+    scenario_topics=(chaos_correlate_orders_input chaos_correlate_unacked_orders_input chaos_correlate_payments_input
+        chaos_correlate_output)
 elif [[ "${backup_state_graph}" == true ]]; then
     scenario_topics=(chaos_unique_output chaos_window_output)
     if [[ -n "${restore_guest_bytes}" ]]; then

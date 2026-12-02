@@ -3,9 +3,10 @@ set -euo pipefail
 
 # Self-test of the correlator-comparison scenario: its option checks, its fixture generator, the
 # expected pairs it derives from its sides' ledgers (expected-pairs.sh), the strict verdict of pairs
-# with the correlator's reports as expected events, and the verdict over how many comparison failures
-# the correlator reported (verify-correlator-comparison.sh). The shared harness it uses has its own
-# controls in correctness-harness-self-test.sh. Every check runs without Docker or a product image.
+# with the correlator's reports as expected error events, and the verdict over how many comparison
+# failures the correlator reported (verify-correlator-comparison.sh). The shared harness it uses has
+# its own controls in correctness-harness-self-test.sh. Every check runs without Docker or a product
+# image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -54,16 +55,27 @@ generate() {
     jq -nc --arg run_id run --arg side "$1" --argjson orders "$2" --argjson every "$3" \
         -f "${chaos_dir}/fixtures/generate-correlator-comparison.jq"
 }
-generate orders 3 2 >"${tmp_dir}/orders.ndjson"
+generate orders 3 2 >"${tmp_dir}/acked-orders.ndjson"
+generate unacked_orders 3 2 >"${tmp_dir}/unacked-orders.ndjson"
 generate payments 3 2 >"${tmp_dir}/payments.ndjson"
+# The two order sources share one numbering: even order numbers are acknowledged, odd ones not.
 jq -e -s '
-    length == 6
-    and (map(.sequence) == [0, 1, 2, 3, 4, 5])
-    and (map(.branch_name) == ["alpha", "beta", "alpha", "beta", "alpha", "beta"])
-    and (map(.order_id) == ["order-0", "order-0", "order-1", "order-1", "order-2", "order-2"])
+    length == 4
+    and (map(.sequence) == [0, 1, 4, 5])
+    and (map(.branch_name) == ["alpha", "beta", "alpha", "beta"])
+    and (map(.order_id) == ["order-0", "order-0", "order-2", "order-2"])
     and all(.source == "orders" and (.event_id | startswith("run-orders-")) and (has("units") | not))
-' "${tmp_dir}/orders.ndjson" >/dev/null \
-    || fail 'the orders do not alternate between two branches with one order of each order_id'
+' "${tmp_dir}/acked-orders.ndjson" >/dev/null \
+    || fail 'the acknowledged orders are not those of even order numbers on both branches'
+jq -e -s '
+    length == 2
+    and (map(.sequence) == [2, 3])
+    and (map(.branch_name) == ["alpha", "beta"])
+    and (map(.order_id) == ["order-1", "order-1"])
+    and all(.source == "unacked_orders" and (.event_id | startswith("run-unacked_orders-")) and (has("units") | not))
+' "${tmp_dir}/unacked-orders.ndjson" >/dev/null \
+    || fail 'the orders without acknowledgements are not those of odd order numbers on both branches'
+cat "${tmp_dir}/acked-orders.ndjson" "${tmp_dir}/unacked-orders.ndjson" >"${tmp_dir}/orders.ndjson"
 # Every second order of a branch, 0 and 2, has a payment of zero units ahead of its own payment.
 jq -e -s '
     length == 10
@@ -79,7 +91,7 @@ jq -e -s '
 ' "${tmp_dir}/payments.ndjson" >/dev/null \
     || fail 'the payments do not hold one payment per order and a zero-unit payment ahead of every second order'
 jq -e -s 'map(.event_id) | unique | length == 16' <(cat "${tmp_dir}/orders.ndjson" "${tmp_dir}/payments.ndjson") \
-    >/dev/null || fail 'the two sides share an event id'
+    >/dev/null || fail 'two sources share an event id'
 expect_status 'an unknown side is refused' 5 generate refunds 1 1
 
 # --- The expected pairs --------------------------------------------------------------------------
@@ -92,7 +104,7 @@ expect_status 'the expected pairs are derived' 0 pairs "${tmp_dir}/orders.ndjson
 jq -e -s '
     length == 6
     and (map(.event_id) == ["run-orders-0+run-payments-1", "run-orders-1+run-payments-3",
-                            "run-orders-2+run-payments-4", "run-orders-3+run-payments-5",
+                            "run-unacked_orders-2+run-payments-4", "run-unacked_orders-3+run-payments-5",
                             "run-orders-4+run-payments-7", "run-orders-5+run-payments-9"])
     and all(.content == ("left " + (.event_id | split("+")[0]) + " right " + (.event_id | split("+")[1])))
     and (map(.sequence) == [0, 1, 2, 3, 4, 5])
@@ -118,7 +130,7 @@ expect_status 'an empty side cannot be paired' 2 pairs "${tmp_dir}/missing.ndjso
 expect_status 'a key is required' 2 "${chaos_dir}/expected-pairs.sh" --left "${tmp_dir}/orders.ndjson" \
     --right "${tmp_dir}/payments.ndjson" --output "${tmp_dir}/pairs.ndjson"
 
-# --- The strict verdict with expected events -----------------------------------------------------
+# --- The strict verdict with expected error events -----------------------------------------------
 
 pairs "${tmp_dir}/orders.ndjson" "${tmp_dir}/payments.ndjson" >/dev/null
 cp "${tmp_dir}/pairs.ndjson" "${tmp_dir}/output-exact.ndjson"
@@ -145,7 +157,7 @@ observer events-other "500 [events] runtime ${report}: CORRELATE WHERE side erro
 strict() {
     "${chaos_dir}/verify-strict-delivery.sh" --output "$1" --result "$2" \
         --source "pairs=${tmp_dir}/pairs.ndjson" --events-window "${tmp_dir}/window.json" \
-        --events "${tmp_dir}/$3.log" --expected-event "${report}"
+        --events "${tmp_dir}/$3.log" --expected-error-event "${report}"
 }
 expect_status 'the exact pairs with reported comparison failures pass' 0 \
     strict "${tmp_dir}/output-exact.ndjson" "${tmp_dir}/strict-pass.json" events-expected
@@ -159,9 +171,9 @@ expect_status 'a failed comparison taken for a match fails' 1 \
     strict "${tmp_dir}/output-matched.ndjson" "${tmp_dir}/strict-matched.json" events-expected
 jq -e '[.symptoms[].name] == ["missing-records", "unexpected-records"]' "${tmp_dir}/strict-matched.json" \
     >/dev/null || fail "a wrong pair and the pairs it took away were not named: $(jq -c '[.symptoms[].name]' "${tmp_dir}/strict-matched.json")"
-expect_status 'an expected event needs the event window' 2 "${chaos_dir}/verify-strict-delivery.sh" \
+expect_status 'an expected error event needs the event window' 2 "${chaos_dir}/verify-strict-delivery.sh" \
     --output "${tmp_dir}/output-exact.ndjson" --result "${tmp_dir}/strict-usage.json" \
-    --source "pairs=${tmp_dir}/pairs.ndjson" --expected-event "${report}"
+    --source "pairs=${tmp_dir}/pairs.ndjson" --expected-error-event "${report}"
 
 # --- The comparison failures ---------------------------------------------------------------------
 
@@ -177,7 +189,7 @@ jq -e '[.symptoms[].name] == ["missing-records", "unexpected-records", "unreport
     "${tmp_dir}/verdict.json" >/dev/null \
     || fail "the reproduction's symptoms were not named: $(jq -c '[.symptoms[].name]' "${tmp_dir}/verdict.json")"
 expect_status 'more reported failures than failing payments fail' 1 comparison "${tmp_dir}/strict-pass.json" 5
-jq -e '[.symptoms[].name] == ["extra-failures"]' "${tmp_dir}/verdict.json" >/dev/null \
+jq -e '[.symptoms[].name] == ["unexpected-message-errors"]' "${tmp_dir}/verdict.json" >/dev/null \
     || fail 'extra reported failures were not named'
 expect_status 'an unjudged delivery cannot be judged' 2 comparison "${tmp_dir}/none.json" 4
 : >"${tmp_dir}/no-failures.ndjson"

@@ -5,22 +5,25 @@
 # payments are compared with wait for payments of their own. The baseline path keeps its own traffic
 # and exact ledger in its domain.
 #
-# The domain chaos_correlate installs fixtures/correlator-comparison.plexus. A Kafka source of orders
-# that acknowledges, in MODE ACK PARALLEL, and a Kafka source of payments without acknowledgements,
-# in MODE NO ACK, each read their own topic into a correlator that pairs an order with the payment of
-# the same order_id in the same branch, MATCH EARLIEST, and a Kafka emitter writes every pair to the
-# output. The orders are produced as one burst before START, and the correlator holds every one of
-# them before the payments are produced, as one burst too. In each branch, a payment of zero units
-# comes ahead of the payment of every fifth order: dividing its amount by its units fails, so its
-# comparison cannot be computed against any waiting order. Every order has a later payment of its
-# own.
+# The domain chaos_correlate installs fixtures/correlator-comparison.plexus. Two Kafka sources of
+# orders, one that acknowledges, in MODE ACK PARALLEL, and one without acknowledgements, in MODE NO
+# ACK, and a Kafka source of payments without acknowledgements each read their own topic into a
+# correlator that pairs an order with the payment of the same order_id in the same branch, MATCH
+# EARLIEST, and a Kafka emitter writes every pair to the output. The orders of even order numbers come
+# from the source that acknowledges and the others from the source without acknowledgements. Both are
+# produced as bursts before START, and the correlator holds every order before the payments are
+# produced, as one burst too. In each branch, a payment of zero units comes ahead of the payment of
+# every fifth order: dividing its amount by its units fails, so its comparison cannot be computed
+# against any waiting order. Every order has a later payment of its own.
 #
 # An image whose correlator takes a failed comparison for a match pairs the first such payment of a
 # branch with the branch's earliest order, and acknowledges every other waiting order of the branch
-# as an extra match, so their payments find no order. An image that fails only the payment whose
-# comparison cannot be computed keeps every waiting order for its own payment. The payments come from
-# the source without acknowledgements, so a payment refused is not read again; each is reported as an
-# EVALUATION error of the operation correlate.
+# as an extra match. The orders without acknowledgements are then lost, so their payments find no
+# order: their pairs are missing. The source that acknowledges hides its own losses by reading its
+# orders again. An image that fails only the payment whose comparison cannot be computed keeps every
+# waiting order for its own payment. The payments come from a source without acknowledgements, so a
+# payment refused is not read again; each is reported as an EVALUATION error of the operation
+# correlate.
 #
 # The verdict is strict (verify-correlator-comparison.sh over verify-strict-delivery.sh): every
 # expected pair (expected-pairs.sh) exactly once and no other pair, no increase of a negative-outcome
@@ -39,11 +42,12 @@ source "${script_dir}/events-observer.sh"
 correlator_comparison_domain=chaos_correlate
 correlator_comparison_correlator=chaos_correlate_settle
 correlator_comparison_output_topic=chaos_correlate_output
-correlator_comparison_sides=(orders payments)
-# The units whose negative-outcome counters may not increase: the orders source, which waits for its
-# orders' pairs, and the emitter. The payments source refuses every payment whose comparison cannot
-# be computed, which the verdict counts apart.
-correlator_comparison_ingestors=(chaos_correlate_orders_acked)
+correlator_comparison_sides=(orders unacked_orders payments)
+correlator_comparison_order_sides=(orders unacked_orders)
+# The units whose negative-outcome counters may not increase: the orders sources, which wait for
+# their orders' pairs, and the emitter. The payments source refuses every payment whose comparison
+# cannot be computed, which the verdict counts apart.
+correlator_comparison_ingestors=(chaos_correlate_orders_acked chaos_correlate_orders_unacked)
 correlator_comparison_emitters=(chaos_correlate_output)
 # The orders of each of the two branches, and the payment of zero units ahead of every n-th order's
 # payment.
@@ -70,11 +74,12 @@ correlator_comparison_topic() {
 correlator_comparison_group() {
     case "$1" in
         orders) printf 'chaos_correlate_orders_acked\n' ;;
+        unacked_orders) printf 'chaos_correlate_orders_unacked\n' ;;
         payments) printf 'chaos_correlate_payments_unacked\n' ;;
     esac
 }
 
-# Writes the burst fixture of SIDE, orders or payments.
+# Writes the burst fixture of SIDE, a source of orders or payments.
 correlator_comparison_fixture() {
     local side="$1"
     local fixture="${artifact_dir}/fixtures/correlator-comparison-${side}.ndjson"
@@ -108,28 +113,29 @@ correlator_comparison_orders_held() {
     fi
 }
 
-# True once both sources committed through their topic's end and the output has not moved for three
+# True once every source committed through its topic's end and the output has not moved for three
 # observations in a row, five seconds apart. Appends every observation to CASE_DIR/settle.ndjson.
 correlator_comparison_settled_ends=()
 correlator_comparison_settled() {
     local case_dir="$1"
-    local orders_end payments_end orders_committed payments_committed output_end
-    orders_end="$(topic_end_offset "$(correlator_comparison_topic orders)")" || return 1
-    payments_end="$(topic_end_offset "$(correlator_comparison_topic payments)")" || return 1
-    orders_committed="$(burst_load_committed "$(correlator_comparison_group orders)" \
-        "$(correlator_comparison_topic orders)")" || return 1
-    payments_committed="$(burst_load_committed "$(correlator_comparison_group payments)" \
-        "$(correlator_comparison_topic payments)")" || return 1
+    local sources='{}'
+    local confirmed=true
+    local side end committed
+    for side in "${correlator_comparison_sides[@]}"; do
+        end="$(topic_end_offset "$(correlator_comparison_topic "${side}")")" || return 1
+        committed="$(burst_load_committed "$(correlator_comparison_group "${side}")" \
+            "$(correlator_comparison_topic "${side}")")" || return 1
+        sources="$(jq -c --arg side "${side}" --argjson end "${end}" --argjson committed "${committed}" \
+            '.[$side] = {end: $end, committed: $committed}' <<<"${sources}")"
+        ((committed == end)) || confirmed=false
+    done
+    local output_end
     output_end="$(topic_end_offset "${correlator_comparison_output_topic}")" || return 1
     correlator_comparison_settled_ends+=("${output_end}")
-    jq -nc --argjson at_ms "$(epoch_ms)" --argjson orders_end "${orders_end}" \
-        --argjson payments_end "${payments_end}" --argjson orders_committed "${orders_committed}" \
-        --argjson payments_committed "${payments_committed}" --argjson output_end "${output_end}" \
-        '{at_ms: $at_ms, orders_end: $orders_end, orders_committed: $orders_committed,
-          payments_end: $payments_end, payments_committed: $payments_committed, output_end: $output_end}' \
-        >>"${case_dir}/settle.ndjson"
+    jq -nc --argjson at_ms "$(epoch_ms)" --argjson sources "${sources}" --argjson output_end "${output_end}" \
+        '{at_ms: $at_ms, sources: $sources, output_end: $output_end}' >>"${case_dir}/settle.ndjson"
     local count="${#correlator_comparison_settled_ends[@]}"
-    if ((orders_committed != orders_end || payments_committed != payments_end || count < 3)); then
+    if [[ "${confirmed}" != true ]] || ((count < 3)); then
         sleep 4
         return 1
     fi
@@ -150,8 +156,12 @@ correlator_comparison_verify() {
             "${artifact_dir}/traffic/correlator-comparison-${side}-accepted.ndjson" \
             || correlator_comparison_fail controller "the accepted-input ledger of the ${side} source could not be read"
     done
+    # The orders of both order sources wait on one side, under one numbering.
+    for side in "${correlator_comparison_order_sides[@]}"; do
+        cat "${artifact_dir}/traffic/correlator-comparison-${side}-accepted.ndjson"
+    done >"${case_dir}/orders-accepted.ndjson"
     "${script_dir}/expected-pairs.sh" \
-        --left "${artifact_dir}/traffic/correlator-comparison-orders-accepted.ndjson" \
+        --left "${case_dir}/orders-accepted.ndjson" \
         --right "${artifact_dir}/traffic/correlator-comparison-payments-accepted.ndjson" \
         --key order_id --fails-when units=0 \
         --output "${case_dir}/expected-pairs.ndjson" --failures "${case_dir}/failing-payments.ndjson" \
@@ -181,7 +191,7 @@ correlator_comparison_verify() {
         --source "pairs=${case_dir}/expected-pairs.ndjson" \
         --negative-outcomes "${case_dir}/negative-outcomes-before.json" "${case_dir}/negative-outcomes-after.json" \
         --events-window "${case_dir}/events-window.json" "${transcripts[@]}" \
-        --expected-event "${correlator_comparison_report}" \
+        --expected-error-event "${correlator_comparison_report}" \
         --result "${case_dir}/delivery.json" >"${case_dir}/delivery.txt" 2>&1 || status=$?
     ((status <= 1)) || correlator_comparison_fail observation "the strict delivery evidence cannot be judged; see correlator-comparison/delivery.txt"
     local reported
@@ -246,9 +256,11 @@ run_correlator_comparison() {
     for side in "${correlator_comparison_sides[@]}"; do
         correlator_comparison_fixture "${side}"
     done
-    burst_load_produce correlator-comparison-orders "$(correlator_comparison_topic orders)" \
-        "${artifact_dir}/fixtures/correlator-comparison-orders.ndjson" \
-        || correlator_comparison_fail controller 'the orders were not produced at once'
+    for side in "${correlator_comparison_order_sides[@]}"; do
+        burst_load_produce "correlator-comparison-${side}" "$(correlator_comparison_topic "${side}")" \
+            "${artifact_dir}/fixtures/correlator-comparison-${side}.ndjson" \
+            || correlator_comparison_fail controller "the ${side} were not produced at once"
+    done
 
     phase 'correlator comparison: START with the orders waiting'
     failure_category=product
@@ -267,10 +279,10 @@ run_correlator_comparison() {
         "${artifact_dir}/fixtures/correlator-comparison-payments.ndjson" \
         || correlator_comparison_fail controller 'the payments were not produced at once'
 
-    phase 'correlator comparison: both ledgers settle'
+    phase 'correlator comparison: every ledger settles'
     failure_category=product
     correlator_comparison_settled_ends=()
-    if wait_for 'both sources confirmed and the output settled' "${correlator_comparison_settle_bound}" \
+    if wait_for 'every source confirmed and the output settled' "${correlator_comparison_settle_bound}" \
         correlator_comparison_settled "${case_dir}"; then
         correlator_comparison_settled_within_bound=true
     fi

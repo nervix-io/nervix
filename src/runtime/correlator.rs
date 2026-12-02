@@ -1343,8 +1343,8 @@ pub(super) async fn handle_correlator_timeout_action(
 mod tests {
     use ahash::HashMap;
     use futures_util::FutureExt as _;
-    use nervix_models::ParseAsType;
-    use nervix_primitives::sync::Arc;
+    use nervix_models::{CorrelationTimeoutAction, GeneralErrorPolicy, ParseAsType};
+    use nervix_primitives::sync::{Arc, StdArc};
 
     use super::*;
     use crate::{
@@ -1610,10 +1610,19 @@ mod tests {
         }
     }
 
+    /// Whether a comparison reaches the executor's workers, as running a CORRELATE WHERE program
+    /// does, or fails before it needs one.
+    #[derive(Clone, Copy)]
+    enum ComparisonWork {
+        OnWorkers,
+        BeforeWorkers,
+    }
+
     /// Compares `payment` with three waiting orders through `program`, the earliest match first,
     /// and returns what became of it with the orders still waiting and their completions.
     async fn correlate_payment_with_three_orders(
         program: &CompiledCorrelatorWhereProgram,
+        work: ComparisonWork,
         orders: [Vec<(&str, RuntimeValue)>; 3],
         payment: Vec<(&str, RuntimeValue)>,
     ) -> (
@@ -1635,23 +1644,30 @@ mod tests {
         let (incoming, incoming_completion) = observed_pending(now, payment);
         completions.push(incoming_completion);
         let executor = single_worker_executor();
-        let outcome = accepted_work_after_cpu_room(
-            &executor,
-            nervix_execution::CpuClass::Data,
-            correlate_incoming_message(
-                ProgramRun {
-                    executor: &executor,
-                    now,
-                    ack_timing: &SharedRemoteAckTiming::default(),
-                },
-                program,
-                CorrelatorSide::Right,
-                nervix_models::CorrelatorMatchPolicy::Earliest,
-                &mut state,
-                incoming,
-            ),
-        )
-        .await;
+        let ack_timing = SharedRemoteAckTiming::default();
+        let correlation = correlate_incoming_message(
+            ProgramRun {
+                executor: &executor,
+                now,
+                ack_timing: &ack_timing,
+            },
+            program,
+            CorrelatorSide::Right,
+            nervix_models::CorrelatorMatchPolicy::Earliest,
+            &mut state,
+            incoming,
+        );
+        let outcome = match work {
+            ComparisonWork::OnWorkers => {
+                accepted_work_after_cpu_room(
+                    &executor,
+                    nervix_execution::CpuClass::Data,
+                    correlation,
+                )
+                .await
+            }
+            ComparisonWork::BeforeWorkers => correlation.await,
+        };
         (outcome, state, completions)
     }
 
@@ -1672,6 +1688,7 @@ mod tests {
         };
         let (outcome, state, mut completions) = correlate_payment_with_three_orders(
             &program,
+            ComparisonWork::OnWorkers,
             [order(1, 1), order(2, 2), order(1, 3)],
             vec![
                 ("id", RuntimeValue::I64(1)),
@@ -1724,6 +1741,7 @@ mod tests {
         };
         let (outcome, state, mut completions) = correlate_payment_with_three_orders(
             &program,
+            ComparisonWork::OnWorkers,
             [order(1, 1, 1), order(5, 0, 2), order(3, 1, 3)],
             vec![("id", RuntimeValue::I64(1))],
         )
@@ -1770,6 +1788,7 @@ mod tests {
         stray.push(("note", RuntimeValue::String("stray".to_string())));
         let (outcome, state, mut completions) = correlate_payment_with_three_orders(
             &program,
+            ComparisonWork::BeforeWorkers,
             [order(1, 1), stray, order(1, 3)],
             vec![("id", RuntimeValue::I64(1))],
         )
@@ -1794,6 +1813,92 @@ mod tests {
                 "waiting order {order} is still waiting for its partner"
             );
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_timed_out_record_whose_timeout_batch_cannot_be_built_fails_with_an_internal_error() {
+        let runtime = Runtime::default();
+        let domain = domain("settle");
+        let processor = named::<ModelName>("join_payments");
+        let root_relay = named::<RelayName>("orders");
+        let unpaid = named::<RelayName>("unpaid_orders");
+        // The timeout relay's schema holds none of the record's fields, so the one-row batch that
+        // would carry the timed-out record there cannot be built.
+        let routing = DomainRoutingSnapshot {
+            relay_schemas: HashMap::from_iter([(
+                unpaid.clone(),
+                test_schema(&[("amount", ParseAsType::I64)]),
+            )]),
+            ..DomainRoutingSnapshot::default()
+        };
+        let source = runtime
+            .inner
+            .metrics
+            .resolve_node_batch_metrics(NodeBatchMetricsSpec {
+                unit: Unit::SINGLE,
+                domain: &domain,
+                kind: ModelKind::Correlator,
+                node: &processor,
+                relay: &root_relay,
+                physical_node_id: None,
+                direction: "sent",
+                branch: None,
+            });
+        let mut branch = BranchRuntime {
+            key: None,
+            remote_ack_timing: runtime.remote_ack_timing().clone(),
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            routing: None,
+            routing_snapshot: Some(StdArc::new(routing)),
+            domain_clock: test_domain_clock(&domain),
+            owner: NodeUnitRef::new(
+                NodeRef::new(ModelKind::Correlator, processor.clone()),
+                Unit::SINGLE,
+            ),
+            root_relay,
+            general_error_policy: GeneralErrorPolicy::Log,
+            relays: HashMap::default(),
+            materialized_states: HashMap::default(),
+            relay_state_epoch: None,
+            processors: HashMap::default(),
+            metrics: BranchRuntimeMetrics {
+                source_dirty: BranchMetricsMark::default(),
+                processor_dirty: HashMap::default(),
+                source,
+                source_input: None,
+                processor_inputs: HashMap::default(),
+                processor_outputs: HashMap::default(),
+            },
+        };
+        let (acks, completion) = AckSet::root();
+        let timed_out = RelayMessage {
+            key: None,
+            record: test_runtime_row([("id".to_string(), RuntimeValue::U32(7))]),
+            acks,
+        };
+
+        handle_correlator_timeout_action(
+            CorrelatorTimeoutContext {
+                branch: &mut branch,
+                node_kind: ModelKind::Correlator,
+                processor: &processor,
+                general_error_policy: &GeneralErrorPolicy::Log,
+                execution_now: Timestamp::now(),
+            },
+            &CorrelationTimeoutAction::SendTo { relay: unpaid },
+            timed_out,
+        )
+        .await;
+
+        let AckOutcome::NoAck(reason) = completion.wait().await else {
+            panic!("a timed-out record whose timeout batch cannot be built is never acknowledged");
+        };
+        assert!(
+            reason.starts_with("correlator 'join_payments' internal error in domain 'settle'"),
+            "the timed-out record fails with the correlator's internal error instead of being \
+             dropped: {reason}"
+        );
     }
 
     #[nervix_primitives::test]

@@ -225,7 +225,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/binding-endpoints.plexus`, `fixtures/generate-endpoints.jq` | The binding client graph and its typed records |
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
-| `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches, and one payment for each order with a payment of zero units ahead of every fifth order's |
+| `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
@@ -471,9 +471,9 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-stateful-verifiers` | The state, clock and window verdicts; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
-| `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; and every outcome of an expected failure |
+| `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; and every outcome of an expected failure |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
-| `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
+| `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -3143,12 +3143,13 @@ for an incoming record, that record alone fails, and every record waiting on the
 for the records that come after it. Orders wait in a correlator for their payments while payments
 arrive, some of which cannot be compared with any order, and a [strict verdict](#the-strict-verdict)
 judges every pair the correlator writes against the [expected pairs](#expected-pairs) of the records
-both sources accepted. The baseline path keeps its own traffic in its own domain, and its ledger stays
-strict.
+its sources accepted. The baseline path keeps its own traffic in its own domain, and its ledger
+stays strict.
 
-**The graph.** `fixtures/correlator-comparison.plexus` runs in its own domain, `chaos_correlate`. A
-Kafka ingestor of orders that acknowledges, in `MODE ACK PARALLEL MAX 64`, and a Kafka ingestor of
-payments in `MODE NO ACK` each read their own topic, parametrized by the record's branch name. The
+**The graph.** `fixtures/correlator-comparison.plexus` runs in its own domain, `chaos_correlate`.
+Two Kafka ingestors of orders, one that acknowledges, in `MODE ACK PARALLEL MAX 64`, and one in
+`MODE NO ACK`, and a Kafka ingestor of payments in `MODE NO ACK` each read their own topic,
+parametrized by the record's branch name. The
 correlator `chaos_correlate_settle` pairs an order with a payment of its branch when
 `left.order_id = right.order_id AND right.amount / right.units > 0`, `MATCH EARLIEST`, with a `MAX
 TIME` of 30 minutes that no record reaches. It writes each pair as one record whose `event_id` names
@@ -3156,41 +3157,45 @@ both of its records, and a Kafka emitter with an idempotent producer writes the 
 `chaos_correlate_output`.
 
 **The trigger.** `fixtures/generate-correlator-comparison.jq` writes 30 orders on each of the
-branches `alpha` and `beta`, alternating, and one payment for every order, in the orders' order.
-Ahead of the payment of every fifth order of a branch comes a payment of zero units: dividing its
-amount by its units fails, so its comparison cannot be computed against any waiting order of its
-branch. Each of the twelve such payments arrives while the orders it is compared with wait, and
-every order still has a later payment of its own. An image whose correlator takes a failed
-comparison for a match pairs the first such payment of a branch with the branch's earliest order,
-and acknowledges every other waiting order of the branch as an extra match, so their own payments
-find no order. The red run therefore expects `missing-records`, the pairs those orders never make,
-`unexpected-records`, the pair of a payment that could not be compared, and `unreported-failures`.
-The failing payments come from the source without acknowledgements, so a payment the correlator
-refuses is not read again.
+branches `alpha` and `beta`, alternating, under one numbering: the orders of even order numbers go
+to the source that acknowledges and the others to the source without acknowledgements. It writes
+one payment for every order, in the orders' order. Ahead of the payment of every fifth order of a
+branch comes a payment of zero units: dividing its amount by its units fails, so its comparison
+cannot be computed against any waiting order of its branch. Each of the twelve such payments
+arrives while the orders it is compared with wait, and every order still has a later payment of its
+own. An image whose correlator takes a failed comparison for a match pairs the first such payment of
+a branch with the branch's earliest order, and acknowledges every other waiting order of the branch
+as an extra match. The orders without acknowledgements are lost with that, so their own payments
+find no order. The source that acknowledges reads its orders again once their acknowledgements
+fail, which hides its own losses as Kafka always does, and its orders read again wait without a
+partner, so it never confirms its positions. The red run therefore expects `missing-records`, the
+pairs the lost orders never make, `unexpected-records`, the pair of a payment that could not be
+compared, and `unreported-failures`. The failing payments come from a source without
+acknowledgements, so a payment the correlator refuses is not read again.
 
 **The sequence.**
 
 1. One [error-event observer](#error-events) attaches per node, the graph is installed, and the
-   [negative-outcome counters](#negative-acknowledgements) of the orders ingestor and the emitter
+   [negative-outcome counters](#negative-acknowledgements) of the orders ingestors and the emitter
    are read.
-2. The orders are produced as a [burst](#burst-loads) and wait in their topic. `START` follows.
-   Within 180 seconds, the nodes' public metrics must show that the correlator received every
-   order, and the output must hold no pair yet.
+2. The orders of each order source are produced as a [burst](#burst-loads) and wait in their topic.
+   `START` follows. Within 180 seconds, the nodes' public metrics must show that the correlator
+   received every order, and the output must hold no pair yet.
 3. The payments are produced as a burst.
-4. Within 300 seconds, both sources must have confirmed every position they read and the output
-   must stand still for three observations five seconds apart.
+4. Within 300 seconds, every source must have confirmed every position it read and the output must
+   stand still for three observations five seconds apart.
 5. The counters and every node's metrics are read again, and the observers' transcripts are kept.
 
 **The verdict.** `expected-pairs.sh` derives the expected pairs, and the payments whose comparison
-fails, from both accepted ledgers. `verify-correlator-comparison.sh` keeps every symptom of the
-strict verdict over the pairs, with the counters and the observers as inputs. The correlator's
-report of each comparison failure is an expected event, so any other error event is a symptom. Two
-more symptoms join:
+fails, from the accepted ledgers: both order sources' on the left, the payments' on the right.
+`verify-correlator-comparison.sh` keeps every symptom of the strict verdict over the pairs, with the
+counters and the observers as inputs. The correlator's report of each comparison failure is an
+expected error event, so any other error event is a symptom. Two more symptoms join:
 
 | Symptom | When |
 | --- | --- |
 | `unreported-failures` | `nervix_message_errors_total` counted fewer `evaluation` errors of the operation `correlate` on the correlator than there are payments whose comparison fails |
-| `extra-failures` | It counted more of them than that |
+| `unexpected-message-errors` | It counted more of them than that |
 
 **Evidence.** `correlator-comparison/` holds the observations of the waiting orders, the settle
 observations, the expected pairs and the failing payments, both counter snapshots and metrics, the
@@ -3243,9 +3248,10 @@ ledger: `verify-ledger.sh` without `--allow-replay-duplicates`, over the output 
 `event_id` that source accepted. It admits no duplicate of any kind, replay duplicates included,
 and no missing, changed or unexpected record; an output record no source accepted is unexpected. The
 [negative-outcome counters](#negative-acknowledgements) and the [error-event
-observers](#error-events) join it as inputs. An event whose text holds a text `--expected-event`
-names is one the scenario provokes on purpose, such as the report of a failure it injects: it is
-counted apart and is never an error event. Every violation is a named symptom:
+observers](#error-events) join it as inputs. An error event whose text contains a text
+`--expected-error-event` names is one the scenario provokes on purpose, such as the report of a
+failure it injects: it is counted apart, and every other one still counts. Every violation is a
+named symptom:
 
 | Symptom | Means |
 | --- | --- |

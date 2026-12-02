@@ -243,12 +243,12 @@ mapfile -t noisy < <(events_inputs events)
 expect_symptom 'a runtime error event inside the window fails' error-events '.count == 1' \
     "${tmp_dir}/output-exact.ndjson" "${noisy[@]}"
 # A report the scenario injects is expected: it is counted apart, and any other event still fails.
-expect_status 'an expected event is no error event' 0 strict_verdict "${tmp_dir}/output-exact.ndjson" \
-    "${noisy[@]}" --expected-event "processor branch 'stand_in_forward' stopped"
+expect_status 'an expected error event is counted apart' 0 strict_verdict "${tmp_dir}/output-exact.ndjson" \
+    "${noisy[@]}" --expected-error-event "processor branch 'stand_in_forward' stopped"
 jq -e '.symptoms == [] and .error_events.count == 0 and .error_events.expected_count == 1' \
-    "${tmp_dir}/strict.json" >/dev/null || fail 'an expected event was not counted apart'
+    "${tmp_dir}/strict.json" >/dev/null || fail 'an expected error event was not counted apart'
 expect_symptom 'an event no expected text names still fails' error-events '.count == 1' \
-    "${tmp_dir}/output-exact.ndjson" "${noisy[@]}" --expected-event "processor branch 'other' stopped"
+    "${tmp_dir}/output-exact.ndjson" "${noisy[@]}" --expected-error-event "processor branch 'other' stopped"
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/quiet-nervix-2.log"
 expect_status 'a quiet window with a gap cannot be judged' 2 strict_verdict "${tmp_dir}/output-exact.ndjson" "${quiet[@]}"
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/events-nervix-2.log"
