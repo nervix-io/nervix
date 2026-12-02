@@ -506,7 +506,7 @@ Feature: Stalled peers
     Then the silent endpoint "prometheus_peer" eventually accepts a connection
     And within "20s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: failed to send Prometheus query
+      transient error: failed to read from PROMETHEUS ingestor: failed to send Prometheus query
       """
 
     Examples:

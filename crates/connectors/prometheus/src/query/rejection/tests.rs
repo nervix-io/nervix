@@ -229,11 +229,11 @@ fn bolero_refusals_keep_their_words_and_the_outcome_declared_for_them() {
             assert_eq!(poll.current_context().outcome(), outcome);
             let context = match outcome {
                 ConnectorOutcome::Misconfiguration => IngestorError::Misconfigured {
-                    connector: "prometheus",
+                    connector: "PROMETHEUS",
                 },
                 ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
                     IngestorError::Read {
-                        connector: "prometheus",
+                        connector: "PROMETHEUS",
                     }
                 }
             };

@@ -1005,7 +1005,9 @@ sent, a response whose announced length or body exceeds the ingestor's `MAX BODY
 could not be read, a payload that does not decode, a query the API refuses, a status with nothing of
 the API's in its body, or a result a query ingestor does not read.
 The oversized response is `ResponseTooLarge`, which names the bound and never the body, such as
-`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A refused query is a `PrometheusRejection`,
+`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A payload that does not decode is
+`DecodeResponse`. The decoder's `serde_json::Error` can quote the payload, so it is an opaque typed
+attachment of that failure, which no rendering shows. A refused query is a `PrometheusRejection`,
 whose HTTP status, `errorType` and `error` are typed fields read from the answer: the `errorType` is
 the vocabulary's `PrometheusErrorType` or another word as the server wrote it, and the `error` is as
 long as the API wrote it within that bound. A status whose body holds neither, such as a proxy's page
@@ -2455,7 +2457,7 @@ the host in `IngestorPoll::undecodable` as its typed cause under an `IngestorErr
 context, and the rest of the poll's messages go on through intake. The source would answer the
 same message the same way on the next poll, so the host consumes it as a decode rejection whose
 refuser is the connector, with no transport position and no field, and the connector's whole chain
-rendered once as its message, such as `connector PROMETHEUS refused the payload: prometheus
+rendered once as its message, such as `connector PROMETHEUS refused the payload: PROMETHEUS
 ingestor could not decode one message it read: invalid Prometheus sample value: …`. It follows the
 same `ON GENERAL ERROR` policy, the same counters and the same last decode rejection as a codec's
 refusal. Such a message has no row, so no route's error arms can receive it.
