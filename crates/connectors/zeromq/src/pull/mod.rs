@@ -2,11 +2,12 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The PULL socket an ingestor configuration declares, whether it binds or connects, the
-//!   first frame of each message as the payload, and reopening the socket after a receive failure.
-//! - **Depends on.** The connector contract, typed client configuration entries, `error-stack`,
-//!   Tokio and `zeromq`.
-//! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
+//! - **Owns.** Binding or connecting the PULL socket on resume, reading the first frame as the
+//!   payload, and dropping the socket after a receive failure.
+//! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
+//!   `nervix-primitives` for cooperative scheduling, and the ZeroMQ driver.
+//! - **Must not know.** Host retry cadence, runtime collectors, relays, branches, schedules,
+//!   registry state, or Plexus.
 
 #![cfg_attr(
     nervix_lint,

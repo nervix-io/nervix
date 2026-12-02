@@ -1336,13 +1336,20 @@ ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. 
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration
 refusal before either a PULL or PUSH socket opens; an omitted value selects connect.
 
-The shared ingestor and emitter hosts convert the resolved client settings to each ZeroMQ
-entity's plan. `open` prepares the connector and `resume` first tries to bind or connect its
-socket. A refused bind leaves the connector available for another resume. A PULL ingestor
-whose quiesce policy suspends it keeps its socket open and leaves unread messages with the
-transport. Its declared host policy flushes with the intake group, and the host waits for
-room before taking more messages. A failed PUSH send that left a frame partly written
-retires that socket, so the retained emitter resumes with a fresh socket for its next publish.
+The shared ingestor and emitter hosts pass the resolved client settings in each ZeroMQ entity's
+plan. `open` prepares the PULL ingestor or PUSH emitter without binding or connecting. On
+`resume`, the connector creates its socket if it has none and binds or connects as configured.
+A failed bind or connect leaves the same connector instance available for the host to resume
+again.
+
+When a PULL receive or PUSH send fails, the connector drops its socket and reports the failure.
+The host controls when to try again and calls `resume` on the retained instance to acquire a new
+socket before reading or publishing again. Dropping the PUSH socket also ends any partial frame
+write from a timed-out send.
+
+When the host suspends a PULL ingestor, the ingestor keeps its socket open and leaves unread
+messages with the transport. Its declared host policy flushes with the intake group, and the
+host waits for room before taking more messages.
 
 The MySQL offline check also applies the vocabulary's pooled-client reserved-key declaration to
 URL query parameters. A pool override is a value-free refusal naming `POOL SIZE`, before storage
@@ -2227,9 +2234,10 @@ A driver's retries do not stand beneath the cadence. A connector turns off every
 request its driver would repeat by itself, or gives the driver the policy its plan carries, so the
 host never retries on top of a driver that also retries. Where a driver offers neither, the entity's
 driver limits and its manual section state what it repeats and its bound, and the host's wait paces
-only the next call into it. Two ingestors rest on that today: librdkafka reconnects to its brokers
-between `reconnect.backoff.ms` and `reconnect.backoff.max.ms`, and ZeroMQ's driver retries a refused
-connection. Neither declares it in its driver limits yet.
+only the next call into it. The Kafka ingestor relies on librdkafka to reconnect between
+`reconnect.backoff.ms` and `reconnect.backoff.max.ms`. Those retries are still missing from its
+driver limits. The ZeroMQ PULL declaration lists connecting, including the driver's retries
+after a refused connection, and the handshake as unbounded waits.
 
 ### Ingestor host policy
 
