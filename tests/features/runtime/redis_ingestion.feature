@@ -36,6 +36,42 @@ Feature: Redis ingestion
       | 1            |
       | 3            |
 
+  @redis_outcome
+  Scenario Outline: A Redis ingestor that sends a password to a server without one is misconfigured
+    Given a Redis client refused for its "needless password" connects at placeholder "refused_redis_addr"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
+        'addr' = '{{refused_redis_addr}}',
+        'subscription_buffer_messages' = '2',
+        'idle_timeout_ms' = '30000'
+      };
+      CREATE REDIS PUBSUB INGESTOR refused
+        FROM redis_main CHANNEL 'needless_{{test_id}}' MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "refused" on the leader node contains
+      """
+      misconfigured: ResponseError: AUTH
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @redis_subscription_backpressure @deloxide_stress
   Scenario Outline: Redis subscription intake stays bounded under <handling>
     Given Redis is running

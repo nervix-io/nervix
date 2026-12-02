@@ -11,25 +11,21 @@
 )]
 
 use error_stack::Report;
-use nervix_models::{ConnectorOutcome, ExternalResponseCode, REDIS_PUBSUB_EXTERNAL_CODES};
+use nervix_models::{
+    ConnectorOutcome, ExternalErrorCode, ExternalResponseCode, REDIS_PUBSUB_EXTERNAL_CODES,
+};
 use redis::{ErrorKind, RedisError, ServerErrorKind};
 
 pub(super) fn classify(error: &RedisError) -> ConnectorOutcome {
-    // The driver reduces a refused RESP2 AUTH to AuthenticationFailed and no longer has the
-    // server's code. Give it the declared login outcome without fabricating an external code.
-    let code = match error.kind() {
-        ErrorKind::AuthenticationFailed => Some("WRONGPASS"),
-        _ => error.code(),
-    };
-    if let Some(code) = code
+    if let Some(code) = error.code()
         && let Some(outcome) =
             REDIS_PUBSUB_EXTERNAL_CODES.outcome_of(ExternalResponseCode::Code(code))
     {
         return outcome;
     }
 
-    // Redis wraps the two size refusals in a generic ERR. A specific code's detail cannot
-    // turn an unrelated failure into a record rejection.
+    // Redis gives the replies declared by their text the generic prefix ERR. A specific prefix is
+    // never read by its text.
     if let ErrorKind::Server(ServerErrorKind::ResponseError) = error.kind()
         && let Some(detail) = error.detail()
     {
@@ -41,6 +37,13 @@ pub(super) fn classify(error: &RedisError) -> ConnectorOutcome {
         }
     }
     ConnectorOutcome::Transient
+}
+
+/// The prefix of the error reply the server answered `error` with, as `error.external_code` holds
+/// it, such as `ERR` or `NOPERM`, where the server answered with one.
+pub(super) fn server_code(error: &RedisError) -> Option<ExternalErrorCode> {
+    let code = error.code()?;
+    ExternalErrorCode::new(code)
 }
 
 pub(super) fn misconfiguration<C: error_stack::Context>(
@@ -70,6 +73,24 @@ mod tests {
             panic!("the Redis driver must decode the error reply");
         };
         error.into()
+    }
+
+    #[test]
+    fn a_login_to_a_server_without_a_password_is_a_misconfiguration() {
+        // As Redis 7.4 and 8 answer, and as Redis 5 does.
+        for detail in [
+            "AUTH <password> called without any password configured for the default user. Are you \
+             sure your configuration is correct?",
+            "Client sent AUTH, but no password is set",
+        ] {
+            let reply = server_reply("ERR", detail);
+            assert_eq!(
+                classify(&reply),
+                ConnectorOutcome::Misconfiguration,
+                "{reply}"
+            );
+            assert_eq!(server_code(&reply), ExternalErrorCode::new("ERR"));
+        }
     }
 
     #[test]

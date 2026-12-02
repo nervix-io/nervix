@@ -2311,7 +2311,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Redis error prefix: the upper-case word the server's error reply begins with; for example `ERR` |
-| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
 | Buffers | connections the command pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | checking out a connection, the PING that tests it and a new one's name resolution, connection, TLS and Redis setup included: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
 | Driver limits | A payload above the server's proto-max-bulk-len is rejected, and Redis then closes the connection that sent it.<br>The pool tries again to open a connection that failed, after 400 ms and then twice as long each time, at most half of connect_timeout_ms, and stops at the first failure after connect_timeout_ms has passed since its first try. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
@@ -2372,38 +2372,36 @@ for such a connection shows the `connect_timeout_ms` its checkout ran out of.
 
 Redis refuses a command with an error reply: a prefix, such as `NOPERM`, then a text. The
 `External outcomes` declared above say what a reply means. The prefix decides. Redis gives the
-refusal of a payload that is too large no prefix of its own, so a reply whose prefix is `ERR`, and no
-other, also has its text searched for the two declared fragments, in any letter case. A reply that
-matches neither way is transient.
+refusal of a payload that is too large, and a server without a password the refusal of one, no prefix
+of their own, so a reply whose prefix is `ERR`, and no other, also has its text searched for the
+declared fragments, in any letter case. A reply that matches neither way is transient.
 
 | What the emitter met | Outcome | What the emitter does |
 | --- | --- | --- |
 | A reply with the prefix `NOAUTH`, `WRONGPASS` or `NOPERM` | Misconfigured | Keeps its records, shows the reply on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as `NoPerm: No permissions to access a channel`, and tries again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A reply with the prefix `ERR` to a password sent to a server that has none: `called without any password configured for the default user`, or `Client sent AUTH, but no password is set` before Redis 6 | Misconfigured | The same |
 | A reply to a `PUBLISH` with the prefix `ERR` and `Protocol error: invalid bulk length` or `string exceeds maximum allowed size` in its text | Record rejection | Rejects the record through the error arms, as `destination_limit` of the `publish` operation with `ERR` as `error.external_code` and a message such as `ResponseError: Protocol error: invalid bulk length`, and publishes the write's other records. The refusal of a batch message rejects every member |
 | Any other reply, such as `BUSY` while Redis runs a script; no answer within the driver's 500 ms; a connection that is lost or cannot be opened | Transient | Keeps its records and tries again on its `RETRY POLICY`'s backoff |
 
-Redis sends the first of the two texts for a payload above its `proto-max-bulk-len`, 512 MiB unless
+Redis sends the first of these two texts for a payload above its `proto-max-bulk-len`, 512 MiB unless
 its configuration sets another, then closes the connection the payload arrived on. The pool opens
 another for the next record.
 
-A refused `PUBLISH` reaches the emitter at once, and its prefix is the `error.external_code` of the
-rows the emitter [gives up](#giving-up) on. Redis can also refuse the connection a publish was to
-use, which reaches the emitter through its pool:
+A refused `PUBLISH` reaches the emitter at once. Redis can also refuse the connection a publish was to
+use: its login, the `SELECT` it sends when `addr` names a database other than 0, or the `PING` that
+tests it. The reply means what it means for a `PUBLISH`, over RESP2 and RESP3:
 
-- Over RESP2, which an `addr` without `protocol=resp3` uses, the driver keeps no prefix of a refused
-  login. Every refused `AUTH` is misconfigured, including the `ERR` of a server that has no password,
-  and `DESCRIBE EMITTER` shows `Password authentication failed - AuthenticationFailed`. Rows the
-  emitter gives up on then carry no `error.external_code`.
-- While the pool opens its `POOL SIZE MIN` connections, a refused login keeps the emitter from
-  opening, as misconfigured. Rows the emitter gives up on then carry no `error.external_code`, over
-  either protocol.
-- A checkout reports a refused login or a refused `PING` only once its `connect_timeout_ms` has
-  passed. The publish then fails as misconfigured if the pool's last failure during that wait was
-  such a refusal and the pool has no connection established, and otherwise as transient, with the
-  elapsed deadline. A connection under its `PING` is established, so a refused `PING` can show either
-  way from one attempt to the next.
-- A refused `SELECT`, which a connection sends when `addr` names a database other than 0, is
-  transient whatever its prefix.
+- While the pool opens its `POOL SIZE MIN` connections, a refusal keeps the emitter from opening, and
+  the emitter tries again after `MAX` where it is a misconfiguration.
+- Otherwise a checkout reports a misconfiguration once its `connect_timeout_ms` has passed without a
+  connection, if that is what Redis last answered and the pool has no connection established. A
+  connection becomes established only once Redis has answered its first `PING`, so the pool opens the
+  next one after the pause it makes after any failed open. Any other refusal is transient, and the
+  checkout reports the elapsed deadline.
+
+The prefix of the reply is the `error.external_code` of the rows the emitter [gives up](#giving-up)
+on, whichever of these Redis refused. `ERR` is the prefix of a server that has no password and is
+sent one.
 
 The user an emitter logs in as needs permission for `PING`, for `PUBLISH` to its channel, and for
 `SELECT` when `addr` names a database other than 0.

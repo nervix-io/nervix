@@ -6890,21 +6890,36 @@ async fn rabbitmq_queue_state(
 
 /// Creates the Redis user `user`, who signs in with `password` and may run every command on every
 /// key but publish or subscribe to no channel, and returns the address that connects as that user.
-pub(crate) async fn create_redis_user_without_channels(
+/// What a scenario's own Redis user may not do; everything else it may.
+pub(crate) enum RedisDenial {
+    /// Publish or subscribe to any channel.
+    EveryChannel,
+    /// Run this one command.
+    Command(String),
+}
+
+pub(crate) async fn create_redis_user(
     dependencies: &DependencyEndpoints,
     user: &str,
     password: &str,
+    denial: RedisDenial,
 ) -> io::Result<String> {
     let address = dependencies.get(REDIS_ADDR)?;
     let client = TestRedisClient::open(address)?;
     let mut connection = client.connect().await?;
-    let rules = [
+    let mut rules = vec![
         AclRule::On,
         AclRule::AddPass(password.to_string()),
         AclRule::AllKeys,
         AclRule::AllCommands,
-        AclRule::ResetChannels,
     ];
+    match denial {
+        RedisDenial::EveryChannel => rules.push(AclRule::ResetChannels),
+        RedisDenial::Command(command) => {
+            rules.push(AclRule::Channel("*".to_string()));
+            rules.push(AclRule::RemoveCommand(command));
+        }
+    }
     let created: redis::RedisResult<()> = connection.acl_setuser_rules(user, &rules).await;
     created.map_err(io::Error::other)?;
     let mut url = url::Url::parse(address).map_err(io::Error::other)?;

@@ -2488,7 +2488,7 @@ expected payload sizes.
 On its connection the ingestor logs in with `AUTH`, or with `HELLO` over RESP3, sends `SELECT` when
 `addr` names a database other than 0, subscribes with `SUBSCRIBE` or `PSUBSCRIBE`, and later sends the
 idle `PING`. Redis refuses any of them with an error reply: a prefix, such as `NOPERM`, then a text.
-The prefix alone decides here. The three prefixes the
+The three prefixes and the two texts of an `ERR` reply that the
 [`REDIS PUBSUB` emitter declares](connector-capabilities.md#redis-pubsub-emit) as misconfigured mean
 the same to an ingestor, and every other reply is transient. No reply rejects a record, because a
 subscription sends none.
@@ -2498,7 +2498,8 @@ subscription sends none.
 | `WRONGPASS`: a login whose user or password Redis does not accept | misconfigured | `"WRONGPASS": invalid username-password pair or user is disabled.` |
 | `NOAUTH`: a client without a password, where Redis requires a login | misconfigured | `"NOAUTH": Authentication required.` |
 | `NOPERM`: a command or a channel the user has no permission for | misconfigured | `NoPerm: No permissions to access a channel` |
-| Any other reply, such as the `ERR` of a server that has no password or no such database, `OOM` to a subscription while Redis holds its `maxmemory`, or `BUSY` while it runs a script | transient error | `ResponseError: DB index is out of range` |
+| `ERR` with one of the two declared texts: a password sent to a server that has none | misconfigured | `ResponseError: AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?` |
+| Any other reply, such as the `ERR` of a server that has no such database, `OOM` to a subscription while Redis holds its `maxmemory`, or `BUSY` while it runs a script | transient error | `ResponseError: DB index is out of range` |
 | A connection that cannot be opened, that is lost, or that runs out of `connect_timeout_ms` or `idle_timeout_ms` | transient error | The connection's own cause |
 
 `DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
