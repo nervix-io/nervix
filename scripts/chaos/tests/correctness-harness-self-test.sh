@@ -308,7 +308,7 @@ expect_status 'an unreadable message-error value is refused' 2 message_error_sna
 jq -c 'select(.sequence % 2 == 1)' "${tmp_dir}/accepted-unacked.ndjson" >"${tmp_dir}/failing-unacked.ndjson"
 grep -v -e '"run-unacked-1"' -e '"run-unacked-3"' "${tmp_dir}/output-exact.ndjson" >"${tmp_dir}/output-failing.ndjson"
 printf '{"start_ns": 200, "end_ns": 900}\n' >"${tmp_dir}/window.json"
-expected_event='deduplicator '"'"'stand_in_dedup'"'"' message error in domain '"'"'stand_in'"'"': DEDUPLICATE ON side error'
+expected_event='deduplicator '"'"'stand_in_dedup'"'"' message error in domain '"'"'stand_in'"'"': deduplicator '"'"'stand_in_dedup'"'"' DEDUPLICATE ON side error'
 for host in nervix-1 nervix-2; do
     {
         printf '100 created subscription '"'"'events_1'"'"' in domain '"'"'chaos_observer'"'"'\n'

@@ -593,7 +593,7 @@ Feature: Relay deduplication
       """
     And within "10s" the active session observes a server error containing
       """
-      deduplicator 'unique_by_order' message error in domain '{{domain}}': DEDUPLICATE ON side error division_by_zero
+      deduplicator 'unique_by_order' message error in domain '{{domain}}': deduplicator 'unique_by_order' DEDUPLICATE ON side error division_by_zero
       """
     # A source that waits for the outcome hears that its row failed, never that it was processed.
     When endpoint request "failing" is posted on node "node-1" host "key-failures-{{test_id}}.example.com" path "/acknowledged-orders"

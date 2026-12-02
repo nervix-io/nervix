@@ -97,7 +97,7 @@ for scrape in quiet reported; do
     "${chaos_dir}/message-errors.sh" snapshot --domain chaos_keys --node deduplicator=chaos_keys_dedup \
         --output "${tmp_dir}/message-errors-${scrape}.json" "${tmp_dir}/metrics-${scrape}.txt"
 done
-report="deduplicator 'chaos_keys_dedup' message error in domain 'chaos_keys': DEDUPLICATE ON side error"
+report="deduplicator 'chaos_keys_dedup' message error in domain 'chaos_keys': deduplicator 'chaos_keys_dedup' DEDUPLICATE ON side error"
 printf '{"start_ns": 200, "end_ns": 900}\n' >"${tmp_dir}/window.json"
 for host in nervix-1 nervix-2 nervix-3; do
     {

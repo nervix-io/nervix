@@ -48,7 +48,7 @@ key_failures_records=72
 # branch.
 key_failures_failing_every=3
 # The text of the deduplicator's report of a record whose key failed, as its error events carry it.
-key_failures_report="deduplicator '${key_failures_deduplicator}' message error in domain '${key_failures_domain}': DEDUPLICATE ON side error"
+key_failures_report="deduplicator '${key_failures_deduplicator}' message error in domain '${key_failures_domain}': deduplicator '${key_failures_deduplicator}' DEDUPLICATE ON side error"
 # Where each part runs: intake on node-1, the relays and the deduplicator on node-3, and the emitter
 # on node-2.
 key_failures_intake_node='node-1'

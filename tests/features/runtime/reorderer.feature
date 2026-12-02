@@ -347,7 +347,7 @@ Feature: Reorderer
       """
     And within "10s" the active session observes a server error containing
       """
-      reorderer 'order_events' message error in domain '{{domain}}': BY side error division_by_zero
+      reorderer 'order_events' message error in domain '{{domain}}': reorderer 'order_events' BY side error division_by_zero
       """
     And the relay subscription does not receive a payload within "3s"
 

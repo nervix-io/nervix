@@ -3177,7 +3177,7 @@ expected failures of the source without acknowledgements. Every other record mus
 exactly once, none of the expected failures may reach the output, and the deduplicator's message
 errors must rise by exactly 24. No negative-outcome counter may rise, and the only error events
 allowed are the deduplicator's reports of those records, `deduplicator 'chaos_keys_dedup' message
-error in domain 'chaos_keys': DEDUPLICATE ON side error …`.
+error in domain 'chaos_keys': deduplicator 'chaos_keys_dedup' DEDUPLICATE ON side error …`.
 
 **Evidence.** `key-failures/` holds the placement, the settle observations, both snapshots of each
 kind of counter, the observers' transcripts and `delivery.json`.

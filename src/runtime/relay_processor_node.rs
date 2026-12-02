@@ -2517,12 +2517,13 @@ mod tests {
         outcomes
     }
 
-    /// Whether `outcome` refuses its row with the `clause`'s division-by-zero side error.
-    fn refused_for_division_by_zero(outcome: &AckOutcome, clause: &str) -> bool {
+    /// Whether `outcome` refuses its row with the division-by-zero side error of `program`, the
+    /// node and key clause that names it, as every side error's message does.
+    fn refused_for_division_by_zero(outcome: &AckOutcome, program: &str) -> bool {
         let AckOutcome::NoAck(reason) = outcome else {
             return false;
         };
-        reason.starts_with(&format!("{clause} side error division_by_zero: "))
+        reason.starts_with(&format!("{program} side error division_by_zero: "))
     }
 
     #[nervix_primitives::test]
@@ -2587,7 +2588,7 @@ mod tests {
         assert_eq!(outcomes[4], AckOutcome::Ack, "{outcomes:?}");
         for failed in [1, 3] {
             assert!(
-                refused_for_division_by_zero(&outcomes[failed], "DEDUPLICATE ON"),
+                refused_for_division_by_zero(&outcomes[failed], "deduplicator 'node' DEDUPLICATE ON"),
                 "row {failed} must fail alone with its key's error: {outcomes:?}"
             );
         }
@@ -2595,8 +2596,8 @@ mod tests {
             let reported = node.reported().await;
             assert!(
                 reported.starts_with(
-                    "deduplicator 'node' message error in domain 'default': DEDUPLICATE ON side \
-                     error division_by_zero: "
+                    "deduplicator 'node' message error in domain 'default': deduplicator 'node' \
+                     DEDUPLICATE ON side error division_by_zero: "
                 ),
                 "{reported}"
             );
@@ -2708,7 +2709,7 @@ mod tests {
         let refused = outcomes(completions).await;
         for outcome in &refused {
             assert!(
-                refused_for_division_by_zero(outcome, "BY"),
+                refused_for_division_by_zero(outcome, "reorderer 'node' BY"),
                 "a row whose order key fails is refused alone: {refused:?}"
             );
         }
@@ -2716,8 +2717,8 @@ mod tests {
             let reported = node.reported().await;
             assert!(
                 reported.starts_with(
-                    "reorderer 'node' message error in domain 'default': BY side error \
-                     division_by_zero: "
+                    "reorderer 'node' message error in domain 'default': reorderer 'node' BY \
+                     side error division_by_zero: "
                 ),
                 "{reported}"
             );
