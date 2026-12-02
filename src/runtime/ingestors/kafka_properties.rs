@@ -24,7 +24,7 @@ use nervix_models::{
     KafkaTopicIngestor, KafkaTopicName, Model, RateLimits, RetryPolicy,
 };
 
-use super::super::{super::*, tests::transport_ingestor_models};
+use super::super::{super::*, composition::IngestorComposition, tests::transport_ingestor_models};
 
 /// The bytes one case reads its statement from.
 const CASE_BYTES: usize = 1024;
@@ -181,12 +181,7 @@ fn bolero_the_plan_a_kafka_ingestors_connector_opens_with_reads_back_as_its_decl
             };
             let mut decided = decided.clone();
             decided.committed_partitions = committed_partitions;
-            let acknowledgement = Runtime::parse_ingest_acknowledgement(
-                &domain,
-                &plan.ingestor.name,
-                decided.mode.acknowledgement(),
-            )
-            .assured("the generated delivery mode writes usable durations");
+            let acknowledgement = decided.acknowledgement();
             let entries = decided.client.config.clone();
             let opened = decided.into_connector_plan(
                 &plan.ingestor,

@@ -1610,6 +1610,18 @@ beneath `IngestorError::Read`. The rendered chain therefore names both the addre
 cause, and the ingestor host shows the deepest cause as the ingestor's transient error, such as the
 operating system refusing a bind because another socket holds the address.
 
+A ZeroMQ emitter keeps the driver's `ZmqError` as a typed frame beneath its
+`ZeroMqPushEmitterError`, so a caller finds both by type. `Bind` and `Connect` name the configured
+address and sit beneath `EmitterOpenError::Initialize`, which a resume places beneath
+`EmitterLifecycleError::Resume`, and a send the driver refuses is `Send` beneath
+`EmitterWriteError::Publish`. A PUSH socket without a peer hands the message back inside the
+driver's error, which then holds the record's payload, so that failure is `NoPeer` with no driver
+error beneath it and the report holds no payload. Each of these failures attaches the rendered
+chain of its `ZeroMqPushEmitterError` as the emitter's transient error: the step, the address and
+then the driver's cause, such as the operating system refusing a bind because another socket holds
+the address. A connect or a send that runs out of `connect_timeout_ms` or `timeout_ms` keeps its
+`DeadlineElapsed` beneath the same contract contexts and shows the elapsed deadline.
+
 ### Connector Status Observation
 
 An outbound WebSocket peer's Close preserves its status code and reason as the typed cause of a
@@ -2910,9 +2922,19 @@ reports `DomainAlterError::EntityQuiesceTimeout` and releases the held scope. In
 units remain available to continue, and a subsequent attempt can retry the stalled unit. A gate
 that expires during engagement reports `EntityGateOperationError::EngagementExpired` and releases
 its partial intake and relay holds. The preparation deadline bounds engagement, drain and capture
-independently of the activation lease. A typed reply timeout, or a transport failure that broke the request's
-stream, can retry the same engagement identity and scope within that budget; rejection and other
-request failures keep their classification.
+independently of how long the hold lasts. A drain query that finds a drained hold ended, because its
+deadline passed before the hold was taken up, reports `EntityGateOperationError::LeaseEnded`. A
+participant that does not see the coordinator leading refuses both the engagement and the drain
+query, naming the coordination identity. A typed reply timeout, or a transport failure that broke the
+request's stream, can retry the same engagement identity and scope within that budget; rejection and
+other request failures keep their classification.
+
+A planned move's schedule write that applies under another leadership than the one that took the
+move's hold is a typed conflict naming that leadership's term; for a transaction step it is
+`TransactionMutationError::StepConflict`. What a coordinator does with the hold follows the write's
+typed cause. A conflict, a refusal before the log held the write and a lapsed lease release it at
+once. Every other failure leaves the outcome of the write unknown, and the hold stays until that is
+settled.
 
 A destination whose own process incarnation advertised that it is terminating refuses a
 planned-handoff preparation with `OwnershipHandoffError::DestinationTerminating`, which names the

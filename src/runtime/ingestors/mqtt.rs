@@ -19,12 +19,13 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{ClientResourceMounts, IngestorConnector as _, IngestorHost};
-use nervix_connector_mqtt::{
-    MqttSessionRetirement, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorPlan,
-    MqttTopicIngestorSessions, MqttTopicIngestorSettings,
+use nervix_connector::{
+    ClientResourceMounts, IngestorAckPolicy, IngestorConnector as _, IngestorHost,
 };
-use nervix_models::IngestAcknowledgement;
+use nervix_connector_mqtt::{
+    MqttDefaultClientId, MqttSessionRetirement, MqttTopicIngestor, MqttTopicIngestorError,
+    MqttTopicIngestorPlan, MqttTopicIngestorSessions, MqttTopicIngestorSettings,
+};
 
 use super::{
     super::*,
@@ -32,6 +33,7 @@ use super::{
     composition::{BrokerLoop, ComposedUnit, IngestorClient, IngestorComposition},
     connector_host::{IngestorConnectorHost, IngestorEntityServices},
 };
+use crate::registry::BrokerAcknowledgement;
 
 /// The resolved connector plan of an input this node retires, the resource mounts kept alive while
 /// it is used, and the handle through which its connector reaches this node.
@@ -165,8 +167,11 @@ impl IngestorComposition for MqttTopicIngestorStartPlan {
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
+    fn acknowledgement(&self) -> IngestorAckPolicy {
+        match self.acknowledgement {
+            Some(policy) => policy.host_policy(),
+            None => IngestorAckPolicy::None,
+        }
     }
 
     async fn connector_plan(
@@ -247,15 +252,20 @@ impl MqttTopicIngestorStartPlan {
             entries.push(resolved.entries);
             mounts.push(resolved.mounts);
         }
-        let default_client_id = format!("{}~{}", ingestor.domain.as_str(), ingestor.name.as_str());
+        let default_client_id = MqttDefaultClientId::for_ingestor(&ingestor.domain, &ingestor.name);
+        let acknowledgement_window = match self.acknowledgement {
+            None => None,
+            Some(BrokerAcknowledgement::Sequential { .. }) => Some(NonZeroU64::MIN),
+            Some(BrokerAcknowledgement::Parallel { max, .. }) => Some(max),
+        };
         let connector = MqttTopicIngestorPlan::new(MqttTopicIngestorSettings {
             instances: entries.into(),
-            share_group: default_client_id.clone(),
+            share_group: default_client_id.as_str().to_owned(),
             default_client_id,
             topic: self.topic.as_str().to_string(),
             session: self.session,
             qos: self.qos,
-            acknowledgement_window: self.mode.acknowledgement_window(),
+            acknowledgement_window,
             read_ahead: runtime.inner.connector_host.mqtt,
         });
         let rendered = Arc::new(RenderedMqttClient {

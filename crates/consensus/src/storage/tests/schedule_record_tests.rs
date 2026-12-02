@@ -49,6 +49,7 @@ async fn a_unit_move_writes_its_record_and_metadata_amid_unrelated_units() -> Te
     placed.primary_node = Some(destination.clone());
     placed.assigned_nodes = vec![destination.clone()];
     let command = ConsensusCommand::ChangeDomainSchedule {
+        tenure: None,
         change: Box::new(inputs.placement_change(Some(&after))),
         mutation: None,
     };

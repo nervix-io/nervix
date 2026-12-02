@@ -213,6 +213,7 @@ fn commit(state: &mut StateMachineData, change: &DomainChange) -> ConsensusRespo
     apply_consensus_command(
         state,
         &ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
             change: Box::new(change.clone()),
             mutation: None,
         },

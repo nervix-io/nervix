@@ -28,7 +28,11 @@ use nervix_primitives::sync::watch;
 use openraft::{
     RaftMetrics,
     storage::RaftLogStorage,
-    type_config::{alias::WatchReceiverOf, async_runtime::watch::WatchReceiver as _},
+    type_config::{
+        alias::{CommittedLeaderIdOf, WatchReceiverOf},
+        async_runtime::watch::WatchReceiver as _,
+    },
+    vote::RaftLeaderId as _,
 };
 
 use crate::{
@@ -104,6 +108,11 @@ impl LeaderTenure {
     /// node tells apart.
     fn wrote(&self, entry: &LogIdOf) -> bool {
         entry.leader_id.term == self.term && entry.leader_id.node_id == self.leader_id
+    }
+
+    /// Whether a leadership after this one wrote `entry`, in the order Raft gives leaderships.
+    pub(crate) fn precedes(&self, entry: &LogIdOf) -> bool {
+        entry.leader_id > CommittedLeaderIdOf::<TypeConfig>::new(self.term, self.leader_id.clone())
     }
 
     /// The tenure a node's Raft metrics show, or none while the node knows no leader.

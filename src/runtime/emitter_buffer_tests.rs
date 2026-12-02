@@ -131,9 +131,9 @@ async fn retiring_one_source_branch_settles_only_its_unresolved_host_rows() {
         .await;
     assert_eq!(sent, 1);
     assert_eq!(buffer.pending_messages, 2);
-    assert_eq!(buffer.pending.len(), 2);
-    assert_eq!(buffer.pending[0].relay_batch().key, beta);
-    assert_eq!(buffer.pending[1].source_relay(), &named("independent"));
+    assert_eq!(buffer.host.pending.len(), 2);
+    assert_eq!(buffer.host.pending[0].relay_batch().key, beta);
+    assert_eq!(buffer.host.pending[1].source_relay(), &named("independent"));
     assert_eq!(buffer.buffered_messages.published.held(), 3);
     assert_eq!(
         buffer.buffered_messages.published.undelivered(),
@@ -167,7 +167,7 @@ async fn retiring_one_source_branch_settles_only_its_unresolved_host_rows() {
         .assured("the fifth fixture row saved its connector acknowledgement above")
         .ack_success();
     assert_eq!(staged.wait().await, AckOutcome::Ack);
-    for batch in &mut buffer.pending {
+    for batch in &mut buffer.host.pending {
         batch
             .mark_delivered(0, DeliveredAcknowledgements::Host)
             .assured("both surviving fixture batches still have their one pending row");
@@ -256,7 +256,7 @@ async fn rejected_record_ack_remains_held_for_message_error_delivery() {
         .mark_rejected(0)
         .expect("test record must be marked rejected");
     let mut buffer = EmitterBatchBuffer::default();
-    buffer.pending.push(batch);
+    buffer.host.pending.push(batch);
 
     buffer.clear();
 
@@ -765,7 +765,7 @@ fn batch_buffer_tracks_size_messages_deadline_and_latest_timestamp() {
         buffer.delivered_report().is_none(),
         "nothing is sent before the emitter delivers it"
     );
-    for batch in &mut buffer.pending {
+    for batch in &mut buffer.host.pending {
         for row in 0..batch.rows.len() {
             batch
                 .mark_delivered(row, DeliveredAcknowledgements::Host)
@@ -1030,7 +1030,7 @@ fn assert_counts(held_messages: &EmitterHeldMessages, held: usize, undelivered: 
 /// Resolves every row of the buffer's first batch in `rows` as its connector staged it.
 fn stage(buffer: &mut EmitterBatchBuffer, rows: std::ops::Range<usize>) {
     for row in rows {
-        buffer.pending[0]
+        buffer.host.pending[0]
             .mark_delivered(row, DeliveredAcknowledgements::Connector)
             .expect("an unresolved row can be staged");
     }
@@ -1043,30 +1043,30 @@ fn a_resolved_row_leaves_the_undelivered_count_and_its_batch_counts_whole_until_
     let (mut buffer, held_messages) = buffer_holding(&[1, 2, 3]);
     assert_counts(&held_messages, 3, 3);
 
-    buffer.pending[0]
+    buffer.host.pending[0]
         .mark_delivered(0, DeliveredAcknowledgements::Host)
         .expect("the first row can be delivered");
     assert_counts(&held_messages, 3, 2);
 
     // A row resolves once, whatever answers for it again.
-    buffer.pending[0]
+    buffer.host.pending[0]
         .mark_delivered(0, DeliveredAcknowledgements::Host)
         .expect("a delivered row can be answered for again");
     assert!(
-        !buffer.pending[0]
+        !buffer.host.pending[0]
             .mark_rejected(0)
             .expect("a delivered row can be answered for again")
     );
     assert_counts(&held_messages, 3, 2);
 
     assert!(
-        buffer.pending[0]
+        buffer.host.pending[0]
             .mark_rejected(1)
             .expect("the second row can be rejected")
     );
     assert_counts(&held_messages, 3, 1);
 
-    buffer.pending[0]
+    buffer.host.pending[0]
         .mark_delivered(2, DeliveredAcknowledgements::Host)
         .expect("the third row can be delivered");
     assert_counts(&held_messages, 3, 0);
@@ -1083,13 +1083,13 @@ async fn a_rejected_row_is_undelivered_until_its_message_error_is_handled() {
 
     let cut_short = nervix_primitives::time::timeout(
         Duration::from_millis(20),
-        buffer.pending[0].mark_rejected_after_delivery(0, std::future::pending()),
+        buffer.host.pending[0].mark_rejected_after_delivery(0, std::future::pending()),
     )
     .await;
     assert!(cut_short.is_err(), "the message error is never delivered");
     assert_counts(&held_messages, 2, 2);
 
-    buffer.pending[0]
+    buffer.host.pending[0]
         .mark_rejected_after_delivery(0, std::future::ready(()))
         .await
         .expect("the row's message error is delivered");
@@ -1101,7 +1101,7 @@ async fn a_rejected_row_is_undelivered_until_its_message_error_is_handled() {
 #[test]
 fn a_retry_holds_only_the_rows_the_attempts_before_it_left() {
     let (mut buffer, held_messages) = buffer_holding(&[1, 2, 3]);
-    buffer.pending[0]
+    buffer.host.pending[0]
         .mark_delivered(0, DeliveredAcknowledgements::Host)
         .expect("the first attempt delivers the first row");
     // A batch that joins the buffer while the rest waits for its retry counts beside it.
@@ -1109,7 +1109,7 @@ fn a_retry_holds_only_the_rows_the_attempts_before_it_left() {
     assert_counts(&held_messages, 5, 4);
 
     for row in 1..3 {
-        buffer.pending[0]
+        buffer.host.pending[0]
             .mark_delivered(row, DeliveredAcknowledgements::Host)
             .expect("the retry delivers the rest");
     }
@@ -1166,15 +1166,15 @@ fn a_row_staged_from_a_batch_a_retry_holds_is_counted_once() {
 async fn a_batch_that_left_the_buffer_counts_nowhere() {
     let (mut buffer, held_messages) = buffer_holding(&[1, 2, 3]);
     retain(&mut buffer, &[4, 5]);
-    buffer.pending[0]
+    buffer.host.pending[0]
         .mark_delivered(0, DeliveredAcknowledgements::Host)
         .expect("the first row can be delivered");
-    let mut copy = buffer.pending[0].clone();
+    let mut copy = buffer.host.pending[0].clone();
     copy.mark_delivered(1, DeliveredAcknowledgements::Host)
         .expect("a copy's row can be delivered");
     assert_counts(&held_messages, 5, 4);
 
-    buffer.pending[0].give_up_now();
+    buffer.host.pending[0].give_up_now();
     let mut give_up = EmitterGiveUp::new(Some(Duration::from_secs(60)));
     give_up.record_unavailable(&mut buffer, "unreachable", None);
     give_up.collect(&mut buffer).await;
@@ -1200,7 +1200,7 @@ async fn a_batch_that_left_the_buffer_counts_nowhere() {
         .retain_without_cadence(drained.remove(0))
         .expect("the fixture buffer has an initialized immediate flush policy");
     assert_counts(&held_messages, 2, 1);
-    buffer.pending[0]
+    buffer.host.pending[0]
         .mark_delivered(1, DeliveredAcknowledgements::Host)
         .expect("the batch is counted again");
     assert_counts(&held_messages, 2, 0);

@@ -538,6 +538,11 @@ pub enum ConsensusCommand {
     ChangeDomainSchedule {
         change: Box<DomainChange>,
         mutation: Option<Box<DomainMutationLease>>,
+        /// The leadership that took the hold of the planned move this change commits, when it
+        /// commits one. The entry applies only under that leadership's own term: a later leadership
+        /// ends the hold, and a move committed after that could install a copy of the moved state
+        /// that its source has run past.
+        tenure: Option<LeaderTenure>,
     },
     UpdatePartitionTopology {
         tenure: LeaderTenure,
@@ -714,6 +719,11 @@ pub enum ConsensusCommand {
         result: Box<TransactionStepResult>,
         effect: Option<Box<TransactionStepEffect>>,
         completion: Option<TransactionOutcome>,
+        /// The leadership that took the hold of the planned move the step commits, as
+        /// [`ConsensusCommand::ChangeDomainSchedule`] carries it. It belongs to the proposal and
+        /// not to the recorded step, so a step recorded by one leader is recognized when a later
+        /// leader proposes it again.
+        tenure: Option<LeaderTenure>,
     },
     CompleteTransactionApplication {
         id: String,
@@ -3704,6 +3714,16 @@ impl Observer {
         self.inner.store.inner.applied_tx.subscribe()
     }
 
+    /// Whether this node has applied an entry that a leadership after `tenure` wrote. Entries apply
+    /// in the order of the leaderships that wrote them, so nothing that `tenure` wrote and this node
+    /// has not applied by then is applied any more.
+    pub fn has_applied_past(&self, tenure: &LeaderTenure) -> bool {
+        match self.inner.store.inner.last_applied() {
+            Some(applied) => tenure.precedes(&applied),
+            None => false,
+        }
+    }
+
     pub fn subscribe_domains(&self) -> watch::Receiver<u64> {
         self.inner.store.inner.domain_tx.subscribe()
     }
@@ -4514,11 +4534,36 @@ impl Proposer {
         change: DomainChange,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), ConsensusError> {
+        self.propose_domain_change(change, mutation, None).await
+    }
+
+    /// Makes `change`, which commits a planned move, only while `tenure` leads: the leadership that
+    /// took the move's hold.
+    ///
+    /// The entry is refused once it would apply under a later leadership's term, so a move whose
+    /// hold another leadership has already ended is never recorded.
+    pub async fn change_domain_schedule_of_planned_move(
+        &self,
+        tenure: &LeaderTenure,
+        change: DomainChange,
+        mutation: Option<&DomainMutationLease>,
+    ) -> error_stack::Result<(), ConsensusError> {
+        self.propose_domain_change(change, mutation, Some(tenure))
+            .await
+    }
+
+    async fn propose_domain_change(
+        &self,
+        change: DomainChange,
+        mutation: Option<&DomainMutationLease>,
+        tenure: Option<&LeaderTenure>,
+    ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
             .client_write(ConsensusCommand::ChangeDomainSchedule {
                 change: Box::new(change),
                 mutation: mutation.cloned().map(Box::new),
+                tenure: tenure.cloned(),
             })
             .await?;
         Self::applied_response(response.data)
@@ -5060,6 +5105,7 @@ impl Proposer {
             result,
             effect,
             completion,
+            tenure,
         } = advance;
         self.write_transaction(ConsensusCommand::AdvanceTransactionCommit {
             id,
@@ -5069,6 +5115,7 @@ impl Proposer {
             result: Box::new(result),
             effect: effect.map(Box::new),
             completion,
+            tenure,
         })
         .await
     }
@@ -6569,6 +6616,25 @@ fn release_domain_mutation(
     Ok(())
 }
 
+/// Why a planned move's commit proposed under `tenure` may no longer apply, or nothing while it
+/// may. An entry's term is the term of the leader that wrote it, and only the node that took the
+/// move's hold proposes its commit. An entry of another term is therefore one that node wrote after
+/// it lost the leadership it took the hold under and was elected again.
+fn ended_planned_move_tenure(
+    tenure: Option<&LeaderTenure>,
+    context: AppliedEntryContext,
+) -> Option<String> {
+    let tenure = tenure?;
+    if context.leader_term == tenure.term {
+        return None;
+    }
+    Some(format!(
+        "the leadership that took the hold of this planned move (term {}) ended before the move \
+         was committed",
+        tenure.term
+    ))
+}
+
 fn apply_consensus_command_at(
     state: &mut StateMachineData,
     command: &ConsensusCommand,
@@ -6802,7 +6868,14 @@ fn apply_consensus_command_at(
                 .command_executions
                 .reclaim(*finished_before, *retry_fence);
         }
-        ConsensusCommand::ChangeDomainSchedule { change, mutation } => {
+        ConsensusCommand::ChangeDomainSchedule {
+            change,
+            mutation,
+            tenure,
+        } => {
+            if let Some(reason) = ended_planned_move_tenure(tenure.as_ref(), context) {
+                return AppliedConsensusCommand::conflict(reason);
+            }
             if let Err(reason) =
                 validate_domain_mutation(state, change.domain(), mutation.as_deref())
             {
@@ -7613,6 +7686,7 @@ fn apply_consensus_command_at(
             result,
             effect,
             completion,
+            tenure,
         } => {
             let mut transaction = match state.transactions.get(id).cloned() {
                 Some(transaction) => transaction,
@@ -7646,6 +7720,15 @@ fn apply_consensus_command_at(
                 && current.completion == requested_application.completion
             {
                 return AppliedConsensusCommand::transaction(Ok(transaction), changes);
+            }
+            if let Some(reason) = ended_planned_move_tenure(tenure.as_ref(), context) {
+                return AppliedConsensusCommand::transaction(
+                    Err(TransactionMutationError::StepConflict {
+                        id: id.clone(),
+                        reason,
+                    }),
+                    changes,
+                );
             }
             let plan_step_index = match &transaction.state {
                 TransactionState::Committing(progress) => progress.results.len(),
@@ -8254,6 +8337,7 @@ fn assert_count_command_archives(count: usize) {
     };
     for (expected_next_statement, next_statement) in [(count, 0), (0, count)] {
         assert_round_trip(&ConsensusCommand::AdvanceTransactionCommit {
+            tenure: None,
             id: id.clone(),
             expected_next_statement,
             next_statement,
@@ -10698,6 +10782,7 @@ mod tests {
     fn consensus_command_display_distinguishes_change_and_clear() {
         let empty = StateMachineData::default();
         let change = ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
             change: schedule_change(&empty, "tenant", Some(&scheduled_domain("tenant"))),
             mutation: None,
         };
@@ -10706,6 +10791,7 @@ mod tests {
             ..Default::default()
         };
         let clear = ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
             change: schedule_change(&scheduled, "tenant", None),
             mutation: None,
         };
@@ -10719,6 +10805,7 @@ mod tests {
     fn encode_decode_roundtrip_and_invalid_bytes_fail() {
         let state = StateMachineData::default();
         let command = ConsensusCommand::ChangeDomainSchedule {
+            tenure: None,
             change: schedule_change(&state, "tenant", Some(&scheduled_domain("tenant"))),
             mutation: None,
         };
@@ -10752,6 +10839,7 @@ mod tests {
         apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change,
                 mutation: None,
             },
@@ -10762,6 +10850,7 @@ mod tests {
         apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change,
                 mutation: None,
             },
@@ -10772,6 +10861,7 @@ mod tests {
         apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change,
                 mutation: None,
             },
@@ -10791,6 +10881,7 @@ mod tests {
         let applied = apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: stale,
                 mutation: None,
             },
@@ -10827,6 +10918,7 @@ mod tests {
         let applied = apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: Box::new(change),
                 mutation: None,
             },
@@ -10867,6 +10959,7 @@ mod tests {
         let broader = apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: stale,
                 mutation: mutation.map(Box::new),
             },
@@ -10908,6 +11001,134 @@ mod tests {
         );
         assert!(scheduled_domains(&state).is_empty());
         assert!(!applied.schedule_changed);
+    }
+
+    /// The leadership of node-1 in `term`, which holds the planned moves the tests propose.
+    fn held_under(term: u64) -> LeaderTenure {
+        LeaderTenure {
+            leader_id: ClusterNodeName::parse("node-1").assured("the test node name is valid"),
+            term,
+        }
+    }
+
+    #[test]
+    fn a_planned_move_commits_only_under_the_leadership_that_holds_it() {
+        let proposed = scheduled_domain("tenant");
+        for (applied_under, commits) in [(6, false), (7, true), (8, false)] {
+            let mut state = StateMachineData::default();
+            let change = schedule_change(&state, "tenant", Some(&proposed));
+            let applied = apply_consensus_command_at(
+                &mut state,
+                &ConsensusCommand::ChangeDomainSchedule {
+                    change,
+                    mutation: None,
+                    tenure: Some(held_under(7)),
+                },
+                AppliedEntryContext {
+                    leader_term: applied_under,
+                },
+            );
+
+            if commits {
+                assert_eq!(applied.response, ConsensusResponse::Applied);
+                assert_eq!(
+                    state.schedule.scheduled(&domain("tenant")).as_ref(),
+                    Some(&proposed)
+                );
+                assert!(applied.schedule_changed);
+            } else {
+                assert_eq!(
+                    applied.response,
+                    ConsensusResponse::Conflict(ConsensusConflict::Reason(
+                        "the leadership that took the hold of this planned move (term 7) ended \
+                         before the move was committed"
+                            .to_string()
+                    ))
+                );
+                assert!(state.schedule.scheduled(&domain("tenant")).is_none());
+                assert!(!applied.schedule_changed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_transaction_step_of_a_planned_move_commits_only_under_the_leadership_that_holds_it() {
+        let before = vhost_schedule("tenant", 1);
+        let after = vhost_schedule("tenant", 2);
+        let mut state = StateMachineData::default();
+        let writes = DomainWrites::between(Some(&before), Some(&after));
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let change = captured_inputs(&state, "tenant").model_change(Some(&after));
+        let proposal = model_step_proposal(impact, change, Some(held_under(7)));
+
+        let refused = apply_consensus_command_at(
+            &mut state,
+            &proposal,
+            AppliedEntryContext { leader_term: 8 },
+        );
+        let ConsensusResponse::Transaction(response) = refused.response else {
+            panic!("a transaction step answers with a transaction response");
+        };
+        let error = response
+            .result
+            .expect_err("a later leadership's entry cannot commit the move");
+        assert!(
+            matches!(
+                &error,
+                TransactionMutationError::StepConflict { id, reason }
+                    if id == "tx-1"
+                        && reason == "the leadership that took the hold of this planned move (term 7) \
+                                      ended before the move was committed"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(&before)
+        );
+
+        let committed = apply_consensus_command_at(
+            &mut state,
+            &proposal,
+            AppliedEntryContext { leader_term: 7 },
+        );
+        let ConsensusResponse::Transaction(response) = committed.response else {
+            panic!("a transaction step answers with a transaction response");
+        };
+        response
+            .result
+            .expect("the leadership that holds the move commits it");
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(&after)
+        );
+
+        // A later leader that proposes the recorded step again finds it recorded, whatever its own
+        // leadership is.
+        let ConsensusCommand::AdvanceTransactionCommit { tenure, .. } = &proposal else {
+            panic!("the proposal advances the transaction's commit");
+        };
+        assert_eq!(tenure, &Some(held_under(7)));
+        let mut repeated = proposal.clone();
+        let ConsensusCommand::AdvanceTransactionCommit { tenure, .. } = &mut repeated else {
+            panic!("the proposal advances the transaction's commit");
+        };
+        *tenure = Some(held_under(9));
+        let repeated = apply_consensus_command_at(
+            &mut state,
+            &repeated,
+            AppliedEntryContext { leader_term: 9 },
+        );
+        let ConsensusResponse::Transaction(response) = repeated.response else {
+            panic!("a transaction step answers with a transaction response");
+        };
+        response
+            .result
+            .expect("the recorded step is recognized under a later leadership");
+        assert_eq!(
+            state.schedule.scheduled(&domain("tenant")).as_ref(),
+            Some(&after)
+        );
     }
 
     #[test]
@@ -11013,6 +11234,7 @@ mod tests {
         let changed = apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change,
                 mutation: None,
             },
@@ -11356,6 +11578,7 @@ mod tests {
         let blocked_schedule = apply_consensus_command(
             &mut state,
             &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change,
                 mutation: None,
             },
@@ -11821,36 +12044,44 @@ mod tests {
         step_impact
     }
 
+    /// The proposal that applies `change` as the admitted step of `tx-1`, with `impact`, and that
+    /// `tenure` holds when the step commits a planned move.
+    fn model_step_proposal(
+        impact: nervix_models::ExecutionStepImpactReport,
+        change: DomainChange,
+        tenure: Option<LeaderTenure>,
+    ) -> ConsensusCommand {
+        ConsensusCommand::AdvanceTransactionCommit {
+            id: "tx-1".to_string(),
+            expected_next_statement: 0,
+            next_statement: 1,
+            at: nervix_models::Timestamp::from_unix_nanos(4),
+            result: Box::new(TransactionStepResult {
+                published_drop: None,
+                impact,
+                result: TransactionCommandResult {
+                    success: true,
+                    message: "rebound".to_string(),
+                    diagnostics: Vec::new(),
+                    already_existed: false,
+                    admission: None,
+                },
+            }),
+            effect: Some(Box::new(TransactionStepEffect::ChangeDomainSchedule {
+                change: Box::new(change),
+            })),
+            completion: Some(TransactionOutcome::Committed),
+            tenure,
+        }
+    }
+
     /// Applies `change` as the admitted step of `tx-1`, with `impact`.
     fn advance_model_step(
         state: &mut StateMachineData,
         impact: nervix_models::ExecutionStepImpactReport,
         change: DomainChange,
     ) -> super::TransactionMutationResponse {
-        let advanced = apply_consensus_command(
-            state,
-            &ConsensusCommand::AdvanceTransactionCommit {
-                id: "tx-1".to_string(),
-                expected_next_statement: 0,
-                next_statement: 1,
-                at: nervix_models::Timestamp::from_unix_nanos(4),
-                result: Box::new(TransactionStepResult {
-                    published_drop: None,
-                    impact,
-                    result: TransactionCommandResult {
-                        success: true,
-                        message: "rebound".to_string(),
-                        diagnostics: Vec::new(),
-                        already_existed: false,
-                        admission: None,
-                    },
-                }),
-                effect: Some(Box::new(TransactionStepEffect::ChangeDomainSchedule {
-                    change: Box::new(change),
-                })),
-                completion: Some(TransactionOutcome::Committed),
-            },
-        );
+        let advanced = apply_consensus_command(state, &model_step_proposal(impact, change, None));
         let ConsensusResponse::Transaction(response) = advanced.response else {
             panic!("a transaction step answers with a transaction response");
         };
@@ -12731,6 +12962,7 @@ mod tests {
 
         let reads = captured_inputs(&state, "tenant").catalog_reads();
         let first_step = ConsensusCommand::AdvanceTransactionCommit {
+            tenure: None,
             id: "tx-1".to_string(),
             expected_next_statement: 0,
             next_statement: 1,
@@ -12879,6 +13111,7 @@ mod tests {
         apply_consensus_command(
             &mut state,
             &ConsensusCommand::AdvanceTransactionCommit {
+                tenure: None,
                 id: "tx-1".to_string(),
                 expected_next_statement: 1,
                 next_statement: 2,

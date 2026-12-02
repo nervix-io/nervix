@@ -30,7 +30,7 @@ use super::{
 };
 use crate::topic::{
     scripted_broker::{ScriptedBroker, ScriptedConnection},
-    test_fixtures::DnsFixture,
+    test_fixtures::{DnsFixture, ingestor_client_id},
 };
 
 /// A batch timeout that only a full batch or the host's cancellation ends a gathering before.
@@ -342,7 +342,7 @@ fn acknowledged_plan_at(addr: &str, window: NonZeroU64, qos: MqttQos) -> MqttTop
             value: addr.to_string(),
         }]]
         .into(),
-        default_client_id: "client".to_string(),
+        default_client_id: ingestor_client_id("default", "ingestor"),
         share_group: "default~ingestor".to_string(),
         topic: "events".to_string(),
         session: MqttSession::Persistent,
