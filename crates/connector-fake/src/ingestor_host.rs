@@ -7,7 +7,7 @@
 //!   primitives.
 //! - **Must not know.** Metric registries, graph execution, real drivers or server runtime types.
 
-use std::{any::Any, collections::BTreeMap, time::Duration};
+use std::{any::Any, collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use meticulous::OptionExt as _;
 use nervix_connector::{
@@ -53,6 +53,7 @@ pub struct FakeIngestorHost {
     /// A trait object takes the standard reference count, because the boundary's `Arc` cannot be
     /// coerced to one.
     signaling_protocol: Option<StdArc<dyn Any + Send + Sync>>,
+    listener_bind_addr: Option<SocketAddr>,
     declared_events: DeclaredEvents,
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
     dropped_payloads: Arc<AtomicU64>,
@@ -68,6 +69,7 @@ impl Default for FakeIngestorHost {
             tls_policy: OutwardTlsPolicy::default(),
             domain_offsets: None,
             signaling_protocol: None,
+            listener_bind_addr: None,
             declared_events: DeclaredEvents::NONE,
             events: BTreeMap::new(),
             dropped_payloads: Arc::new(AtomicU64::new(0)),
@@ -128,6 +130,12 @@ impl FakeIngestorHost {
     /// shared value its connector reads.
     pub fn with_signaling_protocol<P: Any + Send + Sync>(mut self, protocol: P) -> Self {
         self.signaling_protocol = Some(StdArc::new(protocol));
+        self
+    }
+
+    /// This host, on a node whose listeners bind `addr` whatever address their client configures.
+    pub fn with_listener_bind_addr(mut self, addr: SocketAddr) -> Self {
+        self.listener_bind_addr = Some(addr);
         self
     }
 
@@ -263,6 +271,13 @@ impl IngestorHostServices for FakeIngestorHost {
         match &self.signaling_protocol {
             Some(protocol) => Some(protocol.as_ref()),
             None => None,
+        }
+    }
+
+    fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr {
+        match self.listener_bind_addr {
+            Some(addr) => addr,
+            None => configured,
         }
     }
 }

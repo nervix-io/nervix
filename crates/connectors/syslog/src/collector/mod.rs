@@ -168,20 +168,6 @@ impl SyslogCollectorEmitter {
         })
     }
 
-    /// Checks that `config` declares a usable Syslog transport and deadlines, loading its TLS
-    /// material when the transport is TLS, so an unusable configuration fails the emitter's start
-    /// instead of every connection attempt.
-    pub fn check_client_config(config: &[ClientConfigEntry]) -> EmitterStartResult<()> {
-        let client = Self::client_config(config)?;
-        Self::connect_timeout(config)?;
-        Self::write_timeout(config)?;
-        if client.transport == SyslogCollectorTransport::Tls {
-            tls_client_config(config, &nervix_connector::OutwardTlsPolicy::default())
-                .map_err(Self::config_error)?;
-        }
-        Ok(())
-    }
-
     /// The deadline the client's `connect_timeout_ms` sets on opening the emitter's connection.
     fn connect_timeout(config: &[ClientConfigEntry]) -> EmitterStartResult<ConfiguredDeadline> {
         ConfiguredDeadline::connect(config)
@@ -1058,8 +1044,21 @@ mod tests {
         silent.abort();
     }
 
-    #[test]
-    fn an_invalid_deadline_fails_the_client_check() {
+    /// Opens a collector for `config` as its host does, on a node with a resolver.
+    async fn opened(config: Vec<ClientConfigEntry>) -> EmitterStartResult<SyslogCollectorEmitter> {
+        let fixture = DnsFixture::start("").await;
+        let host = nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(fixture.resolver.clone())
+            .host();
+        <SyslogCollectorEmitter as nervix_connector::EmitterConnector>::open(
+            SyslogCollectorEmitterConfig { config },
+            host,
+        )
+        .await
+    }
+
+    #[nervix_primitives::test]
+    async fn an_invalid_deadline_fails_the_open() {
         for key in ["connect_timeout_ms", "timeout_ms"] {
             for value in ["0", "1s", ""] {
                 let entries = [
@@ -1076,9 +1075,10 @@ mod tests {
                         value: value.to_string(),
                     },
                 ];
-                let failure = SyslogCollectorEmitter::check_client_config(&entries)
+                let failure = opened(entries.to_vec())
+                    .await
                     .err()
-                    .assured("an invalid deadline fails the check");
+                    .assured("an invalid deadline fails the open");
                 assert!(
                     matches!(
                         failure.current_context(),
@@ -1105,19 +1105,23 @@ mod tests {
         .collect()
     }
 
-    #[test]
-    fn a_tls_collector_check_loads_the_trust_root_it_names() {
+    /// Opening prepares the TLS material and dials nothing, so an unusable file is the open's
+    /// failure and a usable one leaves a collector that still has to resume.
+    #[nervix_primitives::test]
+    async fn opening_a_tls_collector_loads_the_trust_root_it_names() {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .assured("a self-signed identity for a fixed name can be generated");
         let root = TempDir::new().assured("a temporary directory opens");
         let authority = root.path().join("authority.pem");
         std::fs::write(&authority, identity.cert.pem()).assured("the authority is writable");
-        SyslogCollectorEmitter::check_client_config(&tls_collector(&authority.to_string_lossy()))
-            .assured("a readable trust root passes the check");
-        let failure =
-            SyslogCollectorEmitter::check_client_config(&tls_collector("/definitely/missing.pem"))
-                .err()
-                .assured("an unreadable trust root fails the check");
+        let mut collector = opened(tls_collector(&authority.to_string_lossy()))
+            .await
+            .assured("a readable trust root opens");
+        assert!(collector.needs_resume());
+        let failure = opened(tls_collector("/definitely/missing.pem"))
+            .await
+            .err()
+            .assured("an unreadable trust root fails the open");
         assert_eq!(
             failure.current_context(),
             &EmitterOpenError::InvalidConfiguration { connector: SYSLOG }

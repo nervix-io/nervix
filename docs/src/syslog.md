@@ -398,6 +398,11 @@ Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYS
 wire format; the transport does not require the predefined `SYSLOG` wire schema. The statement
 that binds the client refuses listener-only keys, as [Client](#client) describes.
 
+The emitter reads its client's transport, deadlines and TLS files when it opens, before it dials its
+server. A configuration it cannot open with, such as a key file that holds no key, never stops its
+domain from starting: `DESCRIBE EMITTER` shows the emitter with `status: ERROR` and the reason, as it
+does for every other emitter. Replace the client to repair it.
+
 Header invocations are not supported. Every emitter still requires its normal flush policy and
 general error policy, and may write error arms. Branch identity collapses only after successful
 external emission.
