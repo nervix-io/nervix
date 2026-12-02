@@ -1103,7 +1103,9 @@ submits once the last handle is dropped and which waits for a place rather than 
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement). The retirement takes no
 control turn, since no job holds the client any more, and adds no synchronization of its own: the
 shared pointer's own count decides which drop is the last, and the job enters the executor through
-its existing wait for a place. Native broker waits, the destruction's included, are outside Shuttle
+its existing wait for a place. A resume that opens a producer in place of one librdkafka ended waits
+for that job through a oneshot channel whose sender the producer holds and drops once librdkafka
+destroyed it. Native broker waits, the destruction's included, are outside Shuttle
 and Deloxide's lock detector; the ordinary connector and retirement regressions and the
 one-/three-node stalled-broker and retirement scenarios own that evidence.
 

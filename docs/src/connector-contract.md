@@ -1092,8 +1092,9 @@ ingestor's instances fails; an inspector goes when its watch ends; a control job
 its caller is cancelled, and a job the connector queue refuses lets its handle go unrun; and a
 consumer-group commit can be answered after its ingestor is gone. An emitter goes when its emitter's
 task ends after the emitter's finish, when a swap or `ALTER` replaces it, or when composing its
-emitter fails after the emitter started; a finish its caller stopped waiting for holds no handle of
-its own. Whichever of them lets the last handle go hands the client to its retirement and carries on
+emitter fails after the emitter started, and lets its producer go when a resume opens another in
+place of one librdkafka ended; a finish its caller stopped waiting for holds no handle of its own.
+Whichever of them lets the last handle go hands the client to its retirement and carries on
 at once, on an async worker or a connector worker alike. The retirement destroys the client in one
 connector storage job. Busy workers hold that job until one frees instead of refusing it, because
 nothing could present the client again, and the job runs under a commands charge the client took
@@ -1101,8 +1102,9 @@ before it was created, so retiring a client asks the node for nothing it could r
 cannot take that charge is not created: the ingestor's open or the inspector's start fails with the
 transient `KafkaTopicIngestorError::RetirementAdmission`, and the emitter's start fails with
 `KafkaProducerStartError::RetirementAdmission` beneath `EmitterOpenError::Initialize`, which its
-emitter retries after its retry delay like any emitter that could not start. Nothing waits for a
-retirement and nothing cancels it, since a destruction cannot stop part way. It takes the native
+emitter retries after its retry delay like any emitter that could not start. Only a resume that opens
+a producer in place of an ended one waits for a retirement, so that an emitter never has two
+producers, and nothing cancels one, since a destruction cannot stop part way. It takes the native
 client alone, never the ingestor's or emitter's host or its intake, and Nervix never hands a client
 to another ingestor or emitter, so a replacement opens a client of its own.
 
@@ -2900,9 +2902,11 @@ and the emitter's [host handle](#host-handles-and-declared-services) once. It pe
 The awaitable `suspend`, `resume` and `close` hooks return `EmitterLifecycleStep`: immediate outcomes
 stay inline, and only asynchronous transport work owns a boxed future. A retained usable client
 therefore adds no allocation to recovery. The host protocol borrows its existing readiness service.
-Startup preparation shares a mutually exclusive state with a live producer instead of increasing
-its native footprint. Kafka and Pulsar box only their temporary preparation; their live producer
-and its existing confirmation or retirement owners stay inline.
+Preparation adds nothing to an emitter's native footprint. Pulsar's startup preparation shares a
+mutually exclusive state with its live producer, and only that temporary preparation is boxed. A
+Kafka emitter keeps its preparation for another producer, since librdkafka can end the one it has
+for good, in one box beside the producer. Their live producers and existing confirmation or
+retirement owners stay inline.
 
 Every emitter entity declares `Single { reason } | Instances` once in the vocabulary, beside its
 other capabilities. Grammar, validation, inspection and the capability export consume that
@@ -2949,13 +2953,37 @@ A partitioned topic has one producer for each partition. The emitter publishes w
 any of them, and each other partition registers with the next message routed to it, so one
 unavailable partition does not hold the others back.
 
-The Kafka emitter keeps the producer its first resume created. librdkafka connects to its brokers
-again by itself, so no later resume has anything to acquire: after a broker restart, a lost
-connection or a failed publish the emitter publishes through the same producer, which keeps the
-identity its brokers know, such as the producer id of an idempotent one. A publish that fails
-meanwhile is retried as any other, and a broker that comes back answers the retry. An idempotent
-producer that librdkafka ended with a fatal error takes no record any more and is kept as well,
-until the emitter starts again.
+The Kafka emitter keeps the producer its first resume created for as long as it takes records.
+librdkafka connects to its brokers again by itself, so a later resume has nothing to acquire: after
+a broker restart, a lost connection or a failed publish the emitter publishes through the same
+producer, which keeps the identity its brokers know, such as the producer id of an idempotent one. A
+publish that fails meanwhile is retried as any other, and a broker that comes back answers the
+retry.
+
+librdkafka can end an idempotent producer for good, with a fatal error it keeps for that producer.
+Every place it ends a producer in belongs to idempotence or to a transaction, which Nervix never
+begins, so no other producer ends this way. An ended producer takes no record, gives back the ones
+it queued and answers the ones it already sent. The emitter then needs a resume, and a publish that
+fails meanwhile fails under `KafkaProducerEnded`, which keeps the driver's own failure beneath it
+and the code the broker ended the producer with. The emitter describes it with librdkafka's reason:
+`EmitterWriteError::Misconfigured` where the broker refuses the client
+(`CLUSTER_AUTHORIZATION_FAILED`), and `EmitterWriteError::Publish` otherwise.
+
+The resume opens another producer from the preparation the emitter keeps. It first lets the ended
+one go, once the broker answered every record the ended one sent. Until then it fails under
+`KafkaProducerUnanswered` with how many it waits for, because destroying a producer gives up what it
+sent. It then waits until the ended producer is [destroyed](#kafka-client-retirement) before it
+creates the next one, so an emitter has one producer at a time however often its broker ends them,
+and the connections of the ended producer are closed before the next one's open. The new producer
+has an id of its own at the broker, so idempotence holds within one producer: a retry sends the
+records the ended one left unresolved through the new one, and the broker cannot tell a record that
+the ended one had stored without an answer from a new one.
+
+A producer takes a record into its queue before its broker refuses it an id, and gives the record up
+once it did, so a `NO ACK` publish would lose everything to each producer such a broker refuses. A
+producer that replaced an ended one is on trial instead: a `NO ACK` publish hands it one record,
+sent at once, and keeps that record until the broker answers it. The first answer ends the trial,
+and the following records are handed over as the mode declares.
 
 RabbitMQ isolates an uncertain publish's connection and channel before recovery, and the host's
 verification repeats its passive destination-existence check within the new connection's budget.
