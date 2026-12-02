@@ -12,7 +12,7 @@
 )]
 
 use nervix_connector::EmitterStartResult;
-use nervix_connector_mqtt::{MqttTopicEmitter, MqttTopicEmitterConfig};
+use nervix_connector_mqtt::{MqttDefaultClientId, MqttTopicEmitter, MqttTopicEmitterConfig};
 
 use super::{
     super::*,
@@ -39,10 +39,9 @@ impl EmitterComposition for MqttTopicEmitterPlan {
             mode: self.mode,
             retry_policy: unit.plan.retry_policy,
             retry_settings: unit.context.runtime.inner.connector_host.retry,
-            default_client_id: format!(
-                "{}~{}",
-                unit.context.domain.as_str(),
-                unit.context.emitter.as_str()
+            default_client_id: MqttDefaultClientId::for_emitter(
+                &unit.context.domain,
+                &unit.context.emitter,
             ),
         })
     }

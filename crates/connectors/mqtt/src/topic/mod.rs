@@ -72,7 +72,7 @@ use std::{
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
 use client_options::MqttClientOptions;
-pub use client_options::MqttClientOptionsError;
+pub use client_options::{MqttClientOptionsError, MqttDefaultClientId};
 pub use connection::MqttConnectionError;
 use error_stack::{Report, ResultExt as _};
 use futures_util::FutureExt as _;
@@ -147,7 +147,7 @@ pub struct MqttTopicEmitterConfig {
     pub mode: MqttPublishingMode,
     pub retry_policy: ParsedRetryPolicy,
     pub retry_settings: nervix_connector::RetryBackoffSettings,
-    pub default_client_id: String,
+    pub default_client_id: MqttDefaultClientId,
 }
 
 pub struct MqttTopicEmitter {
@@ -657,12 +657,12 @@ impl MqttTopicEmitter {
     /// for the publishes its confirmation window lets wait.
     fn client_from_config(
         config: &[ClientConfigEntry],
-        default_client_id: &str,
+        default_client_id: &MqttDefaultClientId,
         mode: MqttPublishingMode,
         dns: DnsResolver,
     ) -> EmitterStartResult<(AsyncClient, rumqttc::EventLoop)> {
         let invalid = || EmitterOpenError::InvalidConfiguration { connector: MQTT };
-        let mut client = MqttClientOptions::from_config(config, default_client_id)
+        let mut client = MqttClientOptions::from_config(config, default_client_id.as_str())
             .change_context_lazy(invalid)?;
         let session = match mode {
             MqttPublishingMode::Qos0 => SessionMode::Clean,
@@ -943,7 +943,7 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_connector::{ConfirmationWindowError, HostServiceError, PerRecordOutcomeParts};
     use nervix_connector_fake::FakeEmitterHost;
-    use nervix_models::{MQTT_MAXIMUM_PACKET_BYTES, RejectedErrorClass};
+    use nervix_models::{DomainName, EmitterName, MQTT_MAXIMUM_PACKET_BYTES, RejectedErrorClass};
 
     use super::*;
     use crate::topic::{scripted_broker::ScriptedBroker, test_fixtures::DnsFixture};
@@ -1398,6 +1398,9 @@ mod tests {
     /// The configuration of a QoS 0 emitter on `topic` whose client connects to `addr`, retrying
     /// slowly enough that a test never sees a second attempt.
     fn qos0_config(addr: &str, topic_name: &str) -> MqttTopicEmitterConfig {
+        let domain = DomainName::parse("test").assured("the fixture domain name is valid");
+        let emitter =
+            EmitterName::parse("mqtt-emitter").assured("the fixture emitter name is valid");
         MqttTopicEmitterConfig {
             retry_settings: nervix_connector::RetryBackoffSettings::default(),
             config: vec![ClientConfigEntry {
@@ -1410,7 +1413,7 @@ mod tests {
                 backoff: Duration::from_secs(60),
                 max_backoff: Duration::from_secs(60),
             },
-            default_client_id: "nervix-mqtt-emitter-test".to_string(),
+            default_client_id: MqttDefaultClientId::for_emitter(&domain, &emitter),
         }
     }
 
@@ -1441,6 +1444,35 @@ mod tests {
             Vec::new(),
             Timestamp::from_unix_nanos(0),
         )
+    }
+
+    #[nervix_primitives::test]
+    async fn emitter_open_keeps_the_plan_until_resume_starts_the_connection() {
+        let broker = ScriptedBroker::start().await;
+        let dns = DnsFixture::start().await;
+        let config = qos0_config(&broker.addr(), "startup");
+        let retry = config.retry_policy;
+        let mut emitter = MqttTopicEmitter::open(config, resolving_node(dns.dns.clone()).host())
+            .await
+            .assured("the emitter prepares its connection through the host");
+        assert!(emitter.needs_resume());
+        let prepared = emitter
+            .eventloop
+            .as_ref()
+            .assured("the prepared driver belongs to the emitter until it resumes");
+        assert_eq!(prepared.eventloop.options.client_id(), "test~mqtt-emitter");
+        assert_eq!(prepared.retry_policy, retry);
+
+        emitter
+            .resume()
+            .await
+            .assured("resume starts the prepared driver");
+        assert!(!emitter.needs_resume());
+        let _connection =
+            nervix_primitives::time::timeout(Duration::from_secs(30), broker.accept())
+                .await
+                .assured("the resumed emitter connects to the broker");
+        emitter.close().await.assured("the driver can close");
     }
 
     #[nervix_primitives::test]

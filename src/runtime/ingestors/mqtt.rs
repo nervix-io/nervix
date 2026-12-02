@@ -21,8 +21,8 @@
 use error_stack::ResultExt as _;
 use nervix_connector::{ClientResourceMounts, IngestorConnector as _, IngestorHost};
 use nervix_connector_mqtt::{
-    MqttSessionRetirement, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorPlan,
-    MqttTopicIngestorSessions, MqttTopicIngestorSettings,
+    MqttDefaultClientId, MqttSessionRetirement, MqttTopicIngestor, MqttTopicIngestorError,
+    MqttTopicIngestorPlan, MqttTopicIngestorSessions, MqttTopicIngestorSettings,
 };
 use nervix_models::IngestAcknowledgement;
 
@@ -247,10 +247,10 @@ impl MqttTopicIngestorStartPlan {
             entries.push(resolved.entries);
             mounts.push(resolved.mounts);
         }
-        let default_client_id = format!("{}~{}", ingestor.domain.as_str(), ingestor.name.as_str());
+        let default_client_id = MqttDefaultClientId::for_ingestor(&ingestor.domain, &ingestor.name);
         let connector = MqttTopicIngestorPlan::new(MqttTopicIngestorSettings {
             instances: entries.into(),
-            share_group: default_client_id.clone(),
+            share_group: default_client_id.as_str().to_owned(),
             default_client_id,
             topic: self.topic.as_str().to_string(),
             session: self.session,

@@ -84,7 +84,9 @@ use rumqttc::{
 pub use settings::{MqttReadAheadHeadroom, MqttReadAheadSettings, MqttReadAheadSettingsError};
 use thiserror::Error;
 
-use crate::topic::{client_options::MqttClientOptions, connection::MqttConnectionError};
+use crate::topic::{
+    MqttDefaultClientId, client_options::MqttClientOptions, connection::MqttConnectionError,
+};
 
 /// Admission releases or copies a packet's frame bytes before the client decodes another packet.
 #[cfg_attr(
@@ -319,7 +321,7 @@ pub struct MqttTopicIngestorSettings {
     /// The client entries every instance connects with, rendered for that instance.
     pub instances: Arc<[Vec<ClientConfigEntry>]>,
     /// The default identity for one instance; multiple instances append their instance index.
-    pub default_client_id: String,
+    pub default_client_id: MqttDefaultClientId,
     /// The shared subscription group every instance joins, so instances never duplicate messages.
     pub share_group: String,
     pub topic: String,
@@ -426,7 +428,7 @@ impl IngestorAcknowledgement {
 #[derive(Clone)]
 pub struct MqttTopicIngestorPlan {
     instances: Arc<[Vec<ClientConfigEntry>]>,
-    default_client_id: String,
+    default_client_id: MqttDefaultClientId,
     subscribe_filter: String,
     session: MqttSession,
     qos: QoS,
@@ -676,10 +678,11 @@ impl MqttTopicIngestorPlan {
     }
 
     fn default_instance_client_id(&self, instance_index: u64) -> String {
+        let base = self.default_client_id.as_str();
         if self.instances.len() == 1 {
-            self.default_client_id.clone()
+            base.to_owned()
         } else {
-            format!("{}~{instance_index}", self.default_client_id)
+            format!("{base}~{instance_index}")
         }
     }
 
@@ -1351,7 +1354,7 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
-    use crate::topic::test_fixtures::DnsFixture;
+    use crate::topic::test_fixtures::{DnsFixture, ingestor_client_id};
 
     /// A test host for one ingestor instance on a node whose resolver is `fixture`'s.
     fn resolving_node(fixture: &DnsFixture) -> FakeIngestorHost {
@@ -1411,7 +1414,7 @@ mod tests {
     fn settings(addr: &str, session: MqttSession) -> MqttTopicIngestorSettings {
         MqttTopicIngestorSettings {
             instances: vec![vec![entry("addr", addr)]].into(),
-            default_client_id: "client".to_string(),
+            default_client_id: ingestor_client_id("default", "ingestor"),
             share_group: "default~ingestor".to_string(),
             topic: "events".to_string(),
             session,
@@ -1721,7 +1724,7 @@ mod tests {
     async fn retirement_keeps_matching_session_identities_and_releases_obsolete_ones() {
         let fixture = DnsFixture::start().await;
         let mut declared = settings("mqtt://127.0.0.1:1883", MqttSession::Persistent);
-        declared.default_client_id = "domain~events".to_string();
+        declared.default_client_id = ingestor_client_id("domain", "events");
         let singleton = MqttTopicIngestorPlan::new(declared);
         assert_eq!(
             singleton
@@ -1793,7 +1796,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn sessions_tell_one_the_other_input_connects_from_one_it_never_connects() {
         let mut declared = settings("mqtt://127.0.0.1:1883", MqttSession::Persistent);
-        declared.default_client_id = "domain~events".to_string();
+        declared.default_client_id = ingestor_client_id("domain", "events");
         let previous = MqttTopicIngestorPlan::new(declared);
         let mut retopic = previous.clone();
         retopic.subscribe_filter = "$share/domain~events/replacement".to_string();
@@ -1949,7 +1952,7 @@ mod tests {
                 config_with_client_id("fixed-client"),
             ]
             .into(),
-            default_client_id: "fallback".to_string(),
+            default_client_id: ingestor_client_id("default", "mqtt_notifications"),
             share_group: "default~mqtt_notifications".to_string(),
             topic: "notifications".to_string(),
             session: MqttSession::Persistent,
@@ -2284,6 +2287,13 @@ mod tests {
 )]
 #[path = "ingestor_read_tests.rs"]
 mod read_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod plan_properties;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "ingestor_shuttle_tests.rs"]

@@ -4949,11 +4949,12 @@ delivery semantics rather than assuming a generic envelope or exactly-once exter
 ### Shared instance configuration
 
 The host prepares MQTT's connector plan, rendered client entries and resource mounts once per
-logical ingestor and installed declaration on each node. The connector checks the rendered client
-identities once in that prepared plan. Unit plans share immutable entry arrays, and each unit's
-connector takes its own read-ahead overflow report from its handle; an executing unit retains only
-its selected instance's mount. Input
-replacement compares external sessions once per local logical input and retires only the
+logical ingestor and installed declaration on each node. The composition root creates the
+fallback client identity from the typed domain and entity names for both ingestors and emitters.
+The connector checks the rendered client identities once in that prepared plan. Unit plans share
+immutable entry arrays. Each unit's connector takes its read-ahead overflow report from its
+handle and retains only its selected instance's mount. Input replacement compares external
+sessions once per local logical input and retires only the
 explicitly ending global indices. This keeps preparation and retirement proportional to the
 declared instance count. A declaration change invalidates the prepared entry; no mutable driver or
 ingestor task is shared between units.
