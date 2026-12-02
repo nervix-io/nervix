@@ -247,28 +247,9 @@ impl Preflight<'_> {
             memory_bytes,
         )
         .change_context(PreflightError::ClientEndpointCapacity)?;
-        let execution_bytes = config
-            .budgets
-            .total()
-            .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?
-            .as_u64();
-        let endpoint_bytes = client_endpoints
-            .total_bytes()
-            .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?;
-        let budgets = ByteUnit::Byte(
-            execution_bytes
-                .checked_add(endpoint_bytes)
-                .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?,
-        );
+        let budgets = initial_execution_budget(&config, &client_endpoints)?;
         drop(executor);
-        let protected_blocking = match protected_blocking {
-            Some(pool) => pool,
-            None => runtime_threads
-                .start_embedded_blocking()
-                .change_context(PreflightError::RuntimeCapacity)?,
-        };
-        let executor = Executor::with_blocking_runtime(config, protected_blocking)
-            .change_context(PreflightError::ExecutionLimits)?;
+        let executor = start_node_executor(config, &runtime_threads, protected_blocking)?;
         self.settings
             .consensus_operations
             .validate_execution(executor.limits())
@@ -392,6 +373,34 @@ impl Preflight<'_> {
             restore_staging_max_bytes,
         })
     }
+}
+
+fn initial_execution_budget(
+    config: &ExecutionConfig,
+    client_endpoints: &crate::runtime::ClientEndpointSettings,
+) -> Result<ByteUnit, Report<PreflightError>> {
+    let unaddressable = || Report::new(PreflightError::UnaddressableBudgets);
+    let execution_bytes = config.budgets.total().ok_or_else(unaddressable)?.as_u64();
+    let endpoint_bytes = client_endpoints.total_bytes().ok_or_else(unaddressable)?;
+    let bytes = execution_bytes
+        .checked_add(endpoint_bytes)
+        .ok_or_else(unaddressable)?;
+    Ok(ByteUnit::Byte(bytes))
+}
+
+fn start_node_executor(
+    config: ExecutionConfig,
+    runtime_threads: &super::RuntimeThreadSettings,
+    protected_blocking: Option<BlockingRuntime>,
+) -> Result<Executor, Report<PreflightError>> {
+    let protected_blocking = match protected_blocking {
+        Some(pool) => pool,
+        None => runtime_threads
+            .start_embedded_blocking()
+            .change_context(PreflightError::RuntimeCapacity)?,
+    };
+    Executor::with_blocking_runtime(config, protected_blocking)
+        .change_context(PreflightError::ExecutionLimits)
 }
 
 /// Runs `work` as the node's filesystem work, charged to its management budget.
