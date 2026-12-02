@@ -199,7 +199,7 @@ impl MappedRowEmitter {
             in_flight.set(crate::metrics::EmitterWorkKind::InFlight, rows.arch_into());
             self.connector.publish(write).await
         };
-        let outcome = context.received_outcome(rows, outcome);
+        let outcome = context.received_outcome(self.connector.kind().connector(), rows, outcome);
         RowAnswers::from(outcome)
             .apply(context, batches, acknowledgements)
             .await
@@ -343,7 +343,8 @@ impl EmitterConnector for MappedRequestEmitter {
         let PreparedWrite { records, payloads } = row_requests.next_write();
         let request_count = records.len();
         let outcome = self.connector.publish(records).await;
-        let outcome = context.received_outcome(request_count, outcome);
+        let outcome =
+            context.received_outcome(self.connector.kind().connector(), request_count, outcome);
         row_requests
             .answers(batches, payloads, outcome)?
             .apply(context, batches, DeliveredAcknowledgements::Host)
@@ -751,7 +752,7 @@ mod tests {
         CarrierSelection as RecordedCarrier, EmitterObservations, FakeEmitter, HandedRequest,
         PublishAnswer as RequestAnswer, PublishScript, RequestPreparation, RowRequests, Rows,
     };
-    use nervix_models::ClickHouseValueMapping;
+    use nervix_models::EmitterValueMapping;
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::*;
@@ -827,8 +828,8 @@ mod tests {
         );
     }
 
-    fn mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-        ClickHouseValueMapping {
+    fn mapping(column: &str, raw: &str) -> EmitterValueMapping {
+        EmitterValueMapping {
             column: column.to_string(),
             expression: expression(raw),
         }

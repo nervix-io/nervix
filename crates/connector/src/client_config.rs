@@ -65,9 +65,11 @@ pub enum ClientConfigError {
     IncompleteTlsIdentity,
     #[error("failed to read {label} '{path}'")]
     ReadTlsFile { label: String, path: PathBuf },
+    /// The client of `connector` names no value for the required `key`; the connector is named by
+    /// its kind's display.
     #[error("missing {connector} client config key '{key}'")]
     MissingRequired {
-        connector: &'static str,
+        connector: nervix_models::ConnectorKind,
         key: String,
     },
     #[error("invalid boolean client config key '{key}' value '{value}'")]
@@ -176,10 +178,11 @@ impl ClientResourceMounts {
     }
 }
 
+/// The value `config` names for `key`, which a client of `connector` requires.
 pub fn client_config_value(
     config: &[nervix_models::ClientConfigEntry],
     key: &str,
-    connector: &'static str,
+    connector: nervix_models::ConnectorKind,
 ) -> ClientConfigResult<String> {
     let entry = config
         .iter()
@@ -299,5 +302,35 @@ mod tests {
             identity.current_context(),
             ClientConfigError::IncompleteTlsIdentity
         ));
+    }
+
+    /// A required key a client leaves out names the client's connector by the kind's display, the
+    /// one spelling every diagnostic uses, whichever connector reads it.
+    #[test]
+    fn a_missing_required_key_names_its_connector_by_the_kinds_display() {
+        use meticulous::ResultExt as _;
+        use strum::IntoEnumIterator as _;
+
+        let present = [nervix_models::ClientConfigEntry {
+            key: "ADDR".to_string(),
+            value: "broker:9092".to_string(),
+        }];
+        for connector in nervix_models::ConnectorKind::iter() {
+            let found = client_config_value(&present, "addr", connector)
+                .assured("a key is found whatever its letter case");
+            assert_eq!(found, "broker:9092");
+            let Err(missing) = client_config_value(&[], "addr", connector) else {
+                panic!("a client without the key cannot supply it");
+            };
+            assert!(matches!(
+                missing.current_context(),
+                ClientConfigError::MissingRequired { connector: named, key }
+                    if *named == connector && key == "addr"
+            ));
+            assert_eq!(
+                format!("{missing:#}"),
+                format!("missing {} client config key 'addr'", connector.keyword())
+            );
+        }
     }
 }

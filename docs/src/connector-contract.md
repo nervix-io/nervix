@@ -331,11 +331,12 @@ checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows th
 duration is recorded in the emitter's pool-wait family when it ends. The MongoDB driver pools per
 server inside its client, so its emitter takes the client from its lease and publishes no wait.
 
-A lease is held for exactly as long as its emitter can use the client: the pool stays open while
-any local emitter holds a lease, and the last lease to be dropped closes it and releases its
-resource mounts. A client that cannot open fails the emitter's initialization with the connector's
-own typed failure beneath `failed to open client '<name>'`, gives its interest back, and leaves
-nothing leased, so the host's next attempt opens it again.
+A lease is held for exactly as long as its emitter can use the client. If the driver needs help
+reaching the declared minimum, its connector supplies the maintenance work with its validated
+interval. The host starts that work once per shared client and cancels it on final release, before
+letting the task's resource mounts go. A client that cannot open gives its interest back and leaves
+nothing leased. The emitter's initialization reports the connector's own typed failure beneath
+`failed to open client '<name>'`. A later acquisition can open it again.
 
 ### Host test fixtures
 
@@ -432,8 +433,13 @@ paths.
   ingestor and emitter entity names come from their vocabulary declarations. Configuration errors,
   transport and HTTP-client labels, metrics, logs, dataflow identifiers and `DESCRIBE` output
   derive their names from those sources. A required namespace or prefix is derived once and
-  reused, rather than introducing another spelling or case table. Protocol field names and
-  external configuration passed through to a driver retain their external contract.
+  reused, rather than introducing another spelling or case table. The contract's lookup of a
+  required client key, `client_config_value`, takes the client's `ConnectorKind`, so a key a
+  client leaves out is reported under that display; an endpoint's dispatch diagnostics name the
+  connector its `EndpointType` serves; and a dataflow graph's external nodes are named by the
+  referenced model kind, or by `ConnectorKind::Client` for the applications a client ingestor
+  serves. Protocol field names and external configuration passed through to a driver retain their
+  external contract.
 - **Typed causes until reporting.** A connector owns semantic error enums using `thiserror` and
   propagates context with `error-stack`. Preserve a driver's typed error beneath the connector's
   operation context instead of replacing it with its `Display` text. A cause that Nervix can

@@ -23,7 +23,7 @@ use url::Url;
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::MySql.keyword())
+    let address = client_config_value(config, "addr", ConnectorKind::MySql)
         .change_context(OfflineClientConfigError::key("addr"))?;
     let url = Url::parse(&address).change_context(OfflineClientConfigError::key("addr"))?;
     for (key, _) in url.query_pairs() {

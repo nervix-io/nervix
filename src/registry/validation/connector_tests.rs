@@ -524,7 +524,7 @@ fn direct_values_sensitivity_reports_the_typed_external_target() {
             sensitive: true,
         }],
     };
-    let mapping = nervix_models::ClickHouseValueMapping {
+    let mapping = nervix_models::PostgresValueMapping {
         column: "external_secret".to_string(),
         expression: nervix_plexus::parse_expression("input.secret")
             .assured("input.secret is a valid expression"),
@@ -585,7 +585,7 @@ fn direct_values_type_failure_keeps_the_vm_compile_cause() {
             sensitive: false,
         }],
     };
-    let mapping = |column: &str, expression: &str| nervix_models::ClickHouseValueMapping {
+    let mapping = |column: &str, expression: &str| nervix_models::PostgresValueMapping {
         column: column.to_string(),
         expression: nervix_plexus::parse_expression(expression)
             .expect("the mapping expression is valid syntax"),

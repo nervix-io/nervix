@@ -21,7 +21,7 @@ use nervix_connector::{
     IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, physical_time::actual_utc_now,
 };
 use nervix_connector_websockets::CompiledSignalingProtocol;
-use nervix_models::WebsocketsFrameType;
+use nervix_models::{ConnectorKind, WebsocketsFrameType};
 use nervix_primitives::time::Instant;
 
 use super::{
@@ -465,10 +465,7 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         // The transport names the message in diagnostics only. Whatever it is, a message the node's
         // extension workers have no place for yet waits for one: an HTTP sender waits on its
         // answer meanwhile, and a WebSocket connection reads nothing further.
-        let protocol = match self.endpoint_type() {
-            EndpointType::Http => "http",
-            EndpointType::Websockets => "websocket",
-        };
+        let protocol = self.endpoint_type().connector();
         let mut dispatches = Vec::with_capacity(self.bindings().len());
         for lifetime in self.bindings() {
             dispatches.push(
@@ -568,7 +565,7 @@ impl Runtime {
         lifetime: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
         payload: EndpointPayload<'_>,
         shutdown: &CancellationToken,
-        protocol: &'static str,
+        protocol: ConnectorKind,
         pause: Option<&EndpointFramePause>,
     ) -> EndpointDispatchOutcome {
         let EndpointPayload {
@@ -701,7 +698,7 @@ impl Runtime {
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
-        protocol: &str,
+        protocol: ConnectorKind,
     ) -> EndpointRequestOutcome {
         let mut collector = IngestRouteCollector::new(
             binding.output_routes.metadata.clone(),
@@ -725,7 +722,7 @@ impl Runtime {
                 binding.unfolding_refused.inc();
                 debug!(
                     domain = binding.domain.as_str(), ingestor = binding.ingestor.as_str(),
-                    error = %format_args!("{report:#}"), protocol,
+                    error = %format_args!("{report:#}"), %protocol,
                     "the node could not unfold an acknowledged endpoint message at all"
                 );
                 root.ack_success();
@@ -796,7 +793,7 @@ impl Runtime {
         lifetime: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
         binding: &EndpointIngestBinding,
         payload: BufferedIngestPayload,
-        protocol: &'static str,
+        protocol: ConnectorKind,
     ) -> EndpointNoAckIntake {
         let _admitted = NodeQuiesceWorkGuard::begin(binding.work.clone());
         // One request is one group, so its builders are sized for the single payload this binding
@@ -824,7 +821,7 @@ impl Runtime {
                 debug!(
                     domain = binding.domain.as_str(),
                     ingestor = binding.ingestor.as_str(),
-                    protocol,
+                    %protocol,
                     "the ingestor's intake ended while an endpoint message waited for the node's \
                      extension workers"
                 );
@@ -868,7 +865,7 @@ impl Runtime {
                         domain = binding.domain.as_str(),
                         ingestor = binding.ingestor.as_str(),
                         error = %reason,
-                        protocol,
+                        %protocol,
                         "failed to dispatch endpoint message"
                     );
                     return EndpointNoAckIntake::DispatchFailed;
@@ -881,7 +878,7 @@ impl Runtime {
                     domain = binding.domain.as_str(),
                     ingestor = binding.ingestor.as_str(),
                     error = %format_args!("{error:#}"),
-                    protocol,
+                    %protocol,
                     "the node could not unfold an endpoint message at all"
                 );
                 EndpointNoAckIntake::NotAdmitted

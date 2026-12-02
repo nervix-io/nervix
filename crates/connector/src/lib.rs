@@ -63,6 +63,7 @@ mod external_entity;
 mod ingestor;
 mod partition_inspector;
 pub mod physical_time;
+mod pool_minimum;
 mod pooled_client;
 mod row_requests;
 mod service_url;
@@ -128,6 +129,7 @@ pub use ingestor::{
 };
 pub use nervix_tls::OutwardTlsPolicy;
 pub use partition_inspector::PartitionInspectorHost;
+pub use pool_minimum::{KeptPool, PoolMinimum};
 pub use pooled_client::{
     PooledClient, PooledClientHost, PooledClientLease, PooledClientWait, PooledClientWaits,
 };

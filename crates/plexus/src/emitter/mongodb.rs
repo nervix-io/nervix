@@ -54,7 +54,7 @@ pub(super) fn collection_body<'src>() -> impl Parser<
             .then_ignore(kw(Identifier::Mode))
             .then(mode())
             .then_ignore(kw(Identifier::Values))
-            .then(clickhouse_values())
+            .then(value_mappings())
             .then(mongodb_conflict_action())
             .try_map(
                 |((((client, collection), mode), values), conflict_action), span| {

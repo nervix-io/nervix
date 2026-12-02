@@ -23,7 +23,7 @@ use nervix_connector::{
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
     physical_time::PhysicalDeadline,
 };
-use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
 
 use super::{
     emitter_retry::EmitterGiveUp, emitter_supervision::EmitterConfirmationWaitGuard,
@@ -1447,9 +1447,11 @@ impl EmitterConnectorContext {
     /// A test build can stall the emitter after it resolved the first records of a write: the
     /// answers for every later record are lost, as they are from a broker that stops answering
     /// after it accepted them, and the write fails as one whose outcome the emitter never
-    /// learned. Any other build receives the outcome exactly as the emitter reported it.
+    /// learned, naming `connector`, the one that wrote. Any other build receives the outcome
+    /// exactly as the emitter reported it.
     pub(super) fn received_outcome<Id: Copy + Ord>(
         &self,
+        connector: ConnectorKind,
         records: usize,
         outcome: PerRecordOutcome<Id>,
     ) -> PerRecordOutcome<Id> {
@@ -1464,7 +1466,7 @@ impl EmitterConnectorContext {
         else {
             return outcome;
         };
-        stalled_after_resolving(outcome, resolved)
+        stalled_after_resolving(outcome, resolved, connector)
     }
 }
 
@@ -1483,12 +1485,13 @@ impl<Id: Copy> EmitterAnswer<Id> {
     }
 }
 
-/// `outcome` as it arrives from an emitter that stalled after it resolved `resolved` records: the
-/// answers for every record after the first `resolved`, in the order the host handed them over,
-/// never arrive, and the write fails as one whose outcome is unknown.
+/// `outcome` as it arrives from an emitter of `connector` that stalled after it resolved `resolved`
+/// records: the answers for every record after the first `resolved`, in the order the host handed
+/// them over, never arrive, and the write fails as one whose outcome is unknown.
 fn stalled_after_resolving<Id: Copy + Ord>(
     outcome: PerRecordOutcome<Id>,
     resolved: usize,
+    connector: ConnectorKind,
 ) -> PerRecordOutcome<Id> {
     let parts = outcome.into_parts();
     let mut answers = Vec::with_capacity(
@@ -1514,7 +1517,7 @@ fn stalled_after_resolving<Id: Copy + Ord>(
     }
     stalled.fail(
         Report::new(EmitterWriteError::Publish {
-            connector: "stalled",
+            connector: connector.keyword(),
         })
         .attach_printable(format!(
             "fault injector stalled the emitter after it resolved {resolved} records"
@@ -1979,7 +1982,7 @@ mod tests {
         ));
         outcome.deliver(EmitterRecordId::new(0));
 
-        let stalled = stalled_after_resolving(outcome, 2).into_parts();
+        let stalled = stalled_after_resolving(outcome, 2, ConnectorKind::Kafka).into_parts();
 
         assert_eq!(stalled.delivered, vec![EmitterRecordId::new(0)]);
         assert_eq!(
@@ -2000,6 +2003,11 @@ mod tests {
             emitter_error_message(&error),
             "fault injector stalled the emitter after it resolved 2 records"
         );
+        // The failure names the connector that wrote, as every publish failure does.
+        assert_eq!(
+            error.downcast_ref::<EmitterWriteError>(),
+            Some(&EmitterWriteError::Publish { connector: "KAFKA" })
+        );
     }
 
     #[test]
@@ -2008,7 +2016,9 @@ mod tests {
         let mut outcome = PerRecordOutcome::<EmitterRecordId>::with_capacity(0);
         outcome.deliver(EmitterRecordId::new(0));
 
-        let received = context.received_outcome(0, outcome).into_parts();
+        let received = context
+            .received_outcome(ConnectorKind::Kafka, 0, outcome)
+            .into_parts();
 
         assert_eq!(received.delivered, vec![EmitterRecordId::new(0)]);
         assert!(received.infrastructure_error.is_none());
