@@ -675,7 +675,10 @@ holds no value (`NoValue`) or more than one (`MultipleValues`) where one is read
 that is not a string (`RawRequiresString`). No context quotes the payload: the YAML reader's error
 quotes a scalar its tag cannot type, so `YamlScalarTagConflict` stands beneath `Decode` in its place
 with the scalar's position and tag. `JaqProgramError` keeps the error of a JSON value that cannot
-become a program's input or state beneath `InputConversion` or `StateConversion`. Its `Compile` and
+become a program's input or state beneath `InputConversion` or `StateConversion`, and a jaq value
+with no JSON form keeps the UTF-8 or number-parse error beneath `InvalidJsonText` or
+`InvalidJsonNumber`: their typed fields carry the position for a caller, and only the error beneath
+states it in the rendered chain. Its `Compile` and
 `Eval` variants carry jaq's own description as their reason, with nothing beneath them, because
 jaq's compiler and evaluation errors borrow the program text or hold jaq values and implement no
 error trait; an evaluation's description can quote the values the program failed on. A codec or

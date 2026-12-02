@@ -70,9 +70,9 @@ pub enum JaqProgramError {
     StateConversion,
     #[error("jaq output contains a binary string, which is not valid JSON")]
     BinaryStringNotJson,
-    #[error(
-        "jaq output text is not valid UTF-8 at byte {valid_up_to} with error length {error_len:?}"
-    )]
+    /// A text string is not valid UTF-8. The UTF-8 error beneath states where; the fields carry the
+    /// same position for a caller that acts on it.
+    #[error("jaq output text is not valid UTF-8")]
     InvalidJsonText {
         valid_up_to: usize,
         error_len: Option<usize>,
@@ -82,7 +82,9 @@ pub enum JaqProgramError {
         expected: JaqValueKind,
         found: JaqValueKind,
     },
-    #[error("jaq number is not valid JSON ({issue} at {line}:{column})")]
+    /// A number has no JSON form. The parse error beneath states why; the fields carry its
+    /// category and position for a caller that acts on them.
+    #[error("jaq number is not valid JSON")]
     InvalidJsonNumber {
         issue: JsonNumberIssue,
         line: usize,
@@ -869,6 +871,29 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn a_value_with_no_json_form_leaves_the_conversion_details_to_its_cause() {
+        let text = jaq_value_to_json(JaqVal::utf8_str(Bytes::from_static(b"\xff")))
+            .expect_err("invalid UTF-8 is outside JSON");
+        let Some(utf8) = text.downcast_ref::<std::str::Utf8Error>() else {
+            panic!("the UTF-8 error must stay beneath: {text:?}");
+        };
+        assert_eq!(
+            rendered_chain(&text),
+            format!("jaq output text is not valid UTF-8: {utf8}")
+        );
+
+        let number = jaq_num_to_json(JaqNum::Float(f64::NAN))
+            .expect_err("non-finite numbers are outside JSON");
+        let Some(parse) = number.downcast_ref::<serde_json::Error>() else {
+            panic!("the number's parse error must stay beneath: {number:?}");
+        };
+        assert_eq!(
+            rendered_chain(&number),
+            format!("jaq number is not valid JSON: {parse}")
+        );
     }
 
     #[test]
