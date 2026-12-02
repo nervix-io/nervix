@@ -4107,6 +4107,141 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_rabbitmq_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-emitter-plan"
+invariant = "Queue and exchange names, ordered client entries, and all publishing windows and acknowledgement timeouts read back exactly. A one-record parallel window and a sequential window both read back as sequential."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_rabbitmq_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mqtt_publication_plan/corpus"
+domain_version = 1
+features = []
+id = "mqtt-emitter-publication-plan"
+invariant = "QoS 0 carries no confirmation. QoS 1 and QoS 2 keep their kind and the exact confirmation window and timeout."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_mqtt_publication_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_nats_stream_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "nats-stream-emitter-plan"
+invariant = "The plan keeps the stream and subject names, the ordered client entries, host retry pacing and the exact PubAck window and timeout."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_nats_stream_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_iceberg_commit_plan/corpus"
+domain_version = 1
+features = []
+id = "iceberg-emitter-commit-plan"
+invariant = "The connector commit policy preserves the cadence and full positive count of staged bytes, including the largest count."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_iceberg_commit_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_postgres_conflict_plan/corpus"
+domain_version = 1
+features = []
+id = "postgres-emitter-conflict-plan"
+invariant = "The Postgres connector conflict action preserves each write policy and every conflict target in written order."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_postgres_conflict_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mongodb_conflict_plan/corpus"
+domain_version = 1
+features = []
+id = "mongodb-emitter-conflict-plan"
+invariant = "The MongoDB connector conflict action preserves each write policy and every conflict target in written order."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_mongodb_conflict_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mysql_conflict_plan/corpus"
+domain_version = 1
+features = []
+id = "mysql-emitter-conflict-plan"
+invariant = "The MySQL connector conflict action round-trips each of the three write policies."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_mysql_conflict_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_otel_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "otel-emitter-plan"
+invariant = "The OpenTelemetry plan preserves scope name and version, resource attribute keys and recursive typed literal values, floating-point bits, and the complete metric kind, temporality and metadata."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_otel_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__rabbitmq__properties__bolero_rabbitmq_ingestor_plan/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-ingestor-plan"
+invariant = "A RabbitMQ queue ingestor keeps every part of the host acknowledgement policy and delivers the exact AMQP prefetch. NO ACK, sequential, and parallel delivery retain their behavior through planning and composition."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/ingestors/rabbitmq_properties.rs"
+test = "runtime::ingestors::rabbitmq::properties::bolero_rabbitmq_ingestor_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__zeromq__properties__bolero_zeromq_push_plan_keeps_socket_settings_in_order/corpus"
 domain_version = 1
 features = []
@@ -4197,7 +4332,7 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__emitter_batch_packing__tests__bolero_subdivision_follows_the_documented_rule_for_any_encoding_size/corpus"
+corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_subdivision_follows_the_documented_rule_for_any_encoding_size/corpus"
 domain_version = 3
 features = []
 id = "emitter-batch-subdivision"
@@ -4206,13 +4341,13 @@ manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/emitter_batch_packing.rs"
-test = "runtime::emitter_batch_packing::tests::bolero_subdivision_follows_the_documented_rule_for_any_encoding_size"
+source = "src/runtime/internal_batch_packing.rs"
+test = "runtime::internal_batch_packing::tests::bolero_subdivision_follows_the_documented_rule_for_any_encoding_size"
 test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__emitter_batch_packing__tests__bolero_packed_payloads_hold_their_members_exactly_within_both_limits/corpus"
+corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_packed_payloads_hold_their_members_exactly_within_both_limits/corpus"
 domain_version = 30
 features = []
 id = "emitter-batch-packing"
@@ -4221,8 +4356,8 @@ manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/emitter_batch_packing.rs"
-test = "runtime::emitter_batch_packing::tests::bolero_packed_payloads_hold_their_members_exactly_within_both_limits"
+source = "src/runtime/internal_batch_packing.rs"
+test = "runtime::internal_batch_packing::tests::bolero_packed_payloads_hold_their_members_exactly_within_both_limits"
 test_target = "lib"
 
 [[target]]

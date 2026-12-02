@@ -1481,14 +1481,14 @@ at `tests/`, depends on `httparse`.
 ## Architecture Rules and the Debt Ratchet
 
 [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) owns the complete
-contract matrix, the eleven source-contract annotations, source and compiler scope,
+contract matrix, source-contract annotations, source and compiler scope,
 report identity and reuse, the analysis toolchain and its upgrade, qualification and its CI
 selection, what each form of evidence establishes, and the workaround audit and its review limits.
 
 ### Source contracts
 
 Real Nervix compiler diagnostics, across the complete declared configuration matrix, check Model
-consumption, language dependencies, recurring cluster awaits, node identities, installation state,
+consumption, language and connector dependencies, recurring cluster awaits, node identities, installation state,
 synchronization, failure signatures, discarded outcomes, canonical panic APIs, report-bearing
 tracing fields, integer and `Duration` clamped arithmetic, `Option` and `Result` adapter control
 flow, [numeric policy outside declared settings](#node-settings), [branch collection

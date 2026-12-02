@@ -76,10 +76,10 @@ use nervix_models::{
     OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
     RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
     RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ResourceId, ResourceName, RetryPolicy, RouteConstruction,
-    SchemaFingerprint, SignalingProtocolName, SignalingWireFormat, StructuredMessageError,
-    SubscriptionName, Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy,
-    WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope, message_error_scope,
+    ResolvedParametrizerPartitions, ResourceId, ResourceName, RouteConstruction, SchemaFingerprint,
+    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
+    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateResetScope, message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(
@@ -234,7 +234,6 @@ mod domain_clock;
 mod domain_execution;
 mod domain_rebuild;
 mod domain_stop;
-mod emitter_batch_packing;
 mod emitter_buffer;
 mod emitter_client;
 mod emitter_connectors;
@@ -291,6 +290,9 @@ mod ingestion_time;
 mod ingestor_quiesce;
 mod ingestor_start;
 mod ingestors;
+mod internal_batch;
+mod internal_batch_packing;
+mod internal_batch_payloads;
 mod kafka_offset_state;
 mod kafka_offset_transfer;
 mod kafka_start;
@@ -486,8 +488,8 @@ use emitter_publishing::{
     emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records,
 };
 use emitter_record_writes::{
-    CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayload, PreparedPayloads,
-    PreparedWrite, RowAnswers, RowPreparationViolation, RowRequestBody,
+    CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
+    RowPreparationViolation, RowRequestBody,
 };
 use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
@@ -565,6 +567,7 @@ use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
 };
 use ingestor_start::IngestorRuntime;
+use internal_batch_payloads::{PreparedPayload, PreparedWrite};
 use kafka_offset_state::{
     CommittedUnitOffset, KafkaOffsetSnapshotInstaller, KafkaOffsetStateAssignment,
     KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,

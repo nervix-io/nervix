@@ -22,7 +22,7 @@ use nervix_connector_kafka::{
     KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
     KafkaTopicIngestorSettings,
 };
-use nervix_models::{ClientConfigEntry, IngestAcknowledgement};
+use nervix_models::ClientConfigEntry;
 
 use super::{
     super::*,
@@ -81,8 +81,11 @@ impl IngestorComposition for KafkaTopicIngestorStartPlan {
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
+    fn acknowledgement(&self) -> IngestorAckPolicy {
+        match self.acknowledgement {
+            Some(policy) => policy.host_policy(),
+            None => IngestorAckPolicy::None,
+        }
     }
 
     /// The offsets a domain-offset ingestor reads and commits reach its connector through its host

@@ -95,8 +95,14 @@ A mismatched declaration fails compilation. One exhaustive match on each side se
 a variant carries; the assertion checks its declared identity, while owner tests and public scenarios
 verify its behavior.
 
-Every unit then takes the same steps, in the same order. An ingestor unit's path parses the
-acknowledgement its delivery mode declares, refuses a node without the resolver its entity requires,
+The registry and planners use the vocabulary and the shared contract. The compiler refuses a
+decision that references a crate declaring `nervix::connector(implementation)`, including through
+a renamed import or a type. Each implementation declares that role and `nervix::input(plans)`
+at its crate root. Composition converts the vocabulary and parsed settings of each leaf into the
+connector's own configuration.
+
+Every unit then takes the same steps, in the same order. An ingestor unit's path takes the typed
+acknowledgement policy from its plan, refuses a node without the resolver its entity requires,
 renders the client it reads through with its templates and resource mounts, prepares what its
 connector reaches on this node beyond the shared services, converts its start plan to its
 connector's plan, opens the connector, and pairs it with the host loop and the intake its entity
@@ -2854,6 +2860,12 @@ owns their families and inspection.
 
 ## Emitter boundary
 
+The [internal-batch host](./emitter-batching.md) owns ordered packing, exact size subdivision,
+the source membership of each prepared payload, and the retry limits on work it holds. The
+emitter role supplies its grouping rules and connector adapter, then confirms the source or routes
+a failure when the adapter answers or a retry limit is reached. A query role can hold and retry
+its requests in the same host while handling their result rows itself.
+
 Each committed domain schedule becomes one complete typed execution revision before it reaches the
 host. That revision carries placement, entrypoint and emitter plans, and the exact ownership-handoff
 fingerprint of the committed schedule. It decides one typed emitter execution plan per scheduled
@@ -4917,7 +4929,8 @@ drain boundary. This chapter does not redefine those output formats.
 3. For a new integration, add one crate under `crates/connectors/` with its ownership header,
    driver dependencies, and ingestor or emitter contract implementation, with one entity module,
    concrete type and named
-   configuration per entity. An additional entity extends that crate; host-owned endpoint and
+   configuration per entity. Mark the crate with `nervix::input(plans)` and
+   `nervix::connector(implementation)`. An additional entity extends that crate. Host-owned endpoint and
    native-client entities retain their declared host boundary. Declare `IngestorConnector::KIND`
    or the emitter's `KIND` and `EmitterLifecycle::kind()`, and add the plan-to-implementation
    compile-time assertion beside its plan conversion in the server. Derive labels from the vocabulary

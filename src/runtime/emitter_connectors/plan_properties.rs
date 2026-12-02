@@ -1,0 +1,364 @@
+//! Generated evidence for the vocabulary values converted at emitter composition.
+//!
+//! Layer: harness.
+//! - **Owns.** Reading the connector plan's values back into the vocabulary that declared them.
+//! - **Depends on.** The bounded vocabulary generator and the production connector conversions.
+//! - **Must not know.** Live connectors or how the node schedules and admits a publish.
+
+use nervix_arbitrary::{Arbitrary, Domain};
+use nervix_connector::{BrokerPublishingMode, ParsedRetryPolicy, ResolvedClientConfig};
+use nervix_connector_mongodb::MongoDbConflictAction as MongoAction;
+use nervix_connector_mqtt::MqttPublishingMode;
+use nervix_connector_mysql::MySqlConflictAction as MySqlAction;
+use nervix_connector_otel::{OtelAggregationTemporality, OtelLiteral, OtelMetricKind};
+use nervix_connector_postgres::PostgresConflictAction as PgAction;
+
+use super::{
+    super::*,
+    broker_publication_properties::{Acknowledgement, BrokerCase, CASE_BYTES},
+};
+use crate::runtime::test_fixtures::named;
+
+const CASES: usize = 256;
+
+fn client(case: &BrokerCase) -> EmitterClientSpec {
+    EmitterClientSpec {
+        name: named("publisher"),
+        config: ResolvedClientConfig {
+            entries: case.config.clone(),
+            mounts: None,
+        },
+    }
+}
+
+#[test]
+fn bolero_rabbitmq_emitter_plan() {
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let case = BrokerCase::read(&mut generator);
+            let queue: nervix_models::RabbitMqQueueName = generator.rabbitmq_queue_name();
+            let exchange: nervix_models::RabbitMqExchangeName = generator.rabbitmq_exchange_name();
+            let expected_ack = case.declares((), false).acknowledgement;
+
+            let queue_config = RabbitMqQueueEmitterPlan {
+                client: client(&case),
+                queue: queue.clone(),
+                publication: case.publication(),
+                batch: None,
+            }
+            .connector_config();
+            assert_eq!(queue_config.config, case.config);
+            assert_eq!(queue_config.queue, queue);
+            assert_eq!(Acknowledgement::read_back(queue_config.mode), expected_ack);
+
+            let exchange_config = RabbitMqExchangeEmitterPlan {
+                client: client(&case),
+                exchange: exchange.clone(),
+                publication: case.publication(),
+                batch: None,
+            }
+            .connector_config();
+            assert_eq!(exchange_config.config, case.config);
+            assert_eq!(exchange_config.exchange, exchange);
+            assert_eq!(
+                Acknowledgement::read_back(exchange_config.mode),
+                expected_ack
+            );
+        });
+}
+
+#[test]
+fn bolero_mqtt_publication_plan() {
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let mut case = BrokerCase::read(&mut generator);
+            case.acknowledged = true;
+            let expected = case.declares((), false).acknowledgement;
+            let confirmation = case.confirmation();
+            assert!(matches!(
+                MqttPublication::Qos0.connector_mode(),
+                MqttPublishingMode::Qos0
+            ));
+            let MqttPublishingMode::Qos1(ack) =
+                MqttPublication::Qos1(confirmation).connector_mode()
+            else {
+                panic!("QoS 1 must keep its confirmed delivery plan");
+            };
+            assert_eq!(
+                Acknowledgement::read_back(BrokerPublishingMode::Ack(ack)),
+                expected
+            );
+            let MqttPublishingMode::Qos2(ack) =
+                MqttPublication::Qos2(confirmation).connector_mode()
+            else {
+                panic!("QoS 2 must keep its confirmed delivery plan");
+            };
+            assert_eq!(
+                Acknowledgement::read_back(BrokerPublishingMode::Ack(ack)),
+                expected
+            );
+        });
+}
+
+#[test]
+fn bolero_nats_stream_emitter_plan() {
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let mut case = BrokerCase::read(&mut generator);
+            case.acknowledged = true;
+            let stream = generator.nats_stream_name();
+            let subject = generator.nats_publication_subject_name();
+            let retry = ParsedRetryPolicy {
+                backoff: Duration::from_millis(10),
+                max_backoff: case.confirmation().timeout.max(Duration::from_millis(10)),
+            };
+            let opened = NatsStreamEmitterPlan {
+                client: client(&case),
+                stream: stream.clone(),
+                subject: subject.clone(),
+                confirmation: case.confirmation(),
+                batch: None,
+            }
+            .connector_config(retry);
+            assert_eq!(opened.config, case.config);
+            assert_eq!(opened.stream, stream);
+            assert_eq!(opened.subject, subject);
+            assert_eq!(opened.retry_policy, retry);
+            assert_eq!(
+                Acknowledgement::read_back(BrokerPublishingMode::Ack(opened.confirmation)),
+                case.declares((), false).acknowledgement,
+            );
+        });
+}
+
+#[test]
+fn bolero_iceberg_commit_plan() {
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let committed_size = generator.positive_u64();
+            let case = BrokerCase::read(&mut generator);
+            let plan = IcebergCommitPlan {
+                interval: case.confirmation().timeout,
+                max_size: committed_size,
+            };
+            let connector = plan.connector_policy();
+            let read_back = IcebergCommitPlan {
+                interval: connector.interval,
+                max_size: NonZeroU64::new(connector.max_size)
+                    .assured("the plan's limit is a positive whole byte count"),
+            };
+            assert_eq!(read_back, plan);
+        });
+}
+
+fn conflict_targets(generator: &mut Arbitrary<'_>) -> Vec<String> {
+    let count = generator.entropy().byte() % 4;
+    (0..=count)
+        .map(|index| format!("key_{index}_{}", generator.entropy().byte()))
+        .collect()
+}
+
+#[test]
+fn bolero_postgres_conflict_plan() {
+    use nervix_models::PostgresConflictAction as Declared;
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let targets = conflict_targets(&mut generator);
+            for policy in [
+                Declared::None,
+                Declared::DoNothing {
+                    target: targets.clone(),
+                },
+                Declared::DoUpdate { target: targets },
+            ] {
+                let read_back = match PostgresTableEmitterPlan::connector_conflict_action(&policy) {
+                    PgAction::None => Declared::None,
+                    PgAction::DoNothing { target } => Declared::DoNothing { target },
+                    PgAction::DoUpdate { target } => Declared::DoUpdate { target },
+                };
+                assert_eq!(read_back, policy);
+            }
+        });
+}
+
+#[test]
+fn bolero_mongodb_conflict_plan() {
+    use nervix_models::MongoDbConflictAction as Declared;
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let targets = conflict_targets(&mut generator);
+            for policy in [
+                Declared::None,
+                Declared::DoNothing {
+                    target: targets.clone(),
+                },
+                Declared::DoUpdate { target: targets },
+            ] {
+                let read_back =
+                    match MongoDbCollectionEmitterPlan::connector_conflict_action(&policy) {
+                        MongoAction::None => Declared::None,
+                        MongoAction::DoNothing { target } => Declared::DoNothing { target },
+                        MongoAction::DoUpdate { target } => Declared::DoUpdate { target },
+                    };
+                assert_eq!(read_back, policy);
+            }
+        });
+}
+
+#[test]
+fn bolero_mysql_conflict_plan() {
+    use nervix_models::MySqlConflictAction as Declared;
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let policy =
+                generator
+                    .entropy()
+                    .pick([Declared::None, Declared::DoNothing, Declared::DoUpdate]);
+            let read_back = match MySqlTableEmitterPlan::connector_conflict_action(&policy) {
+                MySqlAction::None => Declared::None,
+                MySqlAction::DoNothing => Declared::DoNothing,
+                MySqlAction::DoUpdate => Declared::DoUpdate,
+            };
+            assert_eq!(read_back, policy);
+        });
+}
+
+fn resource_value(generator: &mut Arbitrary<'_>, depth: u8) -> OtelResourceValue {
+    match generator.entropy().byte() % 6 {
+        0 => OtelResourceValue::I64(i64::from(generator.entropy().byte())),
+        1 => OtelResourceValue::F64(-f64::from(generator.entropy().byte())),
+        2 => OtelResourceValue::Bool(generator.entropy().flag()),
+        3 => OtelResourceValue::String(generator.string()),
+        4 if depth > 0 => {
+            let count = generator.entropy().byte() % 4;
+            let child_depth = depth
+                .checked_sub(1)
+                .assured("the root still has a child level");
+            let values = (0..count)
+                .map(|_| resource_value(generator, child_depth))
+                .collect();
+            OtelResourceValue::Array(values)
+        }
+        _ if depth == 2 => OtelResourceValue::Null,
+        _ => OtelResourceValue::I64(i64::MIN),
+    }
+}
+
+fn assert_same_resource(declared: &OtelResourceValue, connector: &OtelLiteral) {
+    match (declared, connector) {
+        (OtelResourceValue::I64(left), OtelLiteral::I64(right)) => assert_eq!(left, right),
+        (OtelResourceValue::F64(left), OtelLiteral::F64(right)) => {
+            assert_eq!(left.to_bits(), right.to_bits())
+        }
+        (OtelResourceValue::Bool(left), OtelLiteral::Bool(right)) => assert_eq!(left, right),
+        (OtelResourceValue::String(left), OtelLiteral::String(right)) => assert_eq!(left, right),
+        (OtelResourceValue::Array(left), OtelLiteral::Array(right)) => {
+            assert_eq!(left.len(), right.len());
+            for (left, right) in left.iter().zip(right) {
+                assert_same_resource(left, right);
+            }
+        }
+        (OtelResourceValue::Null, OtelLiteral::Null) => {}
+        (left, right) => panic!("resource literal changed from {left:?} to {right:?}"),
+    }
+}
+
+#[test]
+fn bolero_otel_emitter_plan() {
+    use nervix_models::{
+        OtelAggregationTemporality as DeclaredTemporality, OtelMetricKind as DeclaredKind,
+    };
+    fn temporality(value: OtelAggregationTemporality) -> DeclaredTemporality {
+        match value {
+            OtelAggregationTemporality::Delta => DeclaredTemporality::Delta,
+            OtelAggregationTemporality::Cumulative => DeclaredTemporality::Cumulative,
+        }
+    }
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let scope = nervix_models::OtelScope {
+                name: generator.string(),
+                version: generator.entropy().flag().then(|| generator.string()),
+            };
+            let opened_scope = OtelExportPlan::connector_scope(&scope);
+            assert_eq!(opened_scope.name, scope.name);
+            assert_eq!(opened_scope.version, scope.version);
+
+            let attribute = OtelResourcePlan {
+                key: generator.string(),
+                value: resource_value(&mut generator, 2),
+            };
+            let opened_attribute = attribute.connector_attribute();
+            assert_eq!(opened_attribute.key, attribute.key);
+            assert_same_resource(&attribute.value, &opened_attribute.value);
+
+            let declared_time = generator
+                .entropy()
+                .pick([DeclaredTemporality::Delta, DeclaredTemporality::Cumulative]);
+            let mut metric = nervix_models::OtelMetric {
+                name: generator.string(),
+                unit: generator.string(),
+                description: generator.entropy().flag().then(|| generator.string()),
+                kind: DeclaredKind::Gauge,
+            };
+            for kind in [
+                DeclaredKind::Gauge,
+                DeclaredKind::Sum {
+                    monotonic: generator.entropy().flag(),
+                    temporality: declared_time,
+                },
+                DeclaredKind::Histogram {
+                    temporality: declared_time,
+                },
+            ] {
+                metric.kind = kind;
+                let opened_metric = OtelMetricsEmitterPlan::connector_metric(&metric);
+                let kind = match opened_metric.kind {
+                    OtelMetricKind::Gauge => DeclaredKind::Gauge,
+                    OtelMetricKind::Sum {
+                        monotonic,
+                        temporality: value,
+                    } => DeclaredKind::Sum {
+                        monotonic,
+                        temporality: temporality(value),
+                    },
+                    OtelMetricKind::Histogram { temporality: value } => DeclaredKind::Histogram {
+                        temporality: temporality(value),
+                    },
+                };
+                assert_eq!(
+                    nervix_models::OtelMetric {
+                        name: opened_metric.name,
+                        unit: opened_metric.unit,
+                        description: opened_metric.description,
+                        kind,
+                    },
+                    metric
+                );
+            }
+        });
+}

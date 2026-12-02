@@ -12,7 +12,9 @@
 )]
 
 use nervix_connector::EmitterStartResult;
-use nervix_connector_mqtt::{MqttDefaultClientId, MqttTopicEmitter, MqttTopicEmitterConfig};
+use nervix_connector_mqtt::{
+    MqttDefaultClientId, MqttPublishingMode, MqttTopicEmitter, MqttTopicEmitterConfig,
+};
 
 use super::{
     super::*,
@@ -36,7 +38,7 @@ impl EmitterComposition for MqttTopicEmitterPlan {
         Ok(MqttTopicEmitterConfig {
             config: self.client.config.entries.clone(),
             topic: self.topic.clone(),
-            mode: self.mode,
+            mode: self.publication.connector_mode(),
             retry_policy: unit.plan.retry_policy,
             retry_settings: unit.context.runtime.inner.connector_host.retry,
             default_client_id: MqttDefaultClientId::for_emitter(
@@ -44,5 +46,19 @@ impl EmitterComposition for MqttTopicEmitterPlan {
                 &unit.context.emitter,
             ),
         })
+    }
+}
+
+impl MqttPublication {
+    pub(super) fn connector_mode(self) -> MqttPublishingMode {
+        match self {
+            Self::Qos0 => MqttPublishingMode::Qos0,
+            Self::Qos1(confirmation) => {
+                MqttPublishingMode::Qos1(confirmation.connector_confirmation())
+            }
+            Self::Qos2(confirmation) => {
+                MqttPublishingMode::Qos2(confirmation.connector_confirmation())
+            }
+        }
     }
 }
