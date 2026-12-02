@@ -1233,14 +1233,15 @@ operator cancellation as a proven timeout. Both remain transient publish failure
 rejection or exposed server response text.
 
 Redis refuses a command with an error reply, which stays the driver's typed `RedisError` beneath the
-crate's own context. The crate classifies it once, by its prefix or by a declared text of a reply
-whose prefix is `ERR`, against the [outcomes](connector-contract.md#failure-and-observation) the
-emitter's vocabulary declares. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
+crate's own context. The crate classifies it by its prefix or by a declared text of a reply whose
+prefix is `ERR`. The ingestor and emitter each use their own
+[outcome declaration](connector-contract.md#failure-and-observation). The command pool uses the
+emitter's declaration. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
 resumes or reads, `EmitterWriteError::Misconfigured` for a publish or the checkout before it, and
-`EmitterOpenError::DestinationMisconfigured`, attached to the pool's failure, for a refusal while the
-pool opens. Redis's prefix is attached to the failure as its `ExternalErrorCode` in each case, and the
-host keeps it while the emitter is unavailable. A size refusal is a record rejection of the `publish` operation with the class
-`destination_limit`. Any other reply keeps the failed operation's own context and is transient.
+`EmitterOpenError::DestinationMisconfigured` on the pool's failure if Redis refuses the open.
+Emitter failures carry Redis's prefix as their `ExternalErrorCode`, which the host keeps while the
+emitter is unavailable. A size refusal is a record rejection of the `publish` operation with the
+class `destination_limit`. Other replies keep the failed operation's own context and are transient.
 `DESCRIBE` shows the reply as the driver prints it, such as `NoPerm: No permissions to access a
 channel`.
 

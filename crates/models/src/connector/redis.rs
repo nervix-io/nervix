@@ -163,6 +163,29 @@ const REDIS_PUBSUB_METADATA: IngestorMetadataDeclaration = IngestorMetadataDecla
     IngestorMetadataField::new("pattern", IngestorMetadataType::String),
 ]);
 
+const NOAUTH: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("NOAUTH"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const WRONGPASS: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("WRONGPASS"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const NOPERM: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Code("NOPERM"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const AUTH_WITH_NO_DEFAULT_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Text(
+        "called without any password configured for the default user",
+    ),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+const AUTH_WITH_NO_SERVER_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcomeDeclaration {
+    answer: ExternalResponseCode::Text("client sent auth, but no password is set"),
+    outcome: ConnectorOutcome::Misconfiguration,
+};
+
 /// What the connector of a REDIS PUBSUB ingestor holds and how long it waits.
 const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
@@ -260,6 +283,14 @@ impl IngestorDeclaration for RedisPubSubIngestor {
     };
 
     const ALTERNATIVE_LOCATORS: &'static [LocatorDeclaration] = &[PATTERN_LOCATOR];
+
+    const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[
+        NOAUTH,
+        WRONGPASS,
+        NOPERM,
+        AUTH_WITH_NO_DEFAULT_PASSWORD,
+        AUTH_WITH_NO_SERVER_PASSWORD,
+    ];
 }
 
 impl IngestorEntityBody for RedisPubSubIngestor {
@@ -362,34 +393,17 @@ pub struct RedisPubSubEmitter {
     pub channel: RedisChannelName,
 }
 
-/// Redis Pub/Sub uses these replies to classify failures on both sides of a channel.
+/// Replies the Redis Pub/Sub emitter and its command pool classify.
 pub const REDIS_PUBSUB_EXTERNAL_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
     space: "Redis error prefix",
     form: "the upper-case word the server's error reply begins with",
     example: "ERR",
     outcomes: &[
-        ExternalOutcomeDeclaration {
-            answer: ExternalResponseCode::Code("NOAUTH"),
-            outcome: ConnectorOutcome::Misconfiguration,
-        },
-        ExternalOutcomeDeclaration {
-            answer: ExternalResponseCode::Code("WRONGPASS"),
-            outcome: ConnectorOutcome::Misconfiguration,
-        },
-        ExternalOutcomeDeclaration {
-            answer: ExternalResponseCode::Code("NOPERM"),
-            outcome: ConnectorOutcome::Misconfiguration,
-        },
-        ExternalOutcomeDeclaration {
-            answer: ExternalResponseCode::Text(
-                "called without any password configured for the default user",
-            ),
-            outcome: ConnectorOutcome::Misconfiguration,
-        },
-        ExternalOutcomeDeclaration {
-            answer: ExternalResponseCode::Text("client sent auth, but no password is set"),
-            outcome: ConnectorOutcome::Misconfiguration,
-        },
+        NOAUTH,
+        WRONGPASS,
+        NOPERM,
+        AUTH_WITH_NO_DEFAULT_PASSWORD,
+        AUTH_WITH_NO_SERVER_PASSWORD,
         ExternalOutcomeDeclaration {
             answer: ExternalResponseCode::Text("protocol error: invalid bulk length"),
             outcome: ConnectorOutcome::RecordRejection,

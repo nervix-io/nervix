@@ -2375,6 +2375,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured |
 | Buffers | messages read ahead of intake: set by subscription_buffer_messages; when full, holds back what fills it |
 | Network waits | subscription: name resolution, address attempts, TLS, Redis setup and SUBSCRIBE or PSUBSCRIBE: `connect_timeout_ms`; 30s when omitted<br>idle subscription activity, including its PING probe: `idle_timeout_ms`; required |
 | Driver limits | Redis closes a subscription whose unsent messages pass the server's client-output-buffer-limit for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60 seconds; the messages it held are lost. |
@@ -2488,10 +2489,10 @@ expected payload sizes.
 On its connection the ingestor logs in with `AUTH`, or with `HELLO` over RESP3, sends `SELECT` when
 `addr` names a database other than 0, subscribes with `SUBSCRIBE` or `PSUBSCRIBE`, and later sends the
 idle `PING`. Redis refuses any of them with an error reply: a prefix, such as `NOPERM`, then a text.
-The three prefixes and the two texts of an `ERR` reply that the
-[`REDIS PUBSUB` emitter declares](connector-capabilities.md#redis-pubsub-emit) as misconfigured mean
-the same to an ingestor, and every other reply is transient. No reply rejects a record, because a
-subscription sends none.
+The ingestor classifies the three prefixes and the two `ERR` texts below as misconfigured. It reads
+the declaration that also supplies the **External outcomes** row in the [Redis Pub/Sub ingest
+table](connector-capabilities.md#redis-pubsub-ingest). Other replies are transient. The subscription
+only receives records, so these failures describe its connection to Redis.
 
 | What the subscription met | Shown as | `<failure>` |
 | --- | --- | --- |
