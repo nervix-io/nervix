@@ -249,6 +249,7 @@ impl ContractCompiler {
             return Ok(());
         }
         let callees = [
+            "architecture_connector",
             "architecture_metadata",
             "architecture_foreign",
             "error_replacement_metadata",
@@ -294,6 +295,9 @@ impl ContractCompiler {
                 continue;
             }
             let callee = match name.as_str() {
+                "architecture_connector_allowed" | "architecture_connector_use" => {
+                    Some("architecture_connector")
+                }
                 "architecture_metadata_use" => Some("architecture_metadata"),
                 "architecture_foreign_use" => Some("architecture_foreign"),
                 "error_replacement_metadata_allowed" | "error_replacement_metadata_rejected" => {

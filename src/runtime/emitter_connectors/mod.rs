@@ -31,6 +31,12 @@ mod mqtt;
 mod mysql;
 mod nats;
 mod otel;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "verifies the connector plan conversions")
+)]
+mod plan_properties;
 mod postgres;
 mod pulsar;
 mod rabbitmq;
@@ -288,8 +294,9 @@ mod tests {
     fn mapping(expression: &str) -> MappedValuesPlan {
         MappedValuesPlan::decide(
             &named("output"),
-            "ClickHouse",
-            "clickhouse",
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
             &[nervix_models::EmitterValueMapping {
                 column: "mapped".to_string(),
                 expression: crate::runtime::test_fixtures::expression(expression),

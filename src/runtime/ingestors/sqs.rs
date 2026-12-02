@@ -14,9 +14,10 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
+use nervix_connector::{
+    IngestorAckPolicy, IngestorConnector as _, IngestorHost, ResolvedClientConfig,
+};
 use nervix_connector_sqs::{SqsQueueIngestor, SqsQueueIngestorPlan};
-use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
@@ -38,8 +39,8 @@ impl IngestorComposition for SqsQueueIngestorStartPlan {
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
+    fn acknowledgement(&self) -> IngestorAckPolicy {
+        self.acknowledgement.host_policy()
     }
 
     async fn connector_plan(

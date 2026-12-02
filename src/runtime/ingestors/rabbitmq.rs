@@ -13,17 +13,19 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
+use nervix_connector::{
+    IngestorAckPolicy, IngestorConnector as _, IngestorHost, ResolvedClientConfig,
+};
 use nervix_connector_rabbitmq::{
     RabbitMqConsumerMode, RabbitMqQueueIngestor, RabbitMqQueueIngestorPlan,
 };
-use nervix_models::{IngestAcknowledgement, RabbitMqIngestMode};
 
 use super::{
     super::*,
     IngestorStartError,
     composition::{BrokerLoop, ComposedUnit, IngestorComposition},
 };
+use crate::registry::BrokerAcknowledgement;
 
 const _: () = assert!(matches!(
     RabbitMqQueueIngestor::KIND,
@@ -39,8 +41,11 @@ impl IngestorComposition for RabbitMqQueueIngestorStartPlan {
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
+    fn acknowledgement(&self) -> IngestorAckPolicy {
+        match self.acknowledgement {
+            Some(policy) => policy.host_policy(),
+            None => IngestorAckPolicy::None,
+        }
     }
 
     async fn connector_plan(
@@ -49,15 +54,7 @@ impl IngestorComposition for RabbitMqQueueIngestorStartPlan {
         client: ResolvedClientConfig,
         _host: &IngestorHost,
     ) -> error_stack::Result<RabbitMqQueueIngestorPlan, IngestorStartError> {
-        let consumer_mode = match &self.mode {
-            RabbitMqIngestMode::NoAck => RabbitMqConsumerMode::NoAck,
-            RabbitMqIngestMode::AckSequential { .. } => RabbitMqConsumerMode::Ack {
-                prefetch: std::num::NonZeroU16::MIN,
-            },
-            RabbitMqIngestMode::AckParallel { max, .. } => {
-                RabbitMqConsumerMode::Ack { prefetch: *max }
-            }
-        };
+        let consumer_mode = self.consumer_mode();
         Ok(RabbitMqQueueIngestorPlan::new(
             client.entries,
             self.queue,
@@ -66,3 +63,25 @@ impl IngestorComposition for RabbitMqQueueIngestorStartPlan {
         ))
     }
 }
+
+impl RabbitMqQueueIngestorStartPlan {
+    fn consumer_mode(&self) -> RabbitMqConsumerMode {
+        match self.acknowledgement {
+            None => RabbitMqConsumerMode::NoAck,
+            Some(BrokerAcknowledgement::Sequential { .. }) => RabbitMqConsumerMode::Ack {
+                prefetch: std::num::NonZeroU16::MIN,
+            },
+            Some(BrokerAcknowledgement::Parallel { max, .. }) => {
+                RabbitMqConsumerMode::Ack { prefetch: max }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "verifies the declared RabbitMQ delivery plan")
+)]
+#[path = "rabbitmq_properties.rs"]
+mod properties;

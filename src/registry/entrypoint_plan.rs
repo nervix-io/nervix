@@ -93,6 +93,8 @@ pub(crate) enum EntrypointPlanError {
         clause: &'static str,
         value: String,
     },
+    #[error("ingestor '{ingestor}' declares an invalid transport delivery policy")]
+    InvalidTransportDelivery { ingestor: IngestorName },
     #[error("endpoint ingestor '{ingestor}' declares invalid {clause} '{value}'")]
     InvalidEndpointDuration {
         ingestor: IngestorName,
