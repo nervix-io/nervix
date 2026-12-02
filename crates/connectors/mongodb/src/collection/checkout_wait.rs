@@ -41,6 +41,11 @@ pub(super) fn on_event(event: CmapEvent) {
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "converts and polls the MongoDB driver's operation, whose \
+                               connection checkout and command execution are owned by the driver")
+)]
 pub(super) async fn observe<O: IntoFuture>(
     lease: &PooledClientLease<MongoDbClient>,
     operation: O,
