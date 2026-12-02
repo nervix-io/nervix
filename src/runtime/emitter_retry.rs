@@ -21,7 +21,7 @@ use nervix_connector::{
 };
 use nervix_models::ExternalErrorCode;
 
-use super::{emitter_buffer::GiveUpClock, *};
+use super::{internal_batch::GiveUpClock, *};
 
 /// Why an emitter's acknowledgement beat always fits the monotonic clock.
 const ACK_ALIVE_BEAT_FITS: &str = "the installed alive interval is a validated cluster parameter \
@@ -389,13 +389,6 @@ pub(super) struct GivenUpWork {
     pub(super) external_code: Option<ExternalErrorCode>,
 }
 
-/// The deadline that marks the current instant, which a give-up clock is compared against.
-fn give_up_now() -> PhysicalDeadline {
-    PhysicalDeadlineCapability::operational()
-        .after(Duration::ZERO)
-        .assured("the current instant is within the monotonic clock range it was read from")
-}
-
 impl EmitterGiveUp {
     pub(super) fn new(limit: Option<Duration>) -> Self {
         Self {
@@ -409,23 +402,7 @@ impl EmitterGiveUp {
     /// The clock an attempt failing now starts: the limit from now, or a clock that never ends when
     /// the limit reaches past every instant the monotonic clock reports. Absent without a limit.
     pub(super) fn started_clock(&self) -> Option<GiveUpClock> {
-        let limit = self.limit?;
-        let clock = match PhysicalDeadlineCapability::operational().after(limit) {
-            Ok(deadline) => GiveUpClock::Until(deadline),
-            Err(_) => GiveUpClock::Unreachable,
-        };
-        Some(clock)
-    }
-
-    /// Whether `clock` has run out by now.
-    pub(super) fn has_run_out(clock: GiveUpClock) -> bool {
-        match clock {
-            GiveUpClock::Until(deadline) => {
-                PhysicalDeadlineCapability::operational().is_reached(deadline)
-            }
-            GiveUpClock::RanOut => true,
-            GiveUpClock::NotStarted | GiveUpClock::Unreachable => false,
-        }
+        self.limit.map(GiveUpClock::started)
     }
 
     /// Records an attempt that failed while `buffer` held its batches: their clocks start unless
@@ -474,7 +451,7 @@ impl EmitterGiveUp {
         if self.limit.is_none() {
             return;
         }
-        let given_up = buffer.take_given_up(give_up_now()).await;
+        let given_up = buffer.take_given_up(GiveUpClock::now()).await;
         self.given_up.extend(given_up);
     }
 
@@ -483,19 +460,6 @@ impl EmitterGiveUp {
     pub(super) fn collect_staged(&mut self, acks: Option<EmitterRecordAcknowledgements>) {
         if let Some(acks) = acks {
             self.given_up_staged.push(acks);
-        }
-    }
-
-    /// Waits until the give-up `deadline`, or for ever without one. A retry's wait races this, so
-    /// it ends no later than the next give-up.
-    pub(super) async fn until_run_out(deadline: Option<PhysicalDeadline>) {
-        match deadline {
-            Some(deadline) => {
-                PhysicalDeadlineCapability::operational()
-                    .wait_until(deadline)
-                    .await;
-            }
-            None => std::future::pending::<()>().await,
         }
     }
 
@@ -612,10 +576,11 @@ mod tests {
 
     use super::*;
     use crate::runtime::{
-        internal_batch_packing::BatchEnvelope,
         emitter_buffer::EmitterPublication,
+        emitter_envelope::BatchEnvelope,
         emitter_publishing::emitter_publish_failure,
-        emitter_record_writes::{EncodedPayload, PreparedPayload},
+        emitter_record_writes::EncodedPayload,
+        internal_batch_payloads::PreparedPayload,
         test_fixtures::{emitter_context, input_batch, input_batch_with},
     };
 

@@ -24,7 +24,7 @@ use nervix_connector::{
     MappedEmitterRows, RowEmitter, RowRequestEmitter,
 };
 
-use super::{emitter_record_writes::PreparedContent as _, *};
+use super::{internal_batch_payloads::PreparedContent as _, *};
 
 /// Why an emitter's `VALUES` mapping did not compile. The VM's own failure is beneath, and the
 /// emitter that starts the emitter names itself and its domain in the contexts above.

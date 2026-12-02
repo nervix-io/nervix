@@ -1,19 +1,13 @@
-//! Packing selected rows from successive Arrow carriers into bounded batch payloads.
+//! Pack source rows into ordered, byte-bounded payloads for an external operation.
 //!
 //! Layer: data plane.
+//! - **Owns.** Grouping compatible source rows in order, encoding and subdividing bounded
+//!   candidates, and keeping each answer associated with its original source positions.
+//! - **Depends on.** Typed count and size limits, carrier identity, a role's grouping value and
+//!   the codec or native encoder that measures a candidate.
+//! - **Must not know.** Which connector sends a payload, how it answers, or which work is retried.
 //!
-//! - **Owns.** Preparing selected rows as batch members across carriers, taking candidates in
-//!   source order up to `MAX MESSAGES` while their members stay batch-compatible, halving one whose
-//!   encoding reached `MAX SIZE`, and the outcome every row ends with: a member of one payload,
-//!   rejected alone, or rejected together with the candidate it shared a failed container with.
-//! - **Depends on.** The emitter's compiled codec, which prepares members and encodes containers,
-//!   and its declared batching policy, with source relay and branch identity.
-//! - **Must not know.** Which emitter publishes a payload, how its members are acknowledged, or when
-//!   the emitter flushes.
-//!
-//! Packing is synchronous so that it runs wherever the codec's own execution policy requires: a
-//! codec with jaq transformations is packed on the node's extension workers, inside the same job
-//! that runs its transformations.
+//! Packing is synchronous so the role can drive it on the workers its encoder requires.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,35 +18,31 @@ use std::num::NonZeroUsize;
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{EmitterRecordPosition, RecordDestination, RecordEnvelope};
-use nervix_models::{EmitterBatchPolicy, RelayName};
+use nervix_models::{BatchMessageLimit, PayloadSizeLimit, RelayName};
 use nervix_primitives::sync::Arc;
 
-use super::{BranchKey, EmitterHeaders};
+use super::{
+    BranchKey,
+    internal_batch::{BatchRole, InternalBatchHost, MemberPosition},
+};
 use crate::runtime_schema::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding, CodecError,
     CompiledCodec, PayloadLimitExceeded, RuntimeRecordBatch,
 };
 
-/// What a batch payload carries once for every member: the message key, the written headers, the
-/// ordering group and what the emitter's envelope clauses and properties set. Records that differ
-/// in any of them never share a batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BatchEnvelope {
-    pub(super) destination: Option<Arc<RecordDestination>>,
-    pub(super) headers: EmitterHeaders,
-    pub(super) message_group: Option<String>,
-    /// What the emitter's envelope clauses and properties set on the record, absent where the
-    /// emitter writes none. The batch the member came from holds it, and the payload shares it.
-    pub(super) clauses: Option<Arc<RecordEnvelope>>,
+/// The admitted message count and byte size of a candidate.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BatchLimits {
+    pub(super) max_messages: BatchMessageLimit,
+    pub(super) max_size: PayloadSizeLimit,
 }
 
 /// One row of a carrier, or a rejected row that seals the current payload.
 #[derive(Debug)]
-pub(super) enum PackingRow {
+pub(super) enum PackingRow<Group> {
     Ready {
-        position: EmitterRecordPosition,
-        envelope: BatchEnvelope,
+        position: MemberPosition,
+        group: Group,
     },
     Seal,
 }
@@ -60,138 +50,143 @@ pub(super) enum PackingRow {
 /// One Arrow carrier and the rows selected from it. Its Arc'd columns stay intact while the codec
 /// reads row views; neither the host nor the packer copies a row into a field map.
 #[derive(Debug)]
-pub(super) struct PackingCarrier {
+pub(super) struct PackingCarrier<Group> {
     pub(super) source_relay: RelayName,
     pub(super) branch_key: Option<BranchKey>,
     pub(super) batch: Arc<RuntimeRecordBatch>,
-    pub(super) rows: Vec<PackingRow>,
+    pub(super) rows: Vec<PackingRow<Group>>,
 }
 
 /// One payload a candidate was encoded into, with the rows it carries in packing order.
 #[derive(Debug)]
-pub(super) struct BatchPayload {
-    pub(super) rows: Vec<EmitterRecordPosition>,
-    pub(super) envelope: BatchEnvelope,
+pub(super) struct BatchPayload<Group> {
+    pub(super) rows: Vec<MemberPosition>,
+    pub(super) group: Group,
     pub(super) payload: Vec<u8>,
 }
 
 /// How packing ended for one row, or for the rows of one candidate.
 #[derive(Debug)]
-pub(super) enum PackedOutcome {
+pub(super) enum PackedOutcome<Group> {
     /// The rows are the members of one payload.
-    Payload(BatchPayload),
+    Payload(BatchPayload<Group>),
     /// The row's member value could not be produced, so it is rejected alone before packing.
     MemberFailed {
-        position: EmitterRecordPosition,
+        position: MemberPosition,
         error: Report<CodecError>,
     },
     /// The row alone still exceeds `MAX SIZE` after a bounded encoding of it.
     Oversize {
-        position: EmitterRecordPosition,
+        position: MemberPosition,
         exceeded: PayloadLimitExceeded,
     },
     /// The container of the candidate these rows formed could not be produced, so they fail
     /// together. The report keeps the evaluation or writer failure beneath the reason.
     ContainerFailed {
-        rows: Vec<EmitterRecordPosition>,
+        rows: Vec<MemberPosition>,
         error: Report<BatchContainerError>,
     },
 }
 
-/// Everything packing the emitter's currently released carriers produced.
-#[derive(Debug, Default)]
-pub(super) struct BufferedBatchPacking {
-    pub(super) outcomes: Vec<PackedOutcome>,
+/// Everything packing the released carriers produced.
+#[derive(Debug)]
+pub(super) struct BufferedBatchPacking<Group> {
+    pub(super) outcomes: Vec<PackedOutcome<Group>>,
     /// How many candidates were re-encoded because an encoding reached `MAX SIZE`.
     pub(super) subdivisions: u64,
 }
 
 /// A row prepared as a batch member.
-struct PreparedMember<'a> {
-    position: EmitterRecordPosition,
+struct PreparedMember<'a, Group> {
+    position: MemberPosition,
     source_relay: &'a RelayName,
     branch_key: &'a Option<BranchKey>,
-    envelope: &'a BatchEnvelope,
+    group: &'a Group,
     member: BatchMember,
 }
 
-impl PreparedMember<'_> {
+impl<Group: Eq> PreparedMember<'_, Group> {
     fn shares_batch_with(&self, other: &Self) -> bool {
         self.source_relay == other.source_relay
             && self.branch_key == other.branch_key
-            && self.envelope == other.envelope
+            && self.group == other.group
             && self.member.shares_container_with(&other.member)
     }
 }
 
-/// Packs the selected rows of successive carriers in their arrival order. Each carrier keeps its
-/// own Arc-backed Arrow columns and source identity; a failed or rejected row seals the open run.
-pub(super) fn pack_buffered_batches(
-    codec: &CompiledCodec,
-    carriers: Vec<PackingCarrier>,
-    policy: EmitterBatchPolicy,
-) -> error_stack::Result<BufferedBatchPacking, CodecError> {
-    let mut packing = BufferedBatchPacking::default();
-    let mut run = Vec::new();
-    let max_messages = NonZeroUsize::try_from(policy.max_messages.get())
-        .assured("Nervix builds for 64-bit targets only, where usize holds every u32");
-    for carrier in &carriers {
-        if carrier.rows.is_empty() {
-            continue;
-        }
-        let encoder = codec.batch_encoder(&carrier.batch)?;
-        for row in &carrier.rows {
-            let (position, envelope) = match row {
-                PackingRow::Ready { position, envelope } => (*position, envelope),
-                PackingRow::Seal => {
-                    packing.pack_run(codec, &mut run, policy, max_messages);
-                    continue;
-                }
-            };
-            match encoder.batch_member(position.row_index, policy.max_size) {
-                Ok(BatchMemberEncoding::Member(member)) => {
-                    let prepared = PreparedMember {
-                        position,
-                        source_relay: &carrier.source_relay,
-                        branch_key: &carrier.branch_key,
-                        envelope,
-                        member,
-                    };
-                    if let Some(first) = run.first()
-                        && !first.shares_batch_with(&prepared)
-                    {
-                        packing.pack_run(codec, &mut run, policy, max_messages);
+impl<Role: BatchRole> InternalBatchHost<Role> {
+    /// Packs the selected rows of successive carriers in their arrival order. Each carrier keeps its
+    /// own Arc-backed Arrow columns and source identity; a failed or rejected row seals the open run.
+    pub(super) fn pack_codec(
+        codec: &CompiledCodec,
+        carriers: Vec<PackingCarrier<Role::Group>>,
+        limits: BatchLimits,
+    ) -> error_stack::Result<BufferedBatchPacking<Role::Group>, CodecError> {
+        let mut packing = BufferedBatchPacking {
+            outcomes: Vec::new(),
+            subdivisions: 0,
+        };
+        let mut run = Vec::new();
+        let max_messages = NonZeroUsize::try_from(limits.max_messages.get())
+            .assured("Nervix builds for 64-bit targets only, where usize holds every u32");
+        for carrier in &carriers {
+            if carrier.rows.is_empty() {
+                continue;
+            }
+            let encoder = codec.batch_encoder(&carrier.batch)?;
+            for row in &carrier.rows {
+                let (position, group) = match row {
+                    PackingRow::Ready { position, group } => (*position, group),
+                    PackingRow::Seal => {
+                        packing.pack_run(codec, &mut run, limits, max_messages);
+                        continue;
                     }
-                    run.push(prepared);
-                    if run.len() == max_messages.get() {
-                        packing.pack_run(codec, &mut run, policy, max_messages);
+                };
+                match encoder.batch_member(position.row_index, limits.max_size) {
+                    Ok(BatchMemberEncoding::Member(member)) => {
+                        let prepared = PreparedMember {
+                            position,
+                            source_relay: &carrier.source_relay,
+                            branch_key: &carrier.branch_key,
+                            group,
+                            member,
+                        };
+                        if let Some(first) = run.first()
+                            && !first.shares_batch_with(&prepared)
+                        {
+                            packing.pack_run(codec, &mut run, limits, max_messages);
+                        }
+                        run.push(prepared);
+                        if run.len() == max_messages.get() {
+                            packing.pack_run(codec, &mut run, limits, max_messages);
+                        }
                     }
-                }
-                Ok(BatchMemberEncoding::Oversize(exceeded)) => {
-                    packing.pack_run(codec, &mut run, policy, max_messages);
-                    packing
-                        .outcomes
-                        .push(PackedOutcome::Oversize { position, exceeded });
-                }
-                Err(error) => {
-                    packing.pack_run(codec, &mut run, policy, max_messages);
-                    packing
-                        .outcomes
-                        .push(PackedOutcome::MemberFailed { position, error });
+                    Ok(BatchMemberEncoding::Oversize(exceeded)) => {
+                        packing.pack_run(codec, &mut run, limits, max_messages);
+                        packing
+                            .outcomes
+                            .push(PackedOutcome::Oversize { position, exceeded });
+                    }
+                    Err(error) => {
+                        packing.pack_run(codec, &mut run, limits, max_messages);
+                        packing
+                            .outcomes
+                            .push(PackedOutcome::MemberFailed { position, error });
+                    }
                 }
             }
         }
+        packing.pack_run(codec, &mut run, limits, max_messages);
+        Ok(packing)
     }
-    packing.pack_run(codec, &mut run, policy, max_messages);
-    Ok(packing)
 }
 
-impl BufferedBatchPacking {
+impl<Group: Clone + Eq> BufferedBatchPacking<Group> {
     fn pack_run(
         &mut self,
         codec: &CompiledCodec,
-        members: &mut Vec<PreparedMember<'_>>,
-        policy: EmitterBatchPolicy,
+        members: &mut Vec<PreparedMember<'_, Group>>,
+        limits: BatchLimits,
         max_messages: NonZeroUsize,
     ) {
         if members.is_empty() {
@@ -206,7 +201,7 @@ impl BufferedBatchPacking {
                     .iter()
                     .map(|prepared| &prepared.member)
                     .collect::<Vec<_>>();
-                let encoded = codec.encode_batch_within(&references, policy.max_size)?;
+                let encoded = codec.encode_batch_within(&references, limits.max_size)?;
                 match encoded {
                     BoundedBatchEncoding::Encoded(payload) => Ok(CandidateEncoding::Fits(payload)),
                     BoundedBatchEncoding::Oversize(exceeded) => {
@@ -234,7 +229,7 @@ impl BufferedBatchPacking {
                         .assured("subdivide never yields an empty candidate");
                     PackedOutcome::Payload(BatchPayload {
                         rows,
-                        envelope: (*first.envelope).clone(),
+                        group: (*first.group).clone(),
                         payload,
                     })
                 }
@@ -254,15 +249,15 @@ impl BufferedBatchPacking {
 
 /// What encoding one candidate produced.
 #[derive(Debug)]
-enum CandidateEncoding<O> {
-    Fits(Vec<u8>),
+pub(super) enum CandidateEncoding<Encoded, O> {
+    Fits(Encoded),
     Oversize(O),
 }
 
 /// How one candidate ended.
 #[derive(Debug, PartialEq, Eq)]
-enum CandidateResult<O, F> {
-    Encoded(Vec<u8>),
+pub(super) enum CandidateResult<Encoded, O, F> {
+    Encoded(Encoded),
     /// A single member whose encoding still reached the limit.
     Oversize(O),
     Failed(F),
@@ -270,16 +265,16 @@ enum CandidateResult<O, F> {
 
 /// One final candidate: the members `start..end` and how it ended.
 #[derive(Debug, PartialEq, Eq)]
-struct Candidate<O, F> {
-    start: usize,
-    end: usize,
-    result: CandidateResult<O, F>,
+pub(super) struct Candidate<Encoded, O, F> {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) result: CandidateResult<Encoded, O, F>,
 }
 
 #[derive(Debug)]
-struct Subdivision<O, F> {
-    candidates: Vec<Candidate<O, F>>,
-    subdivisions: u64,
+pub(super) struct Subdivision<Encoded, O, F> {
+    pub(super) candidates: Vec<Candidate<Encoded, O, F>>,
+    pub(super) subdivisions: u64,
 }
 
 /// Divides `members` into candidates in order.
@@ -297,12 +292,12 @@ struct Subdivision<O, F> {
                   remain checked"
     )
 )]
-fn subdivide<M, O, F>(
+pub(super) fn subdivide<M, Encoded, O, F>(
     members: &[M],
     max_messages: NonZeroUsize,
     compatible: impl Fn(&M, &M) -> bool,
-    mut encode: impl FnMut(&[M]) -> Result<CandidateEncoding<O>, F>,
-) -> Subdivision<O, F> {
+    mut encode: impl FnMut(&[M]) -> Result<CandidateEncoding<Encoded, O>, F>,
+) -> Subdivision<Encoded, O, F> {
     let mut subdivision = Subdivision {
         candidates: Vec::new(),
         subdivisions: 0,
@@ -352,6 +347,7 @@ fn subdivide<M, O, F>(
 mod tests {
     use std::cell::RefCell;
 
+    use nervix_connector::{RecordDestination, RecordEnvelope};
     use nervix_models::{
         BatchMessageLimit, CodecWireFormat, CreateCodec, CreateWireSchema, FieldName, JsonType,
         ResolvedCodecWireFormat, WireSchemaField,
@@ -360,7 +356,9 @@ mod tests {
     use super::*;
     use crate::{
         runtime::{
-            RuntimeValue,
+            EmitterHeaders, RuntimeValue,
+            emitter_buffer::EmitterBatchRole,
+            emitter_envelope::BatchEnvelope,
             test_fixtures::{input_batch_with, input_schema, named},
         },
         runtime_ack::AckSet,
@@ -399,8 +397,8 @@ mod tests {
         .assured("the test codec and Arrow schema both define one required integer field")
     }
 
-    fn test_policy(max_messages: u32) -> EmitterBatchPolicy {
-        EmitterBatchPolicy {
+    fn test_policy(max_messages: u32) -> BatchLimits {
+        BatchLimits {
             max_messages: BatchMessageLimit::try_from(max_messages)
                 .assured("the test limit is positive and below the declared maximum"),
             max_size: "1KiB"
@@ -409,18 +407,23 @@ mod tests {
         }
     }
 
-    fn carrier(value: i64, batch_index: usize, relay: &str, group: &str) -> PackingCarrier {
+    fn carrier(
+        value: i64,
+        batch_index: usize,
+        relay: &str,
+        group: &str,
+    ) -> PackingCarrier<BatchEnvelope> {
         let source = input_batch_with(value, 0, AckSet::empty());
         PackingCarrier {
             source_relay: named(relay),
             branch_key: source.key,
             batch: source.batch,
             rows: vec![PackingRow::Ready {
-                position: EmitterRecordPosition {
+                position: MemberPosition {
                     batch_index,
                     row_index: 0,
                 },
-                envelope: BatchEnvelope {
+                group: BatchEnvelope {
                     destination: None,
                     headers: EmitterHeaders::Text(Vec::new()),
                     message_group: Some(group.to_string()),
@@ -439,8 +442,12 @@ mod tests {
             carrier(4, 3, "source_b", "one"),
             carrier(5, 4, "source_b", "one"),
         ];
-        let packed = pack_buffered_batches(&test_codec(), carriers, test_policy(3))
-            .assured("all selected Arrow rows match the test codec");
+        let packed = InternalBatchHost::<EmitterBatchRole>::pack_codec(
+            &test_codec(),
+            carriers,
+            test_policy(3),
+        )
+        .assured("all selected Arrow rows match the test codec");
         let payloads = packed
             .outcomes
             .into_iter()
@@ -454,11 +461,11 @@ mod tests {
             vec![
                 (
                     vec![
-                        EmitterRecordPosition {
+                        MemberPosition {
                             batch_index: 0,
                             row_index: 0
                         },
-                        EmitterRecordPosition {
+                        MemberPosition {
                             batch_index: 1,
                             row_index: 0
                         },
@@ -466,7 +473,7 @@ mod tests {
                     br#"[{"value":1},{"value":2}]"#.to_vec(),
                 ),
                 (
-                    vec![EmitterRecordPosition {
+                    vec![MemberPosition {
                         batch_index: 2,
                         row_index: 0
                     }],
@@ -474,11 +481,11 @@ mod tests {
                 ),
                 (
                     vec![
-                        EmitterRecordPosition {
+                        MemberPosition {
                             batch_index: 3,
                             row_index: 0
                         },
-                        EmitterRecordPosition {
+                        MemberPosition {
                             batch_index: 4,
                             row_index: 0
                         },
@@ -502,8 +509,12 @@ mod tests {
             carrier(6, 5, "source_b", "one"),
             carrier(7, 6, "source_a", "one"),
         ];
-        let packed = pack_buffered_batches(&test_codec(), carriers, test_policy(2))
-            .assured("every carrier has the codec's required integer column");
+        let packed = InternalBatchHost::<EmitterBatchRole>::pack_codec(
+            &test_codec(),
+            carriers,
+            test_policy(2),
+        )
+        .assured("every carrier has the codec's required integer column");
         let mut payloads = Vec::new();
         for outcome in packed.outcomes {
             let PackedOutcome::Payload(payload) = outcome else {
@@ -511,7 +522,7 @@ mod tests {
             };
             payloads.push((payload.rows, payload.payload));
         }
-        let position = |batch_index| EmitterRecordPosition {
+        let position = |batch_index| MemberPosition {
             batch_index,
             row_index: 0,
         };
@@ -541,8 +552,12 @@ mod tests {
             rejected,
             carrier(3, 2, "source_a", "one"),
         ];
-        let packed = pack_buffered_batches(&test_codec(), carriers, test_policy(3))
-            .assured("the selected Arrow rows match the test codec");
+        let packed = InternalBatchHost::<EmitterBatchRole>::pack_codec(
+            &test_codec(),
+            carriers,
+            test_policy(3),
+        )
+        .assured("the selected Arrow rows match the test codec");
         let rows = packed
             .outcomes
             .into_iter()
@@ -554,11 +569,11 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                vec![EmitterRecordPosition {
+                vec![MemberPosition {
                     batch_index: 0,
                     row_index: 0
                 }],
-                vec![EmitterRecordPosition {
+                vec![MemberPosition {
                     batch_index: 2,
                     row_index: 0
                 }],
@@ -578,7 +593,10 @@ mod tests {
         let with_message_id = |value: i64, batch_index: usize, message_id: &str| {
             let mut carrier = carrier(value, batch_index, "source_a", "one");
             for row in &mut carrier.rows {
-                if let PackingRow::Ready { envelope, .. } = row {
+                if let PackingRow::Ready {
+                    group: envelope, ..
+                } = row
+                {
                     envelope.clauses = clauses(message_id);
                 }
             }
@@ -590,17 +608,19 @@ mod tests {
             with_message_id(3, 2, "second"),
             with_message_id(4, 3, "first"),
         ];
-        let packed = pack_buffered_batches(&test_codec(), carriers, test_policy(4))
-            .assured("all selected Arrow rows match the test codec");
+        let packed = InternalBatchHost::<EmitterBatchRole>::pack_codec(
+            &test_codec(),
+            carriers,
+            test_policy(4),
+        )
+        .assured("all selected Arrow rows match the test codec");
         let payloads = packed
             .outcomes
             .into_iter()
             .map(|outcome| match outcome {
-                PackedOutcome::Payload(payload) => (
-                    payload.rows.len(),
-                    payload.envelope.clauses,
-                    payload.payload,
-                ),
+                PackedOutcome::Payload(payload) => {
+                    (payload.rows.len(), payload.group.clauses, payload.payload)
+                }
                 other => panic!("every test row should encode into a payload, found {other:?}"),
             })
             .collect::<Vec<_>>();
@@ -625,8 +645,12 @@ mod tests {
             .enumerate()
             .map(|(index, value)| carrier(value, index, "source_a", "one"))
             .collect();
-        let packed = pack_buffered_batches(&test_codec(), carriers, test_policy(2))
-            .assured("all five selected Arrow rows match the test codec");
+        let packed = InternalBatchHost::<EmitterBatchRole>::pack_codec(
+            &test_codec(),
+            carriers,
+            test_policy(2),
+        )
+        .assured("all five selected Arrow rows match the test codec");
         let member_counts = packed
             .outcomes
             .into_iter()
@@ -655,8 +679,12 @@ mod tests {
                 .assured("the fixed field makes a branch key"),
             );
         }
-        let packed = pack_buffered_batches(&test_codec(), carriers, test_policy(3))
-            .assured("all selected Arrow rows match the test codec");
+        let packed = InternalBatchHost::<EmitterBatchRole>::pack_codec(
+            &test_codec(),
+            carriers,
+            test_policy(3),
+        )
+        .assured("all selected Arrow rows match the test codec");
         let positions = packed
             .outcomes
             .into_iter()
@@ -668,15 +696,15 @@ mod tests {
         assert_eq!(
             positions,
             vec![
-                vec![EmitterRecordPosition {
+                vec![MemberPosition {
                     batch_index: 0,
                     row_index: 0
                 }],
-                vec![EmitterRecordPosition {
+                vec![MemberPosition {
                     batch_index: 1,
                     row_index: 0
                 }],
-                vec![EmitterRecordPosition {
+                vec![MemberPosition {
                     batch_index: 2,
                     row_index: 0
                 }],
@@ -701,7 +729,7 @@ mod tests {
             &members,
             limit(2),
             |_, _| true,
-            |candidate| Ok::<_, ()>(CandidateEncoding::<()>::Fits(concatenated(candidate))),
+            |candidate| Ok::<_, ()>(CandidateEncoding::<_, ()>::Fits(concatenated(candidate))),
         );
 
         assert_eq!(
@@ -735,7 +763,7 @@ mod tests {
             &members,
             limit(10),
             |first, next| first == next,
-            |candidate| Ok::<_, ()>(CandidateEncoding::<()>::Fits(concatenated(candidate))),
+            |candidate| Ok::<_, ()>(CandidateEncoding::<_, ()>::Fits(concatenated(candidate))),
         );
 
         let ranges = subdivision
@@ -879,7 +907,7 @@ mod tests {
                 if candidate.len() == 2 {
                     return Err("no output");
                 }
-                Ok(CandidateEncoding::<()>::Fits(concatenated(candidate)))
+                Ok(CandidateEncoding::<_, ()>::Fits(concatenated(candidate)))
             },
         );
 
@@ -965,7 +993,7 @@ mod tests {
     /// The subdivision the documented rule gives: the candidates in order, and the halvings that
     /// found them.
     struct ReferenceSubdivision {
-        candidates: Vec<Candidate<usize, usize>>,
+        candidates: Vec<Candidate<Vec<u8>, usize, usize>>,
         subdivisions: u64,
     }
 
@@ -980,7 +1008,11 @@ mod tests {
 
         /// The encoding of `start..end`: the failing member's index, or the candidate's bytes,
         /// which hold its member indices and its overhead, or its size when that exceeds the limit.
-        fn encode(&self, start: usize, end: usize) -> Result<CandidateEncoding<usize>, usize> {
+        fn encode(
+            &self,
+            start: usize,
+            end: usize,
+        ) -> Result<CandidateEncoding<Vec<u8>, usize>, usize> {
             let mut size = usize::from(self.overheads[(end - start) % self.overheads.len()]);
             for (offset, member) in self.members[start..end].iter().enumerate() {
                 if member.fails() {
@@ -1220,7 +1252,11 @@ mod tests {
             selected
         }
 
-        fn packing(&self, batch_index: usize, batch: &Arc<RuntimeRecordBatch>) -> PackingCarrier {
+        fn packing(
+            &self,
+            batch_index: usize,
+            batch: &Arc<RuntimeRecordBatch>,
+        ) -> PackingCarrier<BatchEnvelope> {
             let mut rows = Vec::with_capacity(self.rows.len());
             for row in &self.rows {
                 match row {
@@ -1228,11 +1264,11 @@ mod tests {
                         row_choice,
                         envelope,
                     } => rows.push(PackingRow::Ready {
-                        position: EmitterRecordPosition {
+                        position: MemberPosition {
                             batch_index,
                             row_index: *row_choice,
                         },
-                        envelope: envelopes()[*envelope].clone(),
+                        group: envelopes()[*envelope].clone(),
                     }),
                     GeneratedRow::Seal => rows.push(PackingRow::Seal),
                 }
@@ -1249,7 +1285,7 @@ mod tests {
 
     /// One row of the reference packing: where it came from and the encoding it contributes.
     struct ReferenceMember {
-        position: EmitterRecordPosition,
+        position: MemberPosition,
         relay: usize,
         branch: Option<&'static str>,
         envelope: usize,
@@ -1268,11 +1304,11 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum ExpectedOutcome {
         Payload {
-            rows: Vec<EmitterRecordPosition>,
+            rows: Vec<MemberPosition>,
             envelope: BatchEnvelope,
             payload: Vec<u8>,
         },
-        Oversize(EmitterRecordPosition),
+        Oversize(MemberPosition),
     }
 
     /// The documented packing of carriers, computed from each row's own encoding and the format's
@@ -1386,7 +1422,7 @@ mod tests {
                 let span = u64::try_from(largest + 2 - lowest).assured("a small span fits u64");
                 let offset = usize::try_from(size_choice % span).assured("below the span");
                 let max_size = lowest + offset;
-                let policy = EmitterBatchPolicy {
+                let policy = BatchLimits {
                     max_messages: BatchMessageLimit::try_from(
                         u32::try_from(max_messages).assured("at most five"),
                     )
@@ -1404,8 +1440,12 @@ mod tests {
                     .enumerate()
                     .map(|(index, carrier)| carrier.packing(index, &batch))
                     .collect::<Vec<_>>();
-                let packed = pack_buffered_batches(&case.codec, carriers, policy)
-                    .assured("every carrier holds a batch of the codec's schema");
+                let packed = InternalBatchHost::<EmitterBatchRole>::pack_codec(
+                    &case.codec,
+                    carriers,
+                    policy,
+                )
+                .assured("every carrier holds a batch of the codec's schema");
 
                 let mut reference = ReferencePacking {
                     format: case.format,
@@ -1425,7 +1465,7 @@ mod tests {
                             reference.pack(&mut run);
                             continue;
                         };
-                        let position = EmitterRecordPosition {
+                        let position = MemberPosition {
                             batch_index,
                             row_index: *row_choice,
                         };
@@ -1463,7 +1503,7 @@ mod tests {
                             assert!(payload.rows.len() <= max_messages);
                             outcomes.push(ExpectedOutcome::Payload {
                                 rows: payload.rows,
-                                envelope: payload.envelope,
+                                envelope: payload.group,
                                 payload: payload.payload,
                             });
                         }

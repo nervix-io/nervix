@@ -1,9 +1,7 @@
 # Emitter Batching
 
-Nervix batching gives one external publication an explicit source-record count and encoded-byte
-limit. The emitter host owns selection, membership and acknowledgements; a connector owns the
-external representation and its transport's answer. Arrow carriers remain the retained data
-plane throughout preparation and retry.
+Nervix batching limits each external publication by source-record count and encoded size.
+The host keeps the source rows in their Arrow carriers throughout preparation and retry.
 
 This chapter owns packing, measurement, retained membership and the interpretation of batching
 evidence. [Emitters](./emitters.md#batching) owns the Plexus clauses and per-entity configuration;
@@ -11,6 +9,12 @@ evidence. [Emitters](./emitters.md#batching) owns the Plexus clauses and per-ent
 [Connector Crates And The Connector Contract](./connector-contract.md) owns the host/engine boundary.
 The time, concurrency and shutdown contracts remain with [Domain Clock](./domain-clock.md),
 [Data-Plane Concurrency](./data-plane-concurrency.md) and [Shutdown And Recovery](./shutdown.md).
+
+The shared internal-batch host selects rows within those limits, keeps the membership of prepared
+payloads and tracks when to give up a payload together with its carriers. Each role supplies the
+grouping fields and the encoder that measures a candidate. The emitter role settles source
+acknowledgements, routes errors and reports publication and inspection measurements. A query can
+use the same host with its own request grouping and result handling.
 
 ## Independent boundaries
 

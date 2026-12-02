@@ -25,9 +25,11 @@ use nervix_execution::{Cancellation, Cancelled, CpuClass, ExecutionError, Memory
 use nervix_models::EmitterBatchPolicy;
 
 use super::{
+    emitter_buffer::EmitterBatchRole,
+    emitter_envelope::BatchEnvelope,
+    internal_batch::InternalBatchHost,
     internal_batch_packing::{
-        BatchEnvelope, BatchPayload, BufferedBatchPacking, PackedOutcome, PackingCarrier,
-        PackingRow, pack_buffered_batches,
+        BatchLimits, BatchPayload, BufferedBatchPacking, PackedOutcome, PackingCarrier, PackingRow,
     },
     *,
 };
@@ -459,7 +461,10 @@ async fn pack_batch_records(
                     continue;
                 }
             };
-            rows.push(PackingRow::Ready { position, envelope });
+            rows.push(PackingRow::Ready {
+                position,
+                group: envelope,
+            });
         }
         if rows.is_empty() {
             continue;
@@ -492,7 +497,7 @@ async fn pack_batch_records(
         match outcome {
             PackedOutcome::Payload(BatchPayload {
                 rows,
-                envelope,
+                group: envelope,
                 payload,
             }) => {
                 let first = *rows
@@ -643,13 +648,18 @@ async fn pack_pending_rows(
     codec: Arc<CompiledCodec>,
     policy: EmitterBatchPolicy,
     context: &EmitterConnectorContext,
-    carriers: Vec<PackingCarrier>,
-) -> EmitterRuntimeResult<BufferedBatchPacking> {
+    carriers: Vec<PackingCarrier<BatchEnvelope>>,
+) -> EmitterRuntimeResult<BufferedBatchPacking<BatchEnvelope>> {
+    let limits = BatchLimits {
+        max_messages: policy.max_messages,
+        max_size: policy.max_size,
+    };
     let emitter = context.emitter.clone();
     let initialization_failed =
         move |error: Report<CodecError>| encoding_initialization_failure(&emitter, error);
     if !codec.transforms_on_emitting() {
-        return pack_buffered_batches(&codec, carriers, policy).map_err(initialization_failed);
+        return InternalBatchHost::<EmitterBatchRole>::pack_codec(&codec, carriers, limits)
+            .map_err(initialization_failed);
     }
     // The charge stops growing at the relay body limit, so the running sum never needs more.
     let limit = context
@@ -670,7 +680,8 @@ async fn pack_pending_rows(
             cancellation
                 .check()
                 .map_err(EmitterRuntimeError::encoding_cancelled)?;
-            pack_buffered_batches(&codec, carriers, policy).map_err(initialization_failed)
+            InternalBatchHost::<EmitterBatchRole>::pack_codec(&codec, carriers, limits)
+                .map_err(initialization_failed)
         })
         .await
 }
