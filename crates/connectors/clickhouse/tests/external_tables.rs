@@ -40,7 +40,7 @@ async fn row_binary(query: Query) -> Bytes {
     result.freeze()
 }
 
-#[tokio::test]
+#[nervix_primitives::test]
 async fn external_table_preserves_binary_columns_and_string_results() {
     let (_environment, client) = clickhouse().await;
 
@@ -121,7 +121,7 @@ async fn external_table_preserves_binary_columns_and_string_results() {
     assert!(native.next().await.expect("the stream ends").is_none());
 }
 
-#[tokio::test]
+#[nervix_primitives::test]
 async fn external_table_obeys_clickhouse_read_only_settings() {
     let (_environment, client) = clickhouse().await;
     let table = ExternalTable::new(
@@ -161,7 +161,7 @@ async fn external_table_obeys_clickhouse_read_only_settings() {
     assert_eq!(checked, 23);
 }
 
-#[tokio::test]
+#[nervix_primitives::test]
 async fn external_tables_keep_streamed_and_empty_inputs_query_scoped() {
     let (_environment, client) = clickhouse().await;
     const ROWS_PER_CHUNK: usize = 16_384;
