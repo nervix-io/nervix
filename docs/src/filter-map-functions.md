@@ -213,15 +213,18 @@ the failed operation, and the message then takes its context's error handling:
   branch `SET` reports the `set` operation and the message `branch SET failed with`, the kind, the
   reason and the operation's range, and the error route reads the route's finalized output as
   `partial_output`.
-- A failure in a processor's `FROM ... WHERE` or `FILTER WHERE`, or in the argument of a window
-  aggregate, is logged, and the message is not acknowledged.
+- A failure in a processor's `FROM ... WHERE` or `FILTER WHERE`, in a deduplicator's `DEDUPLICATE
+  ON` or a reorderer's `BY` key, or in the argument of a window aggregate, is logged, and the
+  message is not acknowledged. The null a failed key part yields is never the key's value: the
+  deduplicator remembers no key for that message and compares it with none, and the reorderer
+  never holds it.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
-- Deduplication keys, reorderer `BY` expressions, `CORRELATE WHERE` conditions, inferencer `INPUTS`
-  mappings, and a reingestor's `PARAMETRIZED BY ... SET` are offered to no error arm. A reingestor
-  whose branch construction fails for one message fails every message of that batch: the failure is
-  logged, and none of them is acknowledged. Keep expressions that can fail out of them, or guard
-  them with a conditional, `TRY_CAST`, or `TRY_JSON_VALUE`.
+- `CORRELATE WHERE` conditions, inferencer `INPUTS` mappings, and a reingestor's `PARAMETRIZED BY
+  ... SET` are offered to no error arm. A reingestor whose branch construction fails for one
+  message fails every message of that batch: the failure is logged, and none of them is
+  acknowledged. Keep expressions that can fail out of them, or guard them with a conditional,
+  `TRY_CAST`, or `TRY_JSON_VALUE`.
 
 In the `WHERE` and the `SEND TO ... SET` of an error arm, a function failure has the `error` scope
 below. Every failure an expression reports has the class `evaluation`; the kind appears in the
@@ -239,9 +242,9 @@ message, the record reports the first. The scope is the one error record every e
 | `error.node_kind` | `STRING` | The kind of that node, such as `junction`, `emitter` or `window_processor` |
 | `error.external_code` | optional `STRING` | The outside system's own code for a refusal, such as a PostgreSQL SQLSTATE; null for every expression failure |
 | `error.message` | `STRING` | The message above. It never contains a value of the message, except as the [regular expressions](#regular-expressions) section describes |
-| `error.operation` | `STRING` | The clause that failed, such as `set`, `inherit`, `route_where`, `filter_where`, `source_where`, `values`, or `invoke` |
-| `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or null for a `WHERE` |
-| `error.fields` | `VEC<STRING>` | The assigned field and every field the failed expression reads |
+| `error.operation` | `STRING` | The clause that failed, such as `set`, `inherit`, `route_where`, `filter_where`, `source_where`, `values`, `invoke`, or a deduplicator's or reorderer's key, `deduplicate` or `reorder` |
+| `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or of the failed `DEDUPLICATE ON` or `BY` key part, or null for a `WHERE` |
+| `error.fields` | `VEC<STRING>` | The assigned field, if any, and every field the failed expression reads |
 | `error.occurred_at` | `DATETIME` | The execution's domain time |
 
 Some failures belong to a batch rather than to a message: a UDF trap, an invalid UDF result, or a

@@ -7,6 +7,32 @@ use arrow_schema::{DataType, TimeUnit};
 
 use super::*;
 
+/// One row's key, as a deduplicator's or reorderer's key program computed it.
+pub(super) enum RowKey<'a> {
+    /// The value of every part, in written order. A part that evaluated to null holds the null
+    /// value, which is a value like any other.
+    Parts(Vec<ReorderKeyPart>),
+    /// The first row error a part reported, which leaves the row without a key: the null the failed
+    /// part yields is not its value.
+    Failed(&'a nervix_vm::SideError),
+}
+
+/// The key of `row` in `keys`, the output of a key program whose `count` parts are its columns from
+/// `offset`.
+pub(super) fn row_key(keys: &VmTypedBatch, offset: usize, count: usize, row: usize) -> RowKey<'_> {
+    if let Some(error) = keys.errors().row(row).first() {
+        return RowKey::Failed(error);
+    }
+    let mut parts = Vec::with_capacity(count);
+    for index in 0..count {
+        let column = offset
+            .checked_add(index)
+            .assured("a key's columns are columns of one batch held in memory");
+        parts.push(reorder_key_part(keys.column(column), row));
+    }
+    RowKey::Parts(parts)
+}
+
 pub(super) fn reorder_key_part(array: &VmTypedArray, row: usize) -> ReorderKeyPart {
     match array {
         VmTypedArray::UInt8(array) => {
@@ -369,14 +395,14 @@ mod tests {
         cast::AsArray as _,
         types::{Float32Type, Float64Type},
     };
-    use nervix_models::{ParseAsType, Timestamp};
+    use nervix_models::{MessageErrorClass, MessageErrorOperation, ParseAsType, Timestamp};
     use nervix_primitives::{sync::Arc, time::timeout};
 
     use super::*;
     use crate::{
         runtime::processors::ReordererOutputBatchError,
         runtime_ack::{AckOutcome, AckSet},
-        runtime_schema::{RuntimeValue, test_runtime_row},
+        runtime_schema::{RuntimeRow, RuntimeValue, test_runtime_row},
     };
 
     #[test]
@@ -789,6 +815,97 @@ mod tests {
         assert_eq!(failure.batches.len(), 2);
         assert!(buffer.is_empty());
         assert_eq!(buffer.estimated_bytes(), 0);
+    }
+
+    fn order_row(region: &str, value: i64, divisor: i64) -> RuntimeRow {
+        test_runtime_row([
+            (
+                "region".to_string(),
+                RuntimeValue::String(region.to_string()),
+            ),
+            ("value".to_string(), RuntimeValue::I64(value)),
+            ("divisor".to_string(), RuntimeValue::I64(divisor)),
+        ])
+    }
+
+    /// A key part that cannot be computed for a row leaves the row without a key, and its error
+    /// names that part's position and the fields its expression reads, wherever in the expression
+    /// the failure happens, and never the key program's own output field.
+    #[nervix_primitives::test]
+    async fn a_failed_key_part_names_its_position_and_the_fields_it_reads() {
+        let input_schema = test_schema(&[
+            ("region", ParseAsType::String),
+            ("value", ParseAsType::I64),
+            ("divisor", ParseAsType::I64),
+        ]);
+        let program = compile_reorderer_program(
+            &named("order_notifications"),
+            &[named("incoming_notifications")],
+            &[
+                expression("input.region"),
+                expression("1 + input.value / input.divisor"),
+            ],
+            input_schema.arrow_schema(),
+            None,
+            nervix_vm::VmSettings::default(),
+        )
+        .expect("reorderer key program should compile");
+        let records = vec![order_row("west", 9, 3), order_row("east", 6, 0)];
+        let input = vm_input_from_test_rows(&records, &program.program.input_schema)
+            .expect("VM input batch should build");
+        let executor = single_worker_executor();
+        let output = execute_program_with_selection_in_context(
+            &executor,
+            &program.program,
+            &input,
+            &VmExecutionContext {
+                now: Timestamp::from_unix_nanos(1),
+                injector: None,
+            },
+        )
+        .await
+        .expect("reorderer key program should execute");
+
+        let RowKey::Parts(parts) = row_key(
+            &output.batch,
+            program.key_column_offset,
+            program.key_count,
+            0,
+        ) else {
+            panic!("a row whose parts all compute has a key");
+        };
+        assert_eq!(
+            parts,
+            vec![
+                ReorderKeyPart::Utf8("west".to_string()),
+                ReorderKeyPart::Int64(4)
+            ]
+        );
+
+        let RowKey::Failed(side_error) = row_key(
+            &output.batch,
+            program.key_column_offset,
+            program.key_count,
+            1,
+        ) else {
+            panic!("a row whose second part divides by zero has no key");
+        };
+        let occurred_at = Timestamp::from_unix_nanos(7);
+        let error = program.part_errors.raise(side_error, occurred_at);
+        assert_eq!(error.class, MessageErrorClass::EVALUATION);
+        assert_eq!(error.operation, MessageErrorOperation::Reorder);
+        assert_eq!(error.operation_index, Some(1));
+        let mut fields = Vec::new();
+        for field in error.fields.iter() {
+            fields.push(field.as_str());
+        }
+        assert_eq!(fields, ["input.divisor", "input.value"]);
+        assert_eq!(
+            error.message,
+            "reorderer 'order_notifications' BY side error division_by_zero: integer division by \
+             zero at 2..3"
+        );
+        assert_eq!(error.occurred_at, occurred_at);
     }
 
     #[nervix_primitives::test]

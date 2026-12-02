@@ -328,6 +328,10 @@ pub enum MessageErrorOperation {
     FilterWhere,
     Inferencer,
     Wasm,
+    /// A deduplicator's `DEDUPLICATE ON` key part that cannot be computed for a row.
+    Deduplicate,
+    /// A reorderer's `BY` key part that cannot be computed for a row.
+    Reorder,
     /// The admission or the aggregate arguments of a window processor's row.
     Window,
     Inherit,
@@ -347,12 +351,14 @@ pub enum MessageErrorOperation {
 
 impl MessageErrorOperation {
     /// Every operation, in declaration order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Admit,
         Self::SourceWhere,
         Self::FilterWhere,
         Self::Inferencer,
         Self::Wasm,
+        Self::Deduplicate,
+        Self::Reorder,
         Self::Window,
         Self::Inherit,
         Self::Set,
@@ -375,18 +381,20 @@ impl MessageErrorOperation {
             Self::FilterWhere => 2,
             Self::Inferencer => 3,
             Self::Wasm => 4,
-            Self::Window => 5,
-            Self::Inherit => 6,
-            Self::Set => 7,
-            Self::Finalize => 8,
-            Self::RouteWhere => 9,
-            Self::BranchSet => 10,
-            Self::Values => 11,
-            Self::Invoke => 12,
-            Self::Encode => 13,
-            Self::Publish => 14,
-            Self::Decode => 15,
-            Self::RateLimit => 16,
+            Self::Deduplicate => 5,
+            Self::Reorder => 6,
+            Self::Window => 7,
+            Self::Inherit => 8,
+            Self::Set => 9,
+            Self::Finalize => 10,
+            Self::RouteWhere => 11,
+            Self::BranchSet => 12,
+            Self::Values => 13,
+            Self::Invoke => 14,
+            Self::Encode => 15,
+            Self::Publish => 16,
+            Self::Decode => 17,
+            Self::RateLimit => 18,
         }
     }
 }
