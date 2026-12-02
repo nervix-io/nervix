@@ -406,13 +406,14 @@ impl Runtime {
 mod tests {
     use nervix_models::{
         ClientPoolBounds, CreateClientMqtt, CreateClientPulsar, CreateClientRedis, CreateClientSqs,
-        CreateClientZeroMq, HttpIngestor, HttpRequestIngestor, MqttIngestMode, MqttIngestor,
-        MqttQos, MqttSession, MqttTopicIngestor, PrometheusIngestor, PrometheusQueryIngestor,
-        PulsarIngestMode, PulsarIngestor, PulsarSubscription, PulsarSubscriptionOwnership,
-        PulsarSubscriptionType, PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestor,
-        RabbitMqQueueIngestor, RedisIngestor, RedisPubSubIngestMode, RedisPubSubIngestor,
-        SqsIngestMode, SqsIngestor, SqsQueueIngestor, ZeroMqIngestMode, ZeroMqIngestor,
-        ZeroMqPullIngestor,
+        CreateClientWebsockets, CreateClientZeroMq, HttpIngestor, HttpRequestIngestor,
+        MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, PrometheusIngestor,
+        PrometheusQueryIngestor, PulsarIngestMode, PulsarIngestor, PulsarSubscription,
+        PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicIngestor,
+        RabbitMqIngestMode, RabbitMqIngestor, RabbitMqQueueIngestor, RedisIngestor,
+        RedisPubSubIngestMode, RedisPubSubIngestor, SqsIngestMode, SqsIngestor, SqsQueueIngestor,
+        WebsocketsConnectionIngestor, WebsocketsIngestMode, WebsocketsIngestor, ZeroMqIngestMode,
+        ZeroMqIngestor, ZeroMqPullIngestor,
     };
 
     use super::*;
@@ -1283,7 +1284,7 @@ mod tests {
         let cadence: nervix_models::DomainClockPeriod = "1s"
             .parse()
             .assured("the fixture cadence is a positive duration");
-        for (source, client_model) in [
+        let cases = [
             (
                 IngestorEntity::Http(HttpIngestor::Request(HttpRequestIngestor {
                     client: client_name.clone(),
@@ -1396,7 +1397,38 @@ mod tests {
                     config: Vec::new(),
                 }),
             ),
-        ] {
+            (
+                IngestorEntity::Websockets(WebsocketsIngestor::Connection(
+                    WebsocketsConnectionIngestor {
+                        client: client_name.clone(),
+                        headers: Vec::new(),
+                        mode: WebsocketsIngestMode::NoAck,
+                        quiesce: IngestQuiesceMode::Drop,
+                    },
+                )),
+                Model::ClientWebsockets(CreateClientWebsockets {
+                    labels: Default::default(),
+                    name: client_name.clone(),
+                    mount: None,
+                    signaling_protocol: None,
+                    config: Vec::new(),
+                }),
+            ),
+        ];
+        // Every ingestor whose declaration requires the node resolver is a case here, so an entity
+        // that starts resolving names cannot be left out.
+        let covered = cases
+            .iter()
+            .map(|(source, _)| source.kind().phrase())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut resolving = std::collections::BTreeSet::new();
+        for kind in nervix_models::IngestorEntityKind::all() {
+            if kind.capabilities().host.resolver.is_required() {
+                resolving.insert(kind.phrase());
+            }
+        }
+        assert_eq!(covered, resolving);
+        for (source, client_model) in cases {
             let plans = planned_transport_ingestor(&domain, source, client_model);
             let plan = plans
                 .ingestors()

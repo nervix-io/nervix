@@ -93,7 +93,7 @@ use nervix_connector::{
     ConfiguredDeadline, DeadlineElapsed, client_config_value, client_tls_paths, read_tls_file,
 };
 use nervix_dns::{DnsLookupFailure, DnsResolver, LookupShare, OperationBudget};
-use nervix_models::ClientConfigEntry;
+use nervix_models::{ClientConfigEntry, ConnectorKind};
 use nervix_primitives::{collections::ConcurrentQueue, time::timeout};
 use nervix_recovery::Discarded as _;
 use rustls::{
@@ -468,7 +468,7 @@ impl RabbitMqBroker {
         entries: &[ClientConfigEntry],
         dns: DnsResolver,
     ) -> RabbitMqConnectResult<Self> {
-        let addr = client_config_value(entries, "addr", "RabbitMQ")
+        let addr = client_config_value(entries, "addr", ConnectorKind::RabbitMq)
             .change_context(RabbitMqConnectError::InvalidAddress)?;
         let address =
             RabbitMqAddress::parse(&addr).change_context(RabbitMqConnectError::InvalidAddress)?;

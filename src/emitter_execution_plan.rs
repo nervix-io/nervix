@@ -42,7 +42,6 @@ use crate::{
 };
 
 const HTTP_REQUEST_NAMESPACE: &str = "http_request";
-const ORDERING_GROUP_FIELD: &str = "ordering_group";
 /// The internal namespace an envelope program writes its values into. No field reference a user
 /// writes names it: the program assigns it only through the bare targets this plan synthesizes.
 pub(crate) const ENVELOPE_NAMESPACE: &str = "envelope";
@@ -124,6 +123,13 @@ pub(crate) enum EmitterOrderingGroupPlan {
         program: SpannedNode<Program>,
         sources: BTreeMap<RelayName, ResolvedParametrization>,
     },
+}
+
+impl EmitterOrderingGroupPlan {
+    /// The one column a group expression writes each row's group into, wherever it is compiled:
+    /// when the registry checks the expression, when this plan lowers it and when the host
+    /// evaluates it.
+    pub(crate) const FIELD: &'static str = "ordering_group";
 }
 
 /// What the value one field of an envelope program computes sets on a record: the routing key its
@@ -667,7 +673,7 @@ impl EmitterOrderingGroupPlan {
         expression: &Expression,
         input: &arrow_schema::Schema,
     ) -> error_stack::Result<Self, EmitterExecutionPlanError> {
-        let field = FieldName::parse(ORDERING_GROUP_FIELD)
+        let field = FieldName::parse(EmitterOrderingGroupPlan::FIELD)
             .assured("ordering_group is a valid field literal");
         let output = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             field.as_str(),
@@ -1254,7 +1260,10 @@ mod tests {
             .expect("the group expression should lower")
             .expect("SQS has a group");
         let EmitterOrderingGroupPlan::Expression { program, .. } = group;
-        assert_eq!(program.inner.set[0].0.field, ORDERING_GROUP_FIELD);
+        assert_eq!(
+            program.inner.set[0].0.field,
+            EmitterOrderingGroupPlan::FIELD
+        );
     }
 
     fn zero_mq(body: EmitterBody) -> CreateEmitter {

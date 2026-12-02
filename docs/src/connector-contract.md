@@ -432,8 +432,13 @@ paths.
   ingestor and emitter entity names come from their vocabulary declarations. Configuration errors,
   transport and HTTP-client labels, metrics, logs, dataflow identifiers and `DESCRIBE` output
   derive their names from those sources. A required namespace or prefix is derived once and
-  reused, rather than introducing another spelling or case table. Protocol field names and
-  external configuration passed through to a driver retain their external contract.
+  reused, rather than introducing another spelling or case table. The contract's lookup of a
+  required client key, `client_config_value`, takes the client's `ConnectorKind`, so a key a
+  client leaves out is reported under that display; an endpoint's dispatch diagnostics name the
+  connector its `EndpointType` serves; and a dataflow graph's external nodes are named by the
+  referenced model kind, or by `ConnectorKind::Client` for the applications a client ingestor
+  serves. Protocol field names and external configuration passed through to a driver retain their
+  external contract.
 - **Typed causes until reporting.** A connector owns semantic error enums using `thiserror` and
   propagates context with `error-stack`. Preserve a driver's typed error beneath the connector's
   operation context instead of replacing it with its `Display` text. A cause that Nervix can

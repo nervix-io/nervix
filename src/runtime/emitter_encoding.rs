@@ -192,7 +192,8 @@ impl EmitterConnector for EncodedRecordEmitter {
         let PreparedWrite { records, payloads } = prepared.next_write();
         let record_count = records.len();
         let outcome = self.connector.publish(records).await;
-        let outcome = context.received_outcome(record_count, outcome);
+        let outcome =
+            context.received_outcome(self.connector.kind().connector(), record_count, outcome);
         let outcome = context
             .runtime
             .inner

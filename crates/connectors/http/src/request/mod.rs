@@ -50,7 +50,8 @@ use nervix_connector::{
 };
 use nervix_dns::{LookupShare, OperationBudget};
 use nervix_models::{
-    ClientConfigEntry, HttpRequestHeader, HttpRequestHeaderValue, PayloadSizeLimit, Timestamp,
+    ClientConfigEntry, ConnectorKind, HttpRequestHeader, HttpRequestHeaderValue, PayloadSizeLimit,
+    Timestamp,
 };
 use reqwest::{
     Client as HttpClient, Method, StatusCode,
@@ -129,14 +130,19 @@ impl IngestorConnector for HttpRequestIngestor {
             .change_context(IngestorError::Open { connector: HTTP })?;
         let headers = Self::request_headers(&plan.headers, &plan.config, plan.header_limits)
             .change_context(IngestorError::Open { connector: HTTP })?;
-        let transport = ClientTransport::declared(&plan.config, "HTTP")
+        let transport = ClientTransport::declared(&plan.config)
             .change_context(IngestorError::Open { connector: HTTP })?;
         let dns = host
             .dns()
             .change_context(IngestorError::Open { connector: HTTP })?;
-        let client = HttpClientConfig::new(&plan.config, "HTTP", &dns, &host.tls_policy())
-            .build()
-            .change_context(IngestorError::Open { connector: HTTP })?;
+        let client = HttpClientConfig::new(
+            &plan.config,
+            ConnectorKind::Http.keyword(),
+            &dns,
+            &host.tls_policy(),
+        )
+        .build()
+        .change_context(IngestorError::Open { connector: HTTP })?;
         Ok(Self {
             client,
             endpoint,
@@ -248,7 +254,7 @@ impl HttpRequestIngestor {
             let text = match &header.value {
                 HttpRequestHeaderValue::Literal(value) => Cow::Borrowed(value.as_str()),
                 HttpRequestHeaderValue::ClientSecret(key) => Cow::Owned(
-                    client_config_value(config, key, "HTTP")
+                    client_config_value(config, key, ConnectorKind::Http)
                         .change_context(HttpRequestIngestorError::InvalidHeader)?,
                 ),
             };
@@ -282,7 +288,7 @@ impl HttpRequestIngestor {
     }
 
     fn endpoint_from_config(config: &[ClientConfigEntry]) -> ClientConfigResult<String> {
-        client_config_value(config, "endpoint", "HTTP")
+        client_config_value(config, "endpoint", ConnectorKind::Http)
     }
 
     fn endpoint_url(endpoint: &str) -> Result<Url, Report<HttpRequestIngestorError>> {

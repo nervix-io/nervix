@@ -41,7 +41,7 @@ use nervix_vm::{
 };
 
 use crate::{
-    emitter_execution_plan::EmitterExecutionPlan,
+    emitter_execution_plan::{EmitterExecutionPlan, EmitterOrderingGroupPlan},
     registry::{
         error::{
             ConnectorDeclarationIssue, ConnectorDurationSetting, EnvelopeValueSite,
@@ -799,7 +799,7 @@ fn validate_sqs_fifo_group_value(
     input_schema: &CreateSchema,
     branch: Option<&CreateSchema>,
 ) -> Result<(), Report<RegistryError>> {
-    let target = FieldName::parse("fifo_group").map_err(|error| {
+    let target = FieldName::parse(EmitterOrderingGroupPlan::FIELD).map_err(|error| {
         Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
             identifier: identifier.as_str().to_string(),
@@ -808,7 +808,7 @@ fn validate_sqs_fifo_group_value(
     })?;
     let output_schema = CreateSchema {
         labels: Default::default(),
-        name: SchemaName::parse("fifo_group").map_err(|error| {
+        name: SchemaName::parse(EmitterOrderingGroupPlan::FIELD).map_err(|error| {
             Report::new(RegistryError::InvalidModel {
                 domain: domain.as_str().to_string(),
                 identifier: identifier.as_str().to_string(),

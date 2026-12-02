@@ -2643,6 +2643,17 @@ pub enum EndpointType {
     Http,
 }
 
+impl EndpointType {
+    /// The connector whose transport an endpoint of this type serves, which diagnostics name the
+    /// endpoint's requests and messages by.
+    pub const fn connector(self) -> ConnectorKind {
+        match self {
+            Self::Websockets => ConnectorKind::Websockets,
+            Self::Http => ConnectorKind::Http,
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]

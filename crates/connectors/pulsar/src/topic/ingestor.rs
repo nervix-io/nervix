@@ -329,7 +329,7 @@ impl PulsarTopicIngestorSettings<'_> {
     }
 
     fn service_url(&self) -> PulsarTopicIngestorResult<Url> {
-        let addr = client_config_value(self.config, "addr", ConnectorKind::Pulsar.into())
+        let addr = client_config_value(self.config, "addr", ConnectorKind::Pulsar)
             .change_context(PulsarTopicIngestorError::ClientConfig)?;
         let mut url = Url::parse(&addr).change_context(PulsarTopicIngestorError::ClientConfig)?;
         let default_port = match url.scheme() {
