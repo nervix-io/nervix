@@ -242,6 +242,13 @@ printf '300 [events] membership INFO: node '"'"'node-3'"'"' joined\n' >>"${tmp_d
 mapfile -t noisy < <(events_inputs events)
 expect_symptom 'a runtime error event inside the window fails' error-events '.count == 1' \
     "${tmp_dir}/output-exact.ndjson" "${noisy[@]}"
+# A report the scenario injects is expected: it is counted apart, and any other event still fails.
+expect_status 'an expected error event is counted apart' 0 strict_verdict "${tmp_dir}/output-exact.ndjson" \
+    "${noisy[@]}" --expected-error-event "processor branch 'stand_in_forward' stopped"
+jq -e '.symptoms == [] and .error_events.count == 0 and .error_events.expected_count == 1' \
+    "${tmp_dir}/strict.json" >/dev/null || fail 'an expected error event was not counted apart'
+expect_symptom 'an event no expected text names still fails' error-events '.count == 1' \
+    "${tmp_dir}/output-exact.ndjson" "${noisy[@]}" --expected-error-event "processor branch 'other' stopped"
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/quiet-nervix-2.log"
 expect_status 'a quiet window with a gap cannot be judged' 2 strict_verdict "${tmp_dir}/output-exact.ndjson" "${quiet[@]}"
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/events-nervix-2.log"
@@ -371,7 +378,7 @@ expect_status 'an expected failure no source accepted cannot be judged' 2 strict
     --message-errors "${tmp_dir}/message-errors-before.json" "${tmp_dir}/message-errors-two.json"
 expect_status 'expected failures need their message-error counters' 2 strict_verdict \
     "${tmp_dir}/output-failing.ndjson" --expected-failures "unacked=${tmp_dir}/failing-unacked.ndjson"
-expect_status 'an expected error event needs expected failures' 2 strict_verdict \
+expect_status 'an expected error event needs an events window' 2 strict_verdict \
     "${tmp_dir}/output-exact.ndjson" --expected-error-event "${expected_event}"
 expect_status 'message-error counters that went back cannot be judged' 2 failing_verdict \
     "${tmp_dir}/output-failing.ndjson" "${tmp_dir}/message-errors-before.json" "${quiet[@]}" \

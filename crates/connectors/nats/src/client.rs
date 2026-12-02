@@ -56,7 +56,7 @@ impl NatsClientOptions {
         schema
             .validate_rendered(config)
             .change_context(NatsClientOptionsError::Configuration)?;
-        let address = client_config_value(config, "addr", ConnectorKind::Nats.keyword())
+        let address = client_config_value(config, "addr", ConnectorKind::Nats)
             .change_context(NatsClientOptionsError::Configuration)?;
         let address = address
             .parse::<ServerAddr>()

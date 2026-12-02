@@ -59,7 +59,8 @@ native targets and none of them is compiled there.
 | Task spawning, joining, yielding, aborting, tracking, the cooperative budget, and polling a future outside it with `unconstrained` | `task` | Tokio's and Tokio Util's | Modeled: Shuttle's Tokio, with the boundary's abort-on-drop handle; Shuttle keeps no cooperative budget, so `unconstrained` only forwards the poll | Real: Tokio's and Tokio Util's, outside every model |
 | Blocking the runtime worker thread that calls it: the declared owners outside the executor | `task::block_in_place` | Tokio's | Unavailable | Real: Tokio's, outside every model |
 | Draining admitted CPU jobs on one worker | `task::spawn_cpu` | Tokio's blocking pool; under Turmoil, a simulated task yielding between callbacks | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
-| Running a job on the blocking pool itself: the executor's storage jobs, and the declared owners outside the executor | `task::spawn_blocking` | Tokio's blocking pool | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
+| Running a job on the caller runtime's blocking pool | `task::spawn_blocking` | Tokio's blocking pool | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
+| Running a job on a separately sized native blocking pool | `task::spawn_blocking_on` | Ordinary and Deloxide enter the caller runtime while running on the selected native pool. Turmoil uses the dispatch above. | Shuttle uses its modeled dispatch above | Loom uses Tokio's dispatch above |
 | Timers and the monotonic clock: sleeps, deadlines, timeouts, intervals and instants | `time` | Tokio's, following the clock of the runtime that polls them: the operating system's, a test's paused clock, or the simulated host's under Turmoil | Shuttle's: a sleep or an interval's tick is one scheduling point that takes no time, and a timeout expires only when a check triggers it; `Instant::now` reads the operating system's clock | Real: Tokio's, outside every model |
 | Controls of a paused clock: `pause`, `advance` and `resume` | `time`, with the `test-util` capability | Tokio's | Shuttle's, which take no time | Real: Tokio's, outside every model |
 | Sockets: TCP listeners and streams with their owned halves, UDP and local sockets | `net` | Tokio's over the operating system's network; under Turmoil, Turmoil's simulated sockets and `lookup_host`, which answers from the simulated DNS table, and no local socket or socket configured before it connects | Real: Tokio's, outside every model. A Shuttle execution has no Tokio reactor, so a socket created inside a check panics and fails it | Real: Tokio's, outside every model |
@@ -155,16 +156,15 @@ node resolves through its own resolver in `nervix-dns`, no mode but Turmoil's of
 the boundary check rejects `tokio::net::lookup_host` and the `ToSocketAddrs` traits, which resolve
 through the operating system. `time` grants no clock permission: actual UTC and physical deadlines
 keep the owners `scripts/check_clock_boundaries.py` declares, and a logical deadline stays in the
-domain clock's coordinate, as [Domain Clock](./domain-clock.md) describes. `task::spawn_cpu` belongs
-to the bounded executor, which admits, charges and cancels every job; the boundary check rejects it
-in any file but the executor's worker pools, so it is no way around admission. `task::spawn_blocking`
-is the runtime's blocking pool, which the executor's storage workers run on, and
-`task::block_in_place` blocks the runtime worker thread that calls it, which no file owns by
-default. Work a node runs off its async workers goes through the executor instead, so the check
-rejects either in any other file unless a permission in `crates/primitives/blocking-permissions.toml`
-lists it for that file, with the owner, why the owner stays outside the executor, and what bounds
-its work instead, as [Blocking work outside the executor](#blocking-work-outside-the-executor)
-lists. `pause`, `advance` and `resume` exist only with the `test-util` capability, which ordinary
+domain clock's coordinate, as [Domain Clock](./domain-clock.md) describes. The executor's blocking
+dispatch owns `task::spawn_cpu` and `task::spawn_blocking_on`. A standalone executor uses the
+caller's blocking pool, so that runtime accounts for active work when advancing a paused clock.
+`task::block_in_place` blocks the runtime worker thread that calls it. Work a node runs off its async
+workers goes through the executor. Other owners of `task::spawn_blocking` or `task::block_in_place`
+declare the mechanism, its owner and its bounds for their source file in
+`crates/primitives/blocking-permissions.toml`. That permission records why the owner stays outside
+the executor. See [Blocking work outside the executor](#blocking-work-outside-the-executor).
+`pause`, `advance` and `resume` exist only with the `test-util` capability, which ordinary
 tests of elapsed-time behavior enable and no production graph has, because a clock that can be
 paused is checked on every read.
 

@@ -1072,3 +1072,23 @@ fn only_a_coarse_duration_unit_takes_a_rounding_word() {
     assert_eq!(CodecEncoding::Iso8601.to_string(), "ISO8601");
     assert!(CodecEncoding::Nanos.counts_units() && !CodecEncoding::Iso8601.counts_units());
 }
+
+/// An endpoint's requests and messages are named by the connector of its transport, which the
+/// vocabulary spells as it spells the endpoint's type.
+#[test]
+fn an_endpoint_type_names_the_connector_of_its_transport() {
+    assert_eq!(
+        crate::EndpointType::Http.connector(),
+        crate::ConnectorKind::Http
+    );
+    assert_eq!(
+        crate::EndpointType::Websockets.connector(),
+        crate::ConnectorKind::Websockets
+    );
+    for endpoint_type in [crate::EndpointType::Http, crate::EndpointType::Websockets] {
+        assert_eq!(
+            endpoint_type.connector().to_string(),
+            endpoint_type.to_string()
+        );
+    }
+}

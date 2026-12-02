@@ -705,6 +705,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "NATS STREAM INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "A stalled NATS STREAM pull release reports the client deadline and lets STOP finish" },
+]
+
+[[capability]]
 capability = "BATCH"
 entity = "NATS SUBJECT EMITTER"
 scenarios = [

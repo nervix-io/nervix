@@ -700,7 +700,7 @@ fn stream_ingestion_requires_its_consumer_and_names_no_instance_count() {
 }
 
 #[test]
-fn stream_ingestion_bounds_what_a_pull_holds_by_its_acknowledgement_window() {
+fn stream_ingestion_declares_the_pull_window_and_release_waits() {
     let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Stream).capabilities();
 
     assert_eq!(ingest.bounds.buffers.len(), 1);
@@ -712,6 +712,10 @@ fn stream_ingestion_bounds_what_a_pull_holds_by_its_acknowledgement_window() {
         }
     );
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
+    let release_bound = WaitBound::Key {
+        key: DeadlineKey::Timeout,
+        omitted: OmittedDeadline::Unbounded,
+    };
     assert_eq!(
         waits,
         vec![
@@ -720,10 +724,14 @@ fn stream_ingestion_bounds_what_a_pull_holds_by_its_acknowledgement_window() {
             WaitBound::Driver("5 s request timeout"),
             WaitBound::Driver("10 s request timeout"),
             WaitBound::Driver("a ping every 60 s; the connection ends after 2 go unanswered"),
+            release_bound,
+            release_bound,
+            release_bound,
+            release_bound,
         ]
     );
-    assert!(ingest.bounds.deadline_keys().is_empty());
-    assert_eq!(ingest.bounds.driver_limits.len(), 1);
+    assert_eq!(ingest.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
+    assert_eq!(ingest.bounds.driver_limits.len(), 2);
 }
 
 #[test]

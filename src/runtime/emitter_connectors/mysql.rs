@@ -46,22 +46,21 @@ impl EmitterComposition for MySqlTableEmitterPlan {
         _unit: &EmitterUnit<'_>,
         _input: &MappedRows,
     ) -> EmitterStartResult<MySqlTableEmitterConfig> {
-        Ok(MySqlTableEmitterConfig {
-            table: self.table.clone(),
-            conflict_action: Self::connector_conflict_action(&self.conflict_action),
-            batch: self.batch,
-        })
+        Ok(self.connector_config())
     }
 }
 
 impl MySqlTableEmitterPlan {
-    pub(super) fn connector_conflict_action(
-        action: &nervix_models::MySqlConflictAction,
-    ) -> MySqlConflictAction {
-        match action {
+    pub(super) fn connector_config(&self) -> MySqlTableEmitterConfig {
+        let conflict_action = match self.conflict_action {
             nervix_models::MySqlConflictAction::None => MySqlConflictAction::None,
             nervix_models::MySqlConflictAction::DoNothing => MySqlConflictAction::DoNothing,
             nervix_models::MySqlConflictAction::DoUpdate => MySqlConflictAction::DoUpdate,
+        };
+        MySqlTableEmitterConfig {
+            table: self.table.clone(),
+            conflict_action,
+            batch: self.batch,
         }
     }
 }

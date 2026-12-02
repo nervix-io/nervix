@@ -1020,7 +1020,26 @@ Correlations occur only within one branch.
 A record that finds no partner within `MAX TIME` of its arrival leaves the correlation through its
 side's `ON CORRELATION TIMEOUT` action, written left side first: `DROP` discards it, and
 `SEND TO <relay>` forwards it unchanged, in its own branch, to a relay whose schema is compatible
-with that side's schema.
+with that side's schema. A timeout is no error. A timed-out record that `SEND TO` cannot carry to
+its relay, which only Nervix breaking its own contract can cause, fails with an `INTERNAL` error
+and is not acknowledged; it is never dropped silently.
+
+A record's acknowledgement follows the record. A waiting record holds it. A pair carries the
+acknowledgements of both of its records, which resolve once every route has delivered the pair,
+dropped it by its `WHERE` or handled its error. A record that matched beside the one `MATCH
+EARLIEST` or `MATCH LATEST` chose is acknowledged as it leaves the correlation, and a record that
+times out is acknowledged when `DROP` discards it or its `SEND TO` relay accepts it.
+
+A record that arrives is compared, through `CORRELATE WHERE`, with every record waiting on the
+other side of its branch. When that comparison cannot be computed for it, against all of them or
+against any one of them, for example because it divides by zero, the arriving record alone fails,
+with an `EVALUATION` error of the operation `correlate`. It emits no pair, not even with a waiting
+record it compared true with, and it does not wait for a partner. Every waiting record stays where
+it was, with its own `MAX TIME`, for the records that come after it. The failure comes before any
+route, so it is reported and not acknowledged, as [Message errors](#message-errors) states. A
+waiting record that cannot be compared with any record of the other side, such as one that divides
+by a zero field of its own, therefore fails every record that arrives on the other side of its
+branch until its own `MAX TIME` passes.
 
 ### Inspect Pending Records
 
@@ -1207,11 +1226,11 @@ without an event and a warning for each row, and an arm that should report them 
 class, whatever handles it.
 
 An error in a processor's or reingestor's input `WHERE` or `FILTER WHERE`, in a deduplicator's
-`DEDUPLICATE ON` or a reorderer's `BY` key, or in admitting a row to a window, comes before any
-route and is offered to no arm: it is reported as `LOG` reports it, and the row is not
-acknowledged. An ingestor offers such an error to the arms of every route, and an emitter to its
-own. A failure that names a batch and no row of it is offered to no arm either; the node's general
-or global error policy handles it.
+`DEDUPLICATE ON` or a reorderer's `BY` key, in admitting a row to a window, or in a correlator's
+`CORRELATE WHERE` comes before any route and is offered to no arm: it is reported as `LOG` reports
+it, and the row is not acknowledged. An ingestor offers such an error to the arms of every route,
+and an emitter to its own. A failure that names a batch and no row of it is offered to no arm
+either; the node's general or global error policy handles it.
 
 `SEND TO` constructs its record with ordered `SET` assignments:
 

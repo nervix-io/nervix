@@ -57,8 +57,8 @@ use nervix_connector::{
     client_config_value, client_tls_paths, optional_client_config_value, read_tls_file,
 };
 use nervix_models::{
-    ClientConfigEntry, EmitterBatchPolicy, ExternalErrorCode, FieldPath, HeaderPair, OtelValueRule,
-    PercentEncodedHeaders, Timestamp,
+    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, ExternalErrorCode, FieldPath, HeaderPair,
+    OtelValueRule, PercentEncodedHeaders, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 use opentelemetry_proto::tonic::{
@@ -570,8 +570,8 @@ impl OtelClientSettings {
             .validate_rendered(config)
             .change_context(EmitterOpenError::InvalidConfiguration { connector: OTEL })?;
 
-        let endpoint =
-            client_config_value(config, "endpoint", "OTEL").map_err(invalid_configuration)?;
+        let endpoint = client_config_value(config, "endpoint", ConnectorKind::Otel)
+            .map_err(invalid_configuration)?;
         let endpoint = url::Url::parse(&endpoint)
             .map_err(|error| invalid_configuration(format!("invalid OTEL endpoint: {error}")))?;
         if endpoint.scheme() != "http" && endpoint.scheme() != "https" {
@@ -584,8 +584,8 @@ impl OtelClientSettings {
             return Err(invalid_configuration("OTEL endpoint must include a host"));
         }
 
-        let protocol =
-            client_config_value(config, "protocol", "OTEL").map_err(invalid_configuration)?;
+        let protocol = client_config_value(config, "protocol", ConnectorKind::Otel)
+            .map_err(invalid_configuration)?;
         let protocol = match protocol.as_str() {
             "grpc" => OtelProtocol::Grpc,
             "http/protobuf" => OtelProtocol::HttpProtobuf,
@@ -773,9 +773,10 @@ impl OtlpEncoder {
                 })
             }
             OtelProtocol::HttpProtobuf => {
-                let client = HttpClientConfig::new(config, "OTEL", dns, tls_policy)
-                    .build()
-                    .map_err(invalid_configuration)?;
+                let client =
+                    HttpClientConfig::new(config, ConnectorKind::Otel.keyword(), dns, tls_policy)
+                        .build()
+                        .map_err(invalid_configuration)?;
                 let headers = Self::http_headers(&settings.headers)?;
                 Ok(OtelTransport::HttpProtobuf {
                     client,

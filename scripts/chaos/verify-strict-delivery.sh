@@ -7,6 +7,8 @@ set -euo pipefail
 # changed record. Two optional inputs join the verdict: the negative-outcome counters of the
 # domain's ingestors and emitters (negative-outcomes.sh), which may not increase, and the error-event
 # observers' transcripts (events-observer.sh), which may hold no error event inside their window.
+# An error event whose text contains an --expected-error-event TEXT is one the scenario expects, such
+# as the report of a failure it injects: it is counted apart, and every other one still counts.
 #
 # Each source's ledger is verify-ledger.sh without --allow-replay-duplicates, over the output records
 # whose event_id the source accepted. An output record no source accepted is unexpected. The verdict
@@ -26,9 +28,9 @@ usage() {
 usage: verify-strict-delivery.sh --output OBSERVED_NDJSON --result RESULT_JSON
            --source NAME=ACCEPTED_NDJSON [--source NAME=ACCEPTED_NDJSON]...
            [--negative-outcomes BEFORE_JSON AFTER_JSON]
-           [--events-window WINDOW_JSON --events TRANSCRIPT [--events TRANSCRIPT]...]
+           [--events-window WINDOW_JSON --events TRANSCRIPT [--events TRANSCRIPT]...
+            [--expected-error-event TEXT]...]
            [--expected-failures NAME=FAILING_NDJSON]... [--message-errors BEFORE_JSON AFTER_JSON]
-           [--expected-error-event TEXT]...
 EOF
     exit 2
 }
@@ -64,11 +66,13 @@ if [[ -n "${events_window}" && "${#transcripts[@]}" -eq 0 ]] \
     || [[ -z "${events_window}" && "${#transcripts[@]}" -gt 0 ]]; then
     usage
 fi
-# Expected failures are judged by the counters that report them, and only they make an error event
-# expected.
+# Expected failures are judged by the counters that report them.
 if [[ "${#expected_failures[@]}" -gt 0 && -z "${message_errors_before}" ]] \
-    || [[ "${#expected_failures[@]}" -eq 0 && -n "${message_errors_before}" ]] \
-    || [[ "${#expected_failures[@]}" -eq 0 && "${#expected_events[@]}" -gt 0 ]]; then
+    || [[ "${#expected_failures[@]}" -eq 0 && -n "${message_errors_before}" ]]; then
+    usage
+fi
+# An expected error event is judged only among the events the observers saw inside their window.
+if [[ -z "${events_window}" && "${#expected_events[@]}" -gt 0 ]]; then
     usage
 fi
 

@@ -1,10 +1,14 @@
-//! What a Kafka broker knows of an emitter's producer, observed from outside Nervix.
+//! What a Kafka broker knows of an emitter's producer, observed from outside Nervix, and the
+//! answers with which a broker ends one.
 //!
 //! Outside the layer order: a scenario harness.
 //!
 //! - **Owns.** A broker a scenario stops and starts again, the producers it knows by id and whether
-//!   they are the ones it knew before, and the records it stored.
-//! - **Depends on.** The restartable broker fixture and a Kafka consumer of the harness.
+//!   they are the ones it knew before, the records it stored, the answers with which a scenario's
+//!   mock broker ends an idempotent producer, and the records posted until an emitter is
+//!   misconfigured.
+//! - **Depends on.** The restartable broker fixture, the mock broker and a Kafka consumer of the
+//!   harness.
 //! - **Must not know.** How the Kafka connector keeps its producer, or its private state.
 
 #![cfg_attr(
@@ -43,6 +47,84 @@ fn owned_broker(world: &ScenarioWorld) -> &RestartableKafka {
         .broker
         .as_ref()
         .assured("the scenario started its own broker")
+}
+
+fn mock_broker(world: &ScenarioWorld) -> &KafkaMockBroker {
+    world
+        .kafka_mock_broker
+        .as_ref()
+        .assured("a mock Kafka broker serves the scenario before it answers a producer")
+}
+
+#[when("the mock Kafka broker answers the next write out of sequence")]
+fn when_mock_broker_answers_the_next_write_out_of_sequence(world: &mut ScenarioWorld) {
+    mock_broker(world)
+        .answer_next_write_out_of_sequence()
+        .assured("the mock Kafka broker answers the next write out of sequence");
+}
+
+#[given("the mock Kafka broker refuses every producer an id")]
+fn given_mock_broker_refuses_producer_ids(world: &mut ScenarioWorld) {
+    mock_broker(world)
+        .refuse_producer_ids()
+        .assured("the mock Kafka broker refuses producers their ids");
+}
+
+#[when("the mock Kafka broker grants producers their ids again")]
+fn when_mock_broker_grants_producer_ids(world: &mut ScenarioWorld) {
+    mock_broker(world)
+        .grant_producer_ids()
+        .assured("the mock Kafka broker grants producers their ids");
+}
+
+/// Posts the docstring again and again until DESCRIBE EMITTER on the leader reports the emitter
+/// misconfigured. A `NO ACK` emitter lets a record go once its producer took it, and a broker
+/// refuses the producer its id a moment after the emitter opened it, which no public surface shows,
+/// so a record posted before then may be lost. One posted once the emitter is misconfigured never
+/// is.
+#[when(
+    expr = "http payloads are posted to host {string} path {string} until DESCRIBE EMITTER \
+            {string} on the leader node reports it misconfigured"
+)]
+async fn when_payloads_are_posted_until_the_emitter_is_misconfigured(
+    world: &mut ScenarioWorld,
+    host: String,
+    path: String,
+    emitter: String,
+    #[step] step: &Step,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let emitter = expand_placeholders(world, &emitter);
+    let payload = expand_placeholders(world, docstring(step));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        world
+            .cluster()
+            .publish_http("node-1", &host, &path, &payload)
+            .await
+            .assured("the endpoint takes the payload");
+        let leader = current_leader_node(world).await;
+        let output =
+            run_plexus_commands_on_node(world, &leader, &format!("DESCRIBE EMITTER {emitter};"))
+                .await
+                .assured("the leader describes its emitter");
+        world.last_command_output = Some(output.clone());
+        for line in output.lines() {
+            if let Some(reason) = line.trim().strip_prefix("misconfigured: ")
+                && reason != "-"
+            {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DESCRIBE EMITTER {emitter} never reported it misconfigured while {payload} was \
+             posted; last output: {output}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[given("a scenario-owned Kafka broker is running")]

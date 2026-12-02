@@ -1463,6 +1463,15 @@ description names the refused charge; the emitter starts again after its retry d
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement). A retirement has no
 caller to fail, so its supervisor reports a destruction job that panicked at `debug`.
 
+A publish whose idempotent producer librdkafka ended for good keeps the driver's failure of the record
+beneath `KafkaProducerEnded`, which names the code librdkafka ended it with, beneath
+`EmitterWriteError::Misconfigured` for `CLUSTER_AUTHORIZATION_FAILED` and `EmitterWriteError::Publish`
+for every other code. Its description is librdkafka's reason, and a code a broker answered with is the
+failure's `ExternalErrorCode`. The emitter's next resume opens another producer and logs the end it
+replaces at `warn`, also where no publish met it. A resume whose ended producer still awaits answers
+keeps `KafkaProducerEnded` beneath `KafkaProducerUnanswered`, which counts them, beneath
+`EmitterLifecycleError::Resume`, or `ResumeMisconfigured` for the same code.
+
 ClickHouse and SQS reach the node resolver through their drivers' own DNS hooks, which hand the
 driver the resolver's `DnsLookupError` as the failure of the lookup. The driver carries it as a
 cause of its connection error, and the connector finds it there by type and keeps it as the context
@@ -1593,7 +1602,10 @@ beneath `VerifyConsumer`. A pull request the server refuses is `PullRefused` wit
 holding the server's status and the description it gave, if any, beneath `IngestorError::Read`, and a lost connection is `ConnectionLost`.
 An acknowledgement or a negative acknowledgement the server does not answer keeps the client's
 `RequestError` beneath `Acknowledge` or `NegativelyAcknowledge`, and one without a connection to
-send it on is `Disconnected`. A
+send it on is `Disconnected`. A pull release that reaches the client's `timeout_ms` keeps
+`DeadlineElapsed` beneath `NatsStreamIngestorError::Release`, reported through
+`IngestorError::Suspend` or `IngestorError::Close`. Those lifecycle reports also preserve a lost
+connection or the driver's typed inbox-drain or flush failure. A
 NATS STREAM opening reports `EmitterOpenError::MissingExternalEntity` with the stream name if its
 lookup finds no stream; its public emitter status uses that typed error's value-free display text
 to name the missing stream. Other lookup failures keep the driver's typed cause beneath `Initialize`.
@@ -2336,7 +2348,7 @@ What each failure gets:
 
 | Failure | Class |
 | --- | --- |
-| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |

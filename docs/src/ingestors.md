@@ -2937,9 +2937,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
 | Buffers | deliveries a pull request brought ahead of the host: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
-| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them. |
-| Stalled-peer checks | None: no client deadline key bounds a wait. |
+| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
 <!-- connector-matrix:ingest-nats-stream:end -->
@@ -2971,11 +2971,15 @@ it.
 `SUSPEND` lets the instance's pull go: the instance unsubscribes the inbox its pull requests
 deliver to, so the consumer delivers nothing to it while it is suspended. What is published
 meanwhile waits in the stream for the consumer, unless the stream's own limits, such as a maximum
-age, discard it first. A delivery the instance had received but not yet read when it suspends is
-negatively acknowledged, so the consumer delivers it again once the instance resumes, and one
-still on its way is delivered again once the consumer's `AckWait` passes. Under `BUFFER` and `DROP` the instance keeps pulling while it is quiesced and
-acknowledges each delivery once the host buffered or dropped it, as every acknowledged ingestor does
-in those modes.
+age, discard it first. During suspension or close, Nervix asks JetStream to make each delivery
+already waiting in the inbox eligible for immediate redelivery. The client's optional `timeout_ms`
+covers the entire release, from unsubscribing the inbox to writing the requests that return its
+deliveries. A lost connection ends the release too. If the deadline expires, Nervix reports which
+operation timed out and lets the stop or suspension continue. JetStream makes deliveries that
+remain unacknowledged eligible again after its `AckWait`, subject to its retention and delivery limits.
+
+Under `BUFFER` and `DROP` the instance keeps pulling while it is quiesced and acknowledges each
+delivery once the host buffered or dropped it, as every acknowledged ingestor does in those modes.
 
 The consumer's position is the stream's: an instance that resumes, on its own node or on another one
 after its owner stopped, continues after the last delivery it acknowledged. A delivery an instance

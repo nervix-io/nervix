@@ -10,9 +10,13 @@ use std::{
     time::Duration,
 };
 
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use nervix_connector::MappedEmitterCarrier;
 use nervix_dns::{DnsConfiguration, DnsLookupFailure, NameServers};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
+    sync::StdArc,
     task::JoinHandle,
 };
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
@@ -460,6 +464,115 @@ async fn a_refused_connection_is_described_by_its_causes() {
         "{message}"
     );
     assert!(message.contains("tcp connect error"), "{message}");
+}
+
+/// An insert whose connection ends before ClickHouse answers fails its publish and leaves the
+/// emitter its client: nothing has to be acquired again, and the next publish through the same
+/// emitter dials the server anew and lands.
+#[nervix_primitives::test]
+async fn an_emitter_keeps_its_client_when_an_insert_loses_its_connection() {
+    let fixture = Fixture::start().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback port is available");
+    let port = listener
+        .local_addr()
+        .expect("a bound listener has an address")
+        .port();
+    let server = nervix_primitives::task::spawn(async move {
+        let (mut lost, _) = listener
+            .accept()
+            .await
+            .expect("the first insert dials this listener");
+        let mut head = [0_u8; 1];
+        let read = lost
+            .read(&mut head)
+            .await
+            .expect("reading a loopback request cannot fail");
+        assert_ne!(
+            read, 0,
+            "the first insert sends its request before it is lost"
+        );
+        drop(lost);
+        let (mut answered, _) = listener
+            .accept()
+            .await
+            .expect("the next insert dials this listener again");
+        answer_insert(&mut answered, &[]).await;
+    });
+    let mut emitter = <ClickHouseTableEmitter as nervix_connector::EmitterConnector>::open(
+        ClickHouseTableEmitterConfig {
+            config: vec![
+                ClientConfigEntry {
+                    key: "addr".to_string(),
+                    value: format!("http://127.0.0.1:{port}"),
+                },
+                ClientConfigEntry {
+                    key: "timeout_ms".to_string(),
+                    value: "30000".to_string(),
+                },
+            ],
+            table: ClickHouseTableName::parse("events").expect("valid table name"),
+            batch: EmitterBatchPolicy {
+                max_messages: nervix_models::BatchMessageLimit::try_from(1_u32)
+                    .expect("one is a valid message limit"),
+                max_size: "1KiB".parse().expect("1KiB is a valid size"),
+            },
+        },
+        nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(fixture.dns())
+            .host(),
+    )
+    .await
+    .expect("opening prepares the client without reaching the server");
+    let batch = RecordBatch::try_new(
+        StdArc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![StdArc::new(Int64Array::from(vec![1]))],
+    )
+    .expect("the test batch matches its schema");
+    let target_columns = ["id".to_string()];
+    let selected_rows = [0];
+    let rows = || MappedEmitterRows {
+        target_columns: &target_columns,
+        carriers: vec![MappedEmitterCarrier {
+            batch_index: 0,
+            batch: &batch,
+            selected_rows: &selected_rows,
+            occurred_at: Timestamp::from_unix_nanos(1),
+            acknowledgements: None,
+        }],
+    };
+
+    let lost = emitter.publish(rows()).await.into_parts();
+    assert!(
+        lost.delivered.is_empty(),
+        "the lost insert delivered no row"
+    );
+    assert!(
+        lost.rejected.is_empty(),
+        "a lost connection is no rejection of the row"
+    );
+    assert!(
+        lost.infrastructure_error.is_some(),
+        "the lost connection fails the publish"
+    );
+    assert!(
+        !emitter.needs_resume(),
+        "the emitter keeps its client, so nothing has to be acquired again"
+    );
+
+    let landed = emitter.publish(rows()).await.into_parts();
+    assert_eq!(
+        landed.delivered,
+        vec![EmitterRecordPosition {
+            batch_index: 0,
+            row_index: 0,
+        }],
+        "the next publish dials the server anew through the same client and lands"
+    );
+    assert!(landed.rejected.is_empty());
+    assert!(landed.infrastructure_error.is_none());
+    server.await.expect("the server stand-in does not panic");
 }
 
 #[nervix_primitives::test]

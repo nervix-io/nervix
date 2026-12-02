@@ -27,7 +27,7 @@ use error_stack::Report;
 use nervix_connector::{
     ClientConfigError, ClientConfigResult, ConfiguredDeadline, optional_bool_client_config_value,
 };
-use nervix_models::{ClientConfigEntry, CreateClientHttp};
+use nervix_models::{ClientConfigEntry, ConnectorKind, CreateClientHttp};
 use url::Url;
 
 /// The configuration key by which a client opts into following redirects.
@@ -44,14 +44,11 @@ pub(crate) struct ClientTransport {
 
 impl ClientTransport {
     /// What `config` declares. `timeout_ms` is required, as the client's declaration states.
-    pub(crate) fn declared(
-        config: &[ClientConfigEntry],
-        connector: &'static str,
-    ) -> ClientConfigResult<Self> {
+    pub(crate) fn declared(config: &[ClientConfigEntry]) -> ClientConfigResult<Self> {
         let contract = CreateClientHttp::TRANSPORT;
         let Some(timeout) = ConfiguredDeadline::timeout(config)? else {
             return Err(Report::new(ClientConfigError::MissingRequired {
-                connector,
+                connector: ConnectorKind::Http,
                 key: contract.timeout.key().to_string(),
             }));
         };
@@ -189,13 +186,10 @@ mod tests {
 
     #[test]
     fn a_client_declares_its_required_timeout_and_its_redirects() {
-        let declared = ClientTransport::declared(
-            &[
-                entry("timeout_ms", "1500"),
-                entry("follow_redirects", "true"),
-            ],
-            "HTTP",
-        )
+        let declared = ClientTransport::declared(&[
+            entry("timeout_ms", "1500"),
+            entry("follow_redirects", "true"),
+        ])
         .assured("a timeout and a boolean are valid");
         assert_eq!(
             declared,
@@ -204,13 +198,18 @@ mod tests {
                 redirects: Redirects::Followed { limit: 10 },
             }
         );
-        let missing = ClientTransport::declared(&[entry("follow_redirects", "true")], "HTTP")
+        let missing = ClientTransport::declared(&[entry("follow_redirects", "true")])
             .expect_err("timeout_ms is required");
         assert!(matches!(
             missing.current_context(),
-            ClientConfigError::MissingRequired { connector: "HTTP", key } if key == "timeout_ms"
+            ClientConfigError::MissingRequired { connector: ConnectorKind::Http, key }
+                if key == "timeout_ms"
         ));
-        let invalid = ClientTransport::declared(&[entry("timeout_ms", "soon")], "HTTP")
+        assert_eq!(
+            format!("{missing:#}"),
+            "missing HTTP client config key 'timeout_ms'"
+        );
+        let invalid = ClientTransport::declared(&[entry("timeout_ms", "soon")])
             .expect_err("a timeout is whole milliseconds");
         assert!(matches!(
             invalid.current_context(),
