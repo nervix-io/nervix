@@ -37,7 +37,7 @@ use nervix_models::{
 use reqwest::{StatusCode, header::HeaderMap};
 use thiserror::Error;
 
-use super::{SENTRY, SentryEventEmitter};
+use super::SentryEventEmitter;
 
 /// Why an answer left its event unsent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -78,13 +78,14 @@ impl RefusedEnvelope<'_> {
         &self,
         record: &EmitterRecord,
     ) -> EmitterWriteResult<RejectedEmitterMember<EmitterRecordId>> {
+        let connector = SentryEventEmitter::connector_label();
         match self.outcome() {
             ConnectorOutcome::RecordRejection => Ok(self.rejection(record)),
             ConnectorOutcome::Misconfiguration => {
-                Err(self.unsent(EmitterWriteError::Misconfigured { connector: SENTRY }))
+                Err(self.unsent(EmitterWriteError::Misconfigured { connector }))
             }
             ConnectorOutcome::Transient => {
-                let failure = self.unsent(EmitterWriteError::Publish { connector: SENTRY });
+                let failure = self.unsent(EmitterWriteError::Publish { connector });
                 match SentryEventEmitter::backoff_hint(self.headers, self.received_at) {
                     Some(hint) => Err(failure.attach(hint)),
                     None => Err(failure),

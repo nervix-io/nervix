@@ -1171,20 +1171,22 @@ opens, and beneath `RedisPubSubIngestorError::Connect` and `IngestorError::Resum
 The command pool takes its resolver from the node when its host opens it, and a node that runs without
 one fails the open with `RedisCommandPoolError::MissingNodeResolver` above the host handle's
 `HostServiceError::DnsNotInstalled`. The same pool error type owns `CommandSetup` and `CommandCheck`,
-which retain the Redis driver's cause when it refuses setup or returns a failed checkout `PING`.
+which retain Redis's typed reply when it refuses the login or the database selection, or does not
+answer a `PING` with `PONG`, while the connection opens or when a checkout tests it.
 The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::Client` when it
 opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
 `RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
 failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
 so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
-within its own deadline while `bb8` opens connections in the background. A timeout can report a new
-authentication or permission refusal if the pool has no established connection. Other timeouts keep
+within its own deadline while `bb8` opens connections in the background. A timeout reports the
+authentication or permission refusal Redis last gave if the pool has no established connection. Other
+timeouts keep
 the checkout's `DeadlineElapsed` beneath `EmitterWriteError::Publish` for the emitter host to retry.
 The pool replenishes `POOL SIZE MIN` in the background. When restoration fails, the pool
 reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
 `DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
 name check or failed Redis protocol setup is a connection failure, or a misconfiguration where Redis
-refused the login: none rejects an input message or changes Redis Pub/Sub's server-acceptance
+refused the login, the database selection or the `PING`: none rejects an input message or changes Redis Pub/Sub's server-acceptance
 boundary for `PUBLISH`.
 
 A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
@@ -1233,12 +1235,12 @@ crate's own context. The crate classifies it once, by its prefix or by a declare
 whose prefix is `ERR`, against the [outcomes](connector-contract.md#failure-and-observation) the
 emitter's vocabulary declares. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
 resumes or reads, `EmitterWriteError::Misconfigured` for a publish or the checkout before it, and
-`EmitterOpenError::DestinationMisconfigured`, attached to the pool's failure, for a login refused
-while the pool opens. A size refusal is a record rejection of the `publish` operation with the class
+`EmitterOpenError::DestinationMisconfigured`, attached to the pool's failure, for a refusal while the
+pool opens. Redis's prefix is attached to the failure as its `ExternalErrorCode` in each case, and the
+host keeps it while the emitter is unavailable. A size refusal is a record rejection of the `publish` operation with the class
 `destination_limit`. Any other reply keeps the failed operation's own context and is transient.
 `DESCRIBE` shows the reply as the driver prints it, such as `NoPerm: No permissions to access a
-channel`. The driver keeps the prefix of neither a refused RESP2 login nor a refused `SELECT`, so the
-first is classified by its kind and carries no external code, and the second is transient.
+channel`.
 
 Redis subscription protocol and read failures retain their driver causes beneath
 `RedisPubSubIngestorError::SubscriptionSetup` or `SubscriptionRead`. An unanswered idle probe keeps
@@ -2574,7 +2576,8 @@ does not name included. Both keep the status as their typed cause and as the cod
 reports, such as `Sentry envelope request returned HTTP status 401 Unauthorized` with the code `401`,
 which `DESCRIBE EMITTER` shows on its `misconfigured:` or `transient error:` line. Only a transient
 failure keeps the back-off hint its answer stated. A request that got no answer is a transient
-failure without a code.
+failure without a code. Nervix keeps the HTTP client's error for diagnosis. The displayed error
+leaves out the request URL and authentication details.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,

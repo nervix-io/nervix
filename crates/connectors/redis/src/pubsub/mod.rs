@@ -68,6 +68,7 @@ mod event_tests;
 mod ingestor;
 mod outcomes;
 mod pool_minimum;
+mod session;
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
@@ -93,7 +94,7 @@ use nervix_connector::{
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
     ClientConfigEntry, ClientConfigSchema, ClientDeadline, ClientPoolBounds, ConnectorKind,
-    ConnectorOutcome, ExternalErrorCode, RedisChannelName,
+    ConnectorOutcome, RedisChannelName,
 };
 use nervix_primitives::{
     publication::ArcSwapOption,
@@ -106,9 +107,10 @@ use pool_minimum::{
     Restoration,
 };
 use redis::{
-    AsyncCommands, AsyncConnectionConfig, ErrorKind as RedisErrorKind, RedisError, RedisFuture,
+    AsyncCommands, AsyncConnectionConfig, RedisConnectionInfo, RedisError, RedisFuture,
     aio::{ConnectionLike, MultiplexedConnection},
 };
+use session::CommandSetup;
 use thiserror::Error;
 
 use crate::connection::{Dialling, RedisServer};
@@ -137,10 +139,11 @@ pub enum RedisCommandPoolError {
 }
 
 /// Opens each physical command connection of the pool, within the client's `connect_timeout_ms`:
-/// name resolution, the connection, TLS and Redis's own setup.
+/// name resolution, the connection, TLS, Redis's own setup and the first `PING`.
 pub struct RedisCommandManager {
     server: RedisServer,
     dns: DnsResolver,
+    refusals: CommandConnectionRefusals,
     /// Handed to every connection this manager opens, which signals it when it closes.
     closures: ConnectionClosures,
 }
@@ -150,44 +153,20 @@ impl bb8::ManageConnection for RedisCommandManager {
     type Error = Report<RedisCommandPoolError>;
 
     async fn connect(&self) -> Result<Self::Connection, Self::Error> {
-        // A command connection's lookup also keeps within the node's bound on the lookups of its
-        // client libraries.
-        let budget = self
-            .server
-            .budget(LookupShare::AtMost(self.dns.hook_budget()));
-        let stream = self
-            .server
-            .connect(&self.dns, Dialling::AtOnce, &budget)
-            .await
-            .change_context(RedisCommandPoolError::Connection)?;
-        let setup = MultiplexedConnection::new_with_config(
-            self.server.settings(),
-            stream,
-            AsyncConnectionConfig::new(),
-        );
-        let Ok(set_up) = timeout(budget.remaining(), setup).await else {
-            return Err(self
-                .server
-                .not_established("Redis's setup of the command connection")
-                .change_context(RedisCommandPoolError::CommandSetup));
-        };
-        let (connection, driver) = set_up.change_context(RedisCommandPoolError::CommandSetup)?;
-        Ok(RedisCommandConnection {
-            connection,
-            _driver: AbortOnDropHandle::new(spawn(driver)),
-            closures: self.closures.clone(),
-        })
+        let opened = self.open().await;
+        match &opened {
+            Ok(_) => self.refusals.clear(),
+            Err(error) => self.refusals.record(error),
+        }
+        opened
     }
 
     async fn is_valid(&self, connection: &mut Self::Connection) -> Result<(), Self::Error> {
-        let answered: redis::RedisResult<String> = redis::Cmd::ping().query_async(connection).await;
-        let pong = answered.change_context(RedisCommandPoolError::CommandCheck)?;
-        if pong == "PONG" {
-            return Ok(());
+        let checked = connection.check().await;
+        if let Err(error) = &checked {
+            self.refusals.record(error);
         }
-        let unexpected =
-            redis::RedisError::from((RedisErrorKind::UnexpectedReturnType, "ping request", pong));
-        Err(Report::new(unexpected).change_context(RedisCommandPoolError::CommandCheck))
+        checked
     }
 
     fn has_broken(&self, _: &mut Self::Connection) -> bool {
@@ -195,13 +174,68 @@ impl bb8::ManageConnection for RedisCommandManager {
     }
 }
 
+impl RedisCommandManager {
+    /// Open one connection and have Redis answer its login, its database selection and a `PING`.
+    ///
+    /// A connection Redis refuses one of them on is a connection that could not be opened, which
+    /// the pool tries again only after a pause. The pool asks for another connection at once when
+    /// the check of one it already holds fails.
+    async fn open(&self) -> Result<RedisCommandConnection, Report<RedisCommandPoolError>> {
+        // A command connection's lookup also keeps within the node's bound on the lookups of its
+        // client libraries.
+        let budget = self
+            .server
+            .budget(LookupShare::AtMost(self.dns.hook_budget()));
+        let mut stream = self
+            .server
+            .connect(&self.dns, Dialling::AtOnce, &budget)
+            .await
+            .change_context(RedisCommandPoolError::Connection)?;
+        let settings = self.server.settings();
+        let setup = CommandSetup::new(&mut stream, settings).run();
+        let Ok(set_up) = timeout(budget.remaining(), setup).await else {
+            return Err(self
+                .server
+                .not_established("Redis's setup of the command connection")
+                .change_context(RedisCommandPoolError::CommandSetup));
+        };
+        set_up?;
+        // Redis is set up on the stream already, so the driver is left nothing to ask for.
+        let nothing_to_set_up = RedisConnectionInfo::default().set_skip_set_lib_name();
+        let (connection, driver) = MultiplexedConnection::new_with_config(
+            &nothing_to_set_up,
+            stream,
+            AsyncConnectionConfig::new(),
+        )
+        .await
+        .change_context(RedisCommandPoolError::CommandSetup)?;
+        Ok(RedisCommandConnection {
+            connection,
+            database: settings.db(),
+            _driver: AbortOnDropHandle::new(spawn(driver)),
+            closures: self.closures.clone(),
+        })
+    }
+}
+
 /// One physical command connection of the pool, which tells the keeper of the pool's minimum when
 /// the pool closes it.
 pub struct RedisCommandConnection {
     connection: MultiplexedConnection,
+    /// The database its setup selected.
+    database: i64,
     /// The task that carries the connection's commands and answers, stopped with the connection.
     _driver: AbortOnDropHandle<()>,
     closures: ConnectionClosures,
+}
+
+impl RedisCommandConnection {
+    /// Have Redis answer a `PING`, as every checkout does before it hands the connection over.
+    async fn check(&mut self) -> Result<(), Report<RedisCommandPoolError>> {
+        let answered: redis::RedisResult<String> = redis::Cmd::ping().query_async(self).await;
+        let pong = answered.change_context(RedisCommandPoolError::CommandCheck)?;
+        session::check_pong(pong)
+    }
 }
 
 impl fmt::Debug for RedisCommandConnection {
@@ -227,7 +261,7 @@ impl ConnectionLike for RedisCommandConnection {
     }
 
     fn get_db(&self) -> i64 {
-        self.connection.get_db()
+        self.database
     }
 }
 
@@ -273,8 +307,11 @@ struct CommandConnections {
     refusals: CommandConnectionRefusals,
 }
 
-/// bb8 reports the errors of its background opens and connection checks to its sink and answers
-/// the waiting checkout with a timeout. The sink and the checkout share one latest observation.
+/// The refusal Redis last answered the pool with, kept while nothing has changed it: a connection
+/// that opens clears it, and any other failure replaces it.
+///
+/// bb8 hands a checkout no failure of a connection it opens or tests, so the owner of those two
+/// steps leaves what Redis answered here for the checkout that ends without a connection.
 #[derive(Clone, Default)]
 struct CommandConnectionRefusals(Arc<ArcSwapOption<RedisError>>);
 
@@ -291,24 +328,14 @@ impl CommandConnectionRefusals {
         self.0.load_full()
     }
 
-    fn since(&self, previous: Option<&StdArc<RedisError>>) -> Option<StdArc<RedisError>> {
-        let latest = self.latest()?;
-        if previous.is_some_and(|previous| StdArc::ptr_eq(previous, &latest)) {
-            return None;
-        }
-        Some(latest)
-    }
-}
-
-impl bb8::ErrorSink<Report<RedisCommandPoolError>> for CommandConnectionRefusals {
-    fn sink(&self, error: Report<RedisCommandPoolError>) {
-        // A newer transient pool failure replaces the previous authorization observation.
-        let refusal = outcomes::misconfiguration(&error).cloned();
+    /// Keep the refusal `failure` carries, or none where it is a failure of another kind.
+    fn record(&self, failure: &Report<RedisCommandPoolError>) {
+        let refusal = outcomes::misconfiguration(failure).cloned();
         self.0.store(refusal.map(StdArc::new));
     }
 
-    fn boxed_clone(&self) -> Box<dyn bb8::ErrorSink<Report<RedisCommandPoolError>>> {
-        Box::new(self.clone())
+    fn clear(&self) {
+        self.0.store(None);
     }
 }
 
@@ -409,9 +436,11 @@ impl RedisCommandPool {
         let connect_timeout = server.connect_timeout();
         let lifetimes = RedisPoolLifetimes::read(config)?;
         let closures = ConnectionClosures::default();
+        let refusals = CommandConnectionRefusals::default();
         let manager = RedisCommandManager {
             server,
             dns,
+            refusals: refusals.clone(),
             closures: closures.clone(),
         };
         // Without the driver's idle minimum, which counts idle connections only and would open
@@ -424,12 +453,10 @@ impl RedisCommandPool {
         // failure, so without it a checkout would still wait out the whole deadline, only with one
         // open instead of several. The publish that checkout serves fails once when it ends
         // without a connection, and the emitter's `RETRY POLICY` decides the next attempt.
-        let refusals = CommandConnectionRefusals::default();
         let connections = bb8::Pool::builder()
             .max_size(bounds.maximum().get())
             .connection_timeout(connect_timeout.bound())
             .retry_connection(true)
-            .error_sink(Box::new(refusals.clone()))
             .idle_timeout(Some(lifetimes.idle))
             .max_lifetime(Some(lifetimes.maximum))
             .build_unchecked(manager);
@@ -540,14 +567,21 @@ impl PooledClient for RedisCommandPool {
         let Err(error) = established else {
             return established;
         };
-        if outcomes::misconfiguration(&error).is_some() {
-            return Err(RedisCommandPoolError::described(error).attach(
-                EmitterOpenError::DestinationMisconfigured {
-                    connector: Self::CONNECTOR.keyword(),
-                },
-            ));
+        let code = match error.downcast_ref::<RedisError>() {
+            Some(answer) => outcomes::server_code(answer),
+            None => None,
+        };
+        let misconfigured = outcomes::misconfiguration(&error).is_some();
+        let mut error = RedisCommandPoolError::described(error);
+        if let Some(code) = code {
+            error = error.attach(code);
         }
-        Err(RedisCommandPoolError::described(error))
+        if misconfigured {
+            error = error.attach(EmitterOpenError::DestinationMisconfigured {
+                connector: Self::CONNECTOR.keyword(),
+            });
+        }
+        Err(error)
     }
 }
 
@@ -592,13 +626,13 @@ impl RedisPubSubEmitter {
     /// hands none over within the client's `connect_timeout_ms` fails the publish naming it.
     async fn connection(&self) -> Result<RedisPooledConnection<'_>, Report<EmitterWriteError>> {
         let commands = &self.pool.client().shared.commands;
-        let previous_refusal = commands.refusals.latest();
         let borrowed = self.pool.checkout(commands.connections.get()).await;
-        // A checkout can use a healthy connection that opens while it waits. Report a new
-        // refusal after the wait only when the pool has no established connections.
+        // A checkout can use a healthy connection that opens or is returned while it waits. The
+        // refusal ended it only when the pool has no established connection, and a connection
+        // Redis refuses never becomes one.
         if let Err(bb8::RunError::TimedOut) = &borrowed
             && commands.connections.state().connections == 0
-            && let Some(cause) = commands.refusals.since(previous_refusal.as_ref())
+            && let Some(cause) = commands.refusals.latest()
         {
             return Err(Self::publish_error(
                 (*cause).clone(),
@@ -606,13 +640,6 @@ impl RedisPubSubEmitter {
             ));
         }
         borrowed.map_err(|error| Self::publish_pool_error(error, commands.connect_timeout))
-    }
-
-    /// The prefix of the error reply the server answered `error` with, as `error.external_code`
-    /// holds it, such as `ERR` or `NOPERM`, where the server answered with one.
-    fn server_code(error: &redis::RedisError) -> Option<ExternalErrorCode> {
-        let code = error.code()?;
-        ExternalErrorCode::new(code)
     }
 
     #[cfg_attr(
@@ -629,7 +656,7 @@ impl RedisPubSubEmitter {
         } else {
             EmitterWriteError::Publish { connector }
         };
-        let code = Self::server_code(&error);
+        let code = outcomes::server_code(&error);
         let message = error.to_string();
         let mut failure = Report::new(error)
             .change_context(context)
@@ -710,7 +737,7 @@ impl RecordEmitter for RedisPubSubEmitter {
                         ConnectorOutcome::RecordRejection => {
                             outcome.reject(record.over_destination_limit(
                                 format!("{error:#}"),
-                                Self::server_code(&error),
+                                outcomes::server_code(&error),
                             ));
                         }
                         ConnectorOutcome::Transient | ConnectorOutcome::Misconfiguration => {
@@ -736,16 +763,16 @@ mod tests {
     use nervix_connector::{DeadlineElapsed, OutwardTlsPolicy, TlsClientConfigError};
     use nervix_dns::{DnsLookupError, DnsLookupFailure, DnsSettingValues};
     use nervix_execution::Executor;
-    use nervix_models::{ClientConfigSchemaError, DeadlineKey};
+    use nervix_models::{ClientConfigSchemaError, DeadlineKey, ExternalErrorCode};
     use nervix_primitives::net::TcpListener;
     use nervix_test_environment::dns_authority::DnsAnswer;
-    use redis::ServerErrorKind;
+    use redis::{ErrorKind as RedisErrorKind, ServerErrorKind};
 
     use super::*;
     use crate::{
         connection::{RedisAttemptError, RedisClientError},
         pubsub::{
-            counting_redis::{ConnectionCounts, CountingRedis},
+            counting_redis::{ConnectionCounts, CountingRedis, NO_LOGIN},
             test_fixture::{Fixture, HeldFileWorkers},
         },
     };
@@ -786,46 +813,45 @@ mod tests {
             "this user has no permissions to access one of the channels".to_string(),
         ));
         assert_eq!(
-            RedisPubSubEmitter::server_code(&rejected),
+            outcomes::server_code(&rejected),
             ExternalErrorCode::new("ERR")
         );
         assert_eq!(
-            RedisPubSubEmitter::server_code(&denied),
+            outcomes::server_code(&denied),
             ExternalErrorCode::new("NOPERM")
         );
-        assert_eq!(RedisPubSubEmitter::server_code(&disconnected), None);
+        assert_eq!(outcomes::server_code(&disconnected), None);
     }
 
     #[test]
-    fn a_checkout_reports_only_a_new_redis_misconfiguration() {
-        use bb8::ErrorSink as _;
-
+    fn the_last_refusal_is_kept_until_redis_answers_otherwise() {
         let refusals = CommandConnectionRefusals::default();
-        let login = || {
-            Report::new(RedisError::from((
-                RedisErrorKind::AuthenticationFailed,
-                "Password authentication failed",
-            )))
-            .change_context(RedisCommandPoolError::CommandSetup)
-        };
-        refusals.sink(login());
-        let previous = refusals.latest().expect("the refusal reached the pool");
-        assert!(refusals.since(Some(&previous)).is_none());
-
-        refusals.sink(login());
-        let current = refusals
-            .since(Some(&previous))
-            .expect("a new refused login");
-        assert_eq!(current.kind(), RedisErrorKind::AuthenticationFailed);
-        assert!(
-            current.code().is_none(),
-            "the driver supplied no server prefix"
-        );
+        let refused = Report::new(RedisError::from((
+            RedisErrorKind::Server(ServerErrorKind::NoPerm),
+            "setup refused",
+        )))
+        .change_context(RedisCommandPoolError::CommandSetup);
+        refusals.record(&refused);
+        // Nothing has changed, so every checkout that ends meanwhile meets the same refusal.
+        for _ in 0..2 {
+            let kept = refusals.latest().expect("the refusal is kept");
+            assert_eq!(kept.kind(), RedisErrorKind::Server(ServerErrorKind::NoPerm));
+        }
 
         let disconnected = RedisError::from((RedisErrorKind::Io, "connection interrupted"));
         refusals
-            .sink(Report::new(disconnected).change_context(RedisCommandPoolError::CommandSetup));
-        assert!(refusals.since(Some(&current)).is_none());
+            .record(&Report::new(disconnected).change_context(RedisCommandPoolError::CommandSetup));
+        assert!(
+            refusals.latest().is_none(),
+            "an outage replaces the refusal"
+        );
+
+        refusals.record(&refused);
+        refusals.clear();
+        assert!(
+            refusals.latest().is_none(),
+            "an opened connection clears it"
+        );
     }
 
     /// A manager of command connections to the server at `addr`, which closes nothing it counts.
@@ -841,6 +867,7 @@ mod tests {
         RedisCommandManager {
             server,
             dns: fixture.dns.clone(),
+            refusals: CommandConnectionRefusals::default(),
             closures: ConnectionClosures::default(),
         }
     }
@@ -1042,12 +1069,7 @@ mod tests {
         ] {
             let redis = CountingRedis::start_with_ping_response(answer).await;
             let manager = manager(&fixture, &[("addr", &redis.url())]).await;
-            let mut connection = bb8::ManageConnection::connect(&manager)
-                .await
-                .assured("the stand-in accepts the connection");
-            let error = bb8::ManageConnection::is_valid(&manager, &mut connection)
-                .await
-                .expect_err("the stand-in does not answer the check as Redis does");
+            let error = refusal(&manager).await;
             assert!(matches!(
                 error.current_context(),
                 RedisCommandPoolError::CommandCheck
@@ -1245,6 +1267,81 @@ mod tests {
             opened >= 2,
             "the pool tries opening again within the checkout's deadline: {opened} opens"
         );
+    }
+
+    /// Far above what the pool's paced opens reach in the checks below, and far below what opening
+    /// without a pause reaches.
+    const FEW_CONNECTIONS: usize = 10;
+
+    #[nervix_primitives::test]
+    async fn a_checkout_whose_ping_redis_refuses_opens_few_connections_and_keeps_the_refusal() {
+        let fixture = Fixture::start().await;
+        let redis = CountingRedis::start_with_ping_response(NO_LOGIN).await;
+        let pool = open_counted_pool(
+            &fixture,
+            &redis,
+            bounds(0, 2),
+            &[("connect_timeout_ms", "1000")],
+        )
+        .await;
+        let commands = &pool.shared.commands;
+        // Every checkout ends the same way, the ones that begin between two opens included.
+        for _ in 0..3 {
+            let checkout = commands.connections.get().await;
+            assert!(matches!(checkout, Err(bb8::RunError::TimedOut)));
+            assert_eq!(commands.connections.state().connections, 0);
+            let refusal = commands.refusals.latest().expect("Redis refused the PING");
+            assert_eq!(refusal.code(), Some("NOAUTH"));
+        }
+        let counts = redis.counts();
+        assert!(counts.accepted <= FEW_CONNECTIONS, "{counts:?}");
+    }
+
+    #[nervix_primitives::test]
+    async fn restoring_the_minimum_opens_few_connections_while_redis_refuses_the_ping() {
+        let fixture = Fixture::start().await;
+        let redis = CountingRedis::start_with_ping_response(NO_LOGIN).await;
+        let pool = open_counted_pool(
+            &fixture,
+            &redis,
+            bounds(0, 2),
+            &[("connect_timeout_ms", "1000")],
+        )
+        .await;
+        let restoration = Restoration {
+            minimum: std::num::NonZeroU32::MIN,
+            checkouts: std::num::NonZeroU32::MIN,
+        };
+        for _ in 0..2 {
+            let restored = pool.shared.commands.restore(restoration).await;
+            assert!(restored.is_err(), "Redis refuses every connection");
+        }
+        let counts = redis.counts();
+        assert!(counts.accepted <= FEW_CONNECTIONS, "{counts:?}");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_pool_whose_minimum_redis_refuses_fails_to_open_with_the_code_redis_gave() {
+        let fixture = Fixture::start().await;
+        let redis = CountingRedis::start_with_ping_response(NO_LOGIN).await;
+        let refused = RedisCommandPool::open(
+            &counted_client(&redis),
+            bounds(1, 2),
+            &fixture.pooled_client_host(),
+        )
+        .await;
+        let error = refused.expect_err("Redis refuses the pool's minimum");
+        let code = error
+            .frames()
+            .find_map(|frame| frame.downcast_ref::<ExternalErrorCode>())
+            .cloned();
+        assert_eq!(code, ExternalErrorCode::new("NOAUTH"));
+        let outcome = error
+            .frames()
+            .find_map(|frame| frame.downcast_ref::<EmitterOpenError>())
+            .map(EmitterOpenError::outcome);
+        assert_eq!(outcome, Some(ConnectorOutcome::Misconfiguration));
+        assert_eq!(redis.counts().accepted, 1);
     }
 
     #[nervix_primitives::test]

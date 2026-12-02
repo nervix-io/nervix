@@ -188,6 +188,7 @@ pub const RABBITMQ_MANAGEMENT_ADDR: &str = "rabbitmq_management_addr";
 pub const RABBITMQ_TLS_ADDR: &str = "rabbitmq_tls_addr";
 pub const REDIS_ADDR: &str = "redis_addr";
 pub const REDIS_TLS_ADDR: &str = "redis_tls_addr";
+pub const REDIS_REQUIRED_PASSWORD_ADDR: &str = "redis_required_password_addr";
 pub const MQTT_ADDR: &str = "mqtt_addr";
 pub const MQTT_TLS_ADDR: &str = "mqtt_tls_addr";
 /// Listeners that cap subscription grants below the ordinary broker's QoS 2 maximum.
