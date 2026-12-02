@@ -331,11 +331,12 @@ checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows th
 duration is recorded in the emitter's pool-wait family when it ends. The MongoDB driver pools per
 server inside its client, so its emitter takes the client from its lease and publishes no wait.
 
-A lease is held for exactly as long as its emitter can use the client: the pool stays open while
-any local emitter holds a lease, and the last lease to be dropped closes it and releases its
-resource mounts. A client that cannot open fails the emitter's initialization with the connector's
-own typed failure beneath `failed to open client '<name>'`, gives its interest back, and leaves
-nothing leased, so the host's next attempt opens it again.
+A lease is held for exactly as long as its emitter can use the client. If the driver needs help
+reaching the declared minimum, its connector supplies the maintenance work with its validated
+interval. The host starts that work once per shared client and cancels it on final release, before
+letting the task's resource mounts go. A client that cannot open gives its interest back and leaves
+nothing leased. The emitter's initialization reports the connector's own typed failure beneath
+`failed to open client '<name>'`. A later acquisition can open it again.
 
 ### Host test fixtures
 

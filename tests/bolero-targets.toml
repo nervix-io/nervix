@@ -4213,10 +4213,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mysql_conflict_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "mysql-emitter-conflict-plan"
-invariant = "The MySQL connector conflict action round-trips each of the three write policies."
+invariant = "MySQL table emitter composition preserves the full table path, each write policy and both batch limits."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
