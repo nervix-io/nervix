@@ -666,7 +666,23 @@ its typed diagnostic code, stable code spelling, operation span, and safe messag
 the model and route context without losing that cause. Roto setup returns `UdfError` reports and
 Roto's VM injector returns runtime reports, so a failing Arrow operation can remain in the chain.
 Jaq returns `JaqProgramError` or `JaqFormatError` reports for compilation, evaluation, and format
-conversion. A codec or runtime caller retains that report under its operation context. VM row
+conversion, and each names its failure once. `JaqFormatError` names the format and whether a payload
+was decoded (`Decode`) or encoded (`Encode`); the reader's, the writer's or the value conversion's
+own error is the frame beneath it, never a copy of its text in a field. A CBOR byte string, which
+JSON cannot hold, renders as `failed to decode CBOR payload: jaq output contains a binary string,
+which is not valid JSON`. A failure with nothing beneath it is a variant of its own: a payload that
+holds no value (`NoValue`) or more than one (`MultipleValues`) where one is read, and a `RAW` value
+that is not a string (`RawRequiresString`). No context quotes the payload: the YAML reader's error
+quotes a scalar its tag cannot type, so `YamlScalarTagConflict` stands beneath `Decode` in its place
+with the scalar's position and tag. `JaqProgramError` keeps the error of a JSON value that cannot
+become a program's input or state beneath `InputConversion` or `StateConversion`, and a jaq value
+with no JSON form keeps the UTF-8 or number-parse error beneath `InvalidJsonText` or
+`InvalidJsonNumber`: their typed fields carry the position for a caller, and only the error beneath
+states it in the rendered chain. Its `Compile` and
+`Eval` variants carry jaq's own description as their reason, with nothing beneath them, because
+jaq's compiler and evaluation errors borrow the program text or hold jaq values and implement no
+error trait; an evaluation's description can quote the values the program failed on. A codec or
+runtime caller retains that report under its operation context. VM row
 errors remain typed values in the batch outcome and are formatted only when a message error is
 reported; this conversion does not turn them into report allocations per row.
 
@@ -758,6 +774,17 @@ parser or writer error is its `#[source]`,
 such as a simd-json, CBOR, Avro, protobuf, I/O, UTF-8 or timestamp error, leaves that error out of
 its own message: `error-stack` records a context's source as the frame beneath it, so the rendered
 chain names each cause once.
+
+A JAQ-native codec names only itself and keeps the jaq report beneath, which names the format and
+the reader's or writer's failure: `failed to parse payload for codec 'events_codec': failed to
+decode JSON payload: byte offset 12: value expected (input value 0)`, or `failed to encode payload
+for codec 'events_codec': failed to encode TOML payload: ...` beneath the emitter's record. A
+program that does not compile, fails or yields a value with no JSON form keeps its
+`JaqProgramError` beneath `InvalidJaqTransformation` or `JaqTransform`, and a decoded protobuf
+message that cannot become the program's input keeps it beneath `ProtobufJaqInput`. An `ON
+INGESTION` evaluation failure is the exception: `JaqIngestionEvaluation` keeps the report out of the
+rendered chain and records it at trace level, because the evaluator's description can quote the
+values it failed on.
 
 Schemaful JSON parsing has one codec decode failure carrying the simd-json source. Malformed
 syntax, invalid UTF-8, and invalid escapes enter through that failure; object shape, missing or
@@ -1325,14 +1352,16 @@ connection wrote nothing for a keep-alive interval fails as
 ingestor read acknowledges an oversized publish: they remain beneath `IngestorError::Read`, and the
 ingestor drops the connection. A successfully acknowledged oversized publish is an ordinary
 `IngestorBatch::Oversized` outcome, counted by the host without a diagnostic or codec rejection.
-An emitter's event
-loop records the connection error's message as the emitter's transient error, which
-`DESCRIBE EMITTER` shows, and reconnects on the emitter's retry policy. None rejects a record or
-acknowledges input. A QoS 1 or 2 publish keeps the driver's `ClientError` when the client refuses
-to take a record, and its `PublishNoticeError` when an answer leaves a record unresolved, beneath
-`EmitterWriteError::Publish`, each with the connector's description of the failure for the
-emitter's transient error. A missed `ACK TIMEOUT` is the confirmation window's
-`ConfirmationWindowError`, which the window describes the same way.
+An emitter's event loop records the connection error as transient or misconfigured according to the
+broker's typed answer. `DESCRIBE EMITTER` shows the reason. The ingestor reports a setup refusal
+beneath `IngestorError::Misconfigured`, including an explicit advertisement that the broker lacks
+shared subscriptions.
+
+A QoS 1 or 2 publish keeps the driver's `ClientError` when the client refuses to take a record and
+its `PublishNoticeError` when a broker answer leaves the record unresolved. A permission refusal
+uses `EmitterWriteError::Misconfigured` and retains its decimal reason code. Other unresolved
+publish failures use `EmitterWriteError::Publish`. A missed `ACK TIMEOUT` is the confirmation
+window's `ConfirmationWindowError`.
 
 An MQTT broker's successful `SUBACK` with a grant below the requested QoS fails readiness with
 `MqttTopicIngestorError::SubscriptionDowngraded { requested, granted }` beneath
@@ -1462,6 +1491,15 @@ call. A Kafka producer takes the same charge, and a refused one keeps `Admission
 description names the refused charge; the emitter starts again after its retry delay. See
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement). A retirement has no
 caller to fail, so its supervisor reports a destruction job that panicked at `debug`.
+
+A publish whose idempotent producer librdkafka ended for good keeps the driver's failure of the record
+beneath `KafkaProducerEnded`, which names the code librdkafka ended it with, beneath
+`EmitterWriteError::Misconfigured` for `CLUSTER_AUTHORIZATION_FAILED` and `EmitterWriteError::Publish`
+for every other code. Its description is librdkafka's reason, and a code a broker answered with is the
+failure's `ExternalErrorCode`. The emitter's next resume opens another producer and logs the end it
+replaces at `warn`, also where no publish met it. A resume whose ended producer still awaits answers
+keeps `KafkaProducerEnded` beneath `KafkaProducerUnanswered`, which counts them, beneath
+`EmitterLifecycleError::Resume`, or `ResumeMisconfigured` for the same code.
 
 ClickHouse and SQS reach the node resolver through their drivers' own DNS hooks, which hand the
 driver the resolver's `DnsLookupError` as the failure of the lookup. The driver carries it as a
@@ -1593,7 +1631,10 @@ beneath `VerifyConsumer`. A pull request the server refuses is `PullRefused` wit
 holding the server's status and the description it gave, if any, beneath `IngestorError::Read`, and a lost connection is `ConnectionLost`.
 An acknowledgement or a negative acknowledgement the server does not answer keeps the client's
 `RequestError` beneath `Acknowledge` or `NegativelyAcknowledge`, and one without a connection to
-send it on is `Disconnected`. A
+send it on is `Disconnected`. A pull release that reaches the client's `timeout_ms` keeps
+`DeadlineElapsed` beneath `NatsStreamIngestorError::Release`, reported through
+`IngestorError::Suspend` or `IngestorError::Close`. Those lifecycle reports also preserve a lost
+connection or the driver's typed inbox-drain or flush failure. A
 NATS STREAM opening reports `EmitterOpenError::MissingExternalEntity` with the stream name if its
 lookup finds no stream; its public emitter status uses that typed error's value-free display text
 to name the missing stream. Other lookup failures keep the driver's typed cause beneath `Initialize`.
@@ -2336,7 +2377,7 @@ What each failure gets:
 
 | Failure | Class |
 | --- | --- |
-| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |

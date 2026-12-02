@@ -334,6 +334,9 @@ pub enum MessageErrorOperation {
     Reorder,
     /// The admission or the aggregate arguments of a window processor's row.
     Window,
+    /// A correlator's comparison of a record that arrived on one side with the records waiting on
+    /// the other: its `CORRELATE WHERE`.
+    Correlate,
     Inherit,
     Set,
     Finalize,
@@ -351,7 +354,7 @@ pub enum MessageErrorOperation {
 
 impl MessageErrorOperation {
     /// Every operation, in declaration order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Admit,
         Self::SourceWhere,
         Self::FilterWhere,
@@ -360,6 +363,7 @@ impl MessageErrorOperation {
         Self::Deduplicate,
         Self::Reorder,
         Self::Window,
+        Self::Correlate,
         Self::Inherit,
         Self::Set,
         Self::Finalize,
@@ -384,17 +388,18 @@ impl MessageErrorOperation {
             Self::Deduplicate => 5,
             Self::Reorder => 6,
             Self::Window => 7,
-            Self::Inherit => 8,
-            Self::Set => 9,
-            Self::Finalize => 10,
-            Self::RouteWhere => 11,
-            Self::BranchSet => 12,
-            Self::Values => 13,
-            Self::Invoke => 14,
-            Self::Encode => 15,
-            Self::Publish => 16,
-            Self::Decode => 17,
-            Self::RateLimit => 18,
+            Self::Correlate => 8,
+            Self::Inherit => 9,
+            Self::Set => 10,
+            Self::Finalize => 11,
+            Self::RouteWhere => 12,
+            Self::BranchSet => 13,
+            Self::Values => 14,
+            Self::Invoke => 15,
+            Self::Encode => 16,
+            Self::Publish => 17,
+            Self::Decode => 18,
+            Self::RateLimit => 19,
         }
     }
 }

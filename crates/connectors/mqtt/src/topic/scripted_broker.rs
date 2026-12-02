@@ -111,6 +111,12 @@ impl ScriptedBroker {
         self.accept_answering(&[0x20, 0x03, 0x00, 0x00, 0x00]).await
     }
 
+    pub(crate) async fn accept_without_shared_subscriptions(&self) -> ScriptedConnection {
+        // CONNACK: success and Shared Subscription Available (0x2a) set to zero.
+        self.accept_answering(&[0x20, 0x05, 0x00, 0x00, 0x02, 0x2a, 0x00])
+            .await
+    }
+
     /// Resumes a persistent session, which can exist even after SUBACK refused its filter.
     pub(crate) async fn accept_retained_session(&self) -> ScriptedConnection {
         self.accept_answering(&[0x20, 0x03, 0x01, 0x00, 0x00]).await

@@ -46,6 +46,8 @@ owner change. Its acknowledgement section distinguishes QoS 0 overflow, acknowle
 keep-alive during downstream stalls and the refusal of a broker grant below the declared QoS.
 For MQTT retained publication, typed publish properties and user-property headers, read
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
+For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
+emitter before changing the record, the broker settings or the retry policy.
 For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
 [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,
@@ -830,11 +832,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   emitter and WebSocket clients take `connect_timeout_ms` and allow 30 seconds without it, while a
   ZeroMQ PULL ingestor reads none of these keys; a RabbitMQ client's deadline also covers the AMQP
   handshake and opening the entity's channel, and its `timeout_ms` bounds the round trip that ends
-  a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write and its flush to the
-  client's socket, which is not a server round trip. A Syslog emitter's client bounds each frame
-  write by `timeout_ms`; a TLS Syslog listener's client bounds each accepted handshake by
-  `connect_timeout_ms`, 30 seconds without it, and a TCP or TLS listener's client may close idle
-  connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
+  a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write through socket flush
+  and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
+  bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
+  handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
+  idle connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
   wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.

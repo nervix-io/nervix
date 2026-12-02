@@ -2082,6 +2082,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__correlator__tests__bolero_correlator_arrivals_keep_every_waiting_record_a_failed_comparison_meets/corpus"
+domain_version = 1
+features = []
+id = "correlator-arrivals"
+invariant = "Every arrival on either side of a correlator settles against a reference of both sides' waiting records: a computed comparison pairs the arriving record with its earliest or latest match and acknowledges every other match, one that matches nothing leaves it waiting, and one that could not be computed, for the record's data or by Nervix, fails the arriving record alone while every waiting record stays on its side, in its order and unanswered."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/correlator.rs"
+test = "runtime::correlator::tests::bolero_correlator_arrivals_keep_every_waiting_record_a_failed_comparison_meets"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__requests__bolero_client_requests_keep_complete_values/corpus"
 domain_version = 34
 features = []
@@ -4242,6 +4257,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_clickhouse_table_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "clickhouse-table-emitter-plan"
+invariant = "The plan a ClickHouse table emitter's connector opens with keeps the client's entries in their order, the table name with each part as written, and the exact MAX MESSAGES and MAX SIZE of its BATCH."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_clickhouse_table_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__rabbitmq__properties__bolero_rabbitmq_ingestor_plan/corpus"
 domain_version = 1
 features = []
@@ -4523,6 +4553,21 @@ package = "nervix-connector-mqtt"
 random_iterations = 256
 source = "crates/connectors/mqtt/src/topic/ingestor/plan_properties.rs"
 test = "topic::ingestor::plan_properties::bolero_rendered_mqtt_ingestor_plan_preserves_every_setting"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/mqtt/src/topic/__fuzz__/topic__tests__bolero_mqtt_broker_reasons_keep_the_code_and_outcome/corpus"
+domain_version = 1
+features = []
+id = "mqtt-broker-outcomes"
+invariant = "The MQTT driver's rejected PUBACK and PUBREC reason codes, failed PUBCOMP and connection refusals round trip with the same reason and declared outcome. A publish failure retains the typed cause and the original decimal code."
+manifest = "Cargo.toml"
+max_input_bytes = 8
+package = "nervix-connector-mqtt"
+random_iterations = 128
+source = "crates/connectors/mqtt/src/topic/mod.rs"
+test = "topic::tests::bolero_mqtt_broker_reasons_keep_the_code_and_outcome"
 test_target = "lib"
 
 [[target]]

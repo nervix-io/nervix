@@ -68,8 +68,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       | 1            |
       | 3            |
 
-  @mqtt_client_credentials_refused @deloxide_stress
-  Scenario Outline: The broker refuses an MQTT client without credentials, and its source and emitter report the refusal
+  Scenario Outline: Both MQTT connectors report <authentication> as misconfigured
     Given MQTT is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -82,11 +81,11 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE MQTT CLIENT anonymous CONFIG {
-        'addr' = '{{mqtt_auth_addr}}'
+      CREATE MQTT CLIENT refused_login CONFIG {
+        'addr' = '{{mqtt_auth_addr}}'<credentials>
       };
       CREATE MQTT TOPIC INGESTOR mqtt_in
-      FROM anonymous TOPIC 'anonymous_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
+      FROM refused_login TOPIC 'refused_in_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
       ON QUIESCE DROP DECODE USING notification_codec
       TO notifications
       INHERIT ALL
@@ -95,7 +94,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
-      TO anonymous TOPIC 'anonymous_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 1s
+      TO refused_login TOPIC 'refused_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
       FLUSH IMMEDIATE
@@ -104,11 +103,70 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
       """
-      Connection refused, return code: `BadUserNamePassword`
+      misconfigured: Connection refused, return code: `BadUserNamePassword`
+      """
+    And within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
+      """
+      ready: false
       """
     And within "30s" DESCRIBE EMITTER "mqtt_out" on the leader node contains
       """
-      Connection refused, return code: `BadUserNamePassword`
+      misconfigured: Connection refused, return code: `BadUserNamePassword`
+      """
+    And within "30s" DESCRIBE EMITTER "mqtt_out" on the leader node contains
+      """
+      reconnect backoff: 1s
+      """
+    And the last command output owner is saved as placeholder "mqtt_login_owner"
+    And node "{{mqtt_login_owner}}" observability metric "nervix_emitter_opens_total" with labels eventually reaches at least 1
+      """
+      emitter="mqtt_out"
+      connector="MQTT"
+      entity="TOPIC"
+      outcome="misconfigured"
+      """
+
+    @mqtt_client_credentials_refused @deloxide_stress
+    Examples: Missing credentials
+      | cluster_size | authentication      | credentials |
+      | 1            | missing credentials |             |
+      | 3            | missing credentials |             |
+
+    @mqtt_client_password_refused
+    Examples: Wrong password
+      | cluster_size | authentication   | credentials                                                   |
+      | 1            | a wrong password | , 'username' = '{{mqtt_auth_username}}', 'password' = 'wrong' |
+      | 3            | a wrong password | , 'username' = '{{mqtt_auth_username}}', 'password' = 'wrong' |
+
+  @mqtt_shared_subscriptions_unsupported
+  Scenario Outline: An MQTT ingestor reports a broker without shared subscriptions as misconfigured
+    Given MQTT is running
+    And an MQTT endpoint advertises that shared subscriptions are unavailable
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_shared_subscription_addr}}' };
+      CREATE MQTT TOPIC INGESTOR mqtt_in
+      FROM broker TOPIC 'shared_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
+      ON QUIESCE DROP DECODE USING notification_codec
+      TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
+      """
+      misconfigured: the MQTT broker does not support shared subscriptions
+      """
+    And within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
+      """
+      ready: false
       """
 
     Examples:

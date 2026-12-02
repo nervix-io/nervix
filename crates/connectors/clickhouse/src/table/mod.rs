@@ -663,6 +663,13 @@ mod connection_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod publish_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests {
     use arrow_array::{
         Array as _, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array,

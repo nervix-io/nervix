@@ -633,12 +633,21 @@ impl EmitterRecordAcknowledgementServices for AckSet {
     }
 }
 
-impl EmitterTransientErrorStatus for EmitterConnectorContext {
-    fn record_transient_error(&self, reason: String, retry_after: Duration) {
+impl EmitterConnectorContext {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(recurring, reason = "the retained client publishes its own retry")
+    )]
+    fn record_connector_retry(
+        &self,
+        reason: String,
+        retry_after: Duration,
+        kind: EmitterRetryKind,
+    ) {
         self.status.fail_connector(
             reason,
             Some(EmitterRetryStatus {
-                kind: EmitterRetryKind::Infrastructure,
+                kind,
                 reconnect: RuntimeReconnectStatus {
                     backoff: retry_after,
                     retry_at: Instant::now() + retry_after,
@@ -646,6 +655,24 @@ impl EmitterTransientErrorStatus for EmitterConnectorContext {
                 give_up_at: None,
             }),
         );
+    }
+}
+
+impl EmitterTransientErrorStatus for EmitterConnectorContext {
+    fn record_transient_error(&self, reason: String, retry_after: Duration) {
+        self.record_connector_retry(reason, retry_after, EmitterRetryKind::Infrastructure);
+    }
+
+    fn record_misconfiguration(
+        &self,
+        reason: String,
+        retry_after: Duration,
+    ) -> error_stack::Result<(), HostServiceError> {
+        self.record_connector_retry(reason, retry_after, EmitterRetryKind::Misconfigured);
+        self.interactions
+            .begin_open()
+            .finish(EmitterOpenOutcome::Misconfigured);
+        Ok(())
     }
 
     fn clear_transient_error(&self) {

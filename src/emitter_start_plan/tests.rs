@@ -23,8 +23,8 @@ fn expression(raw: &str) -> Expression {
     nervix_plexus::parse_expression(raw).expect("valid semantic expression")
 }
 
-fn value_mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-    ClickHouseValueMapping {
+fn value_mapping(column: &str, raw: &str) -> EmitterValueMapping {
+    EmitterValueMapping {
         column: column.to_string(),
         expression: expression(raw),
     }

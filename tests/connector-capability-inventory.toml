@@ -705,6 +705,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "NATS STREAM INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "A stalled NATS STREAM pull release reports the client deadline and lets STOP finish" },
+]
+
+[[capability]]
 capability = "BATCH"
 entity = "NATS SUBJECT EMITTER"
 scenarios = [
@@ -2539,7 +2546,7 @@ scenarios = [
 capability = "error.external_code"
 entity = "MQTT TOPIC EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/mqtt_emission.feature", scenario = "A publish the MQTT broker refuses reaches the error arms with the broker's reason code" },
+  { feature = "tests/features/runtime/mqtt_emission.feature", scenario = "An unauthorized MQTT publish is misconfigured and keeps the broker code when it gives up" },
 ]
 
 [[capability]]

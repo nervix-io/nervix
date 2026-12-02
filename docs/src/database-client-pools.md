@@ -64,6 +64,12 @@ users on three nodes maintains six connections cluster-wide and may reach 24. Th
 cluster-wide database quota, and capacity planning must also account for separately named clients
 and other applications using the same database.
 
+Before a Postgres emitter starts, the node's shared pool service gives it a lease on its named
+client's pool. The lease keeps the pool available while the emitter runs, including between
+writes and during retries. Each insert checks out a connection from that pool when it needs one.
+If the pool cannot open, `DESCRIBE EMITTER` reports the client and the cause of the startup failure.
+The host tries again for a transient failure under the emitter's `RETRY POLICY`.
+
 A Redis pool is opened by the node and lent to the client's emitters; a Pub/Sub ingestor of the
 client borrows nothing from it. The node opens the pool for the first local emitter that starts,
 before that emitter opens, with the client's rendered configuration and mounted files, and

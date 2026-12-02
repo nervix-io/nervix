@@ -31,10 +31,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{ParsedRetryPolicy, ResolvedClientConfig, optional_client_config_value};
 use nervix_models::{
     AckWindow, Assignment, AssignmentTarget, ClickHouseEmitter, ClickHouseTableEmitter,
-    ClickHouseValueMapping, ClientConfigEntry, ClientConsumerEmitter, ClientEmitter, ClientName,
-    ClientPoolBounds, ClientResourceMount, ConnectorKind, CreateEmitter, EmitterBatchLegality,
-    EmitterBatchPolicy, EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel,
-    EmitterRetryPolicy, Expression, FieldName, HttpEmitter, HttpOrigin, HttpRequestEmitter,
+    ClientConfigEntry, ClientConsumerEmitter, ClientEmitter, ClientName, ClientPoolBounds,
+    ClientResourceMount, ConnectorKind, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy,
+    EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy,
+    EmitterValueMapping, Expression, FieldName, HttpEmitter, HttpOrigin, HttpRequestEmitter,
     IcebergCatalog, IcebergEmitter, IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter,
     KafkaTopicEmitter, Literal, Model, MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter,
     MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter,
@@ -175,7 +175,7 @@ impl MappedValuesPlan {
     pub(crate) fn decide(
         emitter: &nervix_models::EmitterName,
         label: &EmitterPlanLabel,
-        mappings: &[ClickHouseValueMapping],
+        mappings: &[EmitterValueMapping],
     ) -> Result<Self, Report<EmitterStartPlanError>> {
         if mappings.is_empty() {
             return Err(Report::new(EmitterStartPlanError::EmptyValues {
@@ -227,7 +227,7 @@ impl MappedValuesPlan {
 
 fn otel_resource_attributes(
     emitter: &CreateEmitter,
-    resource: &[ClickHouseValueMapping],
+    resource: &[EmitterValueMapping],
 ) -> Result<Vec<OtelResourcePlan>, Report<EmitterStartPlanError>> {
     resource
         .iter()
@@ -814,7 +814,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 .batch
                 .verified("the registry checked this entity's required BATCH declaration")
         };
-        let decide_values = |mappings: &[ClickHouseValueMapping]| {
+        let decide_values = |mappings: &[EmitterValueMapping]| {
             MappedValuesPlan::decide(&emitter.name, &label, mappings)
         };
         if let EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
