@@ -248,6 +248,7 @@ class InventoryTests(unittest.TestCase):
             "backup-materialized-columns",
             "backup-branch-state-descriptors",
             "backup-deduplicator-keys",
+            "deduplicator-keyspace-admission",
             "backup-window-groups",
             "client-processor-choice-request",
             "client-ffi-host-columns",
