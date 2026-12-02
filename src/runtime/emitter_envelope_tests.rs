@@ -856,7 +856,7 @@ async fn partition_only_envelopes_select_each_source_count_without_a_value_progr
 fn shared_emitter_carriers_keep_their_native_fixed_footprints() {
     // Measured on the unchanged ordinary native base, with the same compiler and target.
     assert!(std::mem::size_of::<nervix_connector::EmitterRecord>() <= 312);
-    assert!(std::mem::size_of::<crate::runtime::emitter_batch_packing::BatchEnvelope>() <= 88);
+    assert!(std::mem::size_of::<crate::runtime::internal_batch_packing::BatchEnvelope>() <= 88);
     assert_eq!(std::mem::size_of::<RecordEnvelope>(), 168);
     assert!(std::mem::size_of::<RowEnvelopes>() <= 24);
     assert!(std::mem::size_of::<CompiledEnvelope>() <= 144);

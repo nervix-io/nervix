@@ -4182,7 +4182,7 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__emitter_batch_packing__tests__bolero_subdivision_follows_the_documented_rule_for_any_encoding_size/corpus"
+corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_subdivision_follows_the_documented_rule_for_any_encoding_size/corpus"
 domain_version = 3
 features = []
 id = "emitter-batch-subdivision"
@@ -4191,13 +4191,13 @@ manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/emitter_batch_packing.rs"
-test = "runtime::emitter_batch_packing::tests::bolero_subdivision_follows_the_documented_rule_for_any_encoding_size"
+source = "src/runtime/internal_batch_packing.rs"
+test = "runtime::internal_batch_packing::tests::bolero_subdivision_follows_the_documented_rule_for_any_encoding_size"
 test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__emitter_batch_packing__tests__bolero_packed_payloads_hold_their_members_exactly_within_both_limits/corpus"
+corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_packed_payloads_hold_their_members_exactly_within_both_limits/corpus"
 domain_version = 30
 features = []
 id = "emitter-batch-packing"
@@ -4206,8 +4206,8 @@ manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/emitter_batch_packing.rs"
-test = "runtime::emitter_batch_packing::tests::bolero_packed_payloads_hold_their_members_exactly_within_both_limits"
+source = "src/runtime/internal_batch_packing.rs"
+test = "runtime::internal_batch_packing::tests::bolero_packed_payloads_hold_their_members_exactly_within_both_limits"
 test_target = "lib"
 
 [[target]]

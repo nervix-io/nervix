@@ -234,7 +234,6 @@ mod domain_clock;
 mod domain_execution;
 mod domain_rebuild;
 mod domain_stop;
-mod emitter_batch_packing;
 mod emitter_buffer;
 mod emitter_client;
 mod emitter_connectors;
@@ -272,6 +271,7 @@ mod generator;
 mod http_request_fields;
 mod inferencer;
 mod inferencer_admission;
+mod internal_batch_packing;
 pub(crate) use inferencer::probe_onnx_runtime;
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]

@@ -28,7 +28,7 @@ use nervix_connector::{
     RowRequestPreparation,
 };
 
-use super::{emitter_batch_packing::BatchEnvelope, *};
+use super::{internal_batch_packing::BatchEnvelope, *};
 use crate::metrics::{EmitterInteractionMetrics, EmitterWork, EmitterWorkKind};
 
 /// The guarantee every lookup of an answered record relies on.

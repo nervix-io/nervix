@@ -25,7 +25,7 @@ use nervix_execution::{Cancellation, Cancelled, CpuClass, ExecutionError, Memory
 use nervix_models::EmitterBatchPolicy;
 
 use super::{
-    emitter_batch_packing::{
+    internal_batch_packing::{
         BatchEnvelope, BatchPayload, BufferedBatchPacking, PackedOutcome, PackingCarrier,
         PackingRow, pack_buffered_batches,
     },

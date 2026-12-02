@@ -612,7 +612,7 @@ mod tests {
 
     use super::*;
     use crate::runtime::{
-        emitter_batch_packing::BatchEnvelope,
+        internal_batch_packing::BatchEnvelope,
         emitter_buffer::EmitterPublication,
         emitter_publishing::emitter_publish_failure,
         emitter_record_writes::{EncodedPayload, PreparedPayload},
