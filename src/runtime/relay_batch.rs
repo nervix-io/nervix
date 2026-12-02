@@ -203,6 +203,49 @@ impl RelayRecordBatch {
         )
     }
 
+    /// Takes `rows` out of the batch as messages, each with its row's acknowledgements, which leave
+    /// the batch: the rows stay in it with none. Every row is addressed before any acknowledgement
+    /// leaves, so a row that cannot be addressed leaves the batch whole.
+    pub(super) fn take_messages(
+        &mut self,
+        rows: &[usize],
+    ) -> error_stack::Result<Vec<RelayMessage>, RelayRecordBatchError> {
+        let row_count = self.batch.batch().num_rows();
+        if self.metadata.len() != row_count
+            || self.keys.len() != row_count
+            || self.acks.len() != row_count
+        {
+            return Err(Report::new(RelayRecordBatchError::SidecarCount {
+                arrow_rows: row_count,
+                metadata_rows: self.metadata.len(),
+                branch_keys: self.keys.len(),
+                ack_sets: self.acks.len(),
+            }));
+        }
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            records.push(self.runtime_row(*row)?);
+        }
+        let mut messages = Vec::with_capacity(rows.len());
+        for (row, record) in rows.iter().zip(records) {
+            let key = self
+                .keys
+                .get(*row)
+                .verified("the row was addressed above, and every sidecar holds one entry per row")
+                .clone();
+            let acks = self
+                .acks
+                .get_mut(*row)
+                .verified("the row was addressed above, and every sidecar holds one entry per row");
+            messages.push(RelayMessage {
+                key,
+                record,
+                acks: std::mem::take(acks),
+            });
+        }
+        Ok(messages)
+    }
+
     pub(super) fn single(
         schema: Arc<CompiledSchema>,
         key: Option<BranchKey>,

@@ -38,8 +38,12 @@ pub(super) enum RelayProcessorError {
     KeyInput { projection: KeyProjectionKind },
     #[error("failed to evaluate the {} expressions", .projection.clause())]
     EvaluateKey { projection: KeyProjectionKind },
+    #[error("failed to address the rows whose {} key failed", .projection.clause())]
+    KeyFailureRows { projection: KeyProjectionKind },
     #[error("failed to build the deduplicated output batch")]
     DeduplicatedBatch,
+    #[error("failed to build the batch of the rows the reorderer holds")]
+    HeldBatch,
     #[error("failed to decode the input batch into messages")]
     DecodeInput,
     #[error("{buffers} output buffers do not match {routes} output routes")]
@@ -49,6 +53,83 @@ pub(super) enum RelayProcessorError {
 struct ProcessorInputExpressionContext<'a> {
     materialized_state: &'a HashMap<String, RuntimeValue>,
     execution_now: Timestamp,
+}
+
+/// A row of a batch whose key part could not be computed, and the error it raised.
+struct FailedKeyRow {
+    row: usize,
+    error: RaisedMessageError,
+}
+
+/// The deduplicator or reorderer whose key failed for some rows of a batch, as it names itself on
+/// their errors, and the relay state the key read.
+struct KeyFailureContext<'a> {
+    node_kind: ModelKind,
+    processor: &'a ModelName,
+    general_error_policy: &'a GeneralErrorPolicy,
+    projection: KeyProjectionKind,
+    materialized_state: &'a HashMap<String, RuntimeValue>,
+    execution_now: Timestamp,
+}
+
+/// Refuses every row of `batch` whose key could not be computed, with the error it raised, before
+/// the rest of the batch goes on. Each such row leaves the batch with its acknowledgements and is
+/// offered to no arm, as a failing `FILTER WHERE` is: it is reported as `LOG` reports it, counted,
+/// and not acknowledged. Its message carries the row as `input` and the relay state the key read.
+///
+/// Returns whether the rest of the batch goes on. A row that cannot be addressed fails the whole
+/// batch through the node's general error policy, before any acknowledgement left it.
+async fn refuse_failed_keys(
+    branch: &BranchRuntime,
+    context: KeyFailureContext<'_>,
+    batch: &mut RelayRecordBatch,
+    failed: Vec<FailedKeyRow>,
+) -> bool {
+    if failed.is_empty() {
+        return true;
+    }
+    let mut rows = Vec::with_capacity(failed.len());
+    for failure in &failed {
+        rows.push(failure.row);
+    }
+    let messages = match batch.take_messages(&rows) {
+        Ok(messages) => messages,
+        Err(error) => {
+            branch.runtime.handle_internal_processor_error_for_acks(
+                &branch.domain,
+                context.node_kind,
+                context.processor,
+                context.general_error_policy,
+                batch.acks.iter(),
+                &error.change_context(RelayProcessorError::KeyFailureRows {
+                    projection: context.projection,
+                }),
+            );
+            return false;
+        }
+    };
+    let materialized_state = relay_state_snapshot_from_side_inputs(context.materialized_state);
+    let mut errors = Vec::with_capacity(messages.len());
+    for (failure, message) in failed.into_iter().zip(messages) {
+        errors.push(planned_message_error(
+            message,
+            failure.error,
+            None,
+            materialized_state.clone(),
+            context.execution_now,
+        ));
+    }
+    branch
+        .runtime
+        .handle_planned_message_errors(
+            branch.routing_snapshot.as_deref(),
+            &branch.domain,
+            NodeRef::new(context.node_kind, context.processor.clone()),
+            None,
+            errors,
+        )
+        .await;
+    true
 }
 
 impl RelayProcessorNode {
@@ -732,36 +813,67 @@ impl RelayProcessorNode {
                         }
                     };
 
-                    let mut dedup_keys = Vec::new();
-                    let mut forwarded_rows = Vec::new();
-                    for (row, acks) in batch.acks.iter().enumerate() {
+                    let mut batch = batch;
+                    let row_count = batch.acks.len();
+                    let mut keys = Vec::with_capacity(row_count);
+                    let mut failed = Vec::new();
+                    for row in 0..row_count {
                         trace!(
                             processor = self.processor.as_str(),
                             operator = "deduplicator",
                             "parametrized relay operator received message"
                         );
+                        match row_key(
+                            &key_result.batch,
+                            key_program.key_column_offset,
+                            key_program.key_count,
+                            row,
+                        ) {
+                            RowKey::Parts(parts) => {
+                                keys.push(AdmittedKey::Computed(DeduplicatorKey::new(parts)));
+                            }
+                            RowKey::Failed(side_error) => {
+                                keys.push(AdmittedKey::Failed);
+                                failed.push(FailedKeyRow {
+                                    row,
+                                    error: key_program.part_errors.raise(side_error, execution_now),
+                                });
+                            }
+                        }
+                    }
+                    let refused = refuse_failed_keys(
+                        branch,
+                        KeyFailureContext {
+                            node_kind: self.kind,
+                            processor: &self.processor,
+                            general_error_policy: &self.general_error_policy,
+                            projection: KeyProjectionKind::Deduplicator,
+                            materialized_state: &materialized_values,
+                            execution_now,
+                        },
+                        &mut batch,
+                        failed,
+                    )
+                    .await;
+                    if !refused {
+                        return;
+                    }
 
-                        let dedup_key = DeduplicatorKey::new(
-                            (0..key_program.key_count)
-                                .map(|index| {
-                                    reorder_key_part(
-                                        key_result
-                                            .batch
-                                            .column(key_program.key_column_offset + index),
-                                        row,
-                                    )
-                                })
-                                .collect(),
-                        );
-                        if keyspace.reserve_new_key(dedup_key.clone(), execution_now, *max_time) {
-                            dedup_keys.push(dedup_key);
-                            forwarded_rows.push(row);
-                        } else {
-                            debug!(
-                                deduplicator = self.processor.as_str(),
-                                "parametrized deduplicator dropped duplicate message"
-                            );
-                            acks.ack_success();
+                    let admission = keyspace.admit(keys, execution_now, *max_time);
+                    let mut forwarded_rows = Vec::new();
+                    for (row, (admitted, acks)) in
+                        admission.rows.iter().zip(batch.acks.iter()).enumerate()
+                    {
+                        match admitted {
+                            RowAdmission::Forward => forwarded_rows.push(row),
+                            RowAdmission::Repeat => {
+                                debug!(
+                                    deduplicator = self.processor.as_str(),
+                                    "parametrized deduplicator dropped duplicate message"
+                                );
+                                acks.ack_success();
+                            }
+                            RowAdmission::Failed => {}
                         }
                     }
 
@@ -803,7 +915,7 @@ impl RelayProcessorNode {
                     )
                     .await
                     else {
-                        keyspace.remove_reserved_keys(&dedup_keys);
+                        keyspace.remove_reserved_keys(&admission.reserved);
                         return;
                     };
 
@@ -1107,17 +1219,27 @@ impl RelayProcessorNode {
                         );
                         return;
                     }
+                    let mut batch = batch;
                     let row_count = batch.batch.batch().num_rows();
                     let mut row_ordering = Vec::with_capacity(row_count);
+                    let mut held_rows = Vec::with_capacity(row_count);
+                    let mut failed = Vec::new();
                     for row in 0..row_count {
-                        let key = (0..program.key_count)
-                            .map(|index| {
-                                reorder_key_part(
-                                    key_result.batch.column(program.key_column_offset + index),
+                        let key = match row_key(
+                            &key_result.batch,
+                            program.key_column_offset,
+                            program.key_count,
+                            row,
+                        ) {
+                            RowKey::Parts(parts) => parts,
+                            RowKey::Failed(side_error) => {
+                                failed.push(FailedKeyRow {
                                     row,
-                                )
-                            })
-                            .collect::<Vec<_>>();
+                                    error: program.part_errors.raise(side_error, execution_now),
+                                });
+                                continue;
+                            }
+                        };
                         let sequence = *arrival_sequence;
                         *arrival_sequence = arrival_sequence
                             .checked_add(1)
@@ -1126,6 +1248,42 @@ impl RelayProcessorNode {
                             key,
                             arrival_sequence: sequence,
                         });
+                        held_rows.push(row);
+                    }
+                    if !failed.is_empty() {
+                        let refused = refuse_failed_keys(
+                            branch,
+                            KeyFailureContext {
+                                node_kind: self.kind,
+                                processor: &self.processor,
+                                general_error_policy: &self.general_error_policy,
+                                projection: KeyProjectionKind::Reorderer,
+                                materialized_state: &materialized_values,
+                                execution_now,
+                            },
+                            &mut batch,
+                            failed,
+                        )
+                        .await;
+                        if !refused || held_rows.is_empty() {
+                            return;
+                        }
+                        // The rows the reorderer holds are the batch without the refused ones, in
+                        // the order of their keys above.
+                        batch = match batch.take(&held_rows) {
+                            Ok(held) => held,
+                            Err(failure) => {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    &self.general_error_policy,
+                                    failure.preserved.iter(),
+                                    &failure.error.change_context(RelayProcessorError::HeldBatch),
+                                );
+                                return;
+                            }
+                        };
                     }
                     let row_ordering = Arc::new(row_ordering);
                     let domain_clock = branch.domain_clock.clone();

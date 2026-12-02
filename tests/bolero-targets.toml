@@ -2697,6 +2697,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__deduplicator__tests__bolero_keyspace_admits_rows_whose_key_fails_as_if_they_were_absent/corpus"
+domain_version = 1
+features = ["testing"]
+id = "deduplicator-keyspace-admission"
+invariant = "A deduplicator keyspace admits every row of a batch as the deduplication contract decides, null key parts included: a row whose key is held within MAX TIME is a repeat and one whose key is not reserves it; a row whose key part cannot be computed reserves nothing and is compared with nothing, so a keyspace that never saw it admits every other row the same and stores the same keys; a failed dispatch gives back exactly the keys its batch reserved."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/deduplicator.rs"
+test = "runtime::deduplicator::tests::bolero_keyspace_admits_rows_whose_key_fails_as_if_they_were_absent"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__window_archive__tests__bolero_window_archive_groups_rebuild_the_published_window/corpus"
 domain_version = 6
 features = ["testing"]

@@ -7,6 +7,32 @@ use arrow_schema::{DataType, TimeUnit};
 
 use super::*;
 
+/// One row's key, as a deduplicator's or reorderer's key program computed it.
+pub(super) enum RowKey<'a> {
+    /// The value of every part, in written order. A part that evaluated to null holds the null
+    /// value, which is a value like any other.
+    Parts(Vec<ReorderKeyPart>),
+    /// The first row error a part reported, which leaves the row without a key: the null the failed
+    /// part yields is not its value.
+    Failed(&'a nervix_vm::SideError),
+}
+
+/// The key of `row` in `keys`, the output of a key program whose `count` parts are its columns from
+/// `offset`.
+pub(super) fn row_key(keys: &VmTypedBatch, offset: usize, count: usize, row: usize) -> RowKey<'_> {
+    if let Some(error) = keys.errors().row(row).first() {
+        return RowKey::Failed(error);
+    }
+    let mut parts = Vec::with_capacity(count);
+    for index in 0..count {
+        let column = offset
+            .checked_add(index)
+            .assured("a key's columns are columns of one batch held in memory");
+        parts.push(reorder_key_part(keys.column(column), row));
+    }
+    RowKey::Parts(parts)
+}
+
 pub(super) fn reorder_key_part(array: &VmTypedArray, row: usize) -> ReorderKeyPart {
     match array {
         VmTypedArray::UInt8(array) => {

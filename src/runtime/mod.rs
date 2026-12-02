@@ -448,8 +448,9 @@ use correlator::{
     evaluate_correlator_output_batch, handle_correlator_timeout_action,
 };
 use deduplicator::{
-    CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
-    PublishedDeduplicatorKey, ReplicatedDeduplicatorState, compile_deduplicator_key_program,
+    AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
+    PublishedDeduplicatorKey, ReplicatedDeduplicatorState, RowAdmission,
+    compile_deduplicator_key_program,
 };
 pub(crate) use deduplicator_archive::{
     ArchivedDeduplicatorKeys, CapturedDeduplicatorKeyspace, DeduplicatorArchiveError,
@@ -686,7 +687,9 @@ use relay_transit::{
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{ReordererFlushContext, flush_branch_reorderer_output, reorder_key_part};
+use reorderer::{
+    ReordererFlushContext, RowKey, flush_branch_reorderer_output, reorder_key_part, row_key,
+};
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
@@ -737,9 +740,9 @@ use test_fixtures::{
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
-    CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyProjectionKind,
-    MaterializedFieldInterest, MaterializedLookupKeyMode, compile_emitter_filter_map_program,
-    compile_key_projection_program,
+    CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyPartErrors,
+    KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
+    compile_emitter_filter_map_program, compile_key_projection_program,
 };
 use vm_compile::{
     CompiledMessageErrorSite, CompiledMessageErrorSites, GeneratorSetProgramSchemas,
