@@ -21,6 +21,7 @@ use nervix_primitives::time::{sleep, timeout};
 use super::{
     ScenarioWorld, common::status_request::STATUS_WAIT_BUDGET, docstring, expand_placeholders,
 };
+mod capabilities;
 mod notifications;
 
 /// The environment variable holding the production smoke-test account's license key, which only the
@@ -341,7 +342,7 @@ fn typed_scope(world: &mut ScenarioWorld) {
     };
     assert_eq!(page.unit_count, 1);
     // One summary row and one per catalog capability, no transition.
-    assert_eq!(page.counts.rows, 2);
+    assert_eq!(page.counts.rows, 3);
     assert_eq!(page.counts.branches, 0);
     let section_names: Vec<&str> = page.units[0]
         .sections
@@ -1838,6 +1839,7 @@ async fn one_active_after_transfer(world: &mut ScenarioWorld) {
 }
 
 #[given(expr = "the licensing service enables the capability {string}")]
+#[when(expr = "the licensing service enables the capability {string}")]
 async fn enable_capability(world: &mut ScenarioWorld, name: String) {
     use nervix_licensing_protocol::conditions::{Capability, ConditionValue};
 

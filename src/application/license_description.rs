@@ -390,6 +390,56 @@ fn capabilities_batch(policy: &crate::licensing::LicensingPolicy) -> RecordBatch
         .assured("fixed capability columns have one value per catalog capability")
 }
 
+/// What one condition was before and after a transition: a quota's kind with its bound, or a
+/// capability's state.
+#[derive(Clone, Copy)]
+enum TransitionChange {
+    Quota {
+        previous: nervix_licensing_vocabulary::Quota,
+        target: nervix_licensing_vocabulary::Quota,
+        usage_at_start: u64,
+    },
+    /// A removed capability, which was enabled and is disabled.
+    CapabilityRemoved,
+}
+
+impl TransitionChange {
+    fn previous_kind(self) -> &'static str {
+        match self {
+            Self::Quota { previous, .. } => previous.kind_name(),
+            Self::CapabilityRemoved => "enabled",
+        }
+    }
+
+    fn previous_value(self) -> Option<u64> {
+        match self {
+            Self::Quota { previous, .. } => previous.bound(),
+            Self::CapabilityRemoved => None,
+        }
+    }
+
+    fn target_kind(self) -> &'static str {
+        match self {
+            Self::Quota { target, .. } => target.kind_name(),
+            Self::CapabilityRemoved => "disabled",
+        }
+    }
+
+    fn target_value(self) -> Option<u64> {
+        match self {
+            Self::Quota { target, .. } => target.bound(),
+            Self::CapabilityRemoved => None,
+        }
+    }
+
+    fn usage_at_start(self) -> Option<u64> {
+        match self {
+            Self::Quota { usage_at_start, .. } => Some(usage_at_start),
+            Self::CapabilityRemoved => None,
+        }
+    }
+}
+
 /// One condition a committed licensing transition affects: one row of the `transitions` section.
 struct TransitionRow {
     transition_id: String,
@@ -397,14 +447,14 @@ struct TransitionRow {
     started_at: nervix_models::Timestamp,
     deadline: nervix_models::Timestamp,
     effective_until: nervix_models::Timestamp,
-    previous: nervix_licensing_vocabulary::Quota,
-    target: nervix_licensing_vocabulary::Quota,
-    usage_at_start: u64,
+    change: TransitionChange,
     acknowledged: bool,
 }
 
-/// One row per condition each committed transition affects. Each quota, before and after, is its
-/// declared kind and a bound that only a bounded quota has, and the acknowledgement is a boolean.
+/// One row per condition each committed transition affects. A quota, before and after, is its
+/// declared kind and a bound that only a bounded quota has, with the usage at the start; a removed
+/// capability is `enabled` before and `disabled` after, with no bound or usage. The acknowledgement
+/// is a boolean.
 fn transitions_batch(policy: &crate::licensing::LicensingPolicy) -> RecordBatch {
     let mut rows = Vec::new();
     for (transition, effective_until, acknowledged) in policy.transitions() {
@@ -412,18 +462,36 @@ fn transitions_batch(policy: &crate::licensing::LicensingPolicy) -> RecordBatch 
             .assured("committed start fits Timestamp");
         let deadline = nervix_models::Timestamp::try_from(transition.deadline)
             .assured("committed deadline fits Timestamp");
-        for affected in &transition.affected {
-            rows.push(TransitionRow {
-                transition_id: transition.transition_id.to_string(),
-                condition: affected.condition.clone(),
-                started_at,
-                deadline,
-                effective_until,
-                previous: affected.previous,
-                target: affected.target,
-                usage_at_start: affected.usage,
-                acknowledged,
-            });
+        let row = |condition: &str, change: TransitionChange| TransitionRow {
+            transition_id: transition.transition_id.to_string(),
+            condition: condition.to_owned(),
+            started_at,
+            deadline,
+            effective_until,
+            change,
+            acknowledged,
+        };
+        match &transition.affected {
+            nervix_licensing_protocol::documents::AffectedConditions::Quotas(quotas) => {
+                for affected in quotas {
+                    let change = TransitionChange::Quota {
+                        previous: affected.previous,
+                        target: affected.target,
+                        usage_at_start: affected.usage,
+                    };
+                    rows.push(row(&affected.condition, change));
+                }
+            }
+            nervix_licensing_protocol::documents::AffectedConditions::Capabilities(
+                capabilities,
+            ) => {
+                for affected in capabilities {
+                    rows.push(row(
+                        &affected.condition,
+                        TransitionChange::CapabilityRemoved,
+                    ));
+                }
+            }
         }
     }
     let texts = |values: Vec<&str>| -> ArrayRef { StdArc::new(StringArray::from(values)) };
@@ -462,32 +530,28 @@ fn transitions_batch(policy: &crate::licensing::LicensingPolicy) -> RecordBatch 
         ),
         (
             "previous_kind",
-            texts(rows.iter().map(|row| row.previous.kind_name()).collect()),
+            texts(rows.iter().map(|row| row.change.previous_kind()).collect()),
             false,
         ),
         (
             "previous_value",
-            bounds(rows.iter().map(|row| row.previous.bound()).collect()),
+            bounds(rows.iter().map(|row| row.change.previous_value()).collect()),
             true,
         ),
         (
             "target_kind",
-            texts(rows.iter().map(|row| row.target.kind_name()).collect()),
+            texts(rows.iter().map(|row| row.change.target_kind()).collect()),
             false,
         ),
         (
             "target_value",
-            bounds(rows.iter().map(|row| row.target.bound()).collect()),
+            bounds(rows.iter().map(|row| row.change.target_value()).collect()),
             true,
         ),
         (
             "usage_at_start",
-            StdArc::new(UInt64Array::from(
-                rows.iter()
-                    .map(|row| row.usage_at_start)
-                    .collect::<Vec<_>>(),
-            )),
-            false,
+            bounds(rows.iter().map(|row| row.change.usage_at_start()).collect()),
+            true,
         ),
         (
             "acknowledged",

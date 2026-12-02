@@ -103,7 +103,7 @@ struct HeldActivation {
     prior_decision: Option<Decision>,
     retired: Option<operations::RetiredBinding>,
     capacity_until: Option<DateTime<Utc>>,
-    transition_authority: BTreeMap<u64, (DateTime<Utc>, ConditionDuration)>,
+    transition_authority: BTreeMap<u64, transitions::TransitionAuthority>,
 }
 
 impl HeldActivation {
@@ -646,13 +646,7 @@ impl Model {
                 capacity_until: None,
                 transition_authority: BTreeMap::from([(
                     self.conditions_revision,
-                    (
-                        self.now,
-                        self.plan
-                            .operating
-                            .duration(QUOTA_GRACE)
-                            .assured("validated fixture grace"),
-                    ),
+                    transitions::TransitionAuthority::new(self.now, &self.plan.operating),
                 )]),
             },
         );
@@ -697,13 +691,9 @@ impl Model {
                 .verified("activation was read above");
             held.transition_authority
                 .entry(decision.conditions.conditions_revision)
-                .or_insert((
+                .or_insert(transitions::TransitionAuthority::new(
                     decision.issued_at,
-                    decision
-                        .conditions
-                        .operating
-                        .duration(QUOTA_GRACE)
-                        .assured("validated fixture grace"),
+                    &decision.conditions.operating,
                 ));
             held.prior_decision = Some(std::mem::replace(&mut held.decision, decision));
         }

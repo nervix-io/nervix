@@ -165,6 +165,8 @@ effective policy, capabilities and credential handling, read
 [Licensing Metrics](../../../docs/src/metrics-and-observability.md#licensing-metrics).
 For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
+A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
+which `DESCRIBE LICENSE` shows on every node; a lost connection to the service never removes one.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;

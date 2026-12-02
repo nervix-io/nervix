@@ -730,12 +730,13 @@ licensing-smoke-key:
         exit 1
     fi
 
-# DESCRIBE LICENSE lists every catalog capability; a license can enable licensing.dummy.
+# DESCRIBE LICENSE lists every catalog capability; a license can enable licensing.dummy and
+# storage.encryption, and a removed storage.encryption stays permitted until its grace ends.
 test-licensing-capabilities *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/licensing/capabilities{,}.feature") }} {{ quote(args) }}
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/licensing/{capabilities,storage_encryption}.feature") }} {{ quote(args) }}
 
 # Verify a maintained SSE parser source tree with its dependency-owner regressions.
 test-licensing-parser-source source *args:
@@ -5692,8 +5693,8 @@ test-chaos-lifetimes-verifiers:
     exec bash scripts/chaos/tests/lifetimes-self-test.sh
 
 # Run the controls of the shared correctness harness (the expected-failure option, burst loads,
-# negative-outcome counters, the strict verdict and expected failures) without the other external
-# harness checks.
+# negative-outcome and message-error counters, the strict verdict with its expected failures, and
+# expected failures of a run) without the other external harness checks.
 test-chaos-correctness-harness:
     exec bash scripts/chaos/tests/correctness-harness-self-test.sh
 
@@ -5706,6 +5707,11 @@ test-chaos-alteration-handover:
 # other external harness checks.
 test-chaos-graceful-stop:
     exec bash scripts/chaos/tests/graceful-stop-self-test.sh
+
+# Run the key-failures option checks, its fixture generator and its strict verdict with expected
+# failures without the other external harness checks.
+test-chaos-key-failures:
+    exec bash scripts/chaos/tests/key-failures-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

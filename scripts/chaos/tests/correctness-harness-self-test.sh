@@ -259,6 +259,124 @@ expect_status 'sources sharing an event ID cannot be judged' 2 "${strict}" \
 expect_status 'an empty accepted ledger cannot be judged' 2 "${strict}" \
     --output "${tmp_dir}/output-exact.ndjson" --result "${tmp_dir}/strict.json" --source "acked=${tmp_dir}/none.ndjson"
 
+# --- The message-error counters ------------------------------------------------------------------
+
+message_errors="${chaos_dir}/message-errors.sh"
+# A node exposes a message-error series only once it counted one, so a scrape without it reads zero.
+message_error_series() {
+    local value="$1"
+    printf 'nervix_message_errors_total{class="evaluation",domain="stand_in",node="stand_in_dedup",node_kind="deduplicator",operation="deduplicate",physical_node_id="node-3"} %s\n' "${value}"
+    # Another domain's node, another kind's node of the same name and a longer name never count.
+    printf 'nervix_message_errors_total{class="evaluation",domain="other",node="stand_in_dedup",node_kind="deduplicator",operation="deduplicate"} 7\n'
+    printf 'nervix_message_errors_total{class="evaluation",domain="stand_in",node="stand_in_dedup",node_kind="reorderer",operation="reorder"} 7\n'
+    printf 'nervix_message_errors_total{class="evaluation",domain="stand_in",node="stand_in_dedup_extra",node_kind="deduplicator",operation="deduplicate"} 7\n'
+}
+message_error_snapshot() {
+    local output="$1"
+    shift
+    "${message_errors}" snapshot --domain stand_in --node deduplicator=stand_in_dedup --output "${output}" "$@"
+}
+message_error_series 2 >"${tmp_dir}/message-errors-two.txt"
+message_error_series 1 >"${tmp_dir}/message-errors-one.txt"
+message_error_series 3 >"${tmp_dir}/message-errors-three.txt"
+message_error_snapshot "${tmp_dir}/message-errors-before.json" "${tmp_dir}/metrics-before.txt"
+message_error_snapshot "${tmp_dir}/message-errors-two.json" "${tmp_dir}/message-errors-two.txt"
+message_error_snapshot "${tmp_dir}/message-errors-one.json" "${tmp_dir}/message-errors-one.txt"
+message_error_snapshot "${tmp_dir}/message-errors-three.json" "${tmp_dir}/message-errors-three.txt"
+jq -e '.nodes["deduplicator=stand_in_dedup"] == {}' "${tmp_dir}/message-errors-before.json" >/dev/null \
+    || fail 'a node that counted no error did not read as no series'
+jq -e '.nodes["deduplicator=stand_in_dedup"]["evaluation/deduplicate"]
+       == {class: "evaluation", operation: "deduplicate", value: 2, series: 1}' \
+    "${tmp_dir}/message-errors-two.json" >/dev/null || fail 'the snapshot read another domain, kind or node'
+expect_status 'rising message errors compare' 0 "${message_errors}" compare \
+    --before "${tmp_dir}/message-errors-before.json" --after "${tmp_dir}/message-errors-two.json" \
+    --output "${tmp_dir}/message-errors-compare.json"
+jq -e '.total_increase == 2 and (.increases | length) == 1' "${tmp_dir}/message-errors-compare.json" >/dev/null \
+    || fail 'the rise of the message errors was not reported'
+expect_status 'a message-error counter that went back cannot be judged' 2 "${message_errors}" compare \
+    --before "${tmp_dir}/message-errors-two.json" --after "${tmp_dir}/message-errors-before.json" \
+    --output "${tmp_dir}/message-errors-compare.json"
+printf 'nervix_message_errors_total{class="evaluation",domain="stand_in",node="stand_in_dedup",node_kind="deduplicator",operation="deduplicate"} many\n' \
+    >"${tmp_dir}/message-errors-unreadable.txt"
+expect_status 'an unreadable message-error value is refused' 2 message_error_snapshot \
+    "${tmp_dir}/message-errors-unreadable.json" "${tmp_dir}/message-errors-unreadable.txt"
+
+# --- The strict verdict with expected failures ---------------------------------------------------
+
+# The source without acknowledgements accepted two records the graph must fail: they never reach the
+# output, and the deduplicator reports each once.
+jq -c 'select(.sequence % 2 == 1)' "${tmp_dir}/accepted-unacked.ndjson" >"${tmp_dir}/failing-unacked.ndjson"
+grep -v -e '"run-unacked-1"' -e '"run-unacked-3"' "${tmp_dir}/output-exact.ndjson" >"${tmp_dir}/output-failing.ndjson"
+printf '{"start_ns": 200, "end_ns": 900}\n' >"${tmp_dir}/window.json"
+expected_event='deduplicator '"'"'stand_in_dedup'"'"' message error in domain '"'"'stand_in'"'"': deduplicator '"'"'stand_in_dedup'"'"' DEDUPLICATE ON side error'
+for host in nervix-1 nervix-2; do
+    {
+        printf '100 created subscription '"'"'events_1'"'"' in domain '"'"'chaos_observer'"'"'\n'
+        printf '110 listening for events from relay '"'"'chaos_observer_quiet'"'"'. Press Ctrl-C to stop.\n'
+        printf '400 [events] runtime ERROR: %s division_by_zero: integer division by zero at 0..1\n' "${expected_event}"
+        printf '410 [events] runtime ERROR: %s division_by_zero: integer division by zero at 0..1\n' "${expected_event}"
+    } >"${tmp_dir}/reported-${host}.log"
+done
+mapfile -t reported < <(events_inputs reported)
+failing_verdict() {
+    local output="$1"
+    local after="$2"
+    shift 2
+    strict_verdict "${output}" --negative-outcomes "${tmp_dir}/outcomes-before.json" "${tmp_dir}/outcomes-clean.json" \
+        --expected-failures "unacked=${tmp_dir}/failing-unacked.ndjson" \
+        --message-errors "${tmp_dir}/message-errors-before.json" "${after}" \
+        --expected-error-event "${expected_event}" "$@"
+}
+expect_status 'expected failures reported once and never delivered pass' 0 failing_verdict \
+    "${tmp_dir}/output-failing.ndjson" "${tmp_dir}/message-errors-two.json" "${reported[@]}"
+jq -e '.verdict == "pass" and .expected_failures.expected == 2 and .expected_failures.reported == 2
+       and .expected_failures.sources.unacked.delivered == 0
+       and .sources.unacked.expected_records == 2 and .error_events.count == 0
+       and .error_events.expected_count == 4' \
+    "${tmp_dir}/strict.json" >/dev/null || fail "expected failures did not pass cleanly: $(jq -c '.' "${tmp_dir}/strict.json")"
+expect_failing_symptom() {
+    local case_name="$1"
+    local symptom="$2"
+    local check="$3"
+    shift 3
+    expect_status "${case_name}" 1 failing_verdict "$@"
+    jq -e --arg symptom "${symptom}" "any(.symptoms[]; .name == \$symptom and (${check}))" \
+        "${tmp_dir}/strict.json" >/dev/null \
+        || fail "${case_name} did not name ${symptom}: $(jq -c '.symptoms' "${tmp_dir}/strict.json")"
+}
+# The base revision's deduplicator: the first failing record passes with a shared empty key and the
+# second is dropped as its repeat, so neither is reported.
+grep -v -e '"run-unacked-3"' "${tmp_dir}/output-exact.ndjson" >"${tmp_dir}/output-shared-key.ndjson"
+expect_failing_symptom 'a delivered expected failure fails' failed-records-delivered \
+    '.sources == [{source: "unacked", count: 1}]' \
+    "${tmp_dir}/output-shared-key.ndjson" "${tmp_dir}/message-errors-before.json" "${quiet[@]}"
+jq -e 'any(.symptoms[]; .name == "unreported-failures" and .count == 2 and .reported == 0)
+       and all(.symptoms[]; .name != "missing-records" and .name != "unexpected-records")' \
+    "${tmp_dir}/strict.json" >/dev/null || fail "unreported failures were not named: $(jq -c '.symptoms' "${tmp_dir}/strict.json")"
+expect_failing_symptom 'a failure reported short fails' unreported-failures '.count == 1' \
+    "${tmp_dir}/output-failing.ndjson" "${tmp_dir}/message-errors-one.json" "${reported[@]}"
+expect_failing_symptom 'more message errors than expected failures fail' unexpected-message-errors '.count == 1' \
+    "${tmp_dir}/output-failing.ndjson" "${tmp_dir}/message-errors-three.json" "${reported[@]}"
+printf '500 [events] runtime ERROR: processor branch '"'"'stand_in_forward'"'"' stopped without its clock\n' \
+    >>"${tmp_dir}/reported-nervix-1.log"
+expect_failing_symptom 'another error event beside the expected ones fails' error-events '.count == 1' \
+    "${tmp_dir}/output-failing.ndjson" "${tmp_dir}/message-errors-two.json" "${reported[@]}"
+grep -v -e '"run-unacked-2"' "${tmp_dir}/output-failing.ndjson" >"${tmp_dir}/output-failing-lost.ndjson"
+expect_failing_symptom 'a deliverable record lost beside expected failures fails' missing-records \
+    '.sources == [{source: "unacked", count: 1}]' \
+    "${tmp_dir}/output-failing-lost.ndjson" "${tmp_dir}/message-errors-two.json" "${quiet[@]}"
+record other 9 >"${tmp_dir}/failing-stray.ndjson"
+expect_status 'an expected failure no source accepted cannot be judged' 2 strict_verdict \
+    "${tmp_dir}/output-failing.ndjson" --expected-failures "unacked=${tmp_dir}/failing-stray.ndjson" \
+    --message-errors "${tmp_dir}/message-errors-before.json" "${tmp_dir}/message-errors-two.json"
+expect_status 'expected failures need their message-error counters' 2 strict_verdict \
+    "${tmp_dir}/output-failing.ndjson" --expected-failures "unacked=${tmp_dir}/failing-unacked.ndjson"
+expect_status 'an expected error event needs expected failures' 2 strict_verdict \
+    "${tmp_dir}/output-exact.ndjson" --expected-error-event "${expected_event}"
+expect_status 'message-error counters that went back cannot be judged' 2 failing_verdict \
+    "${tmp_dir}/output-failing.ndjson" "${tmp_dir}/message-errors-before.json" "${quiet[@]}" \
+    --message-errors "${tmp_dir}/message-errors-two.json" "${tmp_dir}/message-errors-before.json"
+
 # --- The expected failure ------------------------------------------------------------------------
 
 # shellcheck source=../expected-failure.sh

@@ -1,11 +1,15 @@
-//! Pure impact arithmetic for the cluster quotas the catalog declares.
+//! Pure impact arithmetic for the cluster quotas and capabilities the catalog declares.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Reduction detection, deterministic transition identity and checked grace deadlines.
+//! - **Owns.** Reduction and removal detection, deterministic transition identity and checked grace
+//!   deadlines.
 //! - **Depends on.** Effective usage supplied by the caller, the catalog and signed operating values.
 //! - **Must not know.** Runtime admission, clocks, graphs, consensus mutation or networking.
 
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use error_stack::{Report, ResultExt as _};
@@ -16,11 +20,14 @@ use uuid::Uuid;
 
 use crate::{
     conditions::{
-        CAPABILITY_GRACE, ConditionDuration, OperatingConditions, QUOTA_GRACE, Quota,
-        UsageConditions,
+        CAPABILITY_GRACE, CATALOG, Capability, Catalog, ConditionDuration, ConditionShape,
+        OperatingConditions, QUOTA_GRACE, Quota, UsageConditions,
     },
     document::encode_json,
-    documents::{AffectedQuota, Transition, TransitionReason, TransitionTrigger},
+    documents::{
+        AffectedCapability, AffectedConditions, AffectedQuota, Transition, TransitionReason,
+        TransitionTrigger,
+    },
 };
 
 /// The committed usage of each cluster quota the catalog declares, keyed by condition name and
@@ -60,6 +67,14 @@ impl TransitionPolicy {
             capability_removal_grace_seconds: capability,
         })
     }
+
+    /// The grace of a transition that keeps `affected`: one grace for each kind of condition.
+    pub fn grace_seconds(self, affected: &AffectedConditions) -> u64 {
+        match affected {
+            AffectedConditions::Quotas(_) => self.quota_reduction_grace_seconds,
+            AffectedConditions::Capabilities(_) => self.capability_removal_grace_seconds,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -98,7 +113,10 @@ impl EffectiveUsage<'_> {
             if transition.started_at > at || transition.deadline <= at {
                 continue;
             }
-            for affected in &transition.affected {
+            let AffectedConditions::Quotas(quotas) = &transition.affected else {
+                continue;
+            };
+            for affected in quotas {
                 if affected.condition != name {
                     continue;
                 }
@@ -141,6 +159,50 @@ impl AffectedQuota {
     }
 }
 
+impl AffectedCapability {
+    /// Whether the catalog declares this capability with a removal that affects existing use, the
+    /// only capability a transition keeps.
+    pub fn is_kept_by_its_catalog_entry(&self) -> bool {
+        let Some(definition) = Catalog::definition(&self.condition) else {
+            return false;
+        };
+        matches!(
+            definition.shape,
+            ConditionShape::Capability {
+                affects_existing: true
+            }
+        )
+    }
+}
+
+impl AffectedConditions {
+    /// Checks the entries a committed transition holds: at least one, each a reduced quota whose
+    /// additional allowance fits, or a capability its catalog entry keeps, each named once.
+    pub fn check_entries(&self) -> Result<(), Report<ImpactError>> {
+        if self.is_empty() {
+            return Err(Report::new(ImpactError::NothingKept));
+        }
+        match self {
+            Self::Quotas(quotas) => {
+                for affected in quotas {
+                    affected.additional_allowance()?;
+                }
+            }
+            Self::Capabilities(capabilities) => {
+                let mut named = BTreeSet::new();
+                for affected in capabilities {
+                    if !affected.is_kept_by_its_catalog_entry()
+                        || !named.insert(affected.condition.as_str())
+                    {
+                        return Err(Report::new(ImpactError::Capability));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ImpactError {
     #[error("impact assessment requires complete current usage conditions")]
@@ -153,11 +215,20 @@ pub enum ImpactError {
     Encoding,
     #[error("a transition's additional allowance is invalid or exceeds its numeric bound")]
     Allowance,
+    #[error("a transition keeps no condition")]
+    NothingKept,
+    #[error(
+        "a transition keeps a capability whose removal affects no existing use, or names one twice"
+    )]
+    Capability,
 }
 
 /// Existing grants are retained by the caller. Only the newly affected amount below the previous
-/// target receives a new deadline. Repeating a decision revision yields no transition; a tick or
-/// release may change the target without inventing another signed conditions revision.
+/// target receives a new deadline, and only a capability the conditions in force enable and the
+/// target disables is newly removed. The quota entries of one change form one transition and the
+/// removed capabilities another, each with its own grace. Repeating a decision revision yields no
+/// transition; a tick or release may change the target without inventing another signed
+/// conditions revision.
 pub fn assess_impact(
     current: EffectiveUsage<'_>,
     target: ImpactTarget<'_>,
@@ -174,6 +245,28 @@ pub fn assess_impact(
     {
         return Ok(Vec::new());
     }
+    let mut transitions = Vec::new();
+    let quotas = reduced_quotas(&current, target, usage, &context)?;
+    if !quotas.is_empty() {
+        let affected = AffectedConditions::Quotas(quotas);
+        transitions.push(transition(&context, policy, affected, limit)?);
+    }
+    let capabilities = removed_capabilities(current.conditions, target)?;
+    if !capabilities.is_empty() {
+        let affected = AffectedConditions::Capabilities(capabilities);
+        transitions.push(transition(&context, policy, affected, limit)?);
+    }
+    Ok(transitions)
+}
+
+/// The cluster quotas the target reduces below both the effective allowance and the previous
+/// target while usage exceeds it, each with its newly affected amount.
+fn reduced_quotas(
+    current: &EffectiveUsage<'_>,
+    target: &UsageConditions,
+    usage: &UsageSnapshot,
+    context: &ImpactContext,
+) -> Result<Vec<AffectedQuota>, Report<ImpactError>> {
     let mut affected = Vec::new();
     for (condition, &usage) in &usage.quotas {
         let effective = current.quota(condition, context.started_at)?;
@@ -198,11 +291,49 @@ pub fn assess_impact(
             affected.push(entry);
         }
     }
-    if affected.is_empty() {
-        return Ok(Vec::new());
+    Ok(affected)
+}
+
+/// The catalog capabilities whose removal affects existing use that the conditions in force enable
+/// and the target disables or leaves out. One the conditions in force already disable, such as one
+/// still under an earlier removal's grace, is not removed again.
+fn removed_capabilities(
+    previous: &UsageConditions,
+    target: &UsageConditions,
+) -> Result<Vec<AffectedCapability>, Report<ImpactError>> {
+    let mut removed = Vec::new();
+    for definition in CATALOG {
+        let ConditionShape::Capability {
+            affects_existing: true,
+        } = definition.shape
+        else {
+            continue;
+        };
+        let before = previous
+            .capability(definition.name)
+            .change_context(ImpactError::Conditions)?;
+        let after = target
+            .capability(definition.name)
+            .change_context(ImpactError::Conditions)?;
+        if before == Capability::Enabled && after == Capability::Disabled {
+            removed.push(AffectedCapability {
+                condition: definition.name.to_owned(),
+            });
+        }
     }
-    let seconds = i64::try_from(policy.quota_reduction_grace_seconds)
-        .change_context(ImpactError::Deadline)?;
+    Ok(removed)
+}
+
+/// The transition that keeps `affected` from the context's start until its kind's grace ends, with
+/// an identity derived from its complete replicated inputs.
+fn transition(
+    context: &ImpactContext,
+    policy: TransitionPolicy,
+    affected: AffectedConditions,
+    limit: NonZeroUsize,
+) -> Result<Transition, Report<ImpactError>> {
+    let seconds =
+        i64::try_from(policy.grace_seconds(&affected)).change_context(ImpactError::Deadline)?;
     let Some(grace) = TimeDelta::try_seconds(seconds) else {
         return Err(Report::new(ImpactError::Deadline));
     };
@@ -213,10 +344,10 @@ pub fn assess_impact(
     struct TransitionIdentity<'a> {
         context: &'a ImpactContext,
         deadline: DateTime<Utc>,
-        affected: &'a [AffectedQuota],
+        affected: &'a AffectedConditions,
     }
     let identity = TransitionIdentity {
-        context: &context,
+        context,
         deadline,
         affected: &affected,
     };
@@ -228,14 +359,14 @@ pub fn assess_impact(
     // UUIDv8 reserves application-defined identity bits. Identical committed inputs on every
     // node yield the same transition; neither randomness nor a physical clock is consulted.
     let transition_id = Uuid::new_v8(uuid_bytes);
-    Ok(vec![Transition {
+    Ok(Transition {
         transition_id,
         from_conditions_revision: context.from_conditions_revision,
         to_conditions_revision: context.to_conditions_revision,
         started_at: context.started_at,
         deadline,
-        trigger: context.trigger,
+        trigger: context.trigger.clone(),
         reason: context.reason,
         affected,
-    }])
+    })
 }

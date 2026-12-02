@@ -111,9 +111,9 @@ fn bolero_impact_assessment() {
             )
             .assured("bounded reduction");
             assert_eq!(transitions.len(), 1);
-            assert_eq!(transitions[0].affected.len(), 1);
+            assert_eq!(quota_entries(&transitions[0]).len(), 1);
             assert_eq!(
-                transitions[0].affected[0]
+                quota_entries(&transitions[0])[0]
                     .additional_allowance()
                     .assured("new allowance"),
                 1
@@ -151,6 +151,57 @@ fn bolero_impact_assessment() {
                 .assured("deadline removes amount"),
                 Quota::Bounded { value }
             );
+            // Every combination of the states the conditions in force and the target give a
+            // capability whose removal affects existing use, under the same trigger: only a
+            // removal starts a transition, with the capability grace and no quota entry.
+            let state = |bit: u64| {
+                if bit.is_multiple_of(2) {
+                    Capability::Enabled
+                } else {
+                    Capability::Disabled
+                }
+            };
+            let before = state(value);
+            let after = state(value / 2);
+            let mut previous = current.clone();
+            previous
+                .capabilities
+                .insert(STORAGE_ENCRYPTION.to_owned(), ConditionValue::Known(before));
+            let mut next = current.clone();
+            next.capabilities
+                .insert(STORAGE_ENCRYPTION.to_owned(), ConditionValue::Known(after));
+            let removals = assess_impact(
+                EffectiveUsage {
+                    conditions: &previous,
+                    transitions: &[],
+                },
+                ImpactTarget::Usage(&next),
+                &snapshot,
+                policy(),
+                impact.clone(),
+                limits().bytes,
+            )
+            .assured("bounded removal");
+            if before == Capability::Enabled && after == Capability::Disabled {
+                assert_eq!(removals.len(), 1);
+                assert_eq!(
+                    removals[0].affected,
+                    crate::documents::AffectedConditions::Capabilities(vec![
+                        crate::documents::AffectedCapability {
+                            condition: STORAGE_ENCRYPTION.to_owned(),
+                        }
+                    ])
+                );
+                assert_eq!(removals[0].started_at, at(0));
+                assert_eq!(removals[0].deadline, at(50));
+                assert!(removals[0].affected.check_entries().is_ok());
+                round_trip(&removals);
+            } else {
+                assert!(
+                    removals.is_empty(),
+                    "{before:?} to {after:?} removes nothing"
+                );
+            }
         });
 }
 

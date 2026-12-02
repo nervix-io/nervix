@@ -36,6 +36,14 @@ impl KeyProjectionKind {
             Self::Reorderer => "BY",
         }
     }
+
+    /// The operation a key part that cannot be computed for a row reports.
+    pub(in crate::runtime) const fn error_operation(self) -> MessageErrorOperation {
+        match self {
+            Self::Deduplicator => MessageErrorOperation::Deduplicate,
+            Self::Reorderer => MessageErrorOperation::Reorder,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +60,62 @@ impl std::fmt::Display for KeyProjectionTarget {
             self.kind,
             self.processor,
             self.kind.clause()
+        )
+    }
+}
+
+/// A deduplicator's or reorderer's compiled key: the program that computes its parts, and what
+/// each part reports when it cannot be computed for a row.
+#[derive(Debug)]
+pub(in crate::runtime) struct CompiledKeyProjection {
+    pub(in crate::runtime) program: VmCompiledProgram,
+    pub(in crate::runtime) part_errors: KeyPartErrors,
+}
+
+/// What a key part that cannot be computed for a row reports: the key it belongs to, and the part's
+/// zero-based position and the fields it reads, keyed by the span the VM reports for every
+/// operation of that part.
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct KeyPartErrors {
+    target: KeyProjectionTarget,
+    sites: CompiledMessageErrorSites,
+}
+
+impl KeyPartErrors {
+    /// The error of a row whose key part reported `side_error`, which leaves the row without a key:
+    /// an `evaluation` error of the key's operation whose message names the node, the key's clause,
+    /// the kind and the reason, as every side error's message does, with the failed part's position
+    /// and the fields it reads.
+    pub(in crate::runtime) fn raise(
+        &self,
+        side_error: &nervix_vm::SideError,
+        execution_now: Timestamp,
+    ) -> RaisedMessageError {
+        let message = format!(
+            "{} side error {}: {} at {}",
+            self.target,
+            side_error.code().as_str(),
+            side_error.reason,
+            side_error.span
+        );
+        let operation = self.target.kind.error_operation();
+        let Some(site) = self.sites.get(&side_error.span) else {
+            return raised_message_error(
+                execution_now,
+                MessageErrorClass::EVALUATION,
+                message,
+                operation,
+                None,
+                std::iter::empty(),
+            );
+        };
+        raised_message_error(
+            execution_now,
+            MessageErrorClass::EVALUATION,
+            message,
+            operation,
+            site.operation_index,
+            site.fields.iter().cloned(),
         )
     }
 }
@@ -598,6 +662,35 @@ pub(super) fn compiled_message_error_sites(
                         index,
                     })
                 })?),
+                fields: SortedSet::from_unsorted(fields),
+            },
+        );
+    }
+    Ok(sites)
+}
+
+/// The error sites of a key's lowered parts, one for each part: its zero-based position and the
+/// fields its expression reads. The field a part assigns is the key program's own output, not a
+/// field of the input, so it is not among them.
+fn key_part_error_sites(
+    program: &nervix_vm::program::SpannedNode<nervix_vm::program::Program>,
+    operation: MessageErrorOperation,
+) -> RuntimeVmCompileResult<CompiledMessageErrorSites> {
+    let mut sites = CompiledMessageErrorSites::new();
+    for (index, (_key_field, expression)) in program.inner.set.iter().enumerate() {
+        let mut fields = Vec::new();
+        collect_expression_field_paths(expression, &mut fields);
+        let operation_index = u32::try_from(index).map_err(|_| {
+            Report::new(RuntimeVmCompileError::MessageErrorOperationIndexOverflow {
+                operation,
+                index,
+            })
+        })?;
+        sites.insert(
+            expression.span,
+            CompiledMessageErrorSite {
+                operation,
+                operation_index: Some(operation_index),
                 fields: SortedSet::from_unsorted(fields),
             },
         );
@@ -1517,7 +1610,7 @@ pub(in crate::runtime) fn compile_key_projection_program(
     input_schema: StdArc<arrow_schema::Schema>,
     udfs: Option<&UdfExecutor>,
     vm_settings: nervix_vm::VmSettings,
-) -> RuntimeVmCompileResult<VmCompiledProgram> {
+) -> RuntimeVmCompileResult<CompiledKeyProjection> {
     let target = KeyProjectionTarget {
         kind,
         processor: processor.clone(),
@@ -1575,7 +1668,11 @@ pub(in crate::runtime) fn compile_key_projection_program(
             })
             .collect::<Vec<_>>(),
     ));
-    compile_vm_program_with_options_for_bindings_with_sensitivity(
+    let part_errors = KeyPartErrors {
+        target: target.clone(),
+        sites: key_part_error_sites(&parsed, kind.error_operation())?,
+    };
+    let program = compile_vm_program_with_options_for_bindings_with_sensitivity(
         &parsed,
         output_schema,
         VmSchemaSensitivity::default(),
@@ -1589,7 +1686,11 @@ pub(in crate::runtime) fn compile_key_projection_program(
             },
         ),
     )
-    .change_context(RuntimeVmCompileError::CompileKeyProjection { target })
+    .change_context(RuntimeVmCompileError::CompileKeyProjection { target })?;
+    Ok(CompiledKeyProjection {
+        program,
+        part_errors,
+    })
 }
 
 pub(super) async fn evaluate_constant_expression_vm(
@@ -1720,7 +1821,8 @@ pub(super) fn compile_reorderer_program(
     Ok(CompiledReordererProgram {
         key_column_offset: 0,
         key_count: order_by.len(),
-        program: Arc::new(compiled),
+        program: Arc::new(compiled.program),
+        part_errors: compiled.part_errors,
     })
 }
 
