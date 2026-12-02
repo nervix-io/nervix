@@ -4182,6 +4182,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_sqs_queue_plans/corpus"
+domain_version = 1
+features = []
+id = "sqs-queue-plans"
+invariant = "The ingestor and emitter get the exact queue name and every rendered client entry in its original order. The emitter keeps both supported request shapes."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_sqs_queue_plans"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_iceberg_commit_plan/corpus"
 domain_version = 1
 features = []

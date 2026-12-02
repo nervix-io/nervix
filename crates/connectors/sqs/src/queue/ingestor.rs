@@ -27,8 +27,7 @@
     nervix_lint,
     nervix::host_services(
         dns,
-        reason = "the SQS queue ingestor builds its client over its node's resolver when its host \
-                  composes its plan"
+        reason = "the SQS queue ingestor builds its client over its node's resolver when it opens"
     )
 )]
 
@@ -173,36 +172,10 @@ pub enum SqsQueueIngestorError {
 
 type SqsQueueIngestorResult<T> = Result<T, Report<SqsQueueIngestorError>>;
 
-/// One SQS ingestor's client and the queue every instance polls.
-///
-/// The client is built once, from configuration, TLS material and the node resolver its host's
-/// handle hands over, the same way an SQS emitter builds its own, and each instance polls through
-/// a clone. Building the plan sends no request: each instance looks the queue up when it resumes.
-#[derive(Clone)]
+/// The rendered client configuration and queue an SQS ingestor instance opens with.
 pub struct SqsQueueIngestorPlan {
-    client: SqsServiceClient,
-    queue: SqsQueueName,
-}
-
-impl SqsQueueIngestorPlan {
-    /// The client `config` declares, whose every connection resolves the endpoint host through
-    /// the node resolver `host` hands over, polling `queue`.
-    pub async fn new(
-        config: &[ClientConfigEntry],
-        queue: SqsQueueName,
-        host: &IngestorHost,
-    ) -> SqsQueueIngestorResult<Self> {
-        // A node without its resolver cannot build the client at all, so that is reported before
-        // anything its configuration says.
-        let dns = host
-            .dns()
-            .change_context(SqsQueueIngestorError::NodeResolverUnavailable)?;
-        let client = SqsClientConfig::parse(config)
-            .change_context(SqsQueueIngestorError::ClientConfig)?
-            .client(dns)
-            .await;
-        Ok(Self { client, queue })
-    }
+    pub config: Vec<ClientConfigEntry>,
+    pub queue: SqsQueueName,
 }
 
 /// The receipt handle that deletes one received message once it is acknowledged, or makes it
@@ -867,12 +840,22 @@ impl IngestorConnector for SqsQueueIngestor {
     )]
     fn open(
         plan: Self::Plan,
-        _host: &IngestorHost,
+        host: &IngestorHost,
         _instance_index: u64,
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
+            // The missing host service takes precedence over a configuration error. Opening
+            // only prepares the client. The first resume looks up the queue.
+            let opening = IngestorError::Open { connector: SQS };
+            let dns = host
+                .dns()
+                .change_context(SqsQueueIngestorError::NodeResolverUnavailable)
+                .change_context(opening)?;
+            let config = SqsClientConfig::parse(&plan.config)
+                .change_context(SqsQueueIngestorError::ClientConfig)
+                .change_context(opening)?;
             Ok(Self {
-                client: plan.client,
+                client: config.client(dns).await,
                 queue: plan.queue,
                 queue_url: None,
                 failure: None,
