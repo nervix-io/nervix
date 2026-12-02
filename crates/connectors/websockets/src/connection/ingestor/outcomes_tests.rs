@@ -11,6 +11,7 @@
     nervix::layer(harness, reason = "owns the test boundary declared above")
 )]
 
+use nervix_jaq::StatefulJaqProgram;
 use nervix_models::ConnectorOutcome;
 use tokio_tungstenite::tungstenite::{
     http::StatusCode,
@@ -18,7 +19,9 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use super::{outcomes::ServerAnswer, *};
-use crate::WebsocketSignalingError;
+use crate::{
+    SignalingProgram, SignalingRejectionReason, UnsatisfiedMatchers, WebsocketSignalingError,
+};
 
 /// What the alignment's table says each answer means, written without reading the declaration.
 fn expected(answer: ServerAnswer) -> ConnectorOutcome {
@@ -85,14 +88,23 @@ fn only_a_peer_close_is_an_answer_of_a_failed_handshake() {
         ServerAnswer::of_signaling(&closed),
         Some(ServerAnswer::Closed(CloseCode::Policy))
     );
+    let error_guard =
+        Arc::new(StatefulJaqProgram::compile(".error").assured("the fixture program compiles"));
+    let ready =
+        Arc::new(StatefulJaqProgram::compile(".ready").assured("the fixture program compiles"));
+    let session =
+        Arc::new(StatefulJaqProgram::compile(".session").assured("the fixture program compiles"));
     for failure in [
         WebsocketSignalingError::Rejected {
-            matcher: ".error".to_string(),
-            reason: "subscription refused".to_string(),
+            matcher: SignalingProgram::of(&error_guard),
+            reason: SignalingRejectionReason::of(&serde_json::json!("subscription refused")),
         },
         WebsocketSignalingError::Timeout {
             timeout: Duration::from_secs(1),
-            unsatisfied: vec![".ready".to_string()],
+            unsatisfied: UnsatisfiedMatchers::waited_for(&[&ready]),
+        },
+        WebsocketSignalingError::CaptureNotObject {
+            capture: SignalingProgram::of(&session),
         },
         WebsocketSignalingError::PeerClosedWithoutStatus,
         WebsocketSignalingError::Ended,

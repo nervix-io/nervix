@@ -102,26 +102,6 @@ pub(crate) enum IngestorConnectorStartError {
     DomainOffsetsNotAuthoritative {
         connector: nervix_models::ConnectorKind,
     },
-    #[error("invalid {setting} '{value}'")]
-    InvalidDuration {
-        setting: DeliverySetting,
-        value: String,
-        #[source]
-        source: nervix_models::DurationTextError,
-    },
-}
-
-/// A duration an ingestor's delivery mode declares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-pub(crate) enum DeliverySetting {
-    #[strum(serialize = "ack timeout")]
-    AckTimeout,
-    #[strum(serialize = "batch timeout")]
-    BatchTimeout,
-    #[strum(serialize = "retry backoff")]
-    RetryBackoff,
-    #[strum(serialize = "retry max backoff")]
-    RetryMaxBackoff,
 }
 
 impl RetiringIngestorInput {

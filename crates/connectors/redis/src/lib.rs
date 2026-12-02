@@ -25,6 +25,10 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::connector(implementation, reason = "owns a concrete connector and its driver")
+)]
 
 mod connection;
 pub mod pubsub;

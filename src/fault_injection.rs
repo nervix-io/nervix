@@ -91,6 +91,7 @@ mod node_record_announcement;
 mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
+mod ownership_handoff_release;
 mod pause;
 mod processor_branch_restore;
 mod processor_flush;
@@ -152,6 +153,7 @@ use materialized_reads::DelayedMaterializedReads;
 use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
+pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
@@ -439,6 +441,7 @@ struct FaultInjectionState {
     ownership_handoff_prepare_response_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// What each observed node's ownership-handoff preparation reconciliations did.
     ownership_handoff_reconciliations: ownership_handoff_commit::ObservedReconciliationsByNode,
+    ownership_handoff_release: watch::Sender<Option<ownership_handoff_release::ObservedRelease>>,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
     /// The largest membership a scenario lowered.
@@ -692,6 +695,7 @@ impl Default for FaultInjection {
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
                 ownership_handoff_reconciliations: Default::default(),
+                ownership_handoff_release: watch::channel(None).0,
                 held_node_record_announcements: Default::default(),
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),

@@ -14,7 +14,6 @@
 
 use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
 use nervix_connector_zeromq::{ZeroMqPullIngestor, ZeroMqPullIngestorPlan};
-use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
@@ -31,10 +30,6 @@ impl IngestorComposition for ZeroMqPullIngestorStartPlan {
     type Connector = ZeroMqPullIngestor;
     type Loop = BrokerLoop;
     type Client = ResolvedClientConfig;
-
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
-    }
 
     async fn connector_plan(
         self,

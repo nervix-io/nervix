@@ -94,6 +94,7 @@ pub(super) enum CommandPausePoint {
     MaterializedCheckpointSeal(DomainNodeRef),
     OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
+    OwnershipHandoffRelease(DomainName),
     GracefulDrain(ClusterNodeName),
     TransactionCommit {
         node_id: ClusterNodeName,

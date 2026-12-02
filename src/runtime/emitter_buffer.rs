@@ -23,7 +23,14 @@
 use error_stack::ResultExt as _;
 use nervix_connector::{RecordEnvelope, physical_time::PhysicalDeadline};
 
-use super::{emitter_task::branch_retention::EmitterBranchRetirements, *};
+use super::{
+    emitter_envelope::BatchEnvelope,
+    emitter_task::branch_retention::EmitterBranchRetirements,
+    internal_batch::{
+        BatchRole, GiveUpClock, InternalBatchHost, RetainedBatchPayloads, RetryCarrier,
+    },
+    *,
+};
 use crate::metrics::{EmitterWork, EmitterWorkKind};
 
 /// What one emitter unit holds, as its task publishes it for the rest of its node.
@@ -258,31 +265,13 @@ pub(super) struct EmitterPublishBatch {
     give_up: GiveUpClock,
 }
 
-/// When an emitter stops retrying a buffered batch: its `GIVE UP AFTER` measured from the first
-/// failed attempt that held the batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GiveUpClock {
-    /// No attempt that held the batch has failed since the emitter received it, or the emitter
-    /// declares no `GIVE UP AFTER`.
-    NotStarted,
-    /// The emitter gives up on the batch once this physical deadline is reached.
-    Until(PhysicalDeadline),
-    /// The limit ends beyond every instant the monotonic clock can report, so the emitter retries
-    /// the batch until its destination takes it, as it would without a limit.
-    Unreachable,
-    /// The destination's own delivery owner, which retries a payload by itself, measured the
-    /// limit from the payload's first failed attempt and gave the payload up, so the emitter gives
-    /// up every batch the payload carries.
-    RanOut,
-}
+impl RetryCarrier for EmitterPublishBatch {
+    fn give_up_clock(&self) -> GiveUpClock {
+        self.give_up
+    }
 
-impl GiveUpClock {
-    /// The deadline this clock gives up at, while it has one.
-    pub(super) fn deadline(self) -> Option<PhysicalDeadline> {
-        match self {
-            Self::Until(deadline) => Some(deadline),
-            Self::NotStarted | Self::Unreachable | Self::RanOut => None,
-        }
+    fn give_up_clock_mut(&mut self) -> &mut GiveUpClock {
+        &mut self.give_up
     }
 }
 
@@ -907,25 +896,6 @@ impl EmitterPublishBatch {
         self.batch.domain_timestamp()
     }
 
-    /// Starts this batch's give-up clock as `clock`, unless an earlier failed attempt already
-    /// started it: the emitter gives up measuring from the first failed attempt that held the
-    /// batch.
-    fn start_give_up_clock(&mut self, clock: GiveUpClock) {
-        if self.give_up == GiveUpClock::NotStarted {
-            self.give_up = clock;
-        }
-    }
-
-    /// Whether the emitter has retried this batch for as long as its `GIVE UP AFTER` allows, at the
-    /// instant `now` marks.
-    fn has_given_up(&self, now: PhysicalDeadline) -> bool {
-        match self.give_up {
-            GiveUpClock::Until(deadline) => deadline <= now,
-            GiveUpClock::RanOut => true,
-            GiveUpClock::NotStarted | GiveUpClock::Unreachable => false,
-        }
-    }
-
     /// Gives this batch up at once, because the destination's own delivery owner gave up a payload
     /// that carries one of its rows after measuring the limit itself.
     pub(super) fn give_up_now(&mut self) {
@@ -1153,24 +1123,12 @@ impl PublishReport {
 /// failed publish attempt leaves this buffer's pending batches, acknowledgements and cadence
 /// deadline exactly as they were.
 ///
-/// The buffer is the one owner of everything a failed attempt leaves behind: the batches, whose
-/// acknowledgements the retry keeps alive, where each of their rows stands, and the batch payloads,
-/// HTTP requests or prepared row requests an attempt already offered to the emitter without learning
-/// their outcome. Its connector may be reopened between attempts, so none of that lives with the
-/// connector.
+/// The emitter keeps cadence, ACK accounting and its four payload shapes beside the shared
+/// host that retains pending work across attempts.
 #[derive(Default)]
 pub(super) struct EmitterBatchBuffer {
     flush_policy: Option<RuntimeFlushPolicy>,
-    pending: Vec<EmitterPublishBatch>,
-    /// The batch payloads a record emitter was handed and has not answered for.
-    payloads: PreparedPayloads<EncodedPayload>,
-    /// Native Arrow IPC payloads retained with their members until application ACK.
-    client_payloads: PreparedPayloads<ClientPayload>,
-    /// The requests an HTTP emitter was handed and has not answered for.
-    requests: PreparedPayloads<PreparedHttpRequest>,
-    /// The requests a row request emitter prepared and has not answered for. An emitter publishes
-    /// through one connector, so at most one prepared store holds anything.
-    row_requests: PreparedPayloads<RowRequestBody>,
+    host: InternalBatchHost<EmitterBatchRole>,
     pending_messages: u64,
     pending_bytes: u64,
     /// The bytes the pending batches keep for their error routes, which the flush policy's
@@ -1179,6 +1137,59 @@ pub(super) struct EmitterBatchBuffer {
     cadence: BranchBufferTimer,
     buffered_messages: Arc<EmitterBufferedMessages>,
     observations: Option<EmitterWork>,
+}
+
+/// The emitter supplies ACK-bearing carriers and its existing four payload shapes.
+pub(super) struct EmitterBatchRole;
+
+impl BatchRole for EmitterBatchRole {
+    type Group = BatchEnvelope;
+    type Carrier = EmitterPublishBatch;
+    type Payloads = EmitterPreparedPayloads;
+}
+
+/// One emitter writes through one adapter, so at most one store holds prepared payloads.
+#[derive(Default)]
+pub(super) struct EmitterPreparedPayloads {
+    records: PreparedPayloads<EncodedPayload>,
+    client: PreparedPayloads<ClientPayload>,
+    http: PreparedPayloads<PreparedHttpRequest>,
+    row_requests: PreparedPayloads<RowRequestBody>,
+}
+
+impl EmitterPreparedPayloads {
+    fn observed(context: &EmitterConnectorContext) -> Self {
+        Self {
+            records: PreparedPayloads::observed(&context.interactions),
+            client: PreparedPayloads::observed(&context.interactions),
+            http: PreparedPayloads::observed(&context.interactions),
+            row_requests: PreparedPayloads::observed(&context.interactions),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+        self.client.clear();
+        self.http.clear();
+        self.row_requests.clear();
+    }
+}
+
+impl RetainedBatchPayloads for EmitterPreparedPayloads {
+    fn spread_over_members(&self, taken: &mut [bool]) -> bool {
+        let mut spread = self.records.spread_over_members(taken);
+        spread |= self.client.spread_over_members(taken);
+        spread |= self.http.spread_over_members(taken);
+        spread |= self.row_requests.spread_over_members(taken);
+        spread
+    }
+
+    async fn remap_batches(&mut self, positions: &[Option<usize>]) {
+        self.records.remap_batches(positions).await;
+        self.client.remap_batches(positions).await;
+        self.http.remap_batches(positions).await;
+        self.row_requests.remap_batches(positions).await;
+    }
 }
 
 /// What one flush hands the emitter's connector: the buffered batches, and the batch payloads, HTTP
@@ -1199,11 +1210,7 @@ impl EmitterBatchBuffer {
     ) -> Self {
         Self {
             flush_policy: context.parse_flush_policy(flush_policy),
-            pending: Vec::new(),
-            payloads: PreparedPayloads::observed(&context.interactions),
-            client_payloads: PreparedPayloads::observed(&context.interactions),
-            requests: PreparedPayloads::observed(&context.interactions),
-            row_requests: PreparedPayloads::observed(&context.interactions),
+            host: InternalBatchHost::new(EmitterPreparedPayloads::observed(context)),
             pending_messages: 0,
             pending_bytes: 0,
             retained_bytes: 0,
@@ -1233,7 +1240,7 @@ impl EmitterBatchBuffer {
     /// Counts only rows still owned by a publish, without allocating a resolution bitmap.
     pub(super) fn unresolved_messages(&self) -> u64 {
         let mut messages = 0;
-        for batch in &self.pending {
+        for batch in &self.host.pending {
             messages += batch.unresolved_messages();
         }
         messages
@@ -1246,7 +1253,7 @@ impl EmitterBatchBuffer {
     ) -> EmitterRuntimeResult<()> {
         self.flush_policy = context.parse_flush_policy(flush_policy);
         self.cadence.clear();
-        if self.pending.is_empty() {
+        if self.host.pending.is_empty() {
             return Ok(());
         }
         let Some(flush_policy) = self.flush_policy else {
@@ -1274,22 +1281,22 @@ impl EmitterBatchBuffer {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.host.pending.is_empty()
     }
 
     pub(super) fn publication_mut(&mut self) -> EmitterPublication<'_> {
         EmitterPublication {
-            batches: self.pending.as_mut_slice(),
-            payloads: &mut self.payloads,
-            client_payloads: &mut self.client_payloads,
-            requests: &mut self.requests,
-            row_requests: &mut self.row_requests,
+            batches: self.host.pending.as_mut_slice(),
+            payloads: &mut self.host.payloads.records,
+            client_payloads: &mut self.host.payloads.client,
+            requests: &mut self.host.payloads.http,
+            row_requests: &mut self.host.payloads.row_requests,
         }
     }
 
     #[cfg(test)]
     pub(super) fn pending(&self) -> &[EmitterPublishBatch] {
-        self.pending.as_slice()
+        self.host.pending.as_slice()
     }
 
     #[cfg(test)]
@@ -1306,11 +1313,7 @@ impl EmitterBatchBuffer {
     ) -> Self {
         Self {
             flush_policy: Some(flush_policy),
-            pending: Vec::new(),
-            payloads: PreparedPayloads::default(),
-            client_payloads: PreparedPayloads::default(),
-            requests: PreparedPayloads::default(),
-            row_requests: PreparedPayloads::default(),
+            host: InternalBatchHost::default(),
             pending_messages: 0,
             pending_bytes: 0,
             retained_bytes: 0,
@@ -1374,7 +1377,7 @@ impl EmitterBatchBuffer {
             .retained_bytes
             .checked_add(batch.retained_bytes())
             .assured("both counts estimate bytes of batches this node already holds in memory");
-        self.pending.push(batch);
+        self.host.pending.push(batch);
         self.update_buffered_messages();
     }
 
@@ -1390,7 +1393,7 @@ impl EmitterBatchBuffer {
         context: &EmitterConnectorContext,
         force: bool,
     ) -> EmitterRuntimeResult<bool> {
-        if self.pending.is_empty() {
+        if self.host.pending.is_empty() {
             return Ok(false);
         }
         if force {
@@ -1400,7 +1403,12 @@ impl EmitterBatchBuffer {
     }
 
     pub(super) fn pending_acks(&self) -> AckSet {
-        AckSet::merged(self.pending.iter().map(EmitterPublishBatch::merged_acks))
+        AckSet::merged(
+            self.host
+                .pending
+                .iter()
+                .map(EmitterPublishBatch::merged_acks),
+        )
     }
 
     /// Releases every row the buffer holds unresolved as done, as the drop that destroys the
@@ -1418,15 +1426,12 @@ impl EmitterBatchBuffer {
     /// Takes every batch back, together with the rows the retained payloads and requests carry,
     /// which are still unresolved in the batches returned.
     pub(super) fn drain_pending(&mut self) -> Vec<EmitterPublishBatch> {
-        let mut pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.host.pending);
         for batch in &mut pending {
             batch.holding = HoldingCounts::default();
         }
         self.buffered_messages.remove_every_unresolved();
-        self.payloads.clear();
-        self.client_payloads.clear();
-        self.requests.clear();
-        self.row_requests.clear();
+        self.host.payloads.clear();
         self.pending_messages = 0;
         self.pending_bytes = 0;
         self.retained_bytes = 0;
@@ -1436,12 +1441,9 @@ impl EmitterBatchBuffer {
     }
 
     pub(super) fn clear(&mut self) {
-        self.pending.clear();
+        self.host.pending.clear();
         self.buffered_messages.remove_every_unresolved();
-        self.payloads.clear();
-        self.client_payloads.clear();
-        self.requests.clear();
-        self.row_requests.clear();
+        self.host.payloads.clear();
         self.pending_messages = 0;
         self.pending_bytes = 0;
         self.retained_bytes = 0;
@@ -1467,6 +1469,7 @@ impl EmitterBatchBuffer {
             return;
         }
         let Some(first) = self
+            .host
             .pending
             .iter()
             .position(|batch| retired.contains(batch.source_relay(), &batch.relay_batch().key))
@@ -1475,11 +1478,7 @@ impl EmitterBatchBuffer {
         };
         let Self {
             flush_policy: _,
-            pending,
-            payloads,
-            client_payloads,
-            requests,
-            row_requests,
+            host,
             pending_messages,
             pending_bytes,
             retained_bytes,
@@ -1487,6 +1486,7 @@ impl EmitterBatchBuffer {
             buffered_messages,
             observations,
         } = self;
+        let InternalBatchHost { pending, payloads } = host;
         let mut positions = (0..first).map(Some).collect::<Vec<_>>();
         positions.reserve(
             pending
@@ -1524,9 +1524,6 @@ impl EmitterBatchBuffer {
         }
         pending.truncate(next);
         payloads.remap_batches(&positions).await;
-        client_payloads.remap_batches(&positions).await;
-        requests.remap_batches(&positions).await;
-        row_requests.remap_batches(&positions).await;
         if pending.is_empty() {
             cadence.clear();
         }
@@ -1543,7 +1540,7 @@ impl EmitterBatchBuffer {
         retired: &mut EmitterBranchRetirements,
         kept: &mut EmitterBranchRetirements,
     ) {
-        for batch in &self.pending {
+        for batch in &self.host.pending {
             if batch.unresolved_messages() == 0 {
                 continue;
             }
@@ -1556,81 +1553,32 @@ impl EmitterBatchBuffer {
         }
     }
 
-    /// Starts the give-up clock of every held batch whose clock has not started yet as `clock`,
-    /// because an attempt that held them just failed. The clock of a batch an earlier failed
-    /// attempt already held keeps counting from that first failure.
     pub(super) fn start_give_up_clocks(&mut self, clock: GiveUpClock) {
-        for batch in &mut self.pending {
-            batch.start_give_up_clock(clock);
-        }
+        self.host.start_give_up_clocks(clock);
     }
 
-    /// The earliest physical deadline at which this buffer gives a held batch up, absent while no
-    /// held batch has a give-up clock running.
     pub(super) fn next_give_up(&self) -> Option<PhysicalDeadline> {
-        let mut next: Option<PhysicalDeadline> = None;
-        for batch in &self.pending {
-            let Some(deadline) = batch.give_up.deadline() else {
-                continue;
-            };
-            next = match next {
-                Some(earlier) => Some(earlier.min(deadline)),
-                None => Some(deadline),
-            };
-        }
-        next
+        self.host.next_give_up()
     }
 
-    /// Takes out every held batch the emitter has retried for as long as its `GIVE UP AFTER`
-    /// allows by the instant `now` marks, so that their unresolved rows can fail.
-    ///
-    /// A batch payload, HTTP request or prepared row request carries its rows as one unit: it is
-    /// written again with exactly the bytes and members it was first written with, so none of its
-    /// members can be retried while another one is given up. A batch whose rows share a retained
-    /// payload with a given-up batch is therefore given up with it. The batches that stay keep their
-    /// order, and every prepared store is remapped onto them.
+    /// Removes expired carriers with all the work they share, returning their unresolved rows
+    /// to the emitter's outcome boundary.
     pub(super) async fn take_given_up(
         &mut self,
         now: PhysicalDeadline,
     ) -> Vec<EmitterPublishBatch> {
-        let mut taken = Vec::with_capacity(self.pending.len());
-        for batch in &self.pending {
-            taken.push(batch.has_given_up(now));
-        }
-        if !taken.contains(&true) {
-            return Vec::new();
-        }
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let mut spread = self.payloads.spread_over_members(&mut taken);
-            spread |= self.client_payloads.spread_over_members(&mut taken);
-            spread |= self.requests.spread_over_members(&mut taken);
-            spread |= self.row_requests.spread_over_members(&mut taken);
-            if !spread {
-                break;
-            }
-        }
         let Self {
-            flush_policy: _,
-            pending,
-            payloads,
-            client_payloads,
-            requests,
-            row_requests,
+            host,
             pending_messages,
             pending_bytes,
             retained_bytes,
             cadence,
             buffered_messages,
             observations,
+            ..
         } = self;
-        let mut positions = Vec::with_capacity(pending.len());
-        let mut kept = Vec::with_capacity(pending.len());
-        let mut given_up = Vec::new();
-        let mut next = 0_usize;
-        for (mut batch, taken) in std::mem::take(pending).into_iter().zip(taken) {
-            nervix_primitives::task::consume_budget().await;
-            if taken {
+        let given_up = host
+            .take_given_up(now, |batch| {
                 buffered_messages.remove_unresolved(batch.unresolved_messages().arch_into());
                 batch.holding = HoldingCounts::default();
                 *pending_messages = pending_messages
@@ -1642,22 +1590,12 @@ impl EmitterBatchBuffer {
                 *retained_bytes = retained_bytes
                     .checked_sub(batch.retained_bytes())
                     .assured("given-up bytes were counted when their batch entered this buffer");
-                positions.push(None);
-                given_up.push(batch);
-            } else {
-                positions.push(Some(next));
-                kept.push(batch);
-                next = next
-                    .checked_add(1)
-                    .assured("kept carriers fit in the buffer already allocated");
-            }
-        }
-        *pending = kept;
-        payloads.remap_batches(&positions).await;
-        client_payloads.remap_batches(&positions).await;
-        requests.remap_batches(&positions).await;
-        row_requests.remap_batches(&positions).await;
-        if pending.is_empty() {
+            })
+            .await;
+        let Some(given_up) = given_up else {
+            return Vec::new();
+        };
+        if host.pending.is_empty() {
             cadence.clear();
         }
         buffered_messages.set_buffered((*pending_messages).arch_into());
@@ -1672,7 +1610,7 @@ impl EmitterBatchBuffer {
     /// carry. Absent when the emitter delivered none of them.
     pub(super) fn delivered_report(&self) -> Option<PublishReport> {
         let mut report = None;
-        for batch in &self.pending {
+        for batch in &self.host.pending {
             report = PublishReport::merge_optional(report, batch.delivered_report());
         }
         report

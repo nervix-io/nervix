@@ -2773,16 +2773,24 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: The PUSH socket sends one payload frame. Multipart envelopes and additional per-record envelope clauses are not offered. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | bytes queued for a peer: unbounded |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat. |
+| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
 <!-- connector-matrix:emit-zeromq-push:end -->
 
-ZeroMQ has no delivery acknowledgment; success is socket acceptance. Transient socket failures are
-paced by the declared retry policy.
+ZeroMQ has no delivery acknowledgment; success is socket acceptance. A ZeroMQ peer answers nothing,
+and the emitter declares that as its **External outcomes** in the table above. No answer refuses a
+record or reports a misconfiguration, so every failure to bind, connect or send is transient: the
+records the emitter has not sent stay pending, its next attempt follows the declared retry policy,
+and `DESCRIBE EMITTER` shows the failure as its transient error, never as misconfigured. No record
+reaches an error route as rejected by the peer, and none carries an `error.external_code`. The
+address locates a peer socket rather than a queue or topic, so the emitter looks nothing up before
+it sends; see [Verification of provisioned
+entities](connector-contract.md#verification-of-provisioned-entities).
 
 The emitter is a PUSH socket on the client's `addr`, a `tcp://<host>:<port>` or `ipc://<path>`
 endpoint. With `'bind' = 'true'` the socket binds that address and peers connect to it; otherwise
@@ -2802,7 +2810,8 @@ encoded message. The PUSH socket offers no transport headers, multipart envelope
 receipt from a PULL peer.
 
 A client that connects rather than binds connects when the emitter starts. The driver retries a
-refused connection on its own and waits for the peer's ZMTP handshake, so the client's
+refused connection on its own, about 1.4 s after the first refusal and then at most about 5.4 s
+apart, as its driver limits declare, and waits for the peer's ZMTP handshake, so the client's
 `connect_timeout_ms`, 30 seconds when it is left out, is what ends the attempt of a peer that never
 accepts: the start fails naming the key and its bound, and the emitter opens the socket again on its
 retry policy. The driver has no high-water mark, so a send to a peer that stops reading waits until
@@ -2816,11 +2825,17 @@ socket. A send that finds its connection broken fails the publish, and the emitt
 socket on its retry policy, which connects again in connect mode. A record whose send completed is
 not sent again, even when its connection broke before the peer read it. A bound socket sends only
 to peers that have connected to it and finished their handshake, and with none a send fails at
-once. The emitter then retries through a new socket, which must bind the address again. That bind
+once, which `DESCRIBE EMITTER` shows as `no peer is connected to the ZEROMQ PUSH socket`. The
+emitter then retries through a new socket, which must bind the address again. That bind
 fails while the failed socket still holds the address; once a bind succeeds, the retried publish
 goes out at once, usually before any peer has reconnected, and fails the same way. A bound emitter
 can therefore keep failing after a single failed publish, such as one for a record that arrived
 before its first peer connected. Where you can, let the emitter connect to a bound peer instead.
+
+A bind or a connect the driver refuses, and a send it fails, shows the step, the address where the
+step has one, and then the driver's cause, such as a bind of `tcp://127.0.0.1:5555` that the
+operating system refused because another socket holds the address. [Errors And
+Diagnostics](errors-and-diagnostics.md#connectors) describes the typed report beneath it.
 
 ### Syslog
 

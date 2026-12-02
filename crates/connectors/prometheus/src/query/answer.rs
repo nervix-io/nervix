@@ -109,12 +109,7 @@ impl PrometheusQueryResponse {
         if !self.status.is_success() {
             return Err(self.refusal(query, decoded.ok()));
         }
-        // The decoder's own message can quote the payload, so it stays an attachment and out of
-        // the transient error the ingestor reports.
-        let answer = decoded.map_err(|source| {
-            Report::new(PrometheusQueryIngestorError::DecodeResponse)
-                .attach_printable(source.to_string())
-        })?;
+        let answer = decoded.map_err(Self::undecodable)?;
         if let PrometheusAnswerStatus::Error = answer.status {
             return Err(self.refusal(query, Some(answer)));
         }
@@ -175,6 +170,12 @@ impl PrometheusQueryResponse {
         PrometheusQueryIngestorError::QueryStatus { status }
     }
 
+    /// A payload that does not decode. The decoder's error can quote it, so that error is a typed
+    /// attachment, which nothing that renders the failure shows.
+    fn undecodable(source: serde_json::Error) -> Report<PrometheusQueryIngestorError> {
+        Report::new(PrometheusQueryIngestorError::DecodeResponse).attach(source)
+    }
+
     /// A result of `result_type` is either one the vocabulary declares unsupported or none the API
     /// answers.
     fn not_a_vector(result_type: &str) -> Report<PrometheusQueryIngestorError> {
@@ -193,10 +194,7 @@ impl<'a> PrometheusFloatSample<'a> {
     /// The samples of a `vector`. One native histogram among them fails the whole poll.
     fn of_vector(result: &'a RawValue) -> Result<Vec<Self>, Report<PrometheusQueryIngestorError>> {
         let entries = serde_json::from_str::<Vec<PrometheusVectorEntry<'a>>>(result.get())
-            .map_err(|source| {
-                Report::new(PrometheusQueryIngestorError::DecodeResponse)
-                    .attach_printable(source.to_string())
-            })?;
+            .map_err(PrometheusQueryResponse::undecodable)?;
         let mut samples = Vec::with_capacity(entries.len());
         for entry in entries {
             if entry.histogram.is_some() {
@@ -453,6 +451,39 @@ mod tests {
                 ),
                 "{body}: {failure:?}"
             );
+        }
+    }
+
+    /// The decoder's own error can quote the payload. It stays beneath the failure with its type, and
+    /// nothing that renders the failure shows a piece of the payload.
+    #[test]
+    fn a_payload_that_does_not_decode_keeps_the_decoders_error_and_quotes_nothing_of_it() {
+        for body in [
+            r#"{"status":"hunter2"}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":"hunter2"}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":"hunter2"}]}}"#,
+        ] {
+            let failure = failure_of(&answered(body));
+            assert_eq!(
+                failure.current_context(),
+                &PrometheusQueryIngestorError::DecodeResponse
+            );
+            let decoder = failure
+                .downcast_ref::<serde_json::Error>()
+                .assured("the decoder's error stays beneath the failure");
+            assert!(decoder.is_data(), "{body}: {decoder}");
+            assert!(
+                decoder.to_string().contains("hunter2"),
+                "{body}: the decoder quotes the payload: {decoder}"
+            );
+            for rendered in [
+                format!("{failure}"),
+                format!("{failure:#}"),
+                format!("{failure:?}"),
+                format!("{failure:#?}"),
+            ] {
+                assert!(!rendered.contains("hunter2"), "{body}: {rendered}");
+            }
         }
     }
 
