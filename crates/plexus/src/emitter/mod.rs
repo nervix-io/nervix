@@ -107,25 +107,25 @@ mod zeromq;
 #[cfg(test)]
 mod kind_tests;
 
-fn clickhouse_value_expr<'src>()
+fn value_mapping_expression<'src>()
 -> impl Parser<'src, &'src [Token], nervix_models::Expression, extra::Err<ParseError<'src>>> + Clone
 {
     embedded_expression("value_expression")
 }
 
-fn clickhouse_value_mapping<'src>()
--> impl Parser<'src, &'src [Token], ClickHouseValueMapping, extra::Err<ParseError<'src>>> + Clone {
+fn value_mapping<'src>()
+-> impl Parser<'src, &'src [Token], EmitterValueMapping, extra::Err<ParseError<'src>>> + Clone {
     string_lit()
         .labelled("column_name")
         .then_ignore(tok(Token::Eq))
-        .then(clickhouse_value_expr())
-        .map(|(column, expression)| ClickHouseValueMapping { column, expression })
+        .then(value_mapping_expression())
+        .map(|(column, expression)| EmitterValueMapping { column, expression })
 }
 
-fn clickhouse_values<'src>()
--> impl Parser<'src, &'src [Token], Vec<ClickHouseValueMapping>, extra::Err<ParseError<'src>>> + Clone
+fn value_mappings<'src>()
+-> impl Parser<'src, &'src [Token], Vec<EmitterValueMapping>, extra::Err<ParseError<'src>>> + Clone
 {
-    clickhouse_value_mapping()
+    value_mapping()
         .separated_by(tok(Token::Comma))
         .at_least(1)
         .allow_trailing()

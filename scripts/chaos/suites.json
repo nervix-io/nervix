@@ -646,6 +646,13 @@
           "run": ["graceful-stop"]
         },
         {
+          "id": "correlator-comparison",
+          "shard": 17,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Error Handling 06",
+          "run": ["correlator-comparison", "--nodes", "3"]
+        },
+        {
           "id": "inspection-3-owner-crash",
           "shard": 17,
           "budget_minutes": 30,

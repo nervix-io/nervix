@@ -52,7 +52,7 @@ impl MongoDbClientConfiguration {
             .config
             .validate_rendered(config)
             .change_context(OfflineClientConfigError::Configuration)?;
-        let address = client_config_value(config, "addr", ConnectorKind::MongoDb.keyword())
+        let address = client_config_value(config, "addr", ConnectorKind::MongoDb)
             .change_context(OfflineClientConfigError::key("addr"))?;
         let connection = ConnectionString::parse(address)
             .change_context(OfflineClientConfigError::key("addr"))?;

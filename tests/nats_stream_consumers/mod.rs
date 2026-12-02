@@ -16,6 +16,8 @@
 
 use cucumber::{gherkin::Step, given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_client_core::NoticeKind;
+use nervix_primitives::time::timeout;
 
 use super::{ScenarioWorld, docstring, expand_placeholders, parse_duration_text};
 use crate::common::cluster::NatsConsumerPosition;
@@ -103,6 +105,53 @@ async fn consumer_holds_for_delivery(
         .wait_for_nats_consumer_position(&stream_name, &consumer_name, expected, duration)
         .await
         .assured("the NATS JetStream consumer reaches the expected position");
+}
+
+#[then(
+    expr = "within {string} NATS JetStream consumer {string} of stream {string} has a waiting \
+            pull request"
+)]
+async fn consumer_has_a_waiting_pull(
+    world: &mut ScenarioWorld,
+    duration: String,
+    consumer: String,
+    stream: String,
+) {
+    let consumer = expand_placeholders(world, &consumer);
+    let stream = expand_placeholders(world, &stream);
+    let bound = parse_duration_text(&duration).assured("the step supplies a valid duration");
+    world
+        .cluster()
+        .wait_for_nats_pull_request(&stream, &consumer, bound)
+        .await
+        .assured("JetStream holds the ingestor's pull request");
+}
+
+#[then(expr = "within {string} client {string} receives a runtime error containing {string}")]
+async fn receives_runtime_error(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    text: String,
+) {
+    let observer = world
+        .transaction_clients
+        .get(&client)
+        .assured("the observer is connected");
+    let bound = parse_duration_text(&duration).assured("the step supplies a valid duration");
+    timeout(bound, async {
+        loop {
+            let event = observer
+                .next_server_event()
+                .await
+                .assured("the observer receives notices");
+            if event.kind == NoticeKind::Runtime && event.message.contains(&text) {
+                return;
+            }
+        }
+    })
+    .await
+    .assured("the observer receives the expected runtime error within the bound");
 }
 
 #[then(expr = "NATS JetStream holds no stream {string}")]

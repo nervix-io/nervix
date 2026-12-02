@@ -134,7 +134,7 @@ impl SentryEventEmitterConfig {
     fn dsn_of(
         settings: &[ClientConfigEntry],
     ) -> error_stack::Result<Dsn, OfflineClientConfigError> {
-        let dsn = client_config_value(settings, DSN, SentryEventEmitter::connector_label())
+        let dsn = client_config_value(settings, DSN, SentryEventEmitter::KIND.connector())
             .change_context(OfflineClientConfigError::key(DSN))?;
         dsn.parse::<Dsn>()
             .change_context(OfflineClientConfigError::key(DSN))

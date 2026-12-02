@@ -2082,6 +2082,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__correlator__tests__bolero_correlator_arrivals_keep_every_waiting_record_a_failed_comparison_meets/corpus"
+domain_version = 1
+features = []
+id = "correlator-arrivals"
+invariant = "Every arrival on either side of a correlator settles against a reference of both sides' waiting records: a computed comparison pairs the arriving record with its earliest or latest match and acknowledges every other match, one that matches nothing leaves it waiting, and one that could not be computed, for the record's data or by Nervix, fails the arriving record alone while every waiting record stays on its side, in its order and unanswered."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/correlator.rs"
+test = "runtime::correlator::tests::bolero_correlator_arrivals_keep_every_waiting_record_a_failed_comparison_meets"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__requests__bolero_client_requests_keep_complete_values/corpus"
 domain_version = 34
 features = []
@@ -4213,10 +4228,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mysql_conflict_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "mysql-emitter-conflict-plan"
-invariant = "The MySQL connector conflict action round-trips each of the three write policies."
+invariant = "MySQL table emitter composition preserves the full table path, each write policy and both batch limits."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
@@ -4238,6 +4253,21 @@ package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/emitter_connectors/plan_properties.rs"
 test = "runtime::emitter_connectors::plan_properties::bolero_otel_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_clickhouse_table_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "clickhouse-table-emitter-plan"
+invariant = "The plan a ClickHouse table emitter's connector opens with keeps the client's entries in their order, the table name with each part as written, and the exact MAX MESSAGES and MAX SIZE of its BATCH."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_clickhouse_table_emitter_plan"
 test_target = "lib"
 
 [[target]]

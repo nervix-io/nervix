@@ -130,7 +130,7 @@ impl SqsClientConfig {
         config: &[ClientConfigEntry],
         key: &'static str,
     ) -> Result<String, Report<InvalidSqsClientKey>> {
-        client_config_value(config, key, ConnectorKind::Sqs.keyword())
+        client_config_value(config, key, ConnectorKind::Sqs)
             .change_context(InvalidSqsClientKey { key })
     }
 

@@ -207,7 +207,7 @@ impl<'a> PulsarClientConnection<'a> {
     }
 
     pub(super) fn prepare(&self) -> Result<PreparedPulsarClient, Report<PulsarClientError>> {
-        let address = client_config_value(self.config, "addr", PULSAR.keyword())
+        let address = client_config_value(self.config, "addr", PULSAR)
             .change_context(PulsarClientError::Configuration)?;
         let parsed = Url::parse(&address).change_context(PulsarClientError::Configuration)?;
         let tls = if parsed.scheme() == TLS_SCHEME {

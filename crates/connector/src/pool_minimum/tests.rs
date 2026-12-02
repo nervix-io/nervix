@@ -1,13 +1,13 @@
 use std::time::Duration;
 
 use error_stack::Report;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::yield_now,
+    task::{AbortOnDropHandle, spawn, yield_now},
     time::advance,
 };
 
@@ -117,7 +117,7 @@ impl StandInPool {
             .is_ok()
     }
 
-    fn take(&self) -> Result<StandInCheckout, Report<PoolMinimumError>> {
+    fn take(&self) -> Result<StandInCheckout, Report<OpenRefused>> {
         if self.state.writer_takes_next.swap(false, Ordering::SeqCst) && self.take_idle() {
             self.state.writers.fetch_add(1, Ordering::SeqCst);
         }
@@ -126,7 +126,7 @@ impl StandInPool {
             if let Some(limit) = self.state.refuses_beyond
                 && opened >= limit
             {
-                return Err(Report::new(OpenRefused).change_context(PoolMinimumError::CheckOut));
+                return Err(Report::new(OpenRefused));
             }
             self.state.opened.fetch_add(1, Ordering::SeqCst);
         }
@@ -135,16 +135,23 @@ impl StandInPool {
             state: self.state.clone(),
         })
     }
+
+    fn minimum(&self, connections: usize) -> PoolMinimum<Self> {
+        let minimum = NonZeroUsize::new(connections).assured("the test minimum is positive");
+        PoolMinimum::new(self.clone(), minimum, Duration::from_secs(1))
+    }
 }
 
 impl KeptPool for StandInPool {
+    const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
     type Checkout = StandInCheckout;
+    type CheckoutError = OpenRefused;
 
     fn established(&self) -> usize {
         self.idle_count() + self.state.checked_out.load(Ordering::SeqCst) + self.writers()
     }
 
-    async fn check_out(&self) -> Result<StandInCheckout, Report<PoolMinimumError>> {
+    async fn check_out(&self) -> Result<StandInCheckout, Report<OpenRefused>> {
         self.take()
     }
 }
@@ -154,7 +161,8 @@ async fn an_idle_pool_reaches_its_minimum_from_the_connection_its_open_validated
     for minimum in [2, 3, 4, 8] {
         nervix_primitives::task::consume_budget().await;
         let pool = StandInPool::idle(1);
-        restore_minimum(&pool, minimum)
+        pool.minimum(minimum)
+            .restore()
             .await
             .assured("the stand-in opens every connection the pass asks for");
         assert_eq!(
@@ -174,7 +182,8 @@ async fn an_idle_pool_reaches_its_minimum_from_the_connection_its_open_validated
 #[nervix_primitives::test]
 async fn an_empty_pool_reaches_its_minimum() {
     let pool = StandInPool::idle(0);
-    restore_minimum(&pool, 3)
+    pool.minimum(3)
+        .restore()
         .await
         .assured("the stand-in opens every connection the pass asks for");
     assert_eq!(pool.established(), 3);
@@ -190,7 +199,9 @@ async fn a_pool_that_holds_its_minimum_is_not_checked_out() {
     for pool in [&at_minimum, &above_minimum, &held_by_writers] {
         nervix_primitives::task::consume_budget().await;
         let opened = pool.opened();
-        let held = restore_minimum(pool, 2)
+        let held = pool
+            .minimum(2)
+            .restore()
             .await
             .assured("a pass over a pool at its minimum checks nothing out");
         assert!(
@@ -235,7 +246,8 @@ async fn connections_writers_hold_count_toward_the_minimum() {
         nervix_primitives::task::consume_budget().await;
         let pool = StandInPool::idle(case.idle + case.held_by_writers);
         let writers = pool.hold(case.held_by_writers);
-        restore_minimum(&pool, case.minimum)
+        pool.minimum(case.minimum)
+            .restore()
             .await
             .assured("the stand-in opens every connection the pass asks for");
         assert_eq!(
@@ -259,7 +271,8 @@ async fn connections_writers_hold_count_toward_the_minimum() {
 async fn a_writer_taking_an_idle_connection_during_a_pass_opens_nothing_beyond_the_minimum() {
     let pool = StandInPool::idle(2);
     pool.let_a_writer_take_the_next_idle_connection();
-    restore_minimum(&pool, 3)
+    pool.minimum(3)
+        .restore()
         .await
         .assured("the stand-in opens every connection the pass asks for");
     assert_eq!(
@@ -282,16 +295,12 @@ async fn a_writer_taking_an_idle_connection_during_a_pass_opens_nothing_beyond_t
 #[nervix_primitives::test]
 async fn a_failed_checkout_ends_the_pass_with_its_cause_and_keeps_what_it_opened() {
     let pool = StandInPool::refusing_beyond(1, 2);
-    let Err(report) = restore_minimum(&pool, 4).await else {
+    let Err(report) = pool.minimum(4).restore().await else {
         panic!("a pass whose pool refuses to open a connection must fail");
     };
-    assert!(
-        matches!(
-            report.current_context(),
-            PoolMinimumError::NotRestored { minimum: 4 }
-        ),
-        "the pass names the minimum it could not restore: {report:?}"
-    );
+    let failure = report.current_context();
+    assert_eq!(failure.connector, ConnectorKind::MySql);
+    assert_eq!(failure.minimum.get(), 4);
     assert!(
         report.contains::<OpenRefused>(),
         "the refusal stays beneath the pass's context: {report:?}"
@@ -315,7 +324,7 @@ async fn settle() {
 async fn the_keeper_restores_its_pool_after_each_interval_until_it_is_dropped() {
     let interval = Duration::from_secs(1);
     let pool = StandInPool::idle(1);
-    let keeper = PoolMinimum::keep(pool.clone(), 3, interval);
+    let keeper = AbortOnDropHandle::new(spawn(pool.minimum(3).run()));
     settle().await;
     assert_eq!(
         pool.established(),

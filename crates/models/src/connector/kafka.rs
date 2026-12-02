@@ -439,6 +439,12 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
          librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or \
          max.in.flight.requests.per.connection=1, a resend can put one key's records out of order \
          under NO ACK and ACK PARALLEL.",
+        "librdkafka ends an idempotent producer for good once it can no longer keep its promise, \
+         such as when the broker lost records it had confirmed or does not let the client write \
+         idempotently. The emitter opens another producer at its next attempt. Idempotence holds \
+         within one producer: under ACK a record the ended one sent without an answer can be \
+         stored twice; under NO ACK the records it queued are lost, and the first record through \
+         the next one waits for the broker's answer.",
         "message.max.bytes 1000000",
         "A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through \
          the emitter's error arms.",
