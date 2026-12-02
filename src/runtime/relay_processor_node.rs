@@ -2434,6 +2434,315 @@ mod tests {
         );
     }
 
+    /// One input row of a key test: an optional `region` and a `value` that the second key part
+    /// divides by `divisor`, so a zero divisor fails that key part on this row alone.
+    struct KeyedRow {
+        region: Option<&'static str>,
+        value: i64,
+        divisor: i64,
+    }
+
+    /// The key parts of every key test, in written order: a field that may hold null, and a
+    /// division that fails on a zero divisor.
+    fn keyed_row_keys() -> Vec<nervix_models::Expression> {
+        vec![
+            expression("input.region"),
+            expression("input.value / input.divisor"),
+        ]
+    }
+
+    fn keyed_row_schema() -> Arc<CompiledSchema> {
+        test_optional_schema(&[
+            OptionalTestField {
+                name: "region",
+                ty: ParseAsType::String,
+                optional: true,
+            },
+            OptionalTestField {
+                name: "value",
+                ty: ParseAsType::I64,
+                optional: false,
+            },
+            OptionalTestField {
+                name: "divisor",
+                ty: ParseAsType::I64,
+                optional: false,
+            },
+        ])
+    }
+
+    /// One batch of `rows`, each with an acknowledgement root of its own, and the completions of
+    /// those roots in row order.
+    fn keyed_batch(rows: &[KeyedRow]) -> (RelayRecordBatch, Vec<AckCompletion>) {
+        let schema = keyed_row_schema();
+        let mut regions = Vec::with_capacity(rows.len());
+        let mut values = Vec::with_capacity(rows.len());
+        let mut divisors = Vec::with_capacity(rows.len());
+        let mut acks = Vec::with_capacity(rows.len());
+        let mut completions = Vec::with_capacity(rows.len());
+        for row in rows {
+            regions.push(row.region);
+            values.push(row.value);
+            divisors.push(row.divisor);
+            let (set, completion) = AckSet::root();
+            acks.push(set);
+            completions.push(completion);
+        }
+        let columns: Vec<arrow_array::ArrayRef> = vec![
+            StdArc::new(arrow_array::StringArray::from(regions)),
+            StdArc::new(arrow_array::Int64Array::from(values)),
+            StdArc::new(arrow_array::Int64Array::from(divisors)),
+        ];
+        let record_batch = arrow_array::RecordBatch::try_new(schema.arrow_schema(), columns)
+            .assured("the columns follow the test schema field by field");
+        let runtime_batch =
+            RuntimeRecordBatch::from_record_batch(schema.arrow_schema(), record_batch)
+                .assured("the batch was built from the schema it is checked against");
+        let metadata =
+            RecordMetadataColumns::from_rows(rows.iter().map(|_| RuntimeRecordMetadata::test()));
+        let batch = RelayRecordBatch::from_runtime_batch(schema, None, runtime_batch, metadata, acks)
+            .assured("every row has its acknowledgement and metadata");
+        (batch, completions)
+    }
+
+    /// The outcome of every row's acknowledgement, in row order, once each has resolved.
+    async fn outcomes(completions: Vec<AckCompletion>) -> Vec<AckOutcome> {
+        let mut outcomes = Vec::with_capacity(completions.len());
+        for completion in completions {
+            let outcome = nervix_primitives::time::timeout(Duration::from_secs(5), completion.wait())
+                .await
+                .assured("every row of the batch resolves while the processor handles it");
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    /// Whether `outcome` refuses its row with the `clause`'s division-by-zero side error.
+    fn refused_for_division_by_zero(outcome: &AckOutcome, clause: &str) -> bool {
+        let AckOutcome::NoAck(reason) = outcome else {
+            return false;
+        };
+        reason.starts_with(&format!("{clause} side error division_by_zero: "))
+    }
+
+    #[nervix_primitives::test]
+    async fn a_row_whose_deduplication_key_fails_is_refused_alone_and_a_null_key_part_stays_a_key() {
+        let mut node = OneProcessorBranch::new(|processor| {
+            processor.kind = ModelKind::Deduplicator;
+            let keys = keyed_row_keys();
+            let program = compile_deduplicator_key_program(
+                &named("node"),
+                &[named("incoming")],
+                &keys,
+                keyed_row_schema().arrow_schema(),
+                None,
+                nervix_vm::VmSettings::default(),
+            )
+            .assured("the deduplicator key compiles");
+            processor.operation = RelayProcessorOperationTemplate::Deduplicator {
+                output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
+                deduplicate_on: keys,
+                max_time: Duration::from_secs(60),
+                compiled_key_program: Some(program),
+            };
+        })
+        .await;
+        let (batch, completions) = keyed_batch(&[
+            // Key [null, 2]: a null part is a value, so the row is kept and remembered.
+            KeyedRow {
+                region: None,
+                value: 4,
+                divisor: 2,
+            },
+            // The second part fails.
+            KeyedRow {
+                region: None,
+                value: 6,
+                divisor: 0,
+            },
+            // A repeat of the first row, dropped as a duplicate.
+            KeyedRow {
+                region: None,
+                value: 4,
+                divisor: 2,
+            },
+            // Another record whose second part fails: never a repeat of the earlier failure.
+            KeyedRow {
+                region: None,
+                value: 8,
+                divisor: 0,
+            },
+            KeyedRow {
+                region: Some("west"),
+                value: 9,
+                divisor: 3,
+            },
+        ]);
+
+        node.hand(batch).await;
+
+        let outcomes = outcomes(completions).await;
+        assert_eq!(outcomes[0], AckOutcome::Ack, "{outcomes:?}");
+        assert_eq!(outcomes[2], AckOutcome::Ack, "{outcomes:?}");
+        assert_eq!(outcomes[4], AckOutcome::Ack, "{outcomes:?}");
+        for failed in [1, 3] {
+            assert!(
+                refused_for_division_by_zero(&outcomes[failed], "DEDUPLICATE ON"),
+                "row {failed} must fail alone with its key's error: {outcomes:?}"
+            );
+        }
+        for _ in [1, 3] {
+            let reported = node.reported().await;
+            assert!(
+                reported.starts_with(
+                    "deduplicator 'node' message error in domain 'default': DEDUPLICATE ON side \
+                     error division_by_zero: "
+                ),
+                "{reported}"
+            );
+        }
+        let now = node
+            .branch
+            .domain_clock
+            .snapshot()
+            .assured("the domain is running")
+            .now();
+        let processor = node
+            .branch
+            .processors
+            .get_mut(&named::<ModelName>("node"))
+            .assured("the branch still owns its processor");
+        let RelayProcessorOperationNode::Deduplicator { keyspace, .. } = &mut processor.operation
+        else {
+            panic!("the fixture installs a deduplicator");
+        };
+        let remembered = |parts: Vec<ReorderKeyPart>| DeduplicatorKey::new(parts);
+        assert!(
+            !keyspace.reserve_new_key(
+                remembered(vec![ReorderKeyPart::Null, ReorderKeyPart::Int64(2)]),
+                now,
+                Duration::from_secs(60)
+            ),
+            "a key with a null part is remembered like any other key"
+        );
+        assert!(
+            !keyspace.reserve_new_key(
+                remembered(vec![
+                    ReorderKeyPart::Utf8("west".to_string()),
+                    ReorderKeyPart::Int64(3)
+                ]),
+                now,
+                Duration::from_secs(60)
+            ),
+            "the row after the failures keeps its key"
+        );
+        assert!(
+            keyspace.reserve_new_key(
+                remembered(vec![ReorderKeyPart::Null, ReorderKeyPart::Null]),
+                now,
+                Duration::from_secs(60)
+            ),
+            "a failed key reserves nothing, not even a key of nulls"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_row_whose_order_key_fails_is_refused_alone_and_never_held() {
+        let mut node = OneProcessorBranch::new(|processor| {
+            processor.kind = ModelKind::Reorderer;
+            let order_by = keyed_row_keys();
+            let program = compile_reorderer_program(
+                &named("node"),
+                &[named("incoming")],
+                &order_by,
+                keyed_row_schema().arrow_schema(),
+                None,
+                nervix_vm::VmSettings::default(),
+            )
+            .assured("the reorderer key compiles");
+            processor.operation = RelayProcessorOperationTemplate::Reorderer {
+                output_routes: RelayProcessorOutputsTemplate {
+                    routes: vec![RelayProcessorOutputTemplate {
+                        output_relay: named("ordered"),
+                        construction: nervix_models::RouteConstruction::default(),
+                        // The route holds what it takes for longer than the test runs.
+                        flush_policy: Some(RuntimeFlushPolicy::Each {
+                            interval: Duration::from_secs(3600),
+                            max_batch_size: 1024 * 1024,
+                        }),
+                        compiled_program: None,
+                    }],
+                },
+                order_by,
+                max_time: Duration::from_secs(3600),
+                compiled_program: Some(program),
+            };
+        })
+        .await;
+        let (batch, mut completions) = keyed_batch(&[
+            KeyedRow {
+                region: None,
+                value: 6,
+                divisor: 0,
+            },
+            KeyedRow {
+                region: None,
+                value: 4,
+                divisor: 2,
+            },
+            KeyedRow {
+                region: Some("west"),
+                value: 9,
+                divisor: 3,
+            },
+            KeyedRow {
+                region: None,
+                value: 8,
+                divisor: 0,
+            },
+        ]);
+        let held = vec![completions.remove(2), completions.remove(1)];
+
+        node.hand(batch).await;
+
+        let refused = outcomes(completions).await;
+        for outcome in &refused {
+            assert!(
+                refused_for_division_by_zero(outcome, "BY"),
+                "a row whose order key fails is refused alone: {refused:?}"
+            );
+        }
+        for _ in &refused {
+            let reported = node.reported().await;
+            assert!(
+                reported.starts_with(
+                    "reorderer 'node' message error in domain 'default': BY side error \
+                     division_by_zero: "
+                ),
+                "{reported}"
+            );
+        }
+        let processor = node
+            .branch
+            .processors
+            .get_mut(&named::<ModelName>("node"))
+            .assured("the branch still owns its processor");
+        let RelayProcessorOperationNode::Reorderer { output_buffers, .. } = &mut processor.operation
+        else {
+            panic!("the fixture installs a reorderer");
+        };
+        assert_eq!(
+            output_buffers
+                .iter()
+                .map(ReordererOutputBuffer::held_rows)
+                .sum::<u64>(),
+            2,
+            "only the rows whose order key computed wait for release"
+        );
+        // The held rows resolve only when their route releases them, which this test never asks.
+        drop(held);
+    }
+
     fn text_batch(acks: AckSet) -> RelayRecordBatch {
         RelayRecordBatch::single(
             test_schema(&[("value", ParseAsType::String)]),

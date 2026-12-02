@@ -86,7 +86,7 @@ Bolero obligation, and none of those discharges a suite.
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
 | `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, outward TLS, node-settings and diagnostic evidence |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
-| `burst-load.sh`, `negative-outcomes.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome counters, the error-event observers that run inside containers of the image, and the expected failure of a red run |
+| `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, and the expected failure of a red run |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
@@ -446,7 +446,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover` and `key-failures` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -470,7 +470,8 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-stateful-verifiers` | The state, clock and window verdicts; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
-| `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, a quiet window an observer did not follow throughout, and sources that share an event ID; and every outcome of an expected failure |
+| `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
+| `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, and its strict verdict with expected failures on the fixed deduplicator and on one that gives every failing record the same empty key |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
@@ -971,6 +972,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `mixed-instability` | 3 | A seeded or explicit plan of the families above, alone and combined | 1 s | Twice the planned timeline plus 15 minutes of records, at most 20,000; the duration plus the larger of the duration and 20 minutes, at most 6 hours |
 | `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
+| `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -3126,6 +3128,63 @@ timing, the settle observations, both counter snapshots, the observers' transcri
 test-chaos-alteration-handover` runs the scenario's option checks, its fixture generator and its
 verdict without Docker.
 
+### Key Failures
+
+```bash
+just chaos run key-failures --image nervix:debian
+just chaos run key-failures --image <image of the base revision> \
+    --expect-failure failed-records-delivered,unreported-failures
+```
+
+This scenario is the chaos reproduction of [Error Handling
+04](https://app.clickup.com/t/86bd54dyv): a row whose deduplication key cannot be computed is an
+error of that row alone, never a key it shares with every other such row. Two sources feed a
+deduplicator whose key fails for a known share of distinct records, and a [strict
+verdict](#the-strict-verdict) with expected failures judges what became of every record. The
+baseline path keeps its own traffic in its own domain, and its ledger stays strict.
+
+**The graph.** `fixtures/key-failures.plexus` runs in its own domain, `chaos_keys`. A Kafka ingestor
+that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own topic into
+one parametrized relay. The deduplicator `chaos_keys_dedup`, parametrized by the record's branch
+name, deduplicates on `input.sequence / input.divisor` and feeds a Kafka emitter with an idempotent
+producer. Every record of the run has a sequence of its own, and each source's 72 records alternate
+between two branches. Every third record of the source without acknowledgements, 24 records and 12 on
+each branch, has the divisor 0, so its key cannot be computed. The ingestors run on `node-1`, the
+relays and the deduplicator on `node-3` and the emitter on `node-2`, so every record reaches the
+deduplicator from another node.
+
+A row whose key cannot be computed is reported and not acknowledged, as every row that fails before
+a route is, so only the source without acknowledgements carries such records: an acknowledged source
+would read the record again for as long as the statement stands. On the base revision every row
+whose key fails gets the same empty key instead. The first of each branch passes as if it had a key,
+and every later one is dropped as its repeat and acknowledged, reported nowhere. The red run
+therefore expects `failed-records-delivered` and `unreported-failures`.
+
+**The sequence.**
+
+1. One [error-event observer](#error-events) attaches per node, and the graph is installed and placed
+   while its domain is still stopped: every entity must report its planned owner through `DESCRIBE`
+   within 60 seconds. The [negative-outcome counters](#negative-acknowledgements) and the
+   deduplicator's [message-error counters](#message-errors) are read.
+2. Each source's backlog is produced as a [burst](#burst-loads) and waits in its topic. `START`
+   follows.
+3. Within 300 seconds, both sources must have confirmed every position they read and the output must
+   stand still for three observations five seconds apart.
+4. The counters are read again and the observers' transcripts are collected.
+
+**The verdict.** The strict verdict judges both sources, with the records whose key fails as the
+expected failures of the source without acknowledgements. Every other record must be delivered
+exactly once, none of the expected failures may reach the output, and the deduplicator's message
+errors must rise by exactly 24. No negative-outcome counter may rise, and the only error events
+allowed are the deduplicator's reports of those records, `deduplicator 'chaos_keys_dedup' message
+error in domain 'chaos_keys': DEDUPLICATE ON side error …`.
+
+**Evidence.** `key-failures/` holds the placement, the settle observations, both snapshots of each
+kind of counter, the observers' transcripts and `delivery.json`.
+`results/key-failures-progress.json` summarizes them, and `results/symptoms.json` names the symptoms
+an expected failure matches. `just test-chaos-key-failures` runs the scenario's option checks, its
+fixture generator and its verdict without Docker.
+
 ## Correctness Reproductions
 
 A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted. Its
@@ -3182,9 +3241,23 @@ observers](#error-events) join it as inputs. Every violation is a named symptom:
 | `emitter-failures` | An emitter's undelivered-record counter increased |
 | `error-events` | An observer saw an error event inside its window |
 
+A reproduction whose graph must fail some of the records it accepted names them with
+`--expected-failures SOURCE=FAILING_NDJSON`: records of that source's accepted ledger, which its
+exact ledger then leaves out. `--message-errors BEFORE AFTER` takes the [message-error
+counters](#message-errors) of the nodes that must fail them, whose rise must equal the number of
+expected failures, and `--expected-error-event TEXT` names the text of their reports: an error event
+that contains it is expected, and every other one still counts. Three more symptoms join the verdict:
+
+| Symptom | Means |
+| --- | --- |
+| `failed-records-delivered` | A record expected to fail reached the output; the count is per source |
+| `unreported-failures` | The message-error counters rose by less than the number of expected failures |
+| `unexpected-message-errors` | The message-error counters rose by more than the number of expected failures |
+
 Evidence the verifier cannot judge exits 2 and establishes nothing: sources that share an event ID,
-an empty accepted ledger, a counter that went back or is missing after the run, and a window an
-observer did not follow throughout while no error event was seen.
+an empty accepted ledger, a counter that went back or is missing after the run, an expected failure
+its source did not accept or that comes without its message-error counters, and a window an
+observer did not follow throughout while no unexpected error event was seen.
 
 ### Negative Acknowledgements
 
@@ -3204,6 +3277,16 @@ counter of a started unit exists at zero. `negative-outcomes.sh compare` require
 be present after the run and none to have increased. The counters are process-local, so a comparison
 holds only across a window in which no node restarts; a counter that went back shows a restart, and
 the comparison then cannot judge.
+
+### Message Errors
+
+`message-errors.sh snapshot` reads `nervix_message_errors_total` of a domain's named graph nodes,
+each named `--node KIND=NAME` as the counter labels it, from every node's retained `/metrics` scrape,
+summing each class and operation over the nodes. A node exposes a series only once it has counted an
+error of that class and operation, so an absent series reads as no series and zero.
+`message-errors.sh compare` refuses a counter that went back, which a process restart would cause,
+and reports how much each node's counters rose. The [strict verdict](#the-strict-verdict) judges the
+rise against the failures it expects.
 
 ### Error Events
 
@@ -3623,7 +3706,7 @@ shards:
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `inspection-3-owner-crash` 30 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10 |
 
