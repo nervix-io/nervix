@@ -354,7 +354,7 @@ impl IcebergStorageBackend {
         reason = "converting a connector kind is a pure selection refusal"
     )
 )]
-#[error("{found} is not an Iceberg object-store client")]
+#[error("{found} is not an {connector} object-store client", connector = ConnectorKind::Iceberg)]
 pub struct IcebergStorageBackendError {
     pub found: ConnectorKind,
 }
@@ -450,8 +450,9 @@ impl<'a> IcebergCatalogProperties<'a> {
 /// Why an Iceberg emitter cannot pair its storage client with its catalog client.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(
-    "Iceberg property '{property}' is set by the storage client as '{storage_key}' and by the \
-     catalog client"
+    "{connector} property '{property}' is set by the storage client as '{storage_key}' and by the \
+     catalog client",
+    connector = ConnectorKind::Iceberg
 )]
 pub struct IcebergPropertyCollision {
     /// The property both clients would set.

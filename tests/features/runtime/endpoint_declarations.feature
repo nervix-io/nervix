@@ -44,6 +44,31 @@ Feature: Declared endpoint surfaces
       | 1            |
       | 3            |
 
+  Scenario Outline: A WEBSOCKETS ENDPOINT ingestor in MODE ACK needs a signaling protocol
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( value I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge websocket-ack-{{test_id}}.example.com;
+      CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/events';
+      """
+    When these Plexus commands fail with "WEBSOCKETS ENDPOINT ingestor 'incoming' in MODE ACK requires a signaling protocol on endpoint 'intake'"
+      """
+      CREATE WEBSOCKETS ENDPOINT INGESTOR incoming
+        FROM intake MODE ACK MAX 8 ACK TIMEOUT 20s
+        ON QUIESCE BUFFER MAX SIZE 64B RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Endpoint ingestors refuse unsupported window and transport clauses
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"

@@ -1809,7 +1809,7 @@ is created, as every client's is. An `addr` that is a URL but not the root of an
 refused under a context that names the connector, the client and the domain, with the vocabulary's
 `PrometheusClientConfigError` beneath it naming the key and the `PrometheusApiRootError` of the rule
 it breaks beneath that, such as `PROMETHEUS client 'prom_main' in domain 'shop' cannot use its
-CONFIG: invalid Prometheus client config key 'addr': the URL has a query string`.
+CONFIG: invalid PROMETHEUS client config key 'addr': the URL has a query string`.
 A `WEBSOCKETS CLIENT` uses the same validation boundary with
 `WebsocketsClientConfigError`: unknown/repeated keys, invalid endpoint, an endpoint with a fragment
 or user information, positive-duration or portable positive limit values, an unschedulable
@@ -1853,7 +1853,7 @@ An Iceberg emitter whose catalog client sets a file I/O property that its storag
 is refused with `RegistryError::EmitterClientPairing`. That context names the domain, the emitter,
 its entity kind and both clients. Beneath it, the vocabulary's `IcebergPropertyCollision` names the
 property and the storage key that supplies it, as in `ICEBERG TABLE emitter 'output' in domain
-'shop' cannot pair storage client 'storage' with catalog client 'catalog': Iceberg property
+'shop' cannot pair storage client 'storage' with catalog client 'catalog': ICEBERG property
 's3.endpoint' is set by the storage client as 'endpoint' and by the catalog client`. Neither
 client's value is printed. A TLS file that either Iceberg client cannot use stops the emitter at
 open with `EmitterOpenError::InvalidConfiguration`. Beneath it, `IcebergClientTlsError` names the

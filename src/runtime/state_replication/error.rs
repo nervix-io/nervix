@@ -10,13 +10,23 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_models::ConnectorKind;
+
 use super::*;
 
 #[derive(Debug, Error)]
 pub(crate) enum StateReplicationError {
-    #[error("Kafka start for {placement} is paused by ownership capture")]
+    #[error(
+        "{connector} start for {placement} is paused by ownership capture",
+        connector = ConnectorKind::Kafka
+    )]
     KafkaStartFrozen { placement: RuntimeStatePlacement },
-    #[error("failed to coordinate Kafka start for ingestor '{ingestor}' in domain '{domain}'{suffix}", suffix = .unit.label_suffix())]
+    #[error(
+        "failed to coordinate {connector} start for ingestor '{ingestor}' in domain \
+         '{domain}'{suffix}",
+        connector = ConnectorKind::Kafka,
+        suffix = .unit.label_suffix()
+    )]
     KafkaStart {
         domain: DomainName,
         ingestor: ModelName,
@@ -53,8 +63,9 @@ pub(crate) enum StateReplicationError {
         lsm: u64,
     },
     #[error(
-        "failed to commit Kafka offset {next_offset} for topic '{topic}' partition {partition} in \
-         {placement}"
+        "failed to commit {connector} offset {next_offset} for topic '{topic}' partition \
+         {partition} in {placement}",
+        connector = ConnectorKind::Kafka
     )]
     CommitKafkaOffset {
         placement: RuntimeStatePlacement,
