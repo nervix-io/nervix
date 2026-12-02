@@ -14,6 +14,13 @@ set -euo pipefail
 # whose event_id the source accepted. An output record no source accepted is unexpected. The verdict
 # names every violation as a symptom, which a scenario reports and an expected failure matches.
 #
+# A scenario whose graph must fail some of the records it accepted names them as expected failures:
+# records of one source's accepted ledger that must never reach the output and that the graph must
+# report, each exactly once, as a message error. Its source's exact ledger then holds the rest of its
+# records. The message-error counters of the nodes that fail them (message-errors.sh) must rise by
+# exactly the number of expected failures, and an error event whose text names their report is
+# expected too, while every other error event still counts.
+#
 # Exit status: 0 pass, 1 fail, 2 evidence that cannot be judged.
 
 usage() {
@@ -23,6 +30,7 @@ usage: verify-strict-delivery.sh --output OBSERVED_NDJSON --result RESULT_JSON
            [--negative-outcomes BEFORE_JSON AFTER_JSON]
            [--events-window WINDOW_JSON --events TRANSCRIPT [--events TRANSCRIPT]...
             [--expected-error-event TEXT]...]
+           [--expected-failures NAME=FAILING_NDJSON]... [--message-errors BEFORE_JSON AFTER_JSON]
 EOF
     exit 2
 }
@@ -35,6 +43,9 @@ outcomes_before=""
 outcomes_after=""
 events_window=""
 transcripts=()
+expected_failures=()
+message_errors_before=""
+message_errors_after=""
 expected_events=()
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -44,6 +55,8 @@ while [[ "$#" -gt 0 ]]; do
         --negative-outcomes) [[ "$#" -ge 3 ]] || usage; outcomes_before="$2"; outcomes_after="$3"; shift 3 ;;
         --events-window) [[ "$#" -ge 2 ]] || usage; events_window="$2"; shift 2 ;;
         --events) [[ "$#" -ge 2 ]] || usage; transcripts+=("$2"); shift 2 ;;
+        --expected-failures) [[ "$#" -ge 2 ]] || usage; expected_failures+=("$2"); shift 2 ;;
+        --message-errors) [[ "$#" -ge 3 ]] || usage; message_errors_before="$2"; message_errors_after="$3"; shift 3 ;;
         --expected-error-event) [[ "$#" -ge 2 && -n "$2" ]] || usage; expected_events+=("$2"); shift 2 ;;
         *) usage ;;
     esac
@@ -51,6 +64,11 @@ done
 [[ -n "${observed}" && -n "${result}" && "${#sources[@]}" -gt 0 ]] || usage
 if [[ -n "${events_window}" && "${#transcripts[@]}" -eq 0 ]] \
     || [[ -z "${events_window}" && "${#transcripts[@]}" -gt 0 ]]; then
+    usage
+fi
+# Expected failures are judged by the counters that report them.
+if [[ "${#expected_failures[@]}" -gt 0 && -z "${message_errors_before}" ]] \
+    || [[ "${#expected_failures[@]}" -eq 0 && -n "${message_errors_before}" ]]; then
     usage
 fi
 # An expected error event is judged only among the events the observers saw inside their window.
@@ -91,11 +109,47 @@ done
 shared="$(for name in "${names[@]}"; do jq -r '.event_id' "${accepted_of[${name}]}" | sort -u; done | sort | uniq -d | head -n 1)"
 [[ -z "${shared}" ]] || invalid "the event_id ${shared} belongs to more than one source"
 
-# Partitions the output by the source whose ledger holds each record's event_id.
+# The records each source must fail, keyed by its name: records that source accepted. The rest of
+# its records are the ones it must deliver.
+declare -A failing_of=()
+declare -A deliverable_of=()
+for failure in ${expected_failures[@]+"${expected_failures[@]}"}; do
+    name="${failure%%=*}"
+    failing="${failure#*=}"
+    [[ "${failing}" != "${failure}" && -n "${accepted_of[${name}]:-}" ]] \
+        || invalid "expected failures are NAME=FAILING_NDJSON of a named source, not ${failure}"
+    [[ -z "${failing_of[${name}]:-}" ]] || invalid "the expected failures of ${name} are named twice"
+    [[ -s "${failing}" ]] || invalid "the expected failures of ${name} are missing or empty"
+    jq -e -s 'all(type == "object" and (.event_id | type == "string" and length > 0))' "${failing}" \
+        >/dev/null 2>&1 || invalid "the expected failures of ${name} hold a record without an event_id"
+    stray="$(jq -r -n --slurpfile accepted "${accepted_of[${name}]}" \
+        '($accepted | map({key: .event_id, value: true}) | from_entries) as $ids
+         | inputs | select($ids[.event_id] != true) | .event_id' "${failing}" | head -n 1)"
+    [[ -z "${stray}" ]] || invalid "the expected failure ${stray} is no record the source ${name} accepted"
+    failing_of["${name}"]="${failing}"
+done
 for name in "${names[@]}"; do
-    jq -c -n --slurpfile accepted "${accepted_of[${name}]}" \
+    if [[ -z "${failing_of[${name}]:-}" ]]; then
+        deliverable_of["${name}"]="${accepted_of[${name}]}"
+        continue
+    fi
+    deliverable_of["${name}"]="${work}-${name}-deliverable.ndjson"
+    jq -c -n --slurpfile failing "${failing_of[${name}]}" \
+        '($failing | map({key: .event_id, value: true}) | from_entries) as $ids
+         | inputs | select($ids[.event_id] != true)' "${accepted_of[${name}]}" >"${deliverable_of[${name}]}"
+done
+
+# Partitions the output by the source whose ledger holds each record's event_id, and the records of
+# a source that must fail apart from those it must deliver.
+for name in "${names[@]}"; do
+    jq -c -n --slurpfile accepted "${deliverable_of[${name}]}" \
         '($accepted | map({key: .event_id, value: true}) | from_entries) as $ids
          | inputs | select($ids[.event_id] == true)' "${observed}" >"${work}-${name}-observed.ndjson"
+    if [[ -n "${failing_of[${name}]:-}" ]]; then
+        jq -c -n --slurpfile failing "${failing_of[${name}]}" \
+            '($failing | map({key: .event_id, value: true}) | from_entries) as $ids
+             | inputs | select($ids[.event_id] == true)' "${observed}" >"${work}-${name}-failed-delivered.ndjson"
+    fi
 done
 jq -c -n --slurpfile accepted <(for name in "${names[@]}"; do cat "${accepted_of[${name}]}"; done) \
     '($accepted | map({key: .event_id, value: true}) | from_entries) as $ids
@@ -104,10 +158,32 @@ jq -c -n --slurpfile accepted <(for name in "${names[@]}"; do cat "${accepted_of
 # Each source's exact ledger, strict.
 for name in "${names[@]}"; do
     status=0
-    "${script_dir}/verify-ledger.sh" "${accepted_of[${name}]}" "${work}-${name}-observed.ndjson" \
+    "${script_dir}/verify-ledger.sh" "${deliverable_of[${name}]}" "${work}-${name}-observed.ndjson" \
         "${work}-${name}.json" >"${work}-${name}.txt" 2>&1 || status=$?
     ((status <= 1)) || invalid "the ledger of ${name} cannot be judged: $(jq -r '.message // empty' "${work}-${name}.json" 2>/dev/null)"
 done
+
+# The expected failures: how many each source must fail and how many of them reached the output,
+# with the rise of the message-error counters that report them.
+failures_json=null
+if ((${#expected_failures[@]} > 0)); then
+    status=0
+    "${script_dir}/message-errors.sh" compare --before "${message_errors_before}" --after "${message_errors_after}" \
+        --output "${work}-message-errors.json" 2>"${work}-message-errors.txt" || status=$?
+    ((status == 0)) || invalid "the message-error counters cannot be judged: $(head -n 1 "${work}-message-errors.txt")"
+    failure_sources='{}'
+    for name in "${names[@]}"; do
+        [[ -n "${failing_of[${name}]:-}" ]] || continue
+        failure_sources="$(jq -c --arg name "${name}" --slurpfile failing "${failing_of[${name}]}" \
+            --slurpfile delivered "${work}-${name}-failed-delivered.ndjson" \
+            '.[$name] = {expected: ($failing | length),
+                         delivered: ([$delivered[].event_id] | unique | length),
+                         delivered_ids: ([$delivered[].event_id] | unique)}' <<<"${failure_sources}")"
+    done
+    failures_json="$(jq -c --argjson sources "${failure_sources}" --slurpfile counters "${work}-message-errors.json" \
+        '{sources: $sources, expected: ([$sources[].expected] | add), reported: $counters[0].total_increase,
+          message_errors: $counters[0]}' <<<'null')"
+fi
 
 # The negative-outcome counters, which may not increase.
 outcomes_json=null
@@ -121,7 +197,8 @@ fi
 
 # The error events every observer saw inside the window. A seen event is conclusive. Seeing none
 # needs complete observation: every observer attached before the window opened and kept following
-# until it closed, without its follow ending or its CLI reporting notices it lost.
+# until it closed, without its follow ending or its CLI reporting notices it lost. An event whose
+# text names the report of an expected failure is expected and kept apart.
 events_json=null
 if [[ -n "${events_window}" ]]; then
     jq -e '(.start_ns | type == "number") and (.end_ns | type == "number") and .end_ns >= .start_ns' \
@@ -172,16 +249,28 @@ for name in "${names[@]}"; do
 done
 
 jq -n --argjson ledgers "${ledgers}" --slurpfile unattributed "${work}-unattributed.ndjson" \
-    --argjson outcomes "${outcomes_json}" --argjson events "${events_json}" '
+    --argjson outcomes "${outcomes_json}" --argjson events "${events_json}" --argjson failures "${failures_json}" '
     def per_source(f): [$ledgers | to_entries[] | {source: .key, count: (.value | f)} | select(.count > 0)];
     (per_source(.duplicate_records)) as $duplicates
     | (per_source(.missing_ids | length)) as $missing
     | (per_source(.incorrect_content | length)) as $changed
     | ([$unattributed[].event_id] | unique) as $unexpected
+    | (if $failures == null then []
+       else [$failures.sources | to_entries[] | {source: .key, count: .value.delivered} | select(.count > 0)] end)
+      as $failed_delivered
     | ([if ($duplicates | length) > 0 then {name: "duplicate-records", sources: $duplicates} else empty end,
         if ($missing | length) > 0 then {name: "missing-records", sources: $missing} else empty end,
         if ($changed | length) > 0 then {name: "changed-records", sources: $changed} else empty end,
         if ($unexpected | length) > 0 then {name: "unexpected-records", count: ($unexpected | length)} else empty end,
+        if ($failed_delivered | length) > 0
+        then {name: "failed-records-delivered", sources: $failed_delivered} else empty end,
+        if $failures != null and $failures.reported < $failures.expected
+        then {name: "unreported-failures", count: ($failures.expected - $failures.reported),
+              expected: $failures.expected, reported: $failures.reported} else empty end,
+        if $failures != null and $failures.reported > $failures.expected
+        then {name: "unexpected-message-errors", count: ($failures.reported - $failures.expected),
+              expected: $failures.expected, reported: $failures.reported,
+              increases: $failures.message_errors.increases} else empty end,
         if $outcomes != null and $outcomes.negative_acknowledgements > 0
         then {name: "negative-acknowledgements", count: $outcomes.negative_acknowledgements,
               increases: [$outcomes.increases[] | select(.kind == "ingestor")]} else empty end,
@@ -195,6 +284,7 @@ jq -n --argjson ledgers "${ledgers}" --slurpfile unattributed "${work}-unattribu
        symptoms: $symptoms,
        sources: $ledgers,
        unexpected: {records: ($unattributed | length), ids: $unexpected},
+       expected_failures: $failures,
        negative_outcomes: $outcomes,
        error_events: $events}
     ' >"${result}"
@@ -204,6 +294,7 @@ printf 'strict delivery verdict: %s\n' "${verdict}"
 jq -r '.sources | to_entries[] | "\(.key): expected \(.value.expected_records), observed \(.value.observed_records), duplicates \(.value.duplicate_records), missing \(.value.missing_ids | length), changed \(.value.incorrect_content | length)"' "${result}"
 jq -r '"unexpected records: \(.unexpected.records)"' "${result}"
 jq -r 'if .negative_outcomes == null then empty else "negative acknowledgements: \(.negative_outcomes.negative_acknowledgements), emitter failures: \(.negative_outcomes.emitter_failures)" end' "${result}"
+jq -r 'if .expected_failures == null then empty else "expected failures: \(.expected_failures.expected), delivered \([.expected_failures.sources[].delivered] | add), reported \(.expected_failures.reported)" end' "${result}"
 jq -r 'if .error_events == null then empty else "error events: \(.error_events.count), expected: \(.error_events.expected_count)" end' "${result}"
 jq -r '.symptoms[] | "symptom: \(.name)"' "${result}"
 [[ "${verdict}" == pass ]] || exit 1

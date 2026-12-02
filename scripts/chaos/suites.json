@@ -620,6 +620,13 @@
           "run": ["binding-endpoints", "--nodes", "1", "--fault", "cluster-restart"]
         },
         {
+          "id": "key-failures",
+          "shard": 16,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of Error Handling 04",
+          "run": ["key-failures"]
+        },
+        {
           "id": "ingestor-metrics-owner-crash",
           "shard": 17,
           "budget_minutes": 10,

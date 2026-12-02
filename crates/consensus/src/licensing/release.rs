@@ -125,7 +125,6 @@ impl ReleaseState {
         let mut identities = std::collections::BTreeSet::new();
         for transition in values {
             if transition.deadline < transition.started_at
-                || transition.affected.is_empty()
                 || !identities.insert(transition.transition_id)
             {
                 return Err(Report::new(LicensingRecordError::Activation));
@@ -134,11 +133,10 @@ impl ReleaseState {
                 .change_context(LicensingRecordError::Activation)?;
             Timestamp::try_from(transition.deadline)
                 .change_context(LicensingRecordError::Activation)?;
-            for affected in &transition.affected {
-                affected
-                    .additional_allowance()
-                    .change_context(LicensingRecordError::Activation)?;
-            }
+            transition
+                .affected
+                .check_entries()
+                .change_context(LicensingRecordError::Activation)?;
         }
         let deadline = values.iter().map(|value| value.deadline).max();
         if deadline != self.grants_until.map(Timestamp::into_datetime) {

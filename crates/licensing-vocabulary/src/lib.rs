@@ -63,14 +63,17 @@ pub enum Quota {
 pub enum CapabilityName {
     /// Changes nothing. A license enables it so that a cluster shows a verified decision reached it.
     Dummy,
+    /// Permits Nervix to protect the state it stores and to read protected state back.
+    StorageEncryption,
 }
 
 impl CapabilityName {
-    pub const ALL: [Self; 1] = [Self::Dummy];
+    pub const ALL: [Self; 2] = [Self::Dummy, Self::StorageEncryption];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dummy => "licensing.dummy",
+            Self::StorageEncryption => "storage.encryption",
         }
     }
 }
@@ -128,6 +131,6 @@ mod tests {
             .into_iter()
             .map(CapabilityName::as_str)
             .collect();
-        assert_eq!(spellings, ["licensing.dummy"]);
+        assert_eq!(spellings, ["licensing.dummy", "storage.encryption"]);
     }
 }

@@ -22,9 +22,24 @@ A cluster without a license runs under the free policy, which is built into Nerv
 ## What A License Adds
 
 A license enables optional capabilities. `DESCRIBE LICENSE` lists every capability the running
-Nervix knows, each `enabled` or `disabled`. The only capability today is `licensing.dummy`, which
-changes nothing: a license that enables it shows that the cluster received and verified a decision
-from the licensing service.
+Nervix knows, each `enabled`, `disabled`, or `permitted until` the end of a removal grace period.
+There are two today:
+
+- `storage.encryption` permits Nervix to protect the state it stores. No storage feature reads it
+  yet, so today it changes only what `DESCRIBE LICENSE` shows. A license that enables it permits it
+  on every node; without a license it is disabled.
+- `licensing.dummy` changes nothing: a license that enables it shows that the cluster received and
+  verified a decision from the licensing service.
+
+When a later decision takes `storage.encryption` away, because the plan changed or the license
+ended, was suspended, revoked, transferred or released, the cluster keeps it permitted for the
+capability removal grace the license states. The grace starts when the cluster receives that
+decision, and `DESCRIBE LICENSE` shows `capability storage.encryption: permitted until` its end on
+every node. A refresh, a restart or a leader change never moves the end; only the licensing service
+can extend it. A decision that enables the capability again ends the grace at once, and a grace of
+zero takes the capability away at once. A lost connection to the licensing service never takes a
+capability away by itself: the grace starts only once the decision that removes it arrives.
+Removing `licensing.dummy` takes effect at once.
 
 A license may also limit how much an enabled capability is used. Such a limit never applies to a
 base feature, and lowering it below the current use comes with the grace period the license
@@ -67,10 +82,11 @@ verifies it against the trust built into its release before applying it.
   and no current capability tracks its uses, so today a freeze refuses nothing. A successful
   refresh ends the freeze.
 - When the license ends, or is suspended, revoked, transferred or released, the cluster returns to
-  the free policy.
+  the free policy, keeping a removed capability permitted for its removal grace.
 
 Licensing stops processing only when an ephemeral activation's lifetime ends, and it never removes a
-node, a domain or data.
+node, a domain or data. When an ephemeral activation's lifetime ends, every capability ends with it,
+a removal grace included.
 
 ## Statements
 

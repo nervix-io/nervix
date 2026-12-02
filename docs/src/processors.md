@@ -280,6 +280,15 @@ CREATE DEDUPLICATOR unique_notifications
 Deduplication state is branch-local. Duplicate details are logged at `debug` or `trace`, never at
 `info`.
 
+A row's key is the list of values its `DEDUPLICATE ON` expressions compute, in written order. A part
+that evaluates to null, such as an optional field that holds no value, is a value like any other:
+rows whose keys are equal, nulls included, are repeats. A part that cannot be computed, such as a
+division by zero, is not a value. Its row fails alone with an `evaluation` error of operation
+`deduplicate`, whose `error.operation_index` is the failing part's zero-based position and whose
+`error.fields` are the fields that part reads. The row reserves no key, is compared with no remembered
+key and is never dropped as a repeat, and the rows around it are deduplicated as if it were absent.
+The error comes before any route, as [Message errors](#message-errors) describes.
+
 ### Inspect Remembered Keys
 
 ```plexus
@@ -350,6 +359,14 @@ CREATE REORDERER ordered_notifications
 ```
 
 Ordering buffers and maximum-time release are independent per branch.
+
+A row's order key is the list of values its `BY` expressions compute, in written order. A part that
+evaluates to null is a value, which orders before every other value of its part. A part that cannot
+be computed, such as a division by zero, is not a value. Its row fails alone with an `evaluation`
+error of operation `reorder`, whose `error.operation_index` is the failing part's zero-based position
+and whose `error.fields` are the fields that part reads. The row never enters an ordering buffer, and
+the rows around it are held and released in key order as if it were absent. The error comes before
+any route, as [Message errors](#message-errors) describes.
 
 ### Altering Reorderers
 
@@ -1208,11 +1225,12 @@ without an event and a warning for each row, and an arm that should report them 
 `LOG RETHROW`. [`nervix_message_errors_total`](./metrics-and-observability.md) counts every error by
 class, whatever handles it.
 
-An error in a processor's or reingestor's input `WHERE` or `FILTER WHERE`, in admitting a row to a
-window, or in a correlator's `CORRELATE WHERE` comes before any route and is offered to no arm: it
-is reported as `LOG` reports it, and the row is not acknowledged. An ingestor offers such an error
-to the arms of every route, and an emitter to its own. A failure that names a batch and no row of it is offered to no arm either; the
-node's general or global error policy handles it.
+An error in a processor's or reingestor's input `WHERE` or `FILTER WHERE`, in a deduplicator's
+`DEDUPLICATE ON` or a reorderer's `BY` key, in admitting a row to a window, or in a correlator's
+`CORRELATE WHERE` comes before any route and is offered to no arm: it is reported as `LOG` reports
+it, and the row is not acknowledged. An ingestor offers such an error to the arms of every route,
+and an emitter to its own. A failure that names a batch and no row of it is offered to no arm
+either; the node's general or global error policy handles it.
 
 `SEND TO` constructs its record with ordered `SET` assignments:
 

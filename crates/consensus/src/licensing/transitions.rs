@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_licensing_protocol::{
-    conditions::{FREE_POLICY, UsageConditions},
+    conditions::{Capability, FREE_POLICY, UsageConditions},
     document::DocumentLimits,
-    documents::{DecisionStatus, Transition, TransitionReason, TransitionTrigger},
+    documents::{
+        AffectedConditions, DecisionStatus, Transition, TransitionReason, TransitionTrigger,
+    },
     impact::{
         EffectiveUsage, ImpactContext, ImpactTarget, TransitionPolicy, UsageSnapshot, assess_impact,
     },
@@ -148,22 +150,32 @@ impl CommittedLicenseTransitions {
         committed.bounded(limits)
     }
 
+    /// Ends the grants the target makes unnecessary: a quota it raises to fit its usage again,
+    /// and a capability it enables again. A transition left keeping nothing is removed.
     fn improve(
         &mut self,
         target: &UsageConditions,
         usage: &UsageSnapshot,
     ) -> error_stack::Result<(), LicenseDecisionError> {
         for entry in self.0.values_mut() {
-            entry.transition.affected.retain(|affected| {
-                let Some(&count) = usage.quotas.get(&affected.condition) else {
-                    return true;
-                };
-                !target.quota(&affected.condition).is_ok_and(|quota| {
-                    quota != affected.target
-                        && !quota.is_reduction_from(affected.target)
-                        && quota.admits(count)
-                })
-            });
+            match &mut entry.transition.affected {
+                AffectedConditions::Quotas(quotas) => quotas.retain(|affected| {
+                    let Some(&count) = usage.quotas.get(&affected.condition) else {
+                        return true;
+                    };
+                    !target.quota(&affected.condition).is_ok_and(|quota| {
+                        quota != affected.target
+                            && !quota.is_reduction_from(affected.target)
+                            && quota.admits(count)
+                    })
+                }),
+                AffectedConditions::Capabilities(capabilities) => capabilities.retain(|affected| {
+                    !matches!(
+                        target.capability(&affected.condition),
+                        Ok(Capability::Enabled)
+                    )
+                }),
+            }
         }
         self.0
             .retain(|_, entry| !entry.transition.affected.is_empty());
@@ -175,11 +187,7 @@ impl CommittedLicenseTransitions {
             let transition = &entry.transition;
             *id == transition.transition_id
                 && transition.deadline >= transition.started_at
-                && !transition.affected.is_empty()
-                && transition
-                    .affected
-                    .iter()
-                    .all(|affected| affected.additional_allowance().is_ok())
+                && transition.affected.check_entries().is_ok()
                 && Timestamp::try_from(transition.started_at).is_ok()
                 && Timestamp::try_from(transition.deadline).is_ok()
         })
@@ -202,8 +210,17 @@ impl LicensingRecord {
             return Ok(self);
         };
         let decision = &verified.decision;
+        // A decision changes what the decision in force for the same activation granted. A new
+        // activation, after a release or in place of an expired one, starts from the free
+        // policy: what another activation granted is no condition in force for it.
+        let same_activation = match &previous.mode {
+            LicensingMode::Activated(held) => {
+                held.binding.activation_id == activation.binding.activation_id
+            }
+            LicensingMode::Free { .. } | LicensingMode::Released(_) => false,
+        };
         let (old_revision, old_usage) = match previous.verify(identity, environment) {
-            Some(Ok(verified)) => {
+            Some(Ok(verified)) if same_activation => {
                 let old = &verified.decision;
                 let usage = if old.status == DecisionStatus::Active
                     && previous.licensing_time.into_datetime() < old.timing.term_ends_at
@@ -214,7 +231,7 @@ impl LicensingRecord {
                 };
                 (old.conditions.conditions_revision, usage)
             }
-            Some(Err(_)) | None => (0, FREE_POLICY.usage()),
+            Some(Ok(_)) | Some(Err(_)) | None => (0, FREE_POLICY.usage()),
         };
         let target = if decision.status == DecisionStatus::Active
             && self.licensing_time.into_datetime() < decision.timing.term_ends_at
@@ -224,7 +241,9 @@ impl LicensingRecord {
             FREE_POLICY.usage()
         };
         let held = match &previous.mode {
-            LicensingMode::Activated(held) => held.transitions.effective_values(),
+            LicensingMode::Activated(held) if same_activation => {
+                held.transitions.effective_values()
+            }
             _ => Vec::new(),
         };
         let generated = assess_impact(

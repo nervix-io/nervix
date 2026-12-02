@@ -612,8 +612,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_b169024dccb7c378_logs`, `raft_b169024dccb7c378_meta`, `raft_b169024dccb7c378_state` and
-`raft_b169024dccb7c378_snapshots`, named by the stored-shape marker `b169024dccb7c378` ([Keyspace
+`raft_e354fab9994830e1_logs`, `raft_e354fab9994830e1_meta`, `raft_e354fab9994830e1_state` and
+`raft_e354fab9994830e1_snapshots`, named by the stored-shape marker `e354fab9994830e1` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -656,7 +656,7 @@ announcement keeps unrelated command variants within the inline payload-size bou
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
 and the leader term that recorded it. Record-family tags `s` and `U` hold [each domain's Models and
 the record of each of its units](#domain-schedule-records). Its state metadata
-requires the current `ClusterState` encoding, 72. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 73. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response

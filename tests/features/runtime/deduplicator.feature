@@ -503,3 +503,115 @@ Feature: Relay deduplication
       | cluster_size | replica_count |
       | 1            | 0             |
       | 3            | 0             |
+
+  # A key that cannot be computed is an error of that row alone. Before, every failed key became the
+  # same empty key, so the first such row passed and every later one, a different order, was
+  # dropped as its repeat and acknowledged. Until the node can write error arms of its own, the
+  # failure takes the path of every failure before a route: reported, counted and not acknowledged.
+  @key_failures
+  Scenario Outline: A row whose DEDUPLICATE ON key cannot be computed fails alone and is never taken for a repeat
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA order_event (
+        tenant STRING,
+        order_id I64,
+        shard I64,
+        note STRING
+      );
+      CREATE JAQ JSON CODEC order_codec
+        TO SCHEMA order_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE RELAY incoming_orders SCHEMA order_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_orders SCHEMA order_event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge key-failures-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT orders ON edge PATH '/orders';
+      CREATE HTTP ENDPOINT acknowledged_orders ON edge PATH '/acknowledged-orders';
+      CREATE HTTP ENDPOINT INGESTOR order_ingestor
+        FROM orders MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
+        TO incoming_orders
+        INHERIT ALL
+        PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR acknowledged_order_ingestor
+        FROM acknowledged_orders MODE ACK MAX 8 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING order_codec
+        TO incoming_orders
+        INHERIT ALL
+        PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR unique_by_order FROM incoming_orders
+        DEDUPLICATE ON input.order_id / input.shard
+        MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO unique_orders
+          INHERIT ALL
+          FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION unique_orders_subscription TO unique_orders;
+      START;
+      """
+    # One payload holds both branches' rows, interleaved, so each branch's rows reach the
+    # deduplicator in one batch. A zero shard fails a row's key, and each branch's second failure is
+    # another order, never a repeat of its first.
+    When http payload is posted to node "node-1" with host "key-failures-{{test_id}}.example.com" path "/orders"
+      """
+      [
+        {"tenant":"alpha","order_id":10,"shard":0,"note":"alpha-failing-first"},
+        {"tenant":"beta","order_id":11,"shard":0,"note":"beta-failing-first"},
+        {"tenant":"alpha","order_id":20,"shard":1,"note":"alpha-kept"},
+        {"tenant":"beta","order_id":21,"shard":1,"note":"beta-kept"},
+        {"tenant":"alpha","order_id":30,"shard":0,"note":"alpha-failing-second"},
+        {"tenant":"beta","order_id":31,"shard":0,"note":"beta-failing-second"},
+        {"tenant":"alpha","order_id":20,"shard":1,"note":"alpha-repeat"},
+        {"tenant":"beta","order_id":21,"shard":1,"note":"beta-repeat"}
+      ]
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "note":"alpha-kept"
+      "note":"beta-kept"
+      """
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 4 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="deduplicator"
+      node="unique_by_order"
+      class="evaluation"
+      operation="deduplicate"
+      """
+    And within "10s" the active session observes a server error containing
+      """
+      deduplicator 'unique_by_order' message error in domain '{{domain}}': deduplicator 'unique_by_order' DEDUPLICATE ON side error division_by_zero
+      """
+    # A source that waits for the outcome hears that its row failed, never that it was processed.
+    When endpoint request "failing" is posted on node "node-1" host "key-failures-{{test_id}}.example.com" path "/acknowledged-orders"
+      """
+      [{"tenant":"alpha","order_id":40,"shard":0,"note":"alpha-acknowledged-failing"}]
+      """
+    Then endpoint request "failing" answers HTTP 503 with "processing_failed" cause "rejected"
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 5 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="deduplicator"
+      node="unique_by_order"
+      class="evaluation"
+      operation="deduplicate"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

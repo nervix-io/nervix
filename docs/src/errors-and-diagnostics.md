@@ -2336,7 +2336,7 @@ What each failure gets:
 
 | Failure | Class |
 | --- | --- |
-| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
@@ -2720,9 +2720,13 @@ Each failure reports its owner's typed context above the cause it kept:
   report.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
   cannot be inspected or concatenated, an unprepared `FROM WHERE` or `FILTER WHERE` program, an
-  execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key whose input cannot
-  be built or whose expressions fail, an input batch that does not decode into messages, and output
-  buffers that do not match the routes.
+  execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key program whose input
+  cannot be built or that fails for its whole batch, rows whose key failed that cannot be addressed,
+  a deduplicated batch or a batch of the rows a reorderer holds that cannot be built, an input
+  batch that does not decode into messages, and output buffers that do not match the routes. A key
+  part that cannot be computed for one row is no such failure: it is that row's `evaluation` error,
+  of operation `deduplicate` or `reorder`, as [Message Errors](./processors.md#message-errors)
+  states.
 - `CorrelatorError`, `WindowProcessorError` and `InferencerAdmissionError` for the steps of a
   correlator, a window processor and an inferencer, and `WasmInstanceError` and `WasmOutputError`
   for a WASM processor's instance and the output its guest emitted. The VM, Arrow, ONNX or relay
@@ -4497,11 +4501,14 @@ queue activation and retains the prior generation unchanged.
 
 Nervix emits licensing Warning notices for `transition_started`, `transition_acknowledged` and
 `transition_extended`. The typed notice is rendered for native clients and the console with the
-transition identity, changed condition, previous and target quota, affected usage and effective
-deadline. It explains that growth follows the target and that remediation means reducing usage,
-restoring the plan or contacting the organization administrator. Licensing does not remove
-existing work at the deadline. The current catalog declares no cluster quota, so no transition
-starts until a capability's own limit brings one.
+transition identity, the changed condition and its effective deadline. A quota's notice also names
+the previous and target quota and the affected usage, and explains that growth follows the target
+and that remediation means reducing usage, restoring the plan or contacting the organization
+administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
+its existing uses stay permitted until the deadline, that the capability is disabled from then on,
+and that remediation means restoring the plan or contacting the organization administrator.
+Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the
 activation's offline allowance. Only a signed acknowledgement or administrator extension can move
