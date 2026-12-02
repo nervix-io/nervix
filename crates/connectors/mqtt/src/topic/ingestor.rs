@@ -2,8 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The MQTT client and event loop each ingestor instance subscribes through, its
-//!   session and quality-of-service settings, the Maximum Packet Size and the Receive Maximum every
+//! - **Owns.** The MQTT client and event loop each ingestor instance subscribes through. `open`
+//!   takes the prepared connector plan, host handle and instance index. `resume` connects that
+//!   instance to the broker and starts its subscription driver. The connector owns the session and
+//!   quality-of-service settings, the Maximum Packet Size and the Receive Maximum every
 //!   connection advertises, the node's read-ahead headroom that widens it and sizes the read-ahead,
 //!   and local admission of publishes within the client's bound, the shared
 //!   subscription every instance joins with Retain As Published, the client identity each instance
@@ -18,7 +20,8 @@
 //!   options and its broker connection through that resolver, the driver task that keeps each
 //!   connection's event loop polled, the vocabulary's typed client configuration, `error-stack`,
 //!   Tokio and `rumqttc`.
-//! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
+//! - **Must not know.** Host intake flush policy, runtime collectors, relays, branches, schedules,
+//!   registry state, or Plexus.
 
 #![cfg_attr(
     nervix_lint,

@@ -1,19 +1,18 @@
-//! MQTT ingestor and emitter connector.
+//! MQTT topic transport and the topic emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The MQTT client a configuration declares and the one set of connection options
-//!   both sides build from it, its event loop and reconnect backoff,
-//!   the connection it opens to the broker through the node resolver, the session, quality of
-//!   service and shared subscription an ingestor reads through, the Maximum Packet Size an ingestor
-//!   advertises, manual acknowledgement and local replay of publishes, the quality of service each
-//!   record is published at, its retain flag and MQTT 5 properties, the Maximum Packet Size the broker declares and the rejection of a
-//!   record whose PUBLISH packet would exceed it, the QoS 0 publishes an emitter's client still holds
-//!   until it sends them, and confirmation classification.
-//! - **Depends on.** The connector contract, the node DNS resolver, vocabulary values,
-//!   `error-stack`, Tokio and `rumqttc`.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** The shared MQTT client options and broker dialer, and the topic emitter. The emitter
+//!   prepares its client from its typed plan during `open`, starts its event-loop task on `resume`,
+//!   and signals that task to end on `close` or drop. The task applies the plan's reconnect backoff
+//!   and reports transient connection status through the host handle. The emitter owns publication
+//!   quality of service, retain flags and MQTT 5 properties, rejection at the broker's Maximum
+//!   Packet Size, QoS 0 publishes the client still holds, and classification of broker confirmations.
+//!   The ingestor submodule owns subscriptions, read-ahead and acknowledgements on its connection.
+//! - **Depends on.** The connector contract, DNS and status services supplied by its host handles,
+//!   typed vocabulary values, `error-stack`, Tokio and `rumqttc`.
+//! - **Must not know.** Runtime batches, relays, branches, placement, registry state, host record
+//!   retry or flush scheduling, or another connector implementation.
 
 #![cfg_attr(
     nervix_lint,
