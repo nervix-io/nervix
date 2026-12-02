@@ -21,7 +21,7 @@ use nervix_connector::{EmitterLifecycle, EmitterRecordPosition, HttpRequestEmitt
 
 use super::{
     emitter_encoding::{PendingRowPayload, encode_pending_broker_payloads},
-    emitter_record_writes::PreparedContent as _,
+    internal_batch_payloads::PreparedContent as _,
     *,
 };
 

@@ -158,6 +158,7 @@ def main() -> int:
         runtime_root / "domain_clock.rs",
         runtime_root / "emitter_branch_retention.rs",
         runtime_root / "emitter_retry.rs",
+        runtime_root / "internal_batch.rs",
         actual_utc_owner,
     }
     ownership_contract_sources = {

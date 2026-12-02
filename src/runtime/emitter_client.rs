@@ -32,7 +32,7 @@ use nervix_models::{EmitterBatchPolicy, MessageErrorOperation, Timestamp};
 use uuid::Uuid;
 
 use super::{
-    emitter_record_writes::{PreparedContent, PreparedPayload},
+    internal_batch_payloads::{PreparedContent, PreparedPayload},
     *,
 };
 
@@ -49,7 +49,7 @@ impl PreparedContent for ClientPayload {
         self.payload.body.len()
     }
 
-    fn written(&self, _record: EmitterRecordId, _occurred_at: Timestamp) -> Self::Written {
+    fn written(&self, _index: usize, _occurred_at: Timestamp) -> Self::Written {
         self.payload.clone()
     }
 }

@@ -222,7 +222,8 @@ violates instead of softening the contract to match today's imports.
   and shown in `DESCRIBE CLUSTER`: a connection ceiling, request-head, TLS-handshake and idle
   deadlines, keepalive, and body and message caps charged to an executor memory class before the
   bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
-  interconnect's included, and a node-local one waits the declared pause.
+  interconnect's included, and a node-local one waits the declared pause. The replacement for
+  class-based buffer charges is specified in [Node memory and CPU](#node-memory-and-cpu).
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
   admission, so the caller's retry and cancellation gates also govern immediate failures. Leading
   empty probes use management capacity, where an unconfirmed first-data prefix is checked before
@@ -416,7 +417,8 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` belongs to the
   executor's worker pools, `spawn_blocking` to its storage workers, and `block_in_place` to no file
   by default. An embedded engine's own parallelism (ONNX Runtime's threads, WASM parallel
-  compilation) is pinned or disabled where the executor already owns that admission.
+  compilation) is pinned or disabled where the executor already owns that admission. See [Node
+  memory and CPU](#node-memory-and-cpu) for the replacement of the memory and worker classes.
 - **Memory admission.** Work takes the memory it needs one step ahead of spending it, at an
   admission that holds nothing and waits for room until its owner's own limit ends the wait (the
   caller's deadline); only a size the class could never hold is refused, at once
@@ -429,7 +431,8 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   received before its bytes, and from the charge rule of the owner that spends them, never from a
   guessed factor or cap; a derived size keeps its invariant executable, as related constants do
   ([Panics and recovery](#panics-and-recovery)), and work without an exact size proceeds in bounded
-  units under backpressure.
+  units under backpressure. [Node memory and CPU](#node-memory-and-cpu) defines admission after the
+  transition from classes.
 - **Exact permissions.** Any other file naming `spawn_blocking` or `block_in_place`, or creating a
   thread through `thread::{spawn, Builder, scope, spawn_detached}` or `unmodeled::thread::Builder`,
   lists exactly those items in `crates/primitives/blocking-permissions.toml` with its owner, why it
@@ -443,7 +446,8 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   assertion relies on; the browser console takes its `futures` channel, `select!` and abort handles
   from `unmodeled::futures` this way. Nothing is exempt, neither tests, models, harnesses,
   `cfg(test)` modules, inactive branches nor authored macros, and unlisted uses, unused entries,
-  nonexistent items and directory, glob or ungoverned-file entries all fail.
+  nonexistent items and directory, glob or ungoverned-file entries all fail. See [Node memory and
+  CPU](#node-memory-and-cpu) for the change to `spawn_blocking` ownership.
 - **No ambient atomics.** A selected atomic belongs to the model execution that constructs it: never
   in a `static`, directly or wrapped, or a `thread_local!`, and never built in a const context,
   which Loom does not support. Process-wide state moves onto the owner whose lifetime it has, such
@@ -922,7 +926,8 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   forgets, refuses or invalidates work or that bookkeeping when it fills, and work fails only when
   its own captured deadline passes or the cluster is disrupted. An existing limit that loses,
   forgets or refuses work in place of backpressure is a defect recorded on ClickUp, never extended
-  or copied.
+  or copied. [Node memory and CPU](#node-memory-and-cpu) specifies the replacement for class-based
+  charging, capacity refusals and held deliveries.
 - Control commands are answered apart from data-plane work. Commands (lifecycle steps, checkpoints,
   handoffs, resets, partition-move steps, inspections, stops) are light, rare and time-sensitive;
   data work is heavy and backpressured. A command never triggers heavy work by blocking the answers
@@ -952,6 +957,86 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   justifiably shared, because several owners register into it or observers read it across owners,
   and whose accesses stay off recurring data-plane paths. State one owner mutates stays in an
   ordinary collection that owner holds.
+
+### Node memory and CPU
+
+[EPIC: Node memory and CPU](https://app.clickup.com/t/86bd821ec) defines the transition to these
+rules. They govern new work now. The class-based rules elsewhere in this file describe the
+mechanisms still in service. Each removal task updates the passages that describe its mechanism
+in the same change.
+
+- **One total.** A node accounts for everything its graphs hold in one total. It includes work in
+  motion, batches at rest and state, including inferencer sessions and WASM guest memory. Data is
+  a limit on that total. The embedded database stays outside it.
+- **Four extras.** The Data Completion Extra lets accepted work finish. The Transfer Extra covers
+  transfer bytes on both nodes, including copies of state. The Emitting Extra supports sends to
+  external systems. The Quiesce Extra supports draining behind a closed gate when Data and the
+  Data Completion Extra are full, and capturing and saving state and unprocessed input locally.
+  Work can reserve above Data within the unused allowance of its kind. Every reservation counts
+  in the same total, and using one extra leaves the others' allowance available. As memory frees,
+  the use of the extra taken first shrinks first. An extra admits no work of its own and never
+  sets the size of a batch or buffer.
+- **Admission order.** Work this node has accepted comes first, then a batch arriving from another
+  node, then what a source brings in, including an ingestor's read or a generator's output. While
+  the total is above Data, freed memory goes to no request without an extra. A query's input
+  batch counts like any other retained batch. Its request uses the Emitting Extra, and the rows
+  that return are accepted work eligible for the Data Completion Extra.
+- **At the limit.** Work waits for room. An ingestor stops reading and an endpoint's request
+  waits. Each transport determines what happens to input it cannot hold while Nervix stops
+  reading. Nervix never drops, rejects or fails work because memory is short. A wait for memory
+  has no time limit and engages no `ON QUIESCE` mode.
+- **A point of rest.** Work holding memory may wait for more only before it makes an effect
+  visible, where it can withdraw its request and be put down. A planned move carries that input
+  with the unit and a stop saves it as unprocessed input.
+- **Control-plane memory.** Its buffers and channels have declared capacities. Control work has
+  no memory pool, no reserve and no memory-admission backpressure.
+- **Outside Data.** Every buffer outside the total has a declared bound. The node declares no
+  reserve. Driver and listener buffers count in the total where Nervix supplies the buffer or
+  holds the read back. Otherwise their owner sets a bound through the component's configuration.
+  Database write buffers keep their database bounds. Operator bulk work streams in bounded
+  chunks and reserves in Data for memory that grows with the state or archive.
+- **Deliveries between nodes.** The sender names the size in the stream head. The receiver
+  reserves room in Data before reading the body. The transport holds the sender back on that
+  stream while other streams, including messages that free memory, can progress. The node sets
+  no limit of its own on the largest delivery.
+- **CPU and blocking calls.** There are no worker classes or CPU priorities. Work that can yield
+  runs cooperatively on the async workers. Work that consumes CPU and cannot yield uses
+  `spawn_blocking` behind the data-path semaphore, the password semaphore, or the control
+  semaphore for heavy control work such as compiling a statement. Connector-related blocking
+  calls that use little CPU use `spawn_blocking` behind the node's connector semaphore. Other
+  blocking calls use plain `spawn_blocking`. Consensus storage keeps its writes ordered on one
+  lane of its own.
+
+**Defaults.** Each value can be set explicitly. A node whose memory is unknown requires an
+explicit size at startup and reports the setting to supply. An unknown CPU count gives the
+data-path semaphore one permit.
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| Data and the four extras together | 70% of the node's memory | The most the node's graphs can hold |
+| Data | 80% of that combined budget | The total for requests without an extra |
+| Each extra | 5% of that combined budget | How far its kind of work can take the total above Data |
+| Data-path semaphore | One permit per CPU | Concurrent data-path CPU work that cannot yield |
+| Password semaphore | One permit | Concurrent password work |
+| Control semaphore | One permit | Concurrent heavy control-plane CPU work that cannot yield |
+| Connector semaphore | Half the blocking pool's thread ceiling | Concurrent connector-related blocking calls |
+
+**Transition.** The mechanisms below are still present. Each is debt until its removal task lands.
+Never extend, copy or cite one as precedent. New work adds no memory pool, memory class, worker
+class or control-plane charge to a pool. The rules above on waiting and declared buffer bounds
+apply throughout the transition.
+
+| Current mechanism | Removed by |
+| --- | --- |
+| The `relay` and `intake` memory pools | [Node Memory 05](https://app.clickup.com/t/86bd821rz) |
+| The `state_read` and `state_read_cache` pools | [Node Memory 06](https://app.clickup.com/t/86bd821t8) |
+| The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
+| The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
+| The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
+| The storage worker classes | [Node Memory 13](https://app.clickup.com/t/86bd821w7) |
+| The `extension` and `credentials` CPU classes | [Node Memory 14](https://app.clickup.com/t/86bd821z0) |
+| The `data`, `control` and `bulk` CPU classes | [Node Memory 15](https://app.clickup.com/t/86bd821zm) |
+| Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
 
 ### Branch-local runtime state
 
@@ -1486,14 +1571,14 @@ at `tests/`, depends on `httparse`.
 ## Architecture Rules and the Debt Ratchet
 
 [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) owns the complete
-contract matrix, the eleven source-contract annotations, source and compiler scope,
+contract matrix, source-contract annotations, source and compiler scope,
 report identity and reuse, the analysis toolchain and its upgrade, qualification and its CI
 selection, what each form of evidence establishes, and the workaround audit and its review limits.
 
 ### Source contracts
 
 Real Nervix compiler diagnostics, across the complete declared configuration matrix, check Model
-consumption, language dependencies, recurring cluster awaits, node identities, installation state,
+consumption, language and connector dependencies, recurring cluster awaits, node identities, installation state,
 synchronization, failure signatures, discarded outcomes, canonical panic APIs, report-bearing
 tracing fields, integer and `Duration` clamped arithmetic, `Option` and `Result` adapter control
 flow, [numeric policy outside declared settings](#node-settings), [branch collection

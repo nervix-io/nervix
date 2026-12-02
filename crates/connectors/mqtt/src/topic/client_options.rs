@@ -29,11 +29,36 @@ use std::path::Path;
 use error_stack::ResultExt as _;
 use nervix_connector::read_tls_file;
 use nervix_dns::DnsResolver;
-use nervix_models::{ClientConfigEntry, MqttClientConfig, MqttTransport};
+use nervix_models::{
+    ClientConfigEntry, DomainName, EmitterName, IngestorName, MqttClientConfig, MqttTransport,
+};
 use rumqttc::{MqttOptions, TlsConfiguration, Transport as DriverTransport};
 use thiserror::Error;
 
 use super::connection::MqttDialer;
+
+/// The broker identity Nervix generates from an entity's domain and name when its client
+/// configuration does not declare a `client_id`.
+#[derive(Clone, Debug)]
+pub struct MqttDefaultClientId(String);
+
+impl MqttDefaultClientId {
+    pub fn for_ingestor(domain: &DomainName, ingestor: &IngestorName) -> Self {
+        Self::from_name(domain, ingestor.as_str())
+    }
+
+    pub fn for_emitter(domain: &DomainName, emitter: &EmitterName) -> Self {
+        Self::from_name(domain, emitter.as_str())
+    }
+
+    fn from_name(domain: &DomainName, name: &str) -> Self {
+        Self(format!("{}~{name}", domain.as_str()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Why one MQTT client configuration yields no connection options.
 #[derive(Debug, Error)]

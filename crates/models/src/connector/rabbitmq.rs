@@ -362,7 +362,7 @@ impl IngestorEntityBody for RabbitMqQueueIngestor {
     }
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
+        self.mode.acknowledgement().map_parallel_max(Into::into)
     }
 }
 
@@ -385,7 +385,7 @@ pub enum RabbitMqIngestMode {
 }
 
 impl RabbitMqIngestMode {
-    pub fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+    pub fn acknowledgement(&self) -> IngestAcknowledgement<'_, NonZeroU16> {
         match self {
             Self::NoAck => IngestAcknowledgement::Unacknowledged,
             Self::AckSequential {
@@ -401,7 +401,7 @@ impl RabbitMqIngestMode {
                 timeout,
                 retry_policy,
             } => IngestAcknowledgement::Parallel {
-                max: (*max).into(),
+                max: *max,
                 batch_timeout,
                 timeout,
                 retry: retry_policy,

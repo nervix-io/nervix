@@ -34,7 +34,7 @@ use strum::{AsRefStr, EnumIter};
 
 use super::{
     ChoiceRequirement, ClientIngestorAlteration, ClientIngestorEntity, DeclaredBounds,
-    ExternalOutcomeDeclaration, HeaderModel, HttpIngestor, HttpIngestorEntity,
+    ExternalAnswers, ExternalOutcomeDeclaration, HeaderModel, HttpIngestor, HttpIngestorEntity,
     HttpRequestIngestorAlteration, IngestorHostPolicy, KafkaIngestor, KafkaIngestorEntity,
     KafkaTopicIngestorAlteration, LocatorDeclaration, MqttIngestor, MqttIngestorEntity,
     MqttTopicIngestorAlteration, NatsIngestor, NatsIngestorEntity, NatsSubjectIngestorAlteration,
@@ -424,7 +424,7 @@ impl DeclaredDelivery {
 /// Every delivery mode states its acknowledgement through this one shape, so validating a mode and
 /// parsing it into the policy an ingestor runs read the same declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IngestAcknowledgement<'a> {
+pub enum IngestAcknowledgement<'a, Maximum = NonZeroU64> {
     /// No message waits on an acknowledgement.
     Unacknowledged,
     /// An endpoint's independent requests, whose senders own retry.
@@ -436,7 +436,7 @@ pub enum IngestAcknowledgement<'a> {
     },
     /// Up to `max` messages wait on their acknowledgements together.
     Parallel {
-        max: NonZeroU64,
+        max: Maximum,
         batch_timeout: &'a str,
         timeout: &'a str,
         retry: &'a RetryPolicy,
@@ -498,7 +498,7 @@ impl IngestorReferenceKind {
     }
 }
 
-impl IngestAcknowledgement<'_> {
+impl<'a, Maximum> IngestAcknowledgement<'a, Maximum> {
     /// Which delivery mode declares this acknowledgement.
     pub const fn kind(&self) -> IngestDeliveryKind {
         match self {
@@ -506,6 +506,31 @@ impl IngestAcknowledgement<'_> {
             Self::Request { .. } => IngestDeliveryKind::AckRequest,
             Self::Sequential { .. } => IngestDeliveryKind::AckSequential,
             Self::Parallel { .. } => IngestDeliveryKind::AckParallel,
+        }
+    }
+
+    /// Carries the same declaration across a transport-specific window count's widening.
+    pub fn map_parallel_max<Target>(
+        self,
+        widen: impl FnOnce(Maximum) -> Target,
+    ) -> IngestAcknowledgement<'a, Target> {
+        match self {
+            Self::Unacknowledged => IngestAcknowledgement::Unacknowledged,
+            Self::Request { max, timeout } => IngestAcknowledgement::Request { max, timeout },
+            Self::Sequential { timeout, retry } => {
+                IngestAcknowledgement::Sequential { timeout, retry }
+            }
+            Self::Parallel {
+                max,
+                batch_timeout,
+                timeout,
+                retry,
+            } => IngestAcknowledgement::Parallel {
+                max: widen(max),
+                batch_timeout,
+                timeout,
+                retry,
+            },
         }
     }
 }
@@ -826,6 +851,11 @@ pub trait IngestorDeclaration {
     /// entity that declares none.
     const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[];
 
+    /// Whether this entity's outside system answers its connector at all. An entity whose
+    /// transport carries no answer declares [`ExternalAnswers::None`] and, having nothing to
+    /// classify, no external outcome.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
+
     /// Whether this ingestor can honor `quiesce`, as its entity declares.
     fn supports_quiesce(&self, quiesce: &IngestQuiesceMode) -> bool
     where
@@ -979,6 +1009,9 @@ pub trait IngestorEntityMetadata {
 
     /// The outcomes the entity declares for specific answers of its outside system.
     fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
+
+    /// Whether the entity's outside system answers its connector at all.
+    fn external_answers(&self) -> ExternalAnswers;
 }
 
 entity_union! {
@@ -1068,6 +1101,11 @@ impl IngestorEntityKind {
     /// The outcomes this pair declares for specific answers of its outside system.
     pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
         self.entity().external_outcomes()
+    }
+
+    /// Whether this pair's outside system answers its connector at all.
+    pub fn external_answers(self) -> ExternalAnswers {
+        self.entity().external_answers()
     }
 
     /// The key a form identifies this pair by: its phrase in lower case, joined by a hyphen.

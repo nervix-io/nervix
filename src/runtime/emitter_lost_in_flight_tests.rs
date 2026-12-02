@@ -17,11 +17,13 @@ use nervix_models::LostInFlightAction;
 
 use super::{
     super::{
-        emitter_batch_packing::BatchEnvelope,
-        emitter_record_writes::{EncodedPayload, PreparedPayload, PreparedPayloads, PreparedWrite},
+        emitter_envelope::BatchEnvelope,
+        emitter_record_writes::{EncodedPayload, PreparedPayloads},
+        internal_batch_payloads::{PreparedPayload, PreparedWrite},
     },
     *,
 };
+use crate::metrics::EmitterWork;
 use crate::runtime::test_fixtures::{emitter_context, input_schema};
 
 /// One buffered batch whose rows each carry an acknowledgement root of their own, and the
@@ -69,7 +71,7 @@ fn payload(members: &[EmitterRecordPosition], bytes: &str) -> PreparedPayload<En
     }
 }
 
-fn written(write: &PreparedWrite<EmitterRecord>) -> Vec<Vec<u8>> {
+fn written(write: &PreparedWrite<EmitterRecord, EmitterWork>) -> Vec<Vec<u8>> {
     let mut payloads = Vec::with_capacity(write.records.len());
     for record in &write.records {
         payloads.push(record.payload.clone());

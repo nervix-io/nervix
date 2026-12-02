@@ -110,6 +110,21 @@ impl BrokerCase {
         }
     }
 
+    pub(super) fn confirmation(&self) -> PublicationConfirmation {
+        PublicationConfirmation {
+            window: self.window,
+            timeout: self.timeout,
+        }
+    }
+
+    pub(super) fn publication(&self) -> BrokerPublication {
+        if self.acknowledged {
+            BrokerPublication::Ack(self.confirmation())
+        } else {
+            BrokerPublication::NoAck
+        }
+    }
+
     /// What a statement of this case declares, over `topic`.
     pub(super) fn declares<Topic>(
         &self,

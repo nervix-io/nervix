@@ -1054,7 +1054,14 @@ Python package wheel in the normal target directory. It installs the wheel and t
 runtime into `target/paced-simulation/python` before scenarios start. Every service a scenario depends
 on is a container that `crates/test-environment` starts through testcontainers, which pulls its
 image or, for the mock server that no registry holds, builds it on first use: no recipe or workflow
-prepares or starts one. The NATS authentication fixture starts three independent enforcing
+prepares or starts one. The run starts each service once and keeps the endpoints it publishes in
+one map that every scenario reads, and that map keeps the last address written under a name. A
+variant of a service, such as the Redis instance that refuses a bulk string longer than one MiB or
+the one that requires a password, therefore publishes under endpoints of its own and never under
+the endpoints of the service it varies: a variant that wrote its address under `redis_addr` would
+answer as the ordinary Redis server to every scenario that read that endpoint after it started. A
+scenario that needs a variant reads the variant's own endpoint, such as
+`{{redis_small_bulk_limit_addr}}`. The NATS authentication fixture starts three independent enforcing
 servers: token authorization, a user NKey, and an operator/account JWT chain with an in-memory
 account resolver. Its checked-in identities are public test fixtures without expiration.
 Scenarios mount the credentials file as a resource, authenticate through public Nervix client

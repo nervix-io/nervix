@@ -135,9 +135,12 @@ def bounds_rows(bounds):
     ]
 
 
-def outcome_rows(outcomes):
-    """The row that states the outcome an entity declares for each particular answer of its outside
-    system, where it declares any."""
+def outcome_rows(outcomes, answers):
+    """The row that states how an entity classifies the answers of its outside system: that its peer
+    answers nothing at all, or the outcome it declares for each particular answer, where it declares
+    any."""
+    if answers["class"] == "none":
+        return [("External outcomes", f"{answers['class']}: {answers['meaning']}")]
     if not outcomes:
         return []
     declared = [f"`{entry['answer']}`: {entry['outcome']}" for entry in outcomes]
@@ -192,7 +195,7 @@ def entity_rows(row, side, notes):
             ("Node resolver", row["host"]["resolver"]),
             ("Position class", row["position"]), ("Acknowledgement confirmation", row["confirmation"]),
         ])
-        rows.extend(outcome_rows(row["external_outcomes"]))
+        rows.extend(outcome_rows(row["external_outcomes"], row["answers"]))
         rows.extend(bounds_rows(row["bounds"]))
     else:
         frame_limits = row["frame_limits"]
@@ -216,8 +219,8 @@ def entity_rows(row, side, notes):
             ("ON LOST IN FLIGHT", lost_in_flight_text(row["lost_in_flight"])),
         ])
         external_code = row["external_code"]
-        if external_code is not None:
-            rows.extend(outcome_rows(external_code["outcomes"]))
+        outcomes = external_code["outcomes"] if external_code is not None else []
+        rows.extend(outcome_rows(outcomes, row["answers"]))
         rows.extend(bounds_rows(row["bounds"]))
         contract = row["value_contract"]
         if contract is not None:

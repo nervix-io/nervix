@@ -543,6 +543,49 @@ impl ExternalCodeDeclaration {
     }
 }
 
+/// Whether an entity's outside system answers its connector at all, which decides what a failure
+/// can tell the connector about the work it holds.
+///
+/// Where the outside system answers, the entity classifies the particular answers it knows by the
+/// outcomes it declares: an ingestor's
+/// [`EXTERNAL_OUTCOMES`](crate::IngestorDeclaration::EXTERNAL_OUTCOMES), an emitter's
+/// [external code](ExternalCodeDeclaration). Where its transport carries no answer, the entity has
+/// nothing to classify, so it declares no outcome and no external code; the declaration of every
+/// entity kind checks that at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum ExternalAnswers {
+    /// The outside system answers what the connector sends or asks, and the outcomes the entity
+    /// declares classify the answers they name.
+    Classified,
+    /// The transport carries no answer from the outside system: nothing its peer sends refuses a
+    /// record or reports a misconfiguration, and what the connector addresses is a peer, never an
+    /// external entity a lookup could confirm. Every failed send or receive is transient, no record
+    /// is rejected by the peer, and the connector verifies no entity.
+    None,
+}
+
+impl ExternalAnswers {
+    /// What the declaration means for a failure, as the capability matrix states it.
+    pub const fn meaning(self) -> &'static str {
+        match self {
+            Self::Classified => "the outcomes the entity declares classify the answers they name",
+            Self::None => {
+                "the peer answers nothing; every failed send or receive is transient, no answer \
+                 rejects a record or reports a misconfiguration, and no external entity is verified"
+            }
+        }
+    }
+
+    /// Whether the outside system answers nothing, so the entity declares no outcome.
+    pub const fn is_none(self) -> bool {
+        match self {
+            Self::Classified => false,
+            Self::None => true,
+        }
+    }
+}
+
 /// The exact type of a scalar a transport carries beside a payload: the value of a property, or
 /// of a header on a side whose [header model](crate::HeaderModel) declares typed values.
 ///

@@ -57,19 +57,19 @@ fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRe
 #[test]
 fn transport_policy_errors_keep_the_node_and_duration_reader_cause() {
     let domain: DomainName = named("validation");
-    let identifier: ModelName = named("incoming");
+    let name: IngestorName = named("incoming");
     let retry = RetryPolicy {
         backoff: "10ms".to_string(),
         max_backoff: "1s".to_string(),
     };
-    let Err(error) = validate_transport_delivery(
-        &domain,
-        &identifier,
-        nervix_models::IngestAcknowledgement::Sequential {
-            timeout: "nonsense",
-            retry: &retry,
-        },
-    ) else {
+    let delivery = IngestorDelivery {
+        domain: &domain,
+        name: &name,
+    };
+    let Err(error) = delivery.validate(nervix_models::IngestAcknowledgement::Sequential {
+        timeout: "nonsense",
+        retry: &retry,
+    }) else {
         panic!("an unreadable ACK TIMEOUT must be refused before execution");
     };
     let RegistryError::InvalidConnectorDeclaration {
@@ -83,7 +83,7 @@ fn transport_policy_errors_keep_the_node_and_duration_reader_cause() {
     assert_eq!(actual_domain, &domain);
     assert_eq!(
         node,
-        &nervix_models::NodeRef::new(nervix_models::ModelKind::Ingestor, identifier)
+        &nervix_models::NodeRef::new(nervix_models::ModelKind::Ingestor, ModelName::from(&name))
     );
     assert_eq!(
         issue,

@@ -8,8 +8,8 @@
 //!   host resolved for it.
 //! - **Depends on.** The emitter and client Models, runtime vocabulary values, and the contract
 //!   crate's resolved client configuration and parsed retry policy.
-//! - **Must not know.** Tokio, locks, shared maps, connector I/O, how a resource mount is
-//!   resolved, or task spawning.
+//! - **Must not know.** Concrete connectors, Tokio, locks, shared maps, connector I/O, how a
+//!   resource mount is resolved, or task spawning.
 //!
 //! A plan is decided in two steps. [`EmitterStartPlan::decide`] reads the Models once and yields a
 //! plan whose clients carry what their Models declare: the resource version each one mounts and the
@@ -23,40 +23,27 @@
 )]
 
 mod entities;
-use std::{num::NonZeroUsize, time::Duration};
+use std::time::Duration;
 
-use arch_into::ArchInto as _;
 pub(super) use entities::*;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{
-    AckConfirmation, BrokerPublishingMode, ParsedRetryPolicy, ResolvedClientConfig,
-    optional_client_config_value,
-};
-use nervix_connector_iceberg::IcebergCommitPolicy;
-use nervix_connector_mongodb::MongoDbConflictAction;
-use nervix_connector_mqtt::MqttPublishingMode;
-use nervix_connector_mysql::MySqlConflictAction;
-use nervix_connector_otel::{
-    OtelAggregationTemporality, OtelLiteral, OtelMetric, OtelMetricKind, OtelResourceAttribute,
-    OtelScope,
-};
-use nervix_connector_postgres::PostgresConflictAction;
+use nervix_connector::{ParsedRetryPolicy, ResolvedClientConfig, optional_client_config_value};
 use nervix_models::{
     AckWindow, Assignment, AssignmentTarget, ClickHouseEmitter, ClickHouseTableEmitter,
     ClickHouseValueMapping, ClientConfigEntry, ClientConsumerEmitter, ClientEmitter, ClientName,
-    ClientPoolBounds, ClientResourceMount, CreateEmitter, EmitterBatchPolicy,
-    EmitterDeclaration as _, EmitterEntity, EmitterRetryPolicy, Expression, FieldName, HttpEmitter,
-    HttpOrigin, HttpRequestEmitter, IcebergCatalog, IcebergEmitter, IcebergStorageBackend,
-    IcebergTableEmitter, KafkaEmitter, KafkaTopicEmitter, Literal, LostInFlightAction, Model,
-    MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter,
-    MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter, NatsEmitter, NatsStreamEmitter,
-    NatsSubjectEmitter, OtelEmitter, OtelMappings, OtelMetricsEmitter, PostgresEmitter,
-    PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter, RabbitMqEmitter,
-    RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter, RedisPubSubEmitter, RetryPolicy,
-    RouteConstruction, SchemaName, SentryEmitter, SqsEmitter, SqsQueueEmitter,
-    SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement, ZeroMqEmitter,
-    ZeroMqPushEmitter, parse_duration_text,
+    ClientPoolBounds, ClientResourceMount, ConnectorKind, CreateEmitter, EmitterBatchLegality,
+    EmitterBatchPolicy, EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel,
+    EmitterRetryPolicy, Expression, FieldName, HttpEmitter, HttpOrigin, HttpRequestEmitter,
+    IcebergCatalog, IcebergEmitter, IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter,
+    KafkaTopicEmitter, Literal, LostInFlightAction, Model, MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter,
+    MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter,
+    NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter, OtelMappings,
+    OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter,
+    RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter,
+    RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter, SqsEmitter,
+    SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
+    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -159,13 +146,27 @@ pub(super) enum EmitterStartPlanError {
     },
 }
 
+/// Names derived once from the connector declaration for diagnostics, metrics and value mappings.
+pub(crate) struct EmitterPlanLabel {
+    connector: &'static str,
+    namespace: String,
+}
+
+impl EmitterPlanLabel {
+    pub(crate) fn new(connector: ConnectorKind) -> Self {
+        let connector = connector.keyword();
+        Self {
+            connector,
+            namespace: connector.to_ascii_lowercase(),
+        }
+    }
+}
+
 /// A row emitter's ordered external columns and its already lowered expression program.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MappedValuesPlan {
-    /// How the emitter names itself in the mapping's diagnostics, such as `ClickHouse`.
+    /// How the declaration names the connector in the mapping's diagnostics.
     pub(super) label: &'static str,
-    /// The expression scope the mapped columns are written through, such as `clickhouse`.
-    pub(super) namespace: &'static str,
     pub(super) columns: Vec<String>,
     pub(super) program: SpannedNode<Program>,
 }
@@ -173,13 +174,12 @@ pub(super) struct MappedValuesPlan {
 impl MappedValuesPlan {
     pub(crate) fn decide(
         emitter: &nervix_models::EmitterName,
-        connector: &'static str,
-        namespace: &'static str,
+        label: &EmitterPlanLabel,
         mappings: &[ClickHouseValueMapping],
     ) -> Result<Self, Report<EmitterStartPlanError>> {
         if mappings.is_empty() {
             return Err(Report::new(EmitterStartPlanError::EmptyValues {
-                connector,
+                connector: label.connector,
                 emitter: emitter.clone(),
             }));
         }
@@ -200,15 +200,14 @@ impl MappedValuesPlan {
                 assignments,
                 ..RouteConstruction::default()
             },
-            SemanticScopePolicy::read_write("input", namespace),
+            SemanticScopePolicy::read_write("input", &label.namespace),
         )
         .change_context(EmitterStartPlanError::InvalidValues {
-            connector,
+            connector: label.connector,
             emitter: emitter.clone(),
         })?;
         Ok(Self {
-            label: connector,
-            namespace,
+            label: label.connector,
             columns: mappings
                 .iter()
                 .map(|mapping| mapping.column.clone())
@@ -216,12 +215,20 @@ impl MappedValuesPlan {
             program,
         })
     }
+
+    /// The declared connector namespace that owns every assignment target in this program.
+    pub(crate) fn namespace(&self) -> &str {
+        let (target, _) = self.program.inner.set.first().assured(
+            "planning refuses empty mappings and lowers each mapped column to one assignment",
+        );
+        &target.relay
+    }
 }
 
 fn otel_resource_attributes(
     emitter: &CreateEmitter,
     resource: &[ClickHouseValueMapping],
-) -> Result<Vec<OtelResourceAttribute>, Report<EmitterStartPlanError>> {
+) -> Result<Vec<OtelResourcePlan>, Report<EmitterStartPlanError>> {
     resource
         .iter()
         .map(|mapping| {
@@ -232,7 +239,7 @@ fn otel_resource_attributes(
                     attribute: mapping.column.clone(),
                 })
             })?;
-            Ok(OtelResourceAttribute {
+            Ok(OtelResourcePlan {
                 key: mapping.column.clone(),
                 value,
             })
@@ -240,14 +247,16 @@ fn otel_resource_attributes(
         .collect()
 }
 
-fn otel_literal(expression: &Expression) -> Option<OtelLiteral> {
+fn otel_literal(expression: &Expression) -> Option<OtelResourceValue> {
     match expression {
-        Expression::Literal(Literal::I64(value)) => Some(OtelLiteral::I64(*value)),
-        Expression::Literal(Literal::F64(value)) => Some(OtelLiteral::F64(value.value())),
-        Expression::Literal(Literal::Bool(value)) => Some(OtelLiteral::Bool(*value)),
-        Expression::Literal(Literal::String(value)) => Some(OtelLiteral::String(value.clone())),
-        Expression::Literal(Literal::Null) => Some(OtelLiteral::Null),
-        Expression::Array(items) => Some(OtelLiteral::Array(
+        Expression::Literal(Literal::I64(value)) => Some(OtelResourceValue::I64(*value)),
+        Expression::Literal(Literal::F64(value)) => Some(OtelResourceValue::F64(value.value())),
+        Expression::Literal(Literal::Bool(value)) => Some(OtelResourceValue::Bool(*value)),
+        Expression::Literal(Literal::String(value)) => {
+            Some(OtelResourceValue::String(value.clone()))
+        }
+        Expression::Literal(Literal::Null) => Some(OtelResourceValue::Null),
+        Expression::Array(items) => Some(OtelResourceValue::Array(
             items.iter().map(otel_literal).collect::<Option<Vec<_>>>()?,
         )),
         _ => None,
@@ -258,7 +267,7 @@ fn iceberg_commit_policy(
     emitter: &CreateEmitter,
     commit_each: &str,
     max_commit_size: &nervix_models::PayloadSizeLimit,
-) -> Result<IcebergCommitPolicy, Report<EmitterStartPlanError>> {
+) -> Result<IcebergCommitPlan, Report<EmitterStartPlanError>> {
     let interval = parse_duration_text(commit_each).change_context_lazy(|| {
         EmitterStartPlanError::InvalidIcebergCommit {
             emitter: emitter.name.clone(),
@@ -266,8 +275,10 @@ fn iceberg_commit_policy(
             value: commit_each.to_string(),
         }
     })?;
-    let max_size = max_commit_size.bytes().get();
-    Ok(IcebergCommitPolicy { interval, max_size })
+    Ok(IcebergCommitPlan {
+        interval,
+        max_size: max_commit_size.bytes(),
+    })
 }
 
 impl EmitterStartPlanError {
@@ -350,88 +361,6 @@ impl EmitterClientSpec<DeclaredClientConfig> {
     }
 }
 
-fn otel_metric_kind(kind: &nervix_models::OtelMetricKind) -> OtelMetricKind {
-    match kind {
-        nervix_models::OtelMetricKind::Gauge => OtelMetricKind::Gauge,
-        nervix_models::OtelMetricKind::Sum {
-            monotonic,
-            temporality,
-        } => OtelMetricKind::Sum {
-            monotonic: *monotonic,
-            temporality: otel_temporality(*temporality),
-        },
-        nervix_models::OtelMetricKind::Histogram { temporality } => OtelMetricKind::Histogram {
-            temporality: otel_temporality(*temporality),
-        },
-    }
-}
-
-fn otel_temporality(
-    temporality: nervix_models::OtelAggregationTemporality,
-) -> OtelAggregationTemporality {
-    match temporality {
-        nervix_models::OtelAggregationTemporality::Delta => OtelAggregationTemporality::Delta,
-        nervix_models::OtelAggregationTemporality::Cumulative => {
-            OtelAggregationTemporality::Cumulative
-        }
-    }
-}
-
-/// The instrumentation scope an emitter's records carry, as its connector states it.
-fn otel_scope(scope: &nervix_models::OtelScope) -> OtelScope {
-    OtelScope {
-        name: scope.name.clone(),
-        version: scope.version.clone(),
-    }
-}
-
-/// What a MongoDB write does with a document the target collection already holds, as its connector
-/// states it.
-fn mongodb_conflict_action(action: &nervix_models::MongoDbConflictAction) -> MongoDbConflictAction {
-    match action {
-        nervix_models::MongoDbConflictAction::None => MongoDbConflictAction::None,
-        nervix_models::MongoDbConflictAction::DoNothing { target } => {
-            MongoDbConflictAction::DoNothing {
-                target: target.clone(),
-            }
-        }
-        nervix_models::MongoDbConflictAction::DoUpdate { target } => {
-            MongoDbConflictAction::DoUpdate {
-                target: target.clone(),
-            }
-        }
-    }
-}
-
-/// What a Postgres insert does with a row the target table already holds, as its connector states
-/// it.
-fn postgres_conflict_action(
-    action: &nervix_models::PostgresConflictAction,
-) -> PostgresConflictAction {
-    match action {
-        nervix_models::PostgresConflictAction::None => PostgresConflictAction::None,
-        nervix_models::PostgresConflictAction::DoNothing { target } => {
-            PostgresConflictAction::DoNothing {
-                target: target.clone(),
-            }
-        }
-        nervix_models::PostgresConflictAction::DoUpdate { target } => {
-            PostgresConflictAction::DoUpdate {
-                target: target.clone(),
-            }
-        }
-    }
-}
-
-/// What a MySQL insert does with a row the target table already holds, as its connector states it.
-fn mysql_conflict_action(action: &nervix_models::MySqlConflictAction) -> MySqlConflictAction {
-    match action {
-        nervix_models::MySqlConflictAction::None => MySqlConflictAction::None,
-        nervix_models::MySqlConflictAction::DoNothing => MySqlConflictAction::DoNothing,
-        nervix_models::MySqlConflictAction::DoUpdate => MySqlConflictAction::DoUpdate,
-    }
-}
-
 /// An Iceberg emitter: the object store it stages data files in, the REST catalog it commits
 /// through, and the table, mappings, location and commit cadence it writes with.
 ///
@@ -444,7 +373,7 @@ pub(super) struct IcebergTableEmitterPlan<Config = ResolvedClientConfig> {
     pub(super) namespace: nervix_models::IcebergNamespace,
     pub(super) mapping: MappedValuesPlan,
     pub(super) location: String,
-    pub(super) commit: IcebergCommitPolicy,
+    pub(super) commit: IcebergCommitPlan,
     pub(super) batch: Option<EmitterBatchPolicy>,
 }
 
@@ -600,104 +529,166 @@ pub(super) enum EmitterConnectorPlan<Config = ResolvedClientConfig> {
     Iceberg(IcebergEmitterPlan<Config>),
 }
 
-impl<Config> EmitterConnectorPlan<Config> {
-    /// The batching clause this emitter publishes under, absent when it publishes one record per
-    /// message.
-    pub(super) fn batch(&self) -> Option<EmitterBatchPolicy> {
-        match self {
-            Self::Client(ClientEmitterPlan::Consumer(plan)) => Some(plan.batch),
-            // Every request carries one source record.
-            Self::Http(HttpEmitterPlan::Request(_)) => None,
-            Self::Kafka(KafkaEmitterPlan::Topic(plan)) => plan.batch,
-            Self::Pulsar(PulsarEmitterPlan::Topic(plan)) => plan.batch,
-            Self::RabbitMq(RabbitMqEmitterPlan::Queue(plan)) => plan.batch,
-            Self::RabbitMq(RabbitMqEmitterPlan::Exchange(plan)) => plan.batch,
-            Self::Redis(RedisEmitterPlan::PubSub(plan)) => plan.batch,
-            Self::Mqtt(MqttEmitterPlan::Topic(plan)) => plan.batch,
-            Self::Nats(NatsEmitterPlan::Subject(plan)) => plan.batch,
-            Self::Nats(NatsEmitterPlan::Stream(plan)) => plan.batch,
-            Self::ZeroMq(ZeroMqEmitterPlan::Push(plan)) => plan.batch,
-            Self::Syslog(SyslogEmitterPlan::Collector(plan)) => plan.batch,
-            Self::Sqs(SqsEmitterPlan::Queue(plan)) => plan.batch,
-            Self::Sentry(SentryEmitterPlan::Event(plan)) => plan.batch,
-            Self::Otel(plan) => plan.export().batch,
-            Self::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => Some(plan.batch),
-            Self::Postgres(PostgresEmitterPlan::Table(plan)) => Some(plan.batch),
-            Self::MySql(MySqlEmitterPlan::Table(plan)) => Some(plan.batch),
-            Self::MongoDb(MongoDbEmitterPlan::Collection(plan)) => Some(plan.batch),
-            Self::Iceberg(IcebergEmitterPlan::Table(plan)) => plan.batch,
+/// The vocabulary declaration and the configured batch value a typed leaf carries.
+struct PlannedEmitterDeclaration {
+    kind: EmitterEntityKind,
+    batch: Option<EmitterBatchPolicy>,
+}
+
+#[derive(Clone, Copy)]
+enum PlannedBatchShape {
+    Required,
+    Optional,
+    Unavailable,
+}
+
+trait PlannedBatch {
+    const SHAPE: PlannedBatchShape;
+
+    fn configured(self) -> Option<EmitterBatchPolicy>;
+}
+
+impl PlannedBatch for EmitterBatchPolicy {
+    const SHAPE: PlannedBatchShape = PlannedBatchShape::Required;
+
+    fn configured(self) -> Option<EmitterBatchPolicy> {
+        Some(self)
+    }
+}
+
+impl PlannedBatch for Option<EmitterBatchPolicy> {
+    const SHAPE: PlannedBatchShape = PlannedBatchShape::Optional;
+
+    fn configured(self) -> Option<EmitterBatchPolicy> {
+        self
+    }
+}
+
+impl PlannedBatch for () {
+    const SHAPE: PlannedBatchShape = PlannedBatchShape::Unavailable;
+
+    fn configured(self) -> Option<EmitterBatchPolicy> {
+        None
+    }
+}
+
+impl PlannedEmitterDeclaration {
+    fn of<Entity: EmitterDeclaration + EmitterEntityModel, Batch: PlannedBatch>(
+        batch: Batch,
+    ) -> Self {
+        const {
+            assert!(
+                matches!(
+                    (Entity::CAPABILITIES.batch, Batch::SHAPE),
+                    (
+                        EmitterBatchLegality::Required { .. },
+                        PlannedBatchShape::Required
+                    ) | (
+                        EmitterBatchLegality::Optional { .. },
+                        PlannedBatchShape::Optional
+                    ) | (
+                        EmitterBatchLegality::Unavailable { .. },
+                        PlannedBatchShape::Unavailable
+                    )
+                ),
+                "the leaf plan carries the batch configuration its vocabulary declares"
+            );
         }
+        Self {
+            kind: Entity::KIND,
+            batch: batch.configured(),
+        }
+    }
+}
+
+impl<Config> EmitterConnectorPlan<Config> {
+    /// The configured batch clause, absent when the selected plan publishes individual records.
+    pub(super) fn batch(&self) -> Option<EmitterBatchPolicy> {
+        self.declaration().batch
     }
 
     /// The vocabulary entity this decided plan composes.
-    pub(super) fn kind(&self) -> nervix_models::EmitterEntityKind {
-        use nervix_models::EmitterEntityModel;
+    pub(super) fn kind(&self) -> EmitterEntityKind {
+        self.declaration().kind
+    }
+
+    /// Reads the kind and configured batch from the same leaf and its vocabulary declaration.
+    #[inline]
+    fn declaration(&self) -> PlannedEmitterDeclaration {
         match self {
-            Self::Client(ClientEmitterPlan::Consumer(_)) => {
-                <nervix_models::ClientConsumerEmitter as EmitterEntityModel>::KIND
+            Self::Client(ClientEmitterPlan::Consumer(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::ClientConsumerEmitter, _>(plan.batch)
             }
             Self::Http(HttpEmitterPlan::Request(_)) => {
-                <nervix_models::HttpRequestEmitter as EmitterEntityModel>::KIND
+                PlannedEmitterDeclaration::of::<nervix_models::HttpRequestEmitter, _>(())
             }
-            Self::Kafka(KafkaEmitterPlan::Topic(_)) => {
-                <nervix_models::KafkaTopicEmitter as EmitterEntityModel>::KIND
+            Self::Kafka(KafkaEmitterPlan::Topic(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::KafkaTopicEmitter, _>(plan.batch)
             }
-            Self::Pulsar(PulsarEmitterPlan::Topic(_)) => {
-                <nervix_models::PulsarTopicEmitter as EmitterEntityModel>::KIND
+            Self::Pulsar(PulsarEmitterPlan::Topic(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::PulsarTopicEmitter, _>(plan.batch)
             }
-            Self::RabbitMq(RabbitMqEmitterPlan::Queue(_)) => {
-                <nervix_models::RabbitMqQueueEmitter as EmitterEntityModel>::KIND
+            Self::RabbitMq(RabbitMqEmitterPlan::Queue(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::RabbitMqQueueEmitter, _>(plan.batch)
             }
-            Self::RabbitMq(RabbitMqEmitterPlan::Exchange(_)) => {
-                <nervix_models::RabbitMqExchangeEmitter as EmitterEntityModel>::KIND
+            Self::RabbitMq(RabbitMqEmitterPlan::Exchange(plan)) => PlannedEmitterDeclaration::of::<
+                nervix_models::RabbitMqExchangeEmitter,
+                _,
+            >(plan.batch),
+            Self::Redis(RedisEmitterPlan::PubSub(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::RedisPubSubEmitter, _>(plan.batch)
             }
-            Self::Redis(RedisEmitterPlan::PubSub(_)) => {
-                <nervix_models::RedisPubSubEmitter as EmitterEntityModel>::KIND
+            Self::Mqtt(MqttEmitterPlan::Topic(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::MqttTopicEmitter, _>(plan.batch)
             }
-            Self::Mqtt(MqttEmitterPlan::Topic(_)) => {
-                <nervix_models::MqttTopicEmitter as EmitterEntityModel>::KIND
+            Self::Nats(NatsEmitterPlan::Subject(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::NatsSubjectEmitter, _>(plan.batch)
             }
-            Self::Nats(NatsEmitterPlan::Subject(_)) => {
-                <nervix_models::NatsSubjectEmitter as EmitterEntityModel>::KIND
+            Self::Nats(NatsEmitterPlan::Stream(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::NatsStreamEmitter, _>(plan.batch)
             }
-            Self::Nats(NatsEmitterPlan::Stream(_)) => {
-                <nervix_models::NatsStreamEmitter as EmitterEntityModel>::KIND
+            Self::ZeroMq(ZeroMqEmitterPlan::Push(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::ZeroMqPushEmitter, _>(plan.batch)
             }
-            Self::ZeroMq(ZeroMqEmitterPlan::Push(_)) => {
-                <nervix_models::ZeroMqPushEmitter as EmitterEntityModel>::KIND
+            Self::Syslog(SyslogEmitterPlan::Collector(plan)) => PlannedEmitterDeclaration::of::<
+                nervix_models::SyslogCollectorEmitter,
+                _,
+            >(plan.batch),
+            Self::Sqs(SqsEmitterPlan::Queue(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::SqsQueueEmitter, _>(plan.batch)
             }
-            Self::Syslog(SyslogEmitterPlan::Collector(_)) => {
-                <nervix_models::SyslogCollectorEmitter as EmitterEntityModel>::KIND
+            Self::Sentry(SentryEmitterPlan::Event(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::SentryEventEmitter, _>(plan.batch)
             }
-            Self::Sqs(SqsEmitterPlan::Queue(_)) => {
-                <nervix_models::SqsQueueEmitter as EmitterEntityModel>::KIND
+            Self::Otel(OtelEmitterPlan::Logs(plan)) => PlannedEmitterDeclaration::of::<
+                nervix_models::OtelLogsEmitter,
+                _,
+            >(plan.export.batch),
+            Self::Otel(OtelEmitterPlan::Traces(plan)) => PlannedEmitterDeclaration::of::<
+                nervix_models::OtelTracesEmitter,
+                _,
+            >(plan.export.batch),
+            Self::Otel(OtelEmitterPlan::Metrics(plan)) => PlannedEmitterDeclaration::of::<
+                nervix_models::OtelMetricsEmitter,
+                _,
+            >(plan.export.batch),
+            Self::ClickHouse(ClickHouseEmitterPlan::Table(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::ClickHouseTableEmitter, _>(
+                    plan.batch,
+                )
             }
-            Self::Sentry(SentryEmitterPlan::Event(_)) => {
-                <nervix_models::SentryEventEmitter as EmitterEntityModel>::KIND
+            Self::Postgres(PostgresEmitterPlan::Table(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::PostgresTableEmitter, _>(plan.batch)
             }
-            Self::ClickHouse(ClickHouseEmitterPlan::Table(_)) => {
-                <nervix_models::ClickHouseTableEmitter as EmitterEntityModel>::KIND
+            Self::MySql(MySqlEmitterPlan::Table(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::MySqlTableEmitter, _>(plan.batch)
             }
-            Self::Postgres(PostgresEmitterPlan::Table(_)) => {
-                <nervix_models::PostgresTableEmitter as EmitterEntityModel>::KIND
-            }
-            Self::MySql(MySqlEmitterPlan::Table(_)) => {
-                <nervix_models::MySqlTableEmitter as EmitterEntityModel>::KIND
-            }
-            Self::MongoDb(MongoDbEmitterPlan::Collection(_)) => {
-                <nervix_models::MongoDbCollectionEmitter as EmitterEntityModel>::KIND
-            }
-            Self::Iceberg(IcebergEmitterPlan::Table(_)) => {
-                <nervix_models::IcebergTableEmitter as EmitterEntityModel>::KIND
-            }
-            Self::Otel(OtelEmitterPlan::Logs(_)) => {
-                <nervix_models::OtelLogsEmitter as EmitterEntityModel>::KIND
-            }
-            Self::Otel(OtelEmitterPlan::Traces(_)) => {
-                <nervix_models::OtelTracesEmitter as EmitterEntityModel>::KIND
-            }
-            Self::Otel(OtelEmitterPlan::Metrics(_)) => {
-                <nervix_models::OtelMetricsEmitter as EmitterEntityModel>::KIND
+            Self::MongoDb(MongoDbEmitterPlan::Collection(plan)) => PlannedEmitterDeclaration::of::<
+                nervix_models::MongoDbCollectionEmitter,
+                _,
+            >(plan.batch),
+            Self::Iceberg(IcebergEmitterPlan::Table(plan)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::IcebergTableEmitter, _>(plan.batch)
             }
         }
     }
@@ -820,6 +811,15 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         let policy = connector.publishing();
         let retry_policy = Self::decide_retry_policy(&policy.retry_policy().pacing)?;
         let give_up_after = Self::decide_give_up_after(policy.retry_policy())?;
+        let label = EmitterPlanLabel::new(connector.kind().connector());
+        let required_batch = || {
+            emitter
+                .batch
+                .verified("the registry checked this entity's required BATCH declaration")
+        };
+        let decide_values = |mappings: &[ClickHouseValueMapping]| {
+            MappedValuesPlan::decide(&emitter.name, &label, mappings)
+        };
         // The registry required the action where a transfer can break partway and refused it
         // elsewhere, against the client this plan is decided with.
         let lost_in_flight = policy.retry_policy().lost_in_flight;
@@ -834,15 +834,10 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 ..
             } = mode;
             let ack_timeout = decide_ack_timeout(ack_timeout)?;
-            let batch = emitter
-                .batch
-                .verified("the registry checked this entity's required BATCH declaration");
+            let batch = required_batch();
 
             return Ok(Self {
-                label: <ClientConsumerEmitter as nervix_models::EmitterEntityModel>::KIND
-                    .connector()
-                    .keyword()
-                    .to_ascii_lowercase(),
+                label: label.namespace,
                 retry_policy,
                 give_up_after,
                 lost_in_flight,
@@ -939,7 +934,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         &client.config,
                     )?,
                     queue: queue.clone(),
-                    mode: decide_rabbitmq_publication(mode)?,
+                    publication: decide_rabbitmq_publication(mode)?,
                 },
             )),
             (
@@ -960,7 +955,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         &client.config,
                     )?,
                     exchange: exchange.clone(),
-                    mode: decide_rabbitmq_exchange_publication(mode)?,
+                    publication: decide_rabbitmq_exchange_publication(mode)?,
                 },
             )),
             (
@@ -991,7 +986,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         &client.config,
                     )?,
                     topic: destination.topic.clone(),
-                    mode: decide_mqtt_publishing_mode(destination)?,
+                    publication: decide_mqtt_publication(destination)?,
                 }))
             }
             (
@@ -1035,7 +1030,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     )?,
                     stream: stream.clone(),
                     subject: subject.clone(),
-                    confirmation: decide_ack_confirmation(window, ack_timeout)?,
+                    confirmation: decide_publication_confirmation(window, ack_timeout)?,
                 }))
             }
             (
@@ -1116,10 +1111,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         client.mount.as_ref(),
                         &client.config,
                     )?,
-                    mapping: MappedValuesPlan::decide(
-                        &emitter.name,
-                        "OTEL",
-                        "otel",
+                    mapping: decide_values(
                         &values.iter().chain(attributes).cloned().collect::<Vec<_>>(),
                     )?,
                     values: values
@@ -1131,7 +1123,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         .map(|mapping| mapping.column.clone())
                         .collect(),
                     resource: otel_resource_attributes(emitter, resource)?,
-                    scope: scope.as_ref().map(otel_scope),
+                    scope: scope.clone(),
                 };
                 EmitterConnectorPlan::Otel(match otel {
                     OtelEmitter::Logs(_) => OtelEmitterPlan::Logs(OtelLogsEmitterPlan { export }),
@@ -1141,12 +1133,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     OtelEmitter::Metrics(OtelMetricsEmitter { metric, .. }) => {
                         OtelEmitterPlan::Metrics(OtelMetricsEmitterPlan {
                             export,
-                            metric: OtelMetric {
-                                name: metric.name.clone(),
-                                unit: metric.unit.clone(),
-                                description: metric.description.clone(),
-                                kind: otel_metric_kind(&metric.kind),
-                            },
+                            metric: metric.clone(),
                         })
                     }
                 })
@@ -1161,9 +1148,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 Model::ClientClickHouse(client),
             ) => EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(
                 ClickHouseTableEmitterPlan {
-                    batch: emitter
-                        .batch
-                        .verified("the registry checked this entity's required BATCH declaration"),
+                    batch: required_batch(),
                     client: EmitterClientSpec::declared(
                         expected,
                         &client.name,
@@ -1171,12 +1156,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         &client.config,
                     )?,
                     table: table.clone(),
-                    mapping: MappedValuesPlan::decide(
-                        &emitter.name,
-                        "ClickHouse",
-                        "clickhouse",
-                        values,
-                    )?,
+                    mapping: decide_values(values)?,
                 },
             )),
             (
@@ -1190,9 +1170,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 Model::ClientPostgres(client),
             ) => EmitterConnectorPlan::Postgres(PostgresEmitterPlan::Table(
                 PostgresTableEmitterPlan {
-                    batch: emitter
-                        .batch
-                        .verified("the registry checked this entity's required BATCH declaration"),
+                    batch: required_batch(),
                     client: EmitterClientSpec::declared(
                         expected,
                         &client.name,
@@ -1201,13 +1179,8 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     )?,
                     pool: client.pool,
                     table: table.clone(),
-                    mapping: MappedValuesPlan::decide(
-                        &emitter.name,
-                        "Postgres",
-                        "postgres",
-                        values,
-                    )?,
-                    conflict_action: postgres_conflict_action(conflict_action),
+                    mapping: decide_values(values)?,
+                    conflict_action: conflict_action.clone(),
                 },
             )),
             (
@@ -1220,9 +1193,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 })),
                 Model::ClientMySql(client),
             ) => EmitterConnectorPlan::MySql(MySqlEmitterPlan::Table(MySqlTableEmitterPlan {
-                batch: emitter
-                    .batch
-                    .verified("the registry checked this entity's required BATCH declaration"),
+                batch: required_batch(),
                 client: EmitterClientSpec::declared(
                     expected,
                     &client.name,
@@ -1231,8 +1202,8 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 )?,
                 pool: client.pool,
                 table: table.clone(),
-                mapping: MappedValuesPlan::decide(&emitter.name, "MySQL", "mysql", values)?,
-                conflict_action: mysql_conflict_action(conflict_action),
+                mapping: decide_values(values)?,
+                conflict_action: conflict_action.clone(),
             })),
             (
                 EmitterEntity::MongoDb(MongoDbEmitter::Collection(MongoDbCollectionEmitter {
@@ -1245,9 +1216,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 Model::ClientMongoDb(client),
             ) => EmitterConnectorPlan::MongoDb(MongoDbEmitterPlan::Collection(
                 MongoDbCollectionEmitterPlan {
-                    batch: emitter
-                        .batch
-                        .verified("the registry checked this entity's required BATCH declaration"),
+                    batch: required_batch(),
                     client: EmitterClientSpec::declared(
                         expected,
                         &client.name,
@@ -1256,8 +1225,8 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     )?,
                     pool: client.pool,
                     collection: collection.clone(),
-                    mapping: MappedValuesPlan::decide(&emitter.name, "MongoDB", "mongodb", values)?,
-                    conflict_action: mongodb_conflict_action(conflict_action),
+                    mapping: decide_values(values)?,
+                    conflict_action: conflict_action.clone(),
                 },
             )),
             (
@@ -1285,12 +1254,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                         catalog,
                         table: table.clone(),
                         namespace: namespace.clone(),
-                        mapping: MappedValuesPlan::decide(
-                            &emitter.name,
-                            "Iceberg",
-                            "iceberg",
-                            values,
-                        )?,
+                        mapping: decide_values(values)?,
                         location: location.clone(),
                         commit: iceberg_commit_policy(emitter, commit_each, max_commit_size)?,
                     },
@@ -1303,11 +1267,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
             }
         };
         Ok(Self {
-            label: emitter_plan
-                .kind()
-                .connector()
-                .keyword()
-                .to_ascii_lowercase(),
+            label: label.namespace,
             retry_policy,
             give_up_after,
             lost_in_flight,
@@ -1488,47 +1448,7 @@ macro_rules! declared_publication {
                     window,
                     ack_timeout,
                     ..
-                } => Ok(BrokerPublication::Ack {
-                    window: *window,
-                    ack_timeout: decide_ack_timeout(ack_timeout)?,
-                }),
-            }
-        }
-    };
-}
-declared_publication!(decide_kafka_publication, KafkaTopicPublishingMode);
-declared_publication!(decide_pulsar_publication, PulsarTopicPublishingMode);
-
-/// The confirmation window and timeout an acknowledging publishing mode declares.
-fn decide_ack_confirmation(
-    window: &AckWindow,
-    ack_timeout: &str,
-) -> Result<AckConfirmation, Report<EmitterStartPlanError>> {
-    let timeout = decide_ack_timeout(ack_timeout)?;
-    let max_in_flight = match window {
-        AckWindow::Sequential => NonZeroUsize::MIN,
-        AckWindow::Parallel { max } => NonZeroUsize::new(max.get().arch_into())
-            .assured("the configured non-zero ACK window fits the supported target pointer width"),
-    };
-    Ok(AckConfirmation {
-        max_in_flight,
-        timeout,
-    })
-}
-
-/// Converts each broker entity's closed policy into the connector's delivery plan.
-macro_rules! broker_publication {
-    ($function:ident, $Mode:ident) => {
-        fn $function(
-            mode: &nervix_models::$Mode,
-        ) -> Result<BrokerPublishingMode, Report<EmitterStartPlanError>> {
-            match mode {
-                nervix_models::$Mode::NoAck { .. } => Ok(BrokerPublishingMode::NoAck),
-                nervix_models::$Mode::Ack {
-                    window,
-                    ack_timeout,
-                    ..
-                } => Ok(BrokerPublishingMode::Ack(decide_ack_confirmation(
+                } => Ok(BrokerPublication::Ack(decide_publication_confirmation(
                     window,
                     ack_timeout,
                 )?)),
@@ -1536,20 +1456,33 @@ macro_rules! broker_publication {
         }
     };
 }
-broker_publication!(decide_rabbitmq_publication, RabbitMqQueuePublishingMode);
-broker_publication!(
+declared_publication!(decide_kafka_publication, KafkaTopicPublishingMode);
+declared_publication!(decide_pulsar_publication, PulsarTopicPublishingMode);
+declared_publication!(decide_rabbitmq_publication, RabbitMqQueuePublishingMode);
+declared_publication!(
     decide_rabbitmq_exchange_publication,
     RabbitMqExchangePublishingMode
 );
 
+/// The confirmation window and timeout an acknowledging publishing mode declares.
+fn decide_publication_confirmation(
+    window: &AckWindow,
+    ack_timeout: &str,
+) -> Result<PublicationConfirmation, Report<EmitterStartPlanError>> {
+    Ok(PublicationConfirmation {
+        window: *window,
+        timeout: decide_ack_timeout(ack_timeout)?,
+    })
+}
+
 /// The quality of service an MQTT `destination` publishes at, with the confirmation its mode
 /// declares for an answered one. The plan holds both in one value, so a pairing the declaration
 /// refuses has no plan.
-fn decide_mqtt_publishing_mode(
+fn decide_mqtt_publication(
     destination: &MqttTopicEmitter,
-) -> Result<MqttPublishingMode, Report<EmitterStartPlanError>> {
+) -> Result<MqttPublication, Report<EmitterStartPlanError>> {
     match (destination.qos, &destination.mode) {
-        (MqttQos::Qos0, MqttTopicPublishingMode::NoAck { .. }) => Ok(MqttPublishingMode::Qos0),
+        (MqttQos::Qos0, MqttTopicPublishingMode::NoAck { .. }) => Ok(MqttPublication::Qos0),
         (
             MqttQos::Qos1,
             MqttTopicPublishingMode::Ack {
@@ -1558,8 +1491,8 @@ fn decide_mqtt_publishing_mode(
                 ..
             },
         ) => {
-            let confirmation = decide_ack_confirmation(window, ack_timeout)?;
-            Ok(MqttPublishingMode::Qos1(confirmation))
+            let confirmation = decide_publication_confirmation(window, ack_timeout)?;
+            Ok(MqttPublication::Qos1(confirmation))
         }
         (
             MqttQos::Qos2,
@@ -1569,8 +1502,8 @@ fn decide_mqtt_publishing_mode(
                 ..
             },
         ) => {
-            let confirmation = decide_ack_confirmation(window, ack_timeout)?;
-            Ok(MqttPublishingMode::Qos2(confirmation))
+            let confirmation = decide_publication_confirmation(window, ack_timeout)?;
+            Ok(MqttPublication::Qos2(confirmation))
         }
         (MqttQos::Qos0, MqttTopicPublishingMode::Ack { .. })
         | (MqttQos::Qos1 | MqttQos::Qos2, MqttTopicPublishingMode::NoAck { .. }) => {

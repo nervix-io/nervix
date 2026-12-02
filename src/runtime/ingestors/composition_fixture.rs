@@ -16,13 +16,13 @@
 
 use std::marker::PhantomData;
 
-use nervix_connector::{IngestorConnector, IngestorHost};
+use nervix_connector::{IngestorAckPolicy, IngestorConnector, IngestorHost, ParsedRetryPolicy};
 use nervix_connector_fake::{
     FakeEntityIngestor, FakeIngestor, FakeIngestorEntity, FakeIngestorPlan, FakeMessage,
 };
 use nervix_models::{
-    CreateClientZeroMq, DomainClockPeriod, IngestAcknowledgement, IngestQuiesceMode,
-    ProcessorOutputs, RetryPolicy, ZeroMqIngestMode, ZeroMqIngestor, ZeroMqPullIngestor,
+    CreateClientZeroMq, DomainClockPeriod, IngestQuiesceMode, ProcessorOutputs, ZeroMqIngestMode,
+    ZeroMqIngestor, ZeroMqPullIngestor,
 };
 
 use super::{
@@ -71,7 +71,6 @@ pub(super) struct FakeStartPlan<E, L> {
     instances: NonZeroU64,
     mode: FakeMode,
     offsets: FakeOffsets,
-    retry: RetryPolicy,
     every: DomainClockPeriod,
     composed: PhantomData<(E, fn() -> L)>,
 }
@@ -93,10 +92,6 @@ impl<E, L> FakeStartPlan<E, L> {
             instances,
             mode: FakeMode::NoAck,
             offsets: FakeOffsets::Transport,
-            retry: RetryPolicy {
-                backoff: "10ms".to_string(),
-                max_backoff: "100ms".to_string(),
-            },
             every: "1s"
                 .parse()
                 .assured("the fixture cadence is a positive duration"),
@@ -139,12 +134,15 @@ where
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+    fn acknowledgement(&self) -> IngestorAckPolicy {
         match self.mode {
-            FakeMode::NoAck => IngestAcknowledgement::Unacknowledged,
-            FakeMode::AckSequential => IngestAcknowledgement::Sequential {
-                timeout: "30s",
-                retry: &self.retry,
+            FakeMode::NoAck => IngestorAckPolicy::None,
+            FakeMode::AckSequential => IngestorAckPolicy::Sequential {
+                timeout: Duration::from_secs(30),
+                retry: ParsedRetryPolicy {
+                    backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(100),
+                },
             },
         }
     }

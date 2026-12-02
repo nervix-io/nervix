@@ -14,15 +14,19 @@ use std::time::Duration;
 
 use error_stack::Report;
 use nervix_connector::{NoIngestHeaders, RetainedIngestHeaders};
+use nervix_jaq::StatefulJaqProgram;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::sync::{Arc, oneshot};
 
 use super::*;
+use crate::UnsatisfiedMatchers;
 
 fn timeout_failure() -> Report<WebsocketSignalingError> {
+    let ready =
+        Arc::new(StatefulJaqProgram::compile(".ready").assured("the fixture program compiles"));
     Report::new(WebsocketSignalingError::Timeout {
         timeout: Duration::from_secs(1),
-        unsatisfied: vec![".ready".to_string()],
+        unsatisfied: UnsatisfiedMatchers::waited_for(&[&ready]),
     })
 }
 
