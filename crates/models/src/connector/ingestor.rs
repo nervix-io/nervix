@@ -34,7 +34,7 @@ use strum::{AsRefStr, EnumIter};
 
 use super::{
     ChoiceRequirement, ClientIngestorAlteration, ClientIngestorEntity, DeclaredBounds,
-    ExternalOutcomeDeclaration, HeaderModel, HttpIngestor, HttpIngestorEntity,
+    ExternalAnswers, ExternalOutcomeDeclaration, HeaderModel, HttpIngestor, HttpIngestorEntity,
     HttpRequestIngestorAlteration, IngestorHostPolicy, KafkaIngestor, KafkaIngestorEntity,
     KafkaTopicIngestorAlteration, LocatorDeclaration, MqttIngestor, MqttIngestorEntity,
     MqttTopicIngestorAlteration, NatsIngestor, NatsIngestorEntity, NatsSubjectIngestorAlteration,
@@ -826,6 +826,11 @@ pub trait IngestorDeclaration {
     /// entity that declares none.
     const EXTERNAL_OUTCOMES: &'static [ExternalOutcomeDeclaration] = &[];
 
+    /// Whether this entity's outside system answers its connector at all. An entity whose
+    /// transport carries no answer declares [`ExternalAnswers::None`] and, having nothing to
+    /// classify, no external outcome.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
+
     /// Whether this ingestor can honor `quiesce`, as its entity declares.
     fn supports_quiesce(&self, quiesce: &IngestQuiesceMode) -> bool
     where
@@ -979,6 +984,9 @@ pub trait IngestorEntityMetadata {
 
     /// The outcomes the entity declares for specific answers of its outside system.
     fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
+
+    /// Whether the entity's outside system answers its connector at all.
+    fn external_answers(&self) -> ExternalAnswers;
 }
 
 entity_union! {
@@ -1068,6 +1076,11 @@ impl IngestorEntityKind {
     /// The outcomes this pair declares for specific answers of its outside system.
     pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
         self.entity().external_outcomes()
+    }
+
+    /// Whether this pair's outside system answers its connector at all.
+    pub fn external_answers(self) -> ExternalAnswers {
+        self.entity().external_answers()
     }
 
     /// The key a form identifies this pair by: its phrase in lower case, joined by a hyphen.

@@ -394,3 +394,53 @@ async fn a_send_without_timeout_ms_waits_for_its_peer_to_read() {
     let received = reader.await.assured("the peer read the whole message");
     assert_eq!(received, LARGER_THAN_THE_CONNECTION);
 }
+
+/// The entity declares that its peer answers nothing, which the emitter keeps: a bind its address
+/// refuses and a send its peer never takes are transient failures, and once its socket is ready the
+/// host's verification hook has no entity to look up.
+#[nervix_primitives::test]
+async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifies_nothing() {
+    assert_eq!(
+        ZeroMqPushEmitter::KIND.external_answers(),
+        nervix_models::ExternalAnswers::None
+    );
+    let occupied = TcpListener::bind("127.0.0.1:0")
+        .await
+        .assured("a loopback TCP port is available");
+    let address = occupied.local_addr().assured("the listener is bound");
+    let address = format!("tcp://{address}");
+    let mut emitter = prepared(&[("addr", &address), ("bind", "true")])
+        .await
+        .assured("opening prepares the occupied address without binding it");
+    let resumed = timeout(READ_BOUND, emitter.resume())
+        .await
+        .assured("the occupied bind returns");
+    let Err(refused) = resumed else {
+        panic!("another listener owns the configured address");
+    };
+    assert_eq!(
+        refused.current_context().outcome(),
+        nervix_models::ConnectorOutcome::Transient
+    );
+
+    drop(occupied);
+    timeout(READ_BOUND, emitter.resume())
+        .await
+        .assured("the released address can be bound")
+        .assured("the retained owner resumes without opening again");
+    assert!(
+        emitter.verify_entity().is_none(),
+        "a socket address names no entity the emitter could look up"
+    );
+    // A bound socket with no connected peer cannot hand the frame to anyone, so the send fails.
+    let outcome = publish(&mut emitter, 1).await;
+    let failure = outcome
+        .infrastructure_error
+        .assured("a send with no connected peer fails the publish");
+    assert!(outcome.rejected.is_empty(), "the peer rejects no record");
+    assert_eq!(
+        failure.current_context().outcome(),
+        nervix_models::ConnectorOutcome::Transient
+    );
+    emitter.close().await.assured("the bound socket closes");
+}

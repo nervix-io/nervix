@@ -406,4 +406,55 @@ mod tests {
             "the rendered chain carries the driver's cause '{source}': {rendered}"
         );
     }
+
+    /// The entity declares that its peers answer nothing, which the ingestor keeps: a bind its
+    /// address refuses is a transient failure, and once its socket is ready the host's verification
+    /// hook has no entity to look up.
+    #[nervix_primitives::test]
+    async fn a_pull_ingestor_whose_peers_answer_nothing_fails_transiently_and_verifies_nothing() {
+        const BIND_BOUND: Duration = Duration::from_secs(60);
+        assert_eq!(
+            <ZeroMqPullIngestor as IngestorConnector>::KIND.external_answers(),
+            nervix_models::ExternalAnswers::None
+        );
+        let Ok(holder) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await else {
+            panic!("loopback has no free ephemeral port");
+        };
+        let Ok(taken) = holder.local_addr() else {
+            panic!("a bound listener has no address");
+        };
+        let plan = ZeroMqPullIngestorPlan::new(vec![
+            entry("addr", &format!("tcp://{taken}")),
+            entry("bind", "true"),
+        ]);
+        let host = FakeIngestorHost::default().host();
+        let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
+            .await
+            .assured("opening a plan completes without waiting for the socket")
+            .assured("opening a plan needs no free port");
+
+        let refused = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a bind to an occupied loopback port returns")
+            .expect_err("the first listener still holds the port");
+        assert_eq!(
+            refused.current_context().outcome(),
+            nervix_models::ConnectorOutcome::Transient
+        );
+
+        drop(holder);
+        let resumed = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a loopback bind completes")
+            .assured("the retained ingestor can bind once the port is free");
+        assert_eq!(resumed, IngestorResume::Ready);
+        assert!(
+            ingestor.verify_entity(&host).is_none(),
+            "a socket address names no entity the ingestor could look up"
+        );
+        ingestor
+            .close()
+            .await
+            .assured("the ingestor can close its socket");
+    }
 }
