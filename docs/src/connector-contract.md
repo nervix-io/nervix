@@ -2854,6 +2854,12 @@ owns their families and inspection.
 
 ## Emitter boundary
 
+The [internal-batch host](./emitter-batching.md) owns ordered packing, exact size subdivision,
+the source membership of each prepared payload, and the retry limits on work it holds. The
+emitter role supplies its grouping rules and connector adapter, then confirms the source or routes
+a failure when the adapter answers or a retry limit is reached. A query role can hold and retry
+its requests in the same host while handling their result rows itself.
+
 Each committed domain schedule becomes one complete typed execution revision before it reaches the
 host. That revision carries placement, entrypoint and emitter plans, and the exact ownership-handoff
 fingerprint of the committed schedule. It decides one typed emitter execution plan per scheduled
