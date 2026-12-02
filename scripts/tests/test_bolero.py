@@ -513,6 +513,7 @@ class InventoryTests(unittest.TestCase):
             "sentry-emitter-plan",
             "http-poll-response-headers",
             "http-emitter-requests",
+            "mqtt-ingestor-plan",
             "mqtt-publish-packets",
             "mqtt-publish-properties",
             "mqtt-publish-metadata",
