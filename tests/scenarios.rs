@@ -135,14 +135,14 @@ use crate::common::{
     cluster::{
         AcknowledgedHttpPublisher, BrokerMessage, BrokerObserver, BrokerRecordTime, Cluster,
         CommandHold, DOMAIN_CLOCK_AUTHORITY_OBSERVATION_TIMEOUT, HttpsPublishLoopOutcome,
-        InterconnectCredentialFault, JoinAttempt, PulsarMessageTimes, RejoinAttempt,
+        InterconnectCredentialFault, JoinAttempt, PulsarMessageTimes, RedisDenial, RejoinAttempt,
         TEST_AUTH_PASSWORD, TEST_AUTH_USERNAME, TestClusterConfig, TestSession, TypedBrokerHeader,
         WebsocketExchangeAction, assert_kafka_consumer_group_next_offset_through,
         bind_rabbitmq_queue, client_connect_options, client_domain, command_connect_options,
-        create_redis_user_without_channels, delete_rabbitmq_queue, delete_sqs_queue,
-        dev_tls_ca_path, ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue,
-        observe_kafka_through, observe_sqs, observe_sqs_fifo_without_content_deduplication,
-        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
+        create_redis_user, delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path,
+        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
+        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through,
+        publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -154,8 +154,8 @@ use crate::common::{
         ICEBERG_REST_ADDR, KAFKA_ADDR, KAFKA_DOCKER_ADDR, KAFKA_DOCKER_NETWORK, MOCK_HTTP_ADDR,
         MOCK_WS_ADDR, MOCK_WSS_ADDR, MONGODB_ADDR, MONGODB_MTLS_ADDR, MONGODB_REPLICA_SET_ADDR,
         MONGODB_TLS_ADDR, MQTT_ADDR, MQTT_TLS_ADDR, MYSQL_ADDR, MYSQL_TLS_ADDR, NATS_ADDR,
-        PULSAR_ADDR, RABBITMQ_ADDR, RABBITMQ_TLS_ADDR, REDIS_ADDR, REDIS_TLS_ADDR, RUSTFS_ADDR,
-        SQS_ENDPOINT, SQS_TLS_ENDPOINT, TestDependencies,
+        PULSAR_ADDR, RABBITMQ_ADDR, RABBITMQ_TLS_ADDR, REDIS_ADDR, REDIS_REQUIRED_PASSWORD_ADDR,
+        REDIS_TLS_ADDR, RUSTFS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT, TestDependencies,
     },
     grpc_receiver::{CapturedCall, GrpcAnswer, GrpcReceiver},
     http_proxy::{HttpProxy, PROXY_STOP_BUDGET},
@@ -30791,12 +30791,61 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
 #[given(expr = "a Redis user that may publish to no channel connects at placeholder {string}")]
 async fn given_redis_user_without_channels(world: &mut ScenarioWorld, placeholder: String) {
     initialize_scenario_identity(world);
-    let user = format!("no-channels-{}", world.test_id);
+    let address = scenario_redis_user(world, "no-channels", RedisDenial::EveryChannel).await;
+    world.placeholders.insert(placeholder, address);
+}
+
+/// The address that logs in as the scenario's own user `label`, created with `denial`.
+async fn scenario_redis_user(world: &ScenarioWorld, label: &str, denial: RedisDenial) -> String {
+    let user = format!("{label}-{}", world.test_id);
     let password = format!("password-{}", world.test_id);
-    let address =
-        create_redis_user_without_channels(world.dependencies.endpoints(), &user, &password)
-            .await
-            .unwrap_or_else(|error| panic!("failed to create Redis user '{user}': {error}"));
+    create_redis_user(world.dependencies.endpoints(), &user, &password, denial)
+        .await
+        .unwrap_or_else(|error| panic!("failed to create Redis user '{user}': {error}"))
+}
+
+/// A server's refusal of a client before the client's first publish or subscription, arranged by
+/// name, and the address that meets it. Every server is one the scenarios share.
+#[given(expr = "a Redis client refused for its {string} connects at placeholder {string}")]
+async fn given_redis_client_refused_for(
+    world: &mut ScenarioWorld,
+    refusal: String,
+    placeholder: String,
+) {
+    initialize_scenario_identity(world);
+    let started = match refusal.as_str() {
+        "missing password" => {
+            world
+                .dependencies
+                .start_redis_that_requires_a_password(&world.test_id)
+                .await
+        }
+        _ => world.dependencies.start_redis(&world.test_id).await,
+    };
+    started.expect("the Redis test container should start");
+    refresh_dependency_configuration(world);
+    let address = match refusal.as_str() {
+        "missing password" => started_dependency(world, REDIS_REQUIRED_PASSWORD_ADDR),
+        "PING permission" => {
+            let denial = RedisDenial::Command("ping".to_string());
+            scenario_redis_user(world, "no-ping", denial).await
+        }
+        "SELECT permission" => {
+            let denial = RedisDenial::Command("select".to_string());
+            let address = scenario_redis_user(world, "no-select", denial).await;
+            let mut url = url::Url::parse(&address).expect("the test user's address is a URL");
+            url.set_path("/1");
+            url.into()
+        }
+        "needless password" => {
+            let plain = started_dependency(world, REDIS_ADDR);
+            let mut url = url::Url::parse(&plain).expect("the Redis address is a URL");
+            url.set_password(Some("needless-password"))
+                .expect("a Redis URL supports a password");
+            url.into()
+        }
+        _ => panic!("no Redis refusal is named '{refusal}'"),
+    };
     world.placeholders.insert(placeholder, address);
 }
 

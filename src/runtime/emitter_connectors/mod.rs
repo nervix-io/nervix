@@ -127,7 +127,7 @@ mod tests {
         EmitterOpenError, EmitterStartResult, ParsedRetryPolicy, ResolvedClientConfig,
     };
     use nervix_connector_fake::{EmitterLifecycleOperation, FakeEmitter, Records, Rows};
-    use nervix_models::ClientConfigEntry;
+    use nervix_models::{ClientConfigEntry, ConnectorKind};
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::{
@@ -185,11 +185,10 @@ mod tests {
             *error.current_context(),
             EmitterRuntimeError::InitializeConnector
         );
+        let connector = ConnectorKind::Sentry.keyword();
         assert_eq!(
             error.downcast_ref::<EmitterOpenError>(),
-            Some(&EmitterOpenError::InvalidConfiguration {
-                connector: "sentry"
-            })
+            Some(&EmitterOpenError::InvalidConfiguration { connector })
         );
         assert!(
             crate::runtime::emitter_publishing::EmitterConnectorState::refuses_configuration(
@@ -197,7 +196,7 @@ mod tests {
             )
         );
         let reason = emitter_error_message(&error);
-        assert_eq!(reason, "invalid sentry emitter configuration");
+        assert_eq!(reason, format!("invalid {connector} emitter configuration"));
         assert!(
             !format!("{error:#}").contains("private-key"),
             "a refused DSN is never shown: {error:#}"

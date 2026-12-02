@@ -42,6 +42,9 @@ struct Answers {
     publish_sequence: &'static [&'static [u8]],
 }
 
+/// A `PING` refused for a missing login.
+pub(crate) const NO_LOGIN: &[u8] = b"-NOAUTH Authentication required.\r\n";
+
 /// What Redis answers a `PING`.
 const PONG: &[u8] = b"+PONG\r\n";
 

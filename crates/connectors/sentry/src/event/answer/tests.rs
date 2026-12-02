@@ -223,14 +223,13 @@ fn bolero_answers_settle_their_event_as_their_status_is_declared() {
                 }
             };
 
+            let connector = nervix_models::ConnectorKind::Sentry.keyword();
             let context = match outcome {
-                ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
-                    connector: "sentry",
-                },
+                ConnectorOutcome::Misconfiguration => {
+                    EmitterWriteError::Misconfigured { connector }
+                }
                 ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
-                    EmitterWriteError::Publish {
-                        connector: "sentry",
-                    }
+                    EmitterWriteError::Publish { connector }
                 }
             };
             assert_eq!(failure.current_context(), &context);
