@@ -3739,6 +3739,14 @@ A few soak entries need explanation:
   cut to rest once more and arrive, which an image whose stop is graceful does not need, so the
   budget holds either image with room to spare. The first runs on the CI worker against the image
   of the fix measure it again.
+- **`correlator-comparison`.** The chaos reproduction of [Error Handling
+  06](https://app.clickup.com/t/86bd54e26), so a correlator that loses its waiting records or
+  refuses its pairs cannot return unnoticed. It joins shard 17 with 12 minutes. On a developer
+  worker, runs against the image of the fix took under eight minutes, of which about three and a
+  half went to the verifier self-check that a suite runs once for every entry. Runs against the
+  image of the base revision took under ten, more than five of them the wait for sources that never
+  settle there, so the budget holds either image. The first runs on the CI worker against the image
+  of the fix measure it again.
 - **Shard 18.** The [node-settings](#node-setting-changes) entries of smoke shard 7, with the same
   estimated budgets, so the soak still runs every delivered scenario.
 
