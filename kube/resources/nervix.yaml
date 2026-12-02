@@ -341,7 +341,7 @@ spec:
                   fieldPath: status.hostIP
             - name: RUST_LOG
               value: info,nervix=info
-            # Tags every node of this example carries in its record; DESCRIBE CLUSTER prints them.
+            # Every node in this standalone example announces the same tag. Read it with SHOW NODES.
             - name: NERVIX_NODE_TAGS
               value: deployment=kube-example
             # The startup preflight refuses resource quotas the 5Gi data volume cannot hold.
