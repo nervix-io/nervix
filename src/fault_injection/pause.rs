@@ -7,7 +7,10 @@
 //! - **Must not know.** Fault selection, runtime ownership, schedules or product policy.
 
 use meticulous::ResultExt as _;
-use nervix_primitives::sync::{atomic::AtomicBool, watch};
+use nervix_primitives::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    watch,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct TestPauseState {
@@ -22,18 +25,43 @@ pub(super) struct TestPause {
     /// Command pauses are one-shot: later matching requests must be able to drive the failure
     /// while the selected request remains at its barrier.
     pub(super) claimed: AtomicBool,
+    /// How many more arrivals the pause lets by before it holds one.
+    passing: AtomicUsize,
 }
 
 impl Default for TestPause {
     fn default() -> Self {
-        Self {
-            state: watch::channel(TestPauseState::default()).0,
-            claimed: AtomicBool::new(false),
-        }
+        Self::after(0)
     }
 }
 
 impl TestPause {
+    /// A pause that lets its first `passing` arrivals by.
+    pub(super) fn after(passing: usize) -> Self {
+        Self {
+            state: watch::channel(TestPauseState::default()).0,
+            claimed: AtomicBool::new(false),
+            passing: AtomicUsize::new(passing),
+        }
+    }
+
+    /// Whether the pause lets the arrival that asks by.
+    pub(super) fn lets_by(&self) -> bool {
+        let mut left = self.passing.load(Ordering::Acquire);
+        while let Some(fewer) = left.checked_sub(1) {
+            match self.passing.compare_exchange_weak(
+                left,
+                fewer,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(current) => left = current,
+            }
+        }
+        false
+    }
+
     pub(super) fn reach(&self) {
         self.state.send_modify(|state| state.reached = true);
     }

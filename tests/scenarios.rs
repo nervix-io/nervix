@@ -543,6 +543,7 @@ struct ScenarioWorld {
     /// The worker classes the scenario holds full, with each node's refusals once its class was
     /// full.
     worker_saturation: worker_saturation::SaturatedClasses,
+    whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
     unread_session: Option<session_protocol::UnreadSession>,
     /// A bounded next-row reader installed before the publication whose delay it measures.
