@@ -257,15 +257,13 @@ mod shuttle_tests;
 )]
 mod tests {
     #[cfg(not(feature = "shuttle"))]
-    use nervix_execution::ExecutionError;
-    use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor};
-    #[cfg(not(feature = "shuttle"))]
-    use nervix_primitives::{sync::oneshot, task::JoinHandle};
-
-    use super::{
-        super::tests::{open_store, open_store_on},
-        *,
+    use {
+        super::super::tests::open_store_on,
+        nervix_execution::{ADMISSION_TOKEN_BYTES, ExecutionError, Executor},
+        nervix_primitives::{sync::oneshot, task::JoinHandle},
     };
+
+    use super::{super::tests::open_store, *};
 
     /// How many writers ask for durability together.
     const WRITERS: u64 = 16;
@@ -299,7 +297,7 @@ mod tests {
             });
             has_started
                 .await
-                .expect("the holding job takes the only filesystem worker");
+                .expect("the holding job takes the only blocking thread");
             Self { release, holding }
         }
 
@@ -314,8 +312,7 @@ mod tests {
         }
     }
 
-    /// Writers that ask for durability before a synchronization starts share it instead of each
-    /// queuing one behind the storage workers: it covers every ticket issued before it started.
+    /// A synchronization covers every writer that asked for durability before it started.
     #[test]
     #[cfg(not(feature = "shuttle"))]
     fn writers_that_ask_before_a_synchronization_starts_share_it() {
@@ -339,7 +336,7 @@ mod tests {
             assert_eq!(
                 store.durability.rounds(),
                 0,
-                "a synchronization started while the only filesystem worker was held"
+                "a synchronization started while the only blocking thread was held"
             );
             held.release().await;
 
