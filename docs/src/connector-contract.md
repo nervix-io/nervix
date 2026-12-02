@@ -1336,6 +1336,14 @@ ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. 
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration
 refusal before either a PULL or PUSH socket opens; an omitted value selects connect.
 
+The shared ingestor and emitter hosts convert the resolved client settings to each ZeroMQ
+entity's plan. `open` prepares the connector and `resume` first tries to bind or connect its
+socket. A refused bind leaves the connector available for another resume. A PULL ingestor
+whose quiesce policy suspends it keeps its socket open and leaves unread messages with the
+transport. Its declared host policy flushes with the intake group, and the host waits for
+room before taking more messages. A failed PUSH send that left a frame partly written
+retires that socket, so the retained emitter resumes with a fresh socket for its next publish.
+
 The MySQL offline check also applies the vocabulary's pooled-client reserved-key declaration to
 URL query parameters. A pool override is a value-free refusal naming `POOL SIZE`, before storage
 or connection attempts; the host uses that same declaration for resolved configuration. MySQL's

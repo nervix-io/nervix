@@ -219,7 +219,7 @@ Feature: Redis emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    And Redis channel "bulk_{{test_id}}" is observed
+    And Redis channel "bulk_{{test_id}}" is observed on Redis with a one-MiB bulk limit
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64, note STRING );
@@ -240,7 +240,7 @@ Feature: Redis emission
         UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{redis_addr}}'
+        'addr' = '{{redis_small_bulk_limit_addr}}'
       };
       CREATE REDIS PUBSUB EMITTER published FROM events
         TO redis_main CHANNEL 'bulk_{{test_id}}'
