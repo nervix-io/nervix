@@ -185,7 +185,7 @@ Feature: Prometheus samples
       """
     And within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      connector PROMETHEUS refused the payload: prometheus ingestor could not decode one message it read: invalid Prometheus sample value
+      connector PROMETHEUS refused the payload: PROMETHEUS ingestor could not decode one message it read: invalid Prometheus sample value
       """
 
     Examples:
@@ -220,7 +220,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus query returned unsupported result type '<result_type>'
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus query returned unsupported result type '<result_type>'
       """
 
     Examples:
@@ -259,7 +259,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus query returned unsupported result type 'native histogram'
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus query returned unsupported result type 'native histogram'
       """
 
     Examples:
@@ -356,7 +356,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: invalid regular expression in label_replace(): (
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: invalid regular expression in label_replace(): (
       """
     And the last command output contains
       """
@@ -395,7 +395,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus query failed with HTTP status 503 Service Unavailable
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus query failed with HTTP status 503 Service Unavailable
       """
 
     Examples:
@@ -429,7 +429,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: failed to send Prometheus query
+      transient error: failed to read from PROMETHEUS ingestor: failed to send Prometheus query
       """
     And the last command output does not contain
       """

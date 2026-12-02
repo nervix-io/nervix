@@ -307,7 +307,8 @@ impl RedisPubSubIngestor {
         error: Report<RedisPubSubIngestorError>,
         operation: IngestorError,
     ) -> Report<IngestorError> {
-        if outcomes::misconfiguration(&error).is_some() {
+        let declared = Self::KIND.external_outcomes();
+        if outcomes::misconfiguration(declared, &error).is_some() {
             return error.change_context(IngestorError::Misconfigured {
                 connector: Self::KIND.connector().keyword(),
             });
