@@ -568,6 +568,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
         .apply(
             3,
             ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: creation,
                 mutation: None,
             },
@@ -625,6 +626,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
         .apply(
             5,
             ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: branch_transition,
                 mutation: Some(Box::new(lease.clone())),
             },
@@ -635,6 +637,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
         .apply(
             6,
             ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: rejected_transition,
                 mutation: None,
             },
@@ -650,6 +653,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
         .apply(
             7,
             ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: every_branch_transition,
                 mutation: Some(Box::new(lease)),
             },
@@ -696,6 +700,7 @@ async fn record_state_and_applied_position_recover_together_at_each_boundary() -
             .apply(
                 3,
                 ConsensusCommand::ChangeDomainSchedule {
+                    tenure: None,
                     change,
                     mutation: None,
                 },
@@ -2669,6 +2674,7 @@ async fn transaction_effect_progress_and_cleanup_recover_with_the_applied_positi
         let mut applying_impact = planned_step.impact.clone();
         *applying_impact.actual_mut() = nervix_models::ActualExecutionStepImpact::applying();
         let command = ConsensusCommand::AdvanceTransactionCommit {
+            tenure: None,
             id: "transaction".into(),
             expected_next_statement: 0,
             next_statement: 1,

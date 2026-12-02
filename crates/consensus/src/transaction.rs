@@ -23,7 +23,7 @@ use thiserror::Error;
 
 use crate::{
     DiagnosticSpan, DomainChange, DomainMutationLease, DomainMutationOwner, DomainReads,
-    TransactionReportArchive,
+    LeaderTenure, TransactionReportArchive,
 };
 
 #[derive(
@@ -342,6 +342,9 @@ pub struct TransactionCommitAdvance {
     pub result: TransactionStepResult,
     pub effect: Option<TransactionStepEffect>,
     pub completion: Option<TransactionOutcome>,
+    /// The leadership that took the hold of the planned move the step commits, when it commits
+    /// one; see [`crate::ConsensusCommand::AdvanceTransactionCommit`].
+    pub tenure: Option<LeaderTenure>,
 }
 
 #[derive(

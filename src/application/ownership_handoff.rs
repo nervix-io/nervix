@@ -25,7 +25,10 @@ use std::{
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{DomainChange, DomainPlanningInputs};
+use nervix_consensus::{
+    ConsensusError, ConsensusTransactionError, DomainChange, DomainMutationLease,
+    DomainPlanningInputs, LeaderTenure, LeadershipObservation,
+};
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
@@ -51,7 +54,9 @@ use super::{
         ApplicationRevisionParticipants, ApplicationRevisionPhase, wait_for_application_revision,
     },
     domain_lifecycle::DomainAlterError,
-    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
+    entity_gate::{
+        ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, HoldSettlement,
+    },
     session_service::SessionServiceImpl,
     transaction::TransactionStepImpactRecorder,
 };
@@ -131,10 +136,100 @@ pub(in crate::application) struct PlannedOwnershipHandoff {
     participants: BTreeSet<ClusterNodeName>,
     preparations: ClusterOwnershipHandoffPreparations,
     gate: ClusterEntityGate,
+    /// The leadership that holds the move: the only one under which it may be committed.
+    tenure: LeaderTenure,
     pub(in crate::application) moves: Vec<PlannedOwnershipMove>,
     pub(in crate::application) started_at: nervix_primitives::time::Instant,
     preparation_deadline: nervix_primitives::time::Instant,
+    /// How long the command waits for the destinations to activate before it answers; the hold
+    /// itself has no limit.
     activation_deadline: nervix_primitives::time::Instant,
+    activation_bound: ActivationBound,
+}
+
+/// What bounds the wait for a committed move to activate on its destination.
+#[derive(Debug, Clone, Copy)]
+enum ActivationBound {
+    /// This long after the commit, whatever the move's earlier phases took.
+    AfterCommit(Duration),
+    /// The deadline a stopping node set for the whole move when it began.
+    WholeMove,
+}
+
+impl PlannedOwnershipHandoff {
+    /// The leadership that holds the move, which the schedule write that commits it carries.
+    pub(in crate::application) const fn tenure(&self) -> &LeaderTenure {
+        &self.tenure
+    }
+
+    /// Records that the schedule of the move may be proposed from now on, so nothing ends the hold
+    /// before what became of it is settled.
+    fn mark_proposed(&mut self) {
+        self.preparations.mark_publication_may_be_in_flight();
+        self.gate
+            .settle(HoldSettlement::Proposed(self.tenure.clone()));
+    }
+
+    /// Records that the schedule of the move is committed at `revision` or before it, so a
+    /// participant ends its hold only once it runs what is committed there.
+    fn mark_committed(&mut self, revision: u64) {
+        self.gate.settle(HoldSettlement::SettledAt(revision));
+        if let ActivationBound::AfterCommit(phase) = self.activation_bound
+            && let Some(deadline) = nervix_primitives::time::Instant::now().checked_add(phase)
+        {
+            self.activation_deadline = deadline;
+        }
+    }
+}
+
+/// What is known of a planned move's schedule write once it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum PlannedMoveCommit {
+    /// The write took no effect and never will, so the hold may be released at once.
+    NotRecorded,
+    /// The write may still be recorded, so the hold lasts until that is settled: the source may not
+    /// move past the state the move copies.
+    MayBeRecorded,
+}
+
+impl PlannedMoveCommit {
+    /// What a schedule write that consensus did not accept says about the move.
+    pub(in crate::application) fn of_failed_write(error: &Report<ConsensusError>) -> Self {
+        Self::of_refusal(error.current_context())
+    }
+
+    /// What a failed attempt to commit a move says about it: the refusal of the schedule write
+    /// beneath the report, or that nothing was written.
+    pub(in crate::application) fn of_failed_commit<C>(error: &Report<C>) -> Self {
+        match error.downcast_ref::<ConsensusError>() {
+            Some(refusal) => Self::of_refusal(refusal),
+            None => Self::NotRecorded,
+        }
+    }
+
+    /// What a failed transaction step that commits a move says about it.
+    pub(in crate::application) fn of_failed_transaction_step<C>(error: &Report<C>) -> Self {
+        match error.downcast_ref::<ConsensusTransactionError>() {
+            // The state machine applied the proposal and refused it.
+            Some(ConsensusTransactionError::Mutation(_)) => Self::NotRecorded,
+            Some(ConsensusTransactionError::InvalidResponse) => Self::MayBeRecorded,
+            Some(ConsensusTransactionError::Consensus) | None => Self::of_failed_commit(error),
+        }
+    }
+
+    fn of_refusal(error: &ConsensusError) -> Self {
+        match error {
+            // Refused by the state machine, or before the log held the entry.
+            ConsensusError::Conflict(_)
+            | ConsensusError::LogRetentionSaturated { .. }
+            | ConsensusError::LeadershipLost {
+                observed: LeadershipObservation::UnconfirmedLease { .. },
+            } => Self::NotRecorded,
+            // The entry may be in the log, whether another node leads now or the write's fate was
+            // lost with this node's leadership or storage.
+            _ => Self::MayBeRecorded,
+        }
+    }
 }
 
 /// What every capture and preparation request of one planned handoff carries.
@@ -1343,6 +1438,49 @@ impl SessionServiceImpl {
         .await
     }
 
+    /// Makes `change`, which commits `handoff`'s move when there is one, and then only under the
+    /// leadership that holds the move.
+    pub(in crate::application) async fn change_schedule_of_planned_move(
+        &self,
+        handoff: Option<&PlannedOwnershipHandoff>,
+        change: DomainChange,
+        mutation: Option<&DomainMutationLease>,
+    ) -> error_stack::Result<(), ConsensusError> {
+        match handoff {
+            Some(handoff) => {
+                self.inner
+                    .consensus
+                    .change_domain_schedule_of_planned_move(handoff.tenure(), change, mutation)
+                    .await
+            }
+            None => {
+                self.inner
+                    .consensus
+                    .change_domain_schedule(change, mutation)
+                    .await
+            }
+        }
+    }
+
+    /// The leadership under which this node coordinates a planned move of `domain`. Only the leader
+    /// coordinates one, and the move is committed only under this leadership.
+    fn planned_move_leadership(
+        &self,
+        domain: &DomainName,
+    ) -> Result<LeaderTenure, Report<DomainAlterError>> {
+        let local = self.inner.consensus.local_node_id();
+        match self.inner.consensus.current_leader_tenure() {
+            Some(tenure) if tenure.leader_id() == local => Ok(tenure),
+            Some(_) | None => Err(Report::new(DomainAlterError::EntityGate {
+                domain: domain.clone(),
+                operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                reason: "this node does not lead the cluster, so it cannot coordinate a planned \
+                         move"
+                    .to_string(),
+            })),
+        }
+    }
+
     async fn begin_planned_ownership_handoff_with_gate(
         &self,
         domain: &DomainName,
@@ -1359,6 +1497,7 @@ impl SessionServiceImpl {
         if moves.is_empty() {
             return Ok(None);
         }
+        let tenure = self.planned_move_leadership(domain)?;
         let current = current
             .verified("an ownership move can only be derived from a current domain schedule");
         let planned = planned
@@ -1505,7 +1644,7 @@ impl SessionServiceImpl {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     participants: EntityGateParticipants::AvailableAmong(&participants),
                 },
-                activation_deadline,
+                preparation_deadline,
                 impact.clone(),
             ),
         )
@@ -1579,10 +1718,15 @@ impl SessionServiceImpl {
             participants,
             preparations,
             gate,
+            tenure,
             moves,
             started_at,
             preparation_deadline,
             activation_deadline,
+            activation_bound: match shutdown_budget {
+                Some(_) => ActivationBound::WholeMove,
+                None => ActivationBound::AfterCommit(phase_budget),
+            },
         };
         if let Err(reason) = self
             .verify_planned_ownership_handoff_incarnations(&handoff)
@@ -1598,9 +1742,9 @@ impl SessionServiceImpl {
                 );
             }
             self.abort_planned_ownership_handoff(
-                domain,
                 handoff,
                 impact.as_ref().map(|(impact, _)| *impact),
+                PlannedMoveCommit::NotRecorded,
             )
             .await;
             return Err(Report::new(DomainAlterError::EntityGate {
@@ -1620,9 +1764,9 @@ impl SessionServiceImpl {
                 );
             }
             self.abort_planned_ownership_handoff(
-                domain,
                 handoff,
                 impact.as_ref().map(|(impact, _)| *impact),
+                PlannedMoveCommit::NotRecorded,
             )
             .await;
             // The typed cause stays beneath the gate failure, so a coordinator that plans the
@@ -1634,7 +1778,7 @@ impl SessionServiceImpl {
                 reason: message,
             }));
         }
-        handoff.preparations.mark_publication_may_be_in_flight();
+        handoff.mark_proposed();
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -2242,6 +2386,11 @@ impl SessionServiceImpl {
         let _operation = self.inner.ownership_handoff_operations.lock().await;
         self.verify_ownership_handoff_coordinator(&request.coordination)
             .await?;
+        self.end_ownership_holds_of_former_coordinators(
+            &request.coordination,
+            request.authoritative_revision,
+        )
+        .await;
         let schedule = self.inner.consensus.current_schedule().await;
         let revision_plan = PlannedClusterRevision::between(None, &schedule)
             .map_err(|error| OwnershipHandoffError::schedule(format!("{error:#}")))?;
@@ -2507,11 +2656,15 @@ impl SessionServiceImpl {
         }
     }
 
+    /// Gives up a planned move whose schedule was not committed, as far as this node knows.
+    ///
+    /// A move whose write may still be recorded keeps its hold until that is settled, so its source
+    /// never moves past the state the move copies while the write may be recorded.
     pub(in crate::application) async fn abort_planned_ownership_handoff(
         &self,
-        _domain: &DomainName,
         mut handoff: PlannedOwnershipHandoff,
         impact: Option<&TransactionStepImpactRecorder>,
+        commit: PlannedMoveCommit,
     ) {
         if handoff.preparations.publication_may_be_in_flight {
             handoff.preparations.schedule_remaining_cleanup();
@@ -2519,448 +2672,15 @@ impl SessionServiceImpl {
             self.discard_attempted_ownership_handoff_preparations(&mut handoff.preparations)
                 .await;
         }
+        if commit == PlannedMoveCommit::NotRecorded {
+            handoff.gate.settle(HoldSettlement::Unproposed);
+        }
         self.release_cluster_entity_gates_recording(handoff.gate, impact)
             .await;
     }
-
-    pub(in crate::application) async fn activate_local_ownership_handoff_state(
-        &self,
-        request: &RemoteActivateOwnershipHandoffStateRequest,
-    ) -> OwnershipHandoffResult<()> {
-        let deadline = nervix_primitives::time::Instant::now()
-            .checked_add(request.activation_budget)
-            .ok_or_else(|| {
-                OwnershipHandoffError::deadline(
-                    "ownership handoff activation deadline exceeds the runtime instant range",
-                )
-            })?;
-        let activation = async {
-            if request.destination != *self.inner.consensus.local_node_id() {
-                return Err(OwnershipHandoffError::participant(format!(
-                    "ownership handoff for {} '{}' targets node '{}' but reached '{}'",
-                    request.entity.kind.as_str(),
-                    request.entity.identifier.as_str(),
-                    request.destination,
-                    self.inner.consensus.local_node_id()
-                )));
-            }
-            let current_incarnations = self.available_node_incarnations().await;
-            Self::verify_ownership_handoff_node_incarnation(
-                &current_incarnations,
-                &request.source,
-                request.source_incarnation,
-                "source",
-            )?;
-            Self::verify_ownership_handoff_node_incarnation(
-                &current_incarnations,
-                &request.destination,
-                request.destination_incarnation,
-                "destination",
-            )?;
-
-            let mut schedule_rx = self.inner.consensus.subscribe_schedule();
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let schedule = self.inner.consensus.current_schedule().await;
-                let current = schedule.domain(&request.domain).ok_or_else(|| {
-                    OwnershipHandoffError::schedule(format!(
-                        "domain '{}' has no committed schedule while activating ownership handoff",
-                        request.domain.as_str()
-                    ))
-                })?;
-                let moved = NodeUnitRef::new(request.entity.clone(), request.unit);
-                let fingerprints = ownership_fingerprints(current)?;
-                if fingerprints.target(&moved) == request.target_schedule_fingerprint {
-                    let node = current.node(&request.entity).ok_or_else(|| {
-                        OwnershipHandoffError::schedule(format!(
-                            "{} '{}' is absent from the ownership handoff target schedule",
-                            request.entity.kind.as_str(),
-                            request.entity.identifier.as_str()
-                        ))
-                    })?;
-                    if !node
-                        .placement
-                        .unit(request.unit)
-                        .is_some_and(|unit| unit.is_primary_on(&request.destination))
-                    {
-                        return Err(OwnershipHandoffError::participant(format!(
-                            "{} '{}' is not owned by destination node '{}' in the committed \
-                             target schedule",
-                            request.entity.kind.as_str(),
-                            request.entity.identifier.as_str(),
-                            request.destination
-                        )));
-                    }
-                    break;
-                }
-                if fingerprints.base(&moved) != request.base_schedule_fingerprint {
-                    return Err(OwnershipHandoffError::schedule(format!(
-                        "domain '{}' advanced to another ownership of {} '{}'{} before ownership \
-                         handoff activation",
-                        request.domain.as_str(),
-                        request.entity.kind.as_str(),
-                        request.entity.identifier.as_str(),
-                        request.unit.label_suffix(),
-                    )));
-                }
-                schedule_rx.changed().await.assured(
-                    "the consensus observer retains its schedule sender for the server lifetime",
-                );
-            }
-
-            self.inner
-                .runtime
-                .wait_for_ownership_handoff_activation(request)
-                .await
-        };
-
-        nervix_primitives::time::timeout_at(deadline, activation)
-            .await
-            .map_err(|_| {
-                OwnershipHandoffError::deadline(format!(
-                    "timed out waiting for {} '{}' to activate on node '{}'",
-                    request.entity.kind.as_str(),
-                    request.entity.identifier.as_str(),
-                    request.destination
-                ))
-            })?
-    }
-
-    async fn activate_planned_ownership_handoff(
-        &self,
-        domain: &DomainName,
-        handoff: &PlannedOwnershipHandoff,
-    ) -> OwnershipHandoffResult<()> {
-        self.verify_planned_ownership_handoff_incarnations(handoff)
-            .await?;
-        for moved in &handoff.moves {
-            nervix_primitives::task::consume_budget().await;
-            let source_incarnation = *handoff
-                .node_incarnations
-                .get(&moved.former_owner)
-                .verified("every planned former owner has a bound incarnation");
-            let destination_incarnation = *handoff
-                .node_incarnations
-                .get(&moved.destination)
-                .verified("every planned destination has a bound incarnation");
-            let remaining = handoff
-                .activation_deadline
-                .saturating_duration_since(nervix_primitives::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(OwnershipHandoffError::deadline(format!(
-                    "timed out waiting for {} '{}' to activate on node '{}'",
-                    moved.entity.kind.as_str(),
-                    moved.entity.identifier.as_str(),
-                    moved.destination
-                )));
-            }
-            let fingerprints = handoff.fingerprints.of_unit(&moved.entity, moved.unit);
-            let request = RemoteActivateOwnershipHandoffStateRequest {
-                coordination: handoff.gate.coordination.clone(),
-                operation_id: handoff.operation_id.clone(),
-                source: moved.former_owner.clone(),
-                destination: moved.destination.clone(),
-                source_incarnation,
-                destination_incarnation,
-                domain: domain.clone(),
-                unit: moved.unit,
-                entity: moved.entity.clone(),
-                base_schedule_fingerprint: fingerprints.base,
-                target_schedule_fingerprint: fingerprints.target,
-                activation_budget: remaining,
-            };
-            if request.destination == *self.inner.consensus.local_node_id() {
-                self.activate_local_ownership_handoff_state(&request)
-                    .await?;
-            } else {
-                let destination = request.destination.clone();
-                let response = self
-                    .inner
-                    .interconnect
-                    .request_by(
-                        &destination,
-                        request,
-                        nervix_interconnect::ExchangeDeadline::OperationCeiling(
-                            handoff.activation_deadline,
-                        ),
-                    )
-                    .await
-                    .change_context(OwnershipHandoffError::Transport(
-                        "ownership handoff activation".to_owned(),
-                    ))?;
-                response.map_err(OwnershipHandoffError::of_remote_rejection)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Waits until every live participant of `handoff`'s hold has prepared the committed runtime
-    /// revision, or a later one, within the handoff's activation deadline.
-    ///
-    /// The participants admit work into the moved unit, hold work it drains, or run it once it
-    /// activates, so each of them must route by the committed revision before its fence opens. A
-    /// node that runs none of the unit is not waited for: it completes the revision through its
-    /// own installation.
-    pub(in crate::application) async fn wait_for_ownership_handoff_participants(
-        &self,
-        handoff: &PlannedOwnershipHandoff,
-    ) -> Result<(), Report<crate::runtime::RuntimeError>> {
-        let revision = self.inner.consensus.current_runtime_revision().await;
-        wait_for_application_revision(
-            self.barrier_node(),
-            revision,
-            ApplicationRevisionPhase::RuntimePrepared,
-            ApplicationRevisionParticipants::LiveAmong(&handoff.participants),
-            handoff.activation_deadline,
-        )
-        .await
-        .map_err(|incomplete| incomplete.preparation_error(revision))
-    }
-
-    pub(in crate::application) async fn finish_planned_ownership_handoff(
-        &self,
-        domain: &DomainName,
-        mut handoff: PlannedOwnershipHandoff,
-        impact: Option<&TransactionStepImpactRecorder>,
-    ) -> OwnershipHandoffResult<()> {
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .pause_ownership_handoff_activation_if_armed(domain)
-            .await;
-        let activation = self
-            .activate_planned_ownership_handoff(domain, &handoff)
-            .await;
-        if let Err(error) = activation {
-            let hold_duration = handoff.started_at.elapsed();
-            let reason = format!("{error:#}");
-            for moved in &handoff.moves {
-                warn!(
-                    domain = domain.as_str(),
-                    kind = moved.entity.kind.as_ref(),
-                    name = moved.entity.identifier.as_str(),
-                    former_owner = %moved.former_owner,
-                    destination = %moved.destination,
-                    hold_duration_millis = hold_duration.as_millis(),
-                    promoted_replica = moved.promoted_replica,
-                    error = reason.as_str(),
-                    "planned ownership handoff destination did not confirm activation"
-                );
-            }
-            if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
-                impact.fail(
-                    attempt,
-                    nervix_models::ImpactDiagnosticKind::Ownership,
-                    reason,
-                );
-                impact.uncertain(
-                    attempt,
-                    nervix_models::ImpactDiagnosticKind::Recovery,
-                    "ownership gate remains held until every participant applies the move",
-                );
-            }
-            self.keep_planned_ownership_handoff_until_applied(domain, handoff);
-            return Err(error);
-        }
-        let hold_duration = handoff.started_at.elapsed();
-        for attempt in handoff.preparations.attempts.values() {
-            let moved = &attempt.moved;
-            info!(
-                domain = domain.as_str(),
-                kind = moved.entity.kind.as_ref(),
-                name = moved.entity.identifier.as_str(),
-                unit = ?moved.unit,
-                former_owner = %moved.former_owner,
-                destination = %moved.destination,
-                coordination = %handoff.preparations.coordination,
-                hold_duration_millis = hold_duration.as_millis(),
-                promoted_replica = moved.promoted_replica,
-                input_checkpoint_count = attempt.input_checkpoint_count,
-                state_transferred = attempt.input_checkpoint_count != 0,
-                "planned ownership handoff completed"
-            );
-        }
-        self.discard_attempted_ownership_handoff_preparations(&mut handoff.preparations)
-            .await;
-        self.release_cluster_entity_gates_and_wait_recording(handoff.gate, impact)
-            .await
-            .map_err(|error| OwnershipHandoffError::transport(format!("{error:#}")))?;
-        Ok(())
-    }
-
-    /// Keeps a committed handoff's hold after this node could not apply its revision, or saw a
-    /// participant fail to, until every participant applies it; see
-    /// [`Self::keep_planned_ownership_handoff_until_applied`].
-    pub(in crate::application) fn hold_planned_ownership_handoff_until_applied(
-        &self,
-        domain: &DomainName,
-        handoff: PlannedOwnershipHandoff,
-        error: &Report<crate::runtime::RuntimeError>,
-        impact: Option<&TransactionStepImpactRecorder>,
-    ) {
-        let hold_duration = handoff.started_at.elapsed();
-        let error = format!("{error:#}");
-        for moved in &handoff.moves {
-            warn!(
-                domain = domain.as_str(),
-                kind = moved.entity.kind.as_ref(),
-                name = moved.entity.identifier.as_str(),
-                former_owner = %moved.former_owner,
-                destination = %moved.destination,
-                hold_duration_millis = hold_duration.as_millis(),
-                promoted_replica = moved.promoted_replica,
-                error = error.as_str(),
-                "planned ownership handoff activation failed; gate remains held until every \
-                 participant applies it"
-            );
-        }
-        if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
-            impact.fail(
-                attempt,
-                nervix_models::ImpactDiagnosticKind::Activation,
-                error,
-            );
-            impact.uncertain(
-                attempt,
-                nervix_models::ImpactDiagnosticKind::Recovery,
-                "ownership gate remains held until every participant applies the move",
-            );
-        }
-        self.keep_planned_ownership_handoff_until_applied(domain, handoff);
-    }
-
-    /// Keeps a committed handoff's hold until every live participant has prepared the committed
-    /// runtime revision, then activates the moved units on their destinations and releases the
-    /// hold, in the background. The hold is renewed on every participant before each lease ends,
-    /// so a participant that keeps failing to apply the revision keeps the moved units paused,
-    /// never routed to a node that does not run them, for as long as this node coordinates. When
-    /// this node stops, a participant no longer holds the gate, or a participant restarted so the
-    /// handoff can never activate, the renewals stop and every remaining hold ends at its lease.
-    fn keep_planned_ownership_handoff_until_applied(
-        &self,
-        domain: &DomainName,
-        handoff: PlannedOwnershipHandoff,
-    ) {
-        let service = self.clone();
-        let domain = domain.clone();
-        drop(nervix_primitives::task::spawn(async move {
-            Box::pin(service.complete_held_ownership_handoff(domain, handoff)).await;
-        }));
-    }
-
-    async fn complete_held_ownership_handoff(
-        &self,
-        domain: DomainName,
-        mut handoff: PlannedOwnershipHandoff,
-    ) {
-        // The hold's lease is the one its engagement took, renewed half way through each time.
-        let renewal_interval = self.inner.runtime.entity_gate_deadline();
-        let Some(lease) = renewal_interval.checked_mul(2) else {
-            handoff.gate.defer_release_to_lease_deadline();
-            return;
-        };
-        let mut observer = self.inner.application_progress.observer();
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            // A participant that restarted lost its hold and the handoff's preparation with it, so
-            // the handoff can never activate; renewing would only engage a new hold there.
-            if let Err(error) = self
-                .verify_planned_ownership_handoff_incarnations(&handoff)
-                .await
-            {
-                warn!(
-                    domain = domain.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "a committed ownership handoff can no longer activate; every hold ends at \
-                     its lease"
-                );
-                handoff.gate.defer_release_to_lease_deadline();
-                return;
-            }
-            let refused = self.renew_cluster_entity_gates(&handoff.gate, lease).await;
-            if !refused.is_empty() {
-                for refusal in &refused {
-                    warn!(
-                        domain = domain.as_str(),
-                        node = %refusal.node,
-                        reason = refusal.reason.as_str(),
-                        "a participant no longer holds a committed ownership handoff; every \
-                         remaining hold ends at its lease"
-                    );
-                }
-                handoff.gate.defer_release_to_lease_deadline();
-                return;
-            }
-            let Some(renew_at) =
-                nervix_primitives::time::Instant::now().checked_add(renewal_interval)
-            else {
-                handoff.gate.defer_release_to_lease_deadline();
-                return;
-            };
-            handoff.activation_deadline = renew_at;
-            // Observed before the barrier reads progress, so a participant that applies the
-            // revision after this read wakes the wait below.
-            drop(observer.observe());
-            if self
-                .wait_for_ownership_handoff_participants(&handoff)
-                .await
-                .is_ok()
-            {
-                match self
-                    .activate_planned_ownership_handoff(&domain, &handoff)
-                    .await
-                {
-                    Ok(()) => {
-                        for moved in &handoff.moves {
-                            info!(
-                                domain = domain.as_str(),
-                                kind = moved.entity.kind.as_ref(),
-                                name = moved.entity.identifier.as_str(),
-                                former_owner = %moved.former_owner,
-                                destination = %moved.destination,
-                                hold_duration_millis = handoff.started_at.elapsed().as_millis(),
-                                "planned ownership handoff completed once every participant \
-                                 applied it"
-                            );
-                        }
-                        self.discard_attempted_ownership_handoff_preparations(
-                            &mut handoff.preparations,
-                        )
-                        .await;
-                        if let Err(error) = self
-                            .release_cluster_entity_gates_and_wait_recording(handoff.gate, None)
-                            .await
-                        {
-                            warn!(
-                                domain = domain.as_str(),
-                                error = %format_args!("{error:#}"),
-                                "failed to release a completed ownership handoff's hold"
-                            );
-                        }
-                        return;
-                    }
-                    Err(error) => {
-                        debug!(
-                            domain = domain.as_str(),
-                            error = %format_args!("{error:#}"),
-                            "retrying the activation of a committed ownership handoff"
-                        );
-                    }
-                }
-            }
-            nervix_primitives::select! {
-                biased;
-                _ = self.inner.drain_support_shutdown.cancelled() => {
-                    handoff.gate.defer_release_to_lease_deadline();
-                    return;
-                }
-                _ = nervix_primitives::time::sleep_until(renew_at) => {}
-                () = observer.changed() => {}
-            }
-        }
-    }
 }
 
+mod activation;
 mod preparation;
 
 #[cfg(test)]

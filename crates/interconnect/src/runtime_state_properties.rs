@@ -23,9 +23,10 @@ use nervix_models::{
 use super::*;
 use crate::{
     CaptureOwnershipHandoffStateRequest, ConfirmOwnershipHandoffStateRequest,
-    DescribeIngestorRequest, EntityDrainStatusRequest, EntityGatePurpose, EntityGateRequest,
-    OwnershipHandoffFailure, OwnershipHandoffResponse, PrepareOwnershipHandoffStateRequest,
-    RemoteOperationSubject, TransportError, request::RkyvMessage,
+    DescribeIngestorRequest, EntityDrainStatusRequest, EntityGatePurpose, EntityGateReleaseRequest,
+    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
+    request::RkyvMessage,
 };
 
 const CASE_BYTES: usize = 2048;
@@ -1043,11 +1044,20 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 reason: messages.arbitrary.string(),
             };
             let status = EntityDrainStatusRequest {
-                coordination,
+                coordination: coordination.clone(),
                 domain: domain.clone(),
                 relays: gate.relays.clone(),
                 targets: gate.targets.clone(),
                 purpose,
+            };
+            let release = EntityGateReleaseRequest {
+                coordination,
+                domain: domain.clone(),
+                settled_at: if messages.arbitrary.entropy().flag() {
+                    Some(messages.number())
+                } else {
+                    None
+                },
             };
             let describe = DescribeIngestorRequest {
                 domain,
@@ -1065,6 +1075,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             runtime.block_on(async {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
                 round_trip(&executor, EntityDrainStatusRequest::CLASS, &status).await;
+                round_trip(&executor, EntityGateReleaseRequest::CLASS, &release).await;
                 round_trip(&executor, DescribeIngestorRequest::CLASS, &describe).await;
             });
             assert_no_charge(&executor);
