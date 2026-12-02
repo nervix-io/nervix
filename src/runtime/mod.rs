@@ -442,10 +442,10 @@ pub(crate) use client_ingestor::{
     ClientSubmissionId, OpenedClientProducer,
 };
 use correlator::{
-    CorrelatorError, CorrelatorMatchedBatch, CorrelatorOutputCompileContext,
-    CorrelatorOutputContext, CorrelatorSide, CorrelatorTimeoutContext,
-    compile_correlator_where_program, correlate_incoming_message, enqueue_correlator_output,
-    evaluate_correlator_output_batch, handle_correlator_timeout_action,
+    CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,
+    CorrelatorOutputCompileContext, CorrelatorOutputContext, CorrelatorSide,
+    CorrelatorTimeoutContext, compile_correlator_where_program, correlate_incoming_message,
+    enqueue_correlator_output, evaluate_correlator_output_batch, handle_correlator_timeout_action,
 };
 use deduplicator::{
     CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,

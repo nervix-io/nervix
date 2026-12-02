@@ -12,7 +12,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, FieldName, GeneralErrorPolicy, InferencerExecutionMode,
+    CorrelatorMatchPolicy, FieldName, FieldPath, GeneralErrorPolicy, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
     ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
     ResourceName, RouteConstruction, Timestamp,
@@ -29,6 +29,7 @@ use nervix_vm::{
 };
 use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
+use sorted_vec::SortedSet;
 
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
@@ -793,9 +794,14 @@ pub(super) struct CompiledReordererProgram {
     pub(super) key_count: usize,
 }
 
+/// A correlator's compiled `CORRELATE WHERE`, with what a comparison it cannot compute reports.
 #[derive(Debug, Clone)]
 pub(super) struct CompiledCorrelatorWhereProgram {
+    /// The correlator that compares, which a failed comparison names.
+    pub(super) processor: ModelName,
     pub(super) program: Arc<VmCompiledProgram>,
+    /// The `left` and `right` fields `CORRELATE WHERE` reads, which a failed comparison names.
+    pub(super) fields: SortedSet<FieldPath>,
 }
 
 #[derive(Debug, Clone)]

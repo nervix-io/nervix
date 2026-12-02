@@ -1296,14 +1296,15 @@ impl RelayProcessorNode {
                             Ok(Some(pair)) => correlations.push(pair),
                             Ok(None) => {}
                             Err(failure) => {
-                                branch.runtime.handle_internal_processor_error_for_acks(
-                                    &branch.domain,
-                                    self.kind,
-                                    &self.processor,
-                                    &self.general_error_policy,
-                                    failure.acks.iter(),
-                                    &failure.error,
-                                );
+                                failure
+                                    .report(CorrelatorComparisonContext {
+                                        branch: &*branch,
+                                        node_kind: self.kind,
+                                        processor: &self.processor,
+                                        general_error_policy: &self.general_error_policy,
+                                        execution_now,
+                                    })
+                                    .await;
                             }
                         }
                     }
