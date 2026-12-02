@@ -2904,6 +2904,14 @@ its driver cause and is transient. A resume may return `Waiting { retry_after }`
 at least that long before trying again. Drivers that own reconnect keep their native client and its
 existing internal reconnect behavior; the host never repeats connector configuration preparation.
 
+The MQTT topic emitter shows how a connector can own its connection. The host calls
+`open(plan, host)` with the emitter's typed fallback client identity and retry policy. Opening
+prepares the client and its event loop locally. The first `resume` starts the event-loop task,
+which connects asynchronously through the node resolver and uses the plan's retry policy to pace
+reconnections. It reports failures and clears its transient status on progress through
+`EmitterHost`. The host still owns record retries, flushes and the emitter's lifecycle. The [shared instance
+configuration](#shared-instance-configuration) follows the same plan boundary on the ingestor side.
+
 The Pulsar emitter keeps the producer its first resume opened. A broker stops holding that producer
 when the connection ends, and when it closes the producer on a connection that stays open, as it does
 to unload the topic or to move it to another broker. A broker neither stores nor answers a message of
@@ -4951,13 +4959,18 @@ delivery semantics rather than assuming a generic envelope or exactly-once exter
 The host prepares MQTT's connector plan, rendered client entries and resource mounts once per
 logical ingestor and installed declaration on each node. The composition root creates the
 fallback client identity from the typed domain and entity names for both ingestors and emitters.
-The connector checks the rendered client identities once in that prepared plan. Unit plans share
-immutable entry arrays. Each unit's connector takes its read-ahead overflow report from its
-handle and retains only its selected instance's mount. Input replacement compares external
-sessions once per local logical input and retires only the
+A configured `client_id` takes precedence. Ingestor instances share a subscription group named
+from the fallback identity, and each instance has a distinct fallback client identity when there
+is more than one instance. The connector checks the rendered `client_id` values for duplicates
+in the prepared plan. Unit plans share immutable entry arrays, and each host unit retains only
+its selected instance's mount. The connector takes its resolver and read-ahead overflow report from its host
+handle and connects on `resume`. The [declared ingestor policy](#ingestor-host-policy) tells the
+shared host loop to flush each intake in acknowledged modes.
+
+Input replacement compares external sessions once per local logical input and retires only the
 explicitly ending global indices. This keeps preparation and retirement proportional to the
-declared instance count. A declaration change invalidates the prepared entry; no mutable driver or
-ingestor task is shared between units.
+declared instance count. A declaration change invalidates the prepared entry. Each unit owns its
+driver and ingestor task.
 
 ## Committed Host Bounds
 
