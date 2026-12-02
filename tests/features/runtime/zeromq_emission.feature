@@ -215,3 +215,50 @@ Feature: ZeroMQ emission
       | cluster_size |
       | 1            |
       | 3            |
+
+  # The emitter's client binds the emission endpoint and no peer ever connects to it, so the driver
+  # hands every message back unsent and the emitter reports that its socket has no peer.
+  Scenario Outline: A bound ZeroMQ emitter that no peer has connected to reports that no peer is connected
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge zeromq-no-peer-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'true'
+      };
+      CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
+        TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
+        ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "zeromq-no-peer-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then within "20s" DESCRIBE EMITTER "zeromq_out" on the leader node contains
+      """
+      transient error: no peer is connected to the ZEROMQ PUSH socket
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

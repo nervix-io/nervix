@@ -28,4 +28,4 @@ pub use offline_config::validate_client_configuration;
 pub use pull::{
     ZeroMqPullIngestor, ZeroMqPullIngestorError, ZeroMqPullIngestorMessage, ZeroMqPullIngestorPlan,
 };
-pub use push::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig};
+pub use push::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig, ZeroMqPushEmitterError};
