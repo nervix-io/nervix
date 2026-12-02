@@ -16,8 +16,8 @@ fn one() -> NonZeroUsize {
     NonZeroUsize::MIN
 }
 
-fn small_executor() -> Executor {
-    Executor::new(ExecutionConfig {
+fn small_config() -> ExecutionConfig {
+    ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: one(),
             credentials_cpu: one(),
@@ -28,8 +28,11 @@ fn small_executor() -> Executor {
         connector_blocking_permits: Some(one()),
         budgets: MemoryBudgets::default(),
         limits: OperationLimits::default(),
-    })
-    .expect("the default budgets hold the default operation limits")
+    }
+}
+
+fn small_executor() -> Executor {
+    Executor::new(small_config()).expect("the default budgets hold the default operation limits")
 }
 
 #[nervix_primitives::test]
@@ -1500,6 +1503,57 @@ async fn a_panicking_connector_call_returns_its_permit_and_charge() {
 }
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+#[nervix_primitives::test(start_paused = true)]
+async fn standalone_cpu_dispatch_keeps_its_caller_clock_paused() {
+    use std::time::Duration;
+
+    use nervix_primitives::{
+        sync::oneshot,
+        task, thread,
+        time::{Instant, timeout},
+    };
+
+    let executor = small_executor();
+    let (entered, started) = oneshot::channel();
+    let (release, released) = oneshot::channel::<()>();
+    let worker = task::spawn(async move {
+        let charge = executor.charge_nothing(MemoryClass::Management);
+        executor
+            .run_cpu(CpuClass::Control, charge, move |_, _| {
+                entered.send(()).expect("the test observes the worker");
+                released
+                    .blocking_recv()
+                    .expect("the test releases the worker");
+            })
+            .await
+    });
+    started.await.expect("the worker starts before timing it");
+
+    let (timing, timing_started) = oneshot::channel();
+    let external_work = thread::spawn(move || {
+        timing_started
+            .blocking_recv()
+            .expect("the test starts its deadline");
+        // The release comes from outside the runtime, as it does for actual blocking work.
+        thread::sleep(Duration::from_millis(50));
+        release.send(()).expect("the worker still awaits release");
+    });
+    let started_at = Instant::now();
+    let result = timeout(Duration::from_secs(1), async move {
+        timing.send(()).expect("the releasing thread is ready");
+        worker.await
+    })
+    .await;
+    external_work.join().expect("the releasing thread joins");
+
+    result
+        .expect("the caller clock waits for its active blocking work")
+        .expect("the worker joins")
+        .expect("the CPU job succeeds");
+    assert_eq!(Instant::now(), started_at);
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 #[test]
 fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
     use std::time::Duration;
@@ -1512,7 +1566,20 @@ fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
         .build()
         .expect("the fixture has three shared blocking threads");
     runtime.block_on(async {
-        let executor = small_executor();
+        let config = small_config();
+        let settings = crate::RuntimeThreadSettings::resolve(
+            Default::default(),
+            None,
+            config.workers,
+            config.connector_blocking_permits,
+            None,
+        )
+        .expect("the fixture's capacity is valid");
+        let blocking = settings
+            .start_protected_blocking()
+            .expect("the fixture's protected runtime starts");
+        let executor = Executor::with_blocking_runtime(config, blocking)
+            .expect("the fixture uses the node's protected dispatch");
         let mut jobs = Vec::new();
         let mut releases = Vec::new();
         for connector in [true, false, false] {

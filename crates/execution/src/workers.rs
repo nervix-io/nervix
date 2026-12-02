@@ -820,12 +820,7 @@ fn test_pool(class: CpuClass, workers: NonZeroUsize) -> WorkerPool {
     let config = crate::ExecutionConfig::default()
         .validate()
         .expect("the default capacity fits");
-    let runtime = BlockingRuntime::new(
-        config.blocking,
-        crate::RuntimeThreadStackSize::native_default(),
-        false,
-    )
-    .expect("the test's protected runtime opens");
+    let runtime = BlockingRuntime::on_caller_runtime(config.blocking);
     WorkerPool::new(QueueOwner::Cpu(class), workers, runtime)
 }
 

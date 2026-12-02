@@ -121,11 +121,6 @@ impl RuntimeThreadStackSize {
             memory: None,
         })
     }
-
-    pub(crate) fn native_default() -> usize {
-        usize::try_from(Self::default_bytes().as_u64())
-            .verified("the default thread stack is addressable")
-    }
 }
 impl SettingDefinition for RuntimeThreadStackSize {
     type Class = NodeCapabilities;

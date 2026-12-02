@@ -26,6 +26,13 @@ path = "tools/nervix-lint/ratchet/src/audit/git.rs"
 reason = "The command-line audit is outside every node and its executor. Scoped workers preserve the existing eight-read concurrency and keep pipe reads draining while Git produces output; no worker outlives the audit read group."
 
 [[permission]]
+bound = "One thread waits for the test to start timing, waits 50 milliseconds, releases one blocking call and joins before the test ends."
+items = ["thread::spawn"]
+owner = "The standalone executor's paused-clock regression."
+path = "crates/execution/src/tests.rs"
+reason = "The release comes from a thread outside the submitting runtime, so the test exercises how the runtime accounts for the executor's blocking call."
+
+[[permission]]
 bound = "Three modeled contenders per Shuttle execution, each completing two synchronous keyed transactions and joined before the execution ends."
 items = ["thread::spawn"]
 owner = "The rate-limit key-store production-owner check."

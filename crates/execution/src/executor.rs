@@ -10,7 +10,7 @@ use crate::{
     AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, Cancellation,
     CapacityWaits, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot, CpuClass,
     ExecutionConfig, ExecutionConfigError, ExecutionError, MemoryBudgetSnapshot, MemoryClass,
-    OperationLimits, Reservation, RuntimeThreadStackSize, WorkerClassSnapshot, blocking,
+    OperationLimits, Reservation, WorkerClassSnapshot, blocking,
     limits::ValidatedConfig,
     memory::MemoryBudget,
     workers::{QueueOwner, WorkerPool},
@@ -160,16 +160,12 @@ impl Executor {
         }
     }
 
-    /// Build the executor from limits that are validated together, so a node whose budgets cannot
-    /// hold the largest operation it is configured to accept fails at startup instead of stalling
-    /// on the first one.
+    /// Validate the budgets and use the submitting runtime's blocking dispatch. This lets a
+    /// standalone caller supply its own scheduler and clock. Node startup uses
+    /// [`Self::with_blocking_runtime`] with the node's resolved thread capacity.
     pub fn new(config: ExecutionConfig) -> Result<Self, Report<ExecutionConfigError>> {
         let validated = config.validate()?;
-        let blocking = BlockingRuntime::new(
-            validated.blocking,
-            RuntimeThreadStackSize::native_default(),
-            false,
-        )?;
+        let blocking = BlockingRuntime::on_caller_runtime(validated.blocking);
         Ok(Self::from_validated(validated, blocking))
     }
 

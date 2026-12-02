@@ -29,13 +29,13 @@ use crate::{
     Reservation,
 };
 
-/// The node's blocking dispatch. The native process supplies shared I/O threads and joins the
-/// protected threads after shutdown. A node on a host application's runtime sizes its own I/O
-/// pool. Model builds use their selected primitives for both kinds of dispatch.
+/// A standalone executor uses its caller's blocking runtime. Node startup supplies protected
+/// capacity, and an embedded node also supplies its own shared I/O pool. Model builds dispatch
+/// through their selected primitives.
 #[derive(Debug, Clone)]
 pub struct BlockingRuntime {
     #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
-    protected: Arc<NativePool>,
+    protected: Option<Arc<NativePool>>,
     pub(crate) shared: SharedBlockingPool,
     capacity: BlockingCapacity,
 }
@@ -92,6 +92,15 @@ impl Drop for NativePool {
 }
 
 impl BlockingRuntime {
+    pub(crate) fn on_caller_runtime(capacity: BlockingCapacity) -> Self {
+        Self {
+            #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
+            protected: None,
+            shared: SharedBlockingPool::default(),
+            capacity,
+        }
+    }
+
     pub(crate) fn new(
         capacity: BlockingCapacity,
         stack_size: usize,
@@ -106,7 +115,7 @@ impl BlockingRuntime {
                 None
             };
             Ok(Self {
-                protected,
+                protected: Some(protected),
                 shared: SharedBlockingPool { owned },
                 capacity,
             })
@@ -114,10 +123,7 @@ impl BlockingRuntime {
         #[cfg(any(feature = "shuttle", feature = "loom", feature = "turmoil"))]
         {
             let _ = (stack_size, own_shared_io);
-            Ok(Self {
-                capacity,
-                shared: SharedBlockingPool::default(),
-            })
+            Ok(Self::on_caller_runtime(capacity))
         }
     }
 
@@ -129,7 +135,9 @@ impl BlockingRuntime {
     pub fn shutdown(self) {
         #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
         {
-            self.protected.join();
+            if let Some(protected) = &self.protected {
+                protected.join();
+            }
             if let Some(shared) = &self.shared.owned {
                 shared.join();
             }
@@ -149,11 +157,9 @@ impl BlockingRuntime {
         mut next: impl FnMut() -> bool + Send + 'static,
     ) -> JoinHandle<()> {
         #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
-        {
-            let _ = owner;
-            task::spawn_blocking_on(&self.protected.handle, move || while next() {})
+        if let Some(protected) = &self.protected {
+            return task::spawn_blocking_on(&protected.handle, move || while next() {});
         }
-        #[cfg(any(feature = "shuttle", feature = "loom", feature = "turmoil"))]
         match owner {
             crate::workers::QueueOwner::Cpu(_) => task::spawn_cpu(next),
             crate::workers::QueueOwner::Consensus => task::spawn_blocking(move || while next() {}),
