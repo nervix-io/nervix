@@ -470,6 +470,8 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(
             list(inventory.invocations),
             [
+                "postgres-pool-wait",
+                "stress-postgres-pool-wait",
                 "rate-limit-store",
                 "emitter-branch-retirement",
                 "shared-pool-maintenance",
@@ -490,7 +492,7 @@ class InventoryTests(unittest.TestCase):
                 "stress-entity-label-publication",
             ],
         )
-        for name in ("scenarios", "paced-simulation"):
+        for name in ("scenarios", "paced-simulation", "postgres-pool-wait"):
             self.assertEqual(inventory.invocations[name].selections, {"deloxide", "deloxide-order"})
         for name in ("primitive-conformance", "owner-tests"):
             self.assertEqual(inventory.invocations[name].selections, {"deloxide", "deloxide-order", "deloxide-stress"})
@@ -502,9 +504,16 @@ class InventoryTests(unittest.TestCase):
         for name in ("stress-transaction-retention", "stress-scenarios", "stress-endpoint-acknowledgement", "stress-paced-simulation"):
             self.assertEqual(inventory.invocations[name].selections, {"deloxide-stress"})
         self.assertEqual(inventory.invocations["stress-restore-scenarios"].selections, {"deloxide-stress-restore"})
+        self.assertEqual(
+            inventory.invocations["stress-postgres-pool-wait"].selections,
+            {"deloxide-stress", "deloxide-stress-restore"},
+        )
         # Stressed scenarios run one at a time: the nodes of several in one process contend on the
         # detector a stress build enters twice per acquisition.
-        for name in ("stress-transaction-retention", "stress-scenarios", "stress-endpoint-acknowledgement", "stress-paced-simulation", "stress-restore-scenarios"):
+        for name in (
+            "stress-transaction-retention", "stress-scenarios", "stress-endpoint-acknowledgement",
+            "stress-paced-simulation", "stress-restore-scenarios", "stress-postgres-pool-wait",
+        ):
             self.assertEqual(inventory.invocations[name].concurrency, 1)
         self.assertEqual(inventory.invocations["stress-paced-simulation"].driver, "nervix-paced-simulation")
         # Every active-only probe, conformance check and owner test runs again under disturbance,
@@ -565,13 +574,22 @@ class InventoryTests(unittest.TestCase):
                 REPOSITORY, metadata_invocation.inputs, metadata_invocation.tags
             )
         }
+        postgres_invocation = inventory.invocations["stress-postgres-pool-wait"]
+        postgres_identities = {
+            (scenario.feature, scenario.name)
+            for scenario in deloxide_lane.discover_scenarios(
+                REPOSITORY, postgres_invocation.inputs, postgres_invocation.tags
+            )
+        }
         stressed = {}
         for candidate in inventory.workloads.values():
             if candidate.invocation.startswith("stress-"):
                 stressed.setdefault((candidate.feature, candidate.scenario), []).append(candidate)
         expected: set[tuple[str | None, str | None]] = set()
         for workload in inventory.workloads.values():
-            if workload.invocation not in {"scenarios", "paced-simulation", "entity-label-publication"}:
+            if workload.invocation not in {
+                "scenarios", "paced-simulation", "entity-label-publication", "postgres-pool-wait",
+            }:
                 continue
             if workload.id == "scenario.local-report-triage":
                 continue
@@ -594,6 +612,7 @@ class InventoryTests(unittest.TestCase):
                             (endpoint_identities, "stress-endpoint-acknowledgement"),
                             (retention_identities, "stress-transaction-retention"),
                             (metadata_identities, "stress-entity-label-publication"),
+                            (postgres_identities, "stress-postgres-pool-wait"),
                         )
                         if identity in identities
                     }
