@@ -3069,9 +3069,13 @@ the Deloxide rule applies to runs them locally, and the label stays off by defau
 build feature it compiles, or extends that name and declares the feature when it runs workloads of
 the same build in a lane, budget and CI runner of their own; a
 build records one diagnostic selection in its evidence whichever selection runs it. An invocation
-runs in every selection unless the inventory names the selections that run it. The stress selection
-runs every probe, conformance check and owner test of the active-only selection, its
-`stress-scenarios` invocation of the one- and three-node lifecycle scenarios tagged
+runs in every selection unless the inventory names the selections that run it. Each selection runs
+the Postgres pool wait scenario in a dedicated invocation. Two emitters share one connection, and
+the waiting emitter's status and metrics show the wait until it can write. The pool registry, the
+driver checkout and the database's table lock are outside the detector's tracked surface.
+
+The stress selection runs every probe, conformance check and owner test of the active-only
+selection, its `stress-scenarios` invocation of the one- and three-node lifecycle scenarios tagged
 `@deloxide_stress`, which drive client contract transactions and their rejected rollbacks, the
 drain of buffered branches before an alteration, interleaved branches with remote acknowledgement
 owners, a lost acknowledgement and a producer restart, session restarts that resume a producer and
