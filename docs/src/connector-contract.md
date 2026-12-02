@@ -331,6 +331,15 @@ checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows th
 duration is recorded in the emitter's pool-wait family when it ends. The MongoDB driver pools per
 server inside its client, so its emitter takes the client from its lease and publishes no wait.
 
+The Postgres table emitter uses this service. The server leases the named client's `PostgresPool`
+and builds the connector's typed plan with its table name, conflict action and batch limits before
+calling `PostgresTableEmitter::open(plan, host)`. The emitter takes the lease from
+`EmitterHost::pool::<PostgresPool>()` and prepares its writer locally. The lease publishes any
+wait for a database connection. The Postgres crate configures the SQLx pool and reports insert
+outcomes. The host owns pool sharing, lease lifetimes and startup retries. A failure to open the
+pool keeps its typed cause in the emitter's initialization report. See
+[Database Client Connection Pools](database-client-pools.md) for the operator-facing behavior.
+
 A lease is held for exactly as long as its emitter can use the client. If the driver needs help
 reaching the declared minimum, its connector supplies the maintenance work with its validated
 interval. The host starts that work once per shared client and cancels it on final release, before
