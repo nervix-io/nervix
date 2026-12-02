@@ -209,3 +209,77 @@ fn notice_code(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nervix_licensing_protocol::documents::{AffectedCapability, AffectedQuota};
+
+    use super::*;
+
+    /// The text of the notice that starts the transition keeping `condition` after `change`.
+    fn started(condition: &str, change: ConditionChange) -> String {
+        LicensingNotice {
+            code: LicensingNoticeCode::Started,
+            params: LicensingNoticeParameters {
+                transition_id: Uuid::from_u128(7),
+                condition: condition.to_owned(),
+                change,
+                deadline: Timestamp::from_unix_nanos(1_700_000_000_000_000_000),
+            },
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn a_removed_capability_notice_names_the_capability_and_when_its_grace_ends() {
+        let changes =
+            condition_changes(AffectedConditions::Capabilities(vec![AffectedCapability {
+                condition: "storage.encryption".to_owned(),
+            }]));
+        let [affected] = changes.as_slice() else {
+            panic!("a transition that removes one capability affects one condition");
+        };
+        assert_eq!(affected.condition, "storage.encryption");
+        let text = started(&affected.condition, affected.change);
+        let deadline = Timestamp::from_unix_nanos(1_700_000_000_000_000_000).to_string();
+        assert!(
+            text.starts_with("Nervix licensing: transition_started. "),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "removed the capability storage.encryption; deadline {deadline}."
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("disabled from then on"),
+            "the notice says what happens at the deadline: {text}"
+        );
+        assert!(
+            !text.contains("usage"),
+            "a removed capability has no usage to report: {text}"
+        );
+    }
+
+    #[test]
+    fn a_reduced_quota_notice_keeps_its_bounds_and_the_affected_usage() {
+        let changes = condition_changes(AffectedConditions::Quotas(vec![AffectedQuota {
+            condition: "fixture.quota".to_owned(),
+            previous: Quota::Unlimited,
+            target: Quota::Bounded { value: 4 },
+            usage: 7,
+        }]));
+        let [affected] = changes.as_slice() else {
+            panic!("a transition that reduces one quota affects one condition");
+        };
+        assert_eq!(affected.condition, "fixture.quota");
+        let text = started(&affected.condition, affected.change);
+        assert!(
+            text.contains(
+                "changed fixture.quota from Unlimited to Bounded { value: 4 }; affected usage 7"
+            ),
+            "{text}"
+        );
+    }
+}
