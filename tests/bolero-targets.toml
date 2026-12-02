@@ -4107,6 +4107,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__zeromq__properties__bolero_zeromq_push_plan_keeps_socket_settings_in_order/corpus"
+domain_version = 1
+features = []
+id = "zeromq-emitter-plan"
+invariant = "The PUSH connector receives every resolved client entry, including the exact endpoint, bind value and deadlines, in its original order, and the host's start plan carries the declared batching policy."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/zeromq_properties.rs"
+test = "runtime::emitter_connectors::zeromq::properties::bolero_zeromq_push_plan_keeps_socket_settings_in_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__sentry__properties__bolero_the_plan_a_sentry_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 1
 features = []

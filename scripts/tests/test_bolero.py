@@ -487,6 +487,7 @@ class InventoryTests(unittest.TestCase):
             "kafka-emitter-plan",
             "kafka-ingestor-plan",
             "pulsar-emitter-plan",
+            "zeromq-emitter-plan",
             "emitter-batch-subdivision",
             "emitter-batch-packing",
             "codec-bounded-encodings",
