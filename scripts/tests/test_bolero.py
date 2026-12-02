@@ -194,6 +194,7 @@ class InventoryTests(unittest.TestCase):
             "materialized-publication-lifetimes",
             "task-status-transitions",
             "entity-freeze-transitions",
+            "correlator-arrivals",
             "endpoint-route-table",
             "endpoint-acknowledgement-body",
             "relay-channel-lifetimes",
