@@ -182,6 +182,12 @@ impl<Role: BatchRole> InternalBatchHost<Role> {
 }
 
 impl<Group: Clone + Eq> BufferedBatchPacking<Group> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the role supplies the grouping value copied into the completed payload"
+        )
+    )]
     fn pack_run(
         &mut self,
         codec: &CompiledCodec,
