@@ -16,11 +16,11 @@ use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, DomainName, DynamicModelUpdate, FlushPolicy, ModelKind,
-    ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipTransition, ParametrizerName, ParametrizerPartitionEpoch, PlacedNode,
-    ResolvedParametrization, ScheduledDomain, ScheduledNode, SchemaFingerprint, StatePurge, Unit,
-    WasmStateGenerations, WasmStateReset,
+    ClusterNodeName, ClusterSchedule, DomainName, DynamicModelUpdate, EntityGateTargets,
+    FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
+    OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
+    ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
+    ScheduledNode, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations, WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -345,6 +345,41 @@ pub(crate) struct ExecutionRevision {
 }
 
 impl ExecutionRevision {
+    /// Where this revision runs the owner of each unit `targets` name that it executes, if it names
+    /// one owner.
+    pub(crate) fn unit_owners(
+        &self,
+        targets: &EntityGateTargets,
+    ) -> BTreeMap<NodeUnitRef, Option<ClusterNodeName>> {
+        let mut owners = BTreeMap::new();
+        match targets {
+            EntityGateTargets::Entities(entities) => {
+                for entity in entities {
+                    let Some(node) = self.nodes.get(entity) else {
+                        continue;
+                    };
+                    for (unit, placement) in &node.units {
+                        owners.insert(
+                            NodeUnitRef::new(entity.clone(), *unit),
+                            placement.execution_node().cloned(),
+                        );
+                    }
+                }
+            }
+            EntityGateTargets::Units(units) => {
+                for member in units {
+                    let Some(node) = self.nodes.get(&member.node) else {
+                        continue;
+                    };
+                    if let Some(placement) = node.units.get(&member.unit) {
+                        owners.insert(member.clone(), placement.execution_node().cloned());
+                    }
+                }
+            }
+        }
+        owners
+    }
+
     #[cfg(test)]
     pub(crate) fn from_graph(
         domain: &DomainName,
@@ -985,6 +1020,45 @@ mod tests {
             .assured("the committed schedule has stable ownership fingerprints");
         assert_eq!(revision.ownership_base(&unit), committed.base(&unit));
         assert_eq!(revision.ownership_target(&unit), committed.target(&unit));
+    }
+
+    /// A node ends the hold of a planned move once it runs what is committed, which it judges by
+    /// comparing the owners its running revision names with the owners the committed placement
+    /// names. Both name the same owners, for the units and the entities a gate holds alike, so the
+    /// comparison holds exactly once the node runs the committed schedule.
+    #[test]
+    fn a_revision_names_the_owner_of_each_held_unit_as_its_placement_does() {
+        let relay = relay();
+        let unit = NodeUnitRef::new(relay.clone(), Unit::SINGLE);
+        let unscheduled = NodeRef::new(ModelKind::Relay, named::<ModelName>("unscheduled"));
+        let held = [
+            EntityGateTargets::Units(vec![
+                unit.clone(),
+                NodeUnitRef::new(unscheduled.clone(), Unit::SINGLE),
+            ]),
+            EntityGateTargets::Entities(vec![relay, unscheduled]),
+        ];
+        let source = named::<ClusterNodeName>("node-1");
+        let destination = named::<ClusterNodeName>("node-2");
+        let mut before = schedule(nonzero!(2usize));
+        place_relay(&mut before, &source);
+        let mut committed = before.clone();
+        place_relay(&mut committed, &destination);
+        let running = ExecutionRevision::from_scheduled(&before)
+            .assured("a schema and its relay form one complete execution revision");
+        let installed = ExecutionRevision::from_scheduled(&committed)
+            .assured("a schema and its relay form one complete execution revision");
+
+        for targets in &held {
+            let at_destination = BTreeMap::from([(unit.clone(), Some(destination.clone()))]);
+            assert_eq!(committed.placement.unit_owners(targets), at_destination);
+            assert_eq!(installed.unit_owners(targets), at_destination);
+            assert_eq!(
+                running.unit_owners(targets),
+                BTreeMap::from([(unit.clone(), Some(source.clone()))]),
+                "a node that still runs the previous schedule names the source"
+            );
+        }
     }
 
     /// A preparation of one unit is fenced by that unit, so whatever else a schedule does to

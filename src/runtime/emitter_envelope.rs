@@ -31,6 +31,19 @@ use crate::emitter_execution_plan::{
     ENVELOPE_NAMESPACE, EmitterEnvelopePlan, EnvelopeSchemaPlan, EnvelopeTarget,
 };
 
+/// What a batch payload carries once for every member: the message key, the written headers, the
+/// ordering group and what the emitter's envelope clauses and properties set. Records that differ
+/// in any of them never share a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BatchEnvelope {
+    pub(super) destination: Option<Arc<RecordDestination>>,
+    pub(super) headers: EmitterHeaders,
+    pub(super) message_group: Option<String>,
+    /// What the emitter's envelope clauses and properties set on the record, absent where the
+    /// emitter writes none. The batch the member came from holds it, and the payload shares it.
+    pub(super) clauses: Option<Arc<RecordEnvelope>>,
+}
+
 /// Why an emitter's envelope cannot be compiled, or why a batch's evaluated envelope cannot be
 /// read, which fails the whole batch rather than one record.
 #[derive(Debug, Error)]

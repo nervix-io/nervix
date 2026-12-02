@@ -659,6 +659,62 @@ fn a_group_runs_on_the_primary_of_its_first_member() {
 }
 
 #[test]
+fn a_domain_names_the_owner_of_each_unit_a_gate_holds() {
+    let mut scheduled = ScheduledDomain::new(
+        domain("alpha"),
+        vec![
+            placed_relay("orders", "node-a", &["node-a", "node-b"]),
+            placed_relay("payments", "node-b", &["node-b"]),
+        ],
+        Vec::new(),
+    );
+    let member = |raw: &str| {
+        crate::NodeUnitRef::new(
+            crate::NodeRef::new(crate::ModelKind::Relay, named::<crate::ModelName>(raw)),
+            Unit::SINGLE,
+        )
+    };
+    let owner = |raw: &str| Some(named::<ClusterNodeName>(raw));
+
+    assert_eq!(
+        scheduled
+            .placement
+            .unit_owners(&crate::EntityGateTargets::Units(vec![
+                member("orders"),
+                member("unscheduled"),
+            ])),
+        std::collections::BTreeMap::from([(member("orders"), owner("node-a"))]),
+        "a unit the domain does not schedule has no entry"
+    );
+    assert_eq!(
+        scheduled
+            .placement
+            .unit_owners(&crate::EntityGateTargets::Entities(vec![
+                member("orders").node,
+                member("payments").node,
+                member("unscheduled").node,
+            ])),
+        std::collections::BTreeMap::from([
+            (member("orders"), owner("node-a")),
+            (member("payments"), owner("node-b")),
+        ]),
+        "an entity stands for every unit it is scheduled as"
+    );
+    scheduled
+        .placement
+        .of_mut(&member("orders").node)
+        .assured("the fixture places the relay")
+        .place_every_unit(None, Vec::new());
+    assert_eq!(
+        scheduled
+            .placement
+            .unit_owners(&crate::EntityGateTargets::Units(vec![member("orders")])),
+        std::collections::BTreeMap::from([(member("orders"), None)]),
+        "a unit without an owner keeps its entry"
+    );
+}
+
+#[test]
 fn every_ownership_component_but_branch_aggregated_metrics_is_archived() {
     assert!(!OwnershipStateComponent::BranchAggregated.is_archived());
     for component in [

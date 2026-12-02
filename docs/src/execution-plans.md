@@ -185,17 +185,19 @@ declarations. Restore selects the newest snapshot for that exact identity and br
 eviction publishes an empty final generation. Node-local binding retains the validated snapshot
 footprint and rejects a declaration exceeding the section bound before allocating INITIAL.
 
-Emitter planning reads the concrete destination's own publishing enum. Broker, MQTT and SQS
-alternatives lower exhaustively into their connector policies; request-only and unconfirmed-only
+Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
+alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only
 entities need no mode-admission recheck. NATS SUBJECT lowers to a core-write leaf with no
 acknowledgement policy, while NATS STREAM lowers to a separate leaf carrying the named stream,
 literal publish subject and validated PubAck window. The runtime starts the matching connector
 implementation from that leaf; neither implementation selects a publishing mode from a Model.
-Shared retry and acknowledgement-duration validation borrows the entity-owned policy. The
-destination's validated external-name type passes through the plan into connector configuration
-without normalization. Iceberg resolves its configured storage
-client into the S3, GCS or Azure Blob backend while constructing this plan; the runtime receives
-that resolved backend and never infers it from the statement or location.
+Composition converts the decided window and timeout to the confirmation the connector uses,
+and passes the validated conflict action, commit cadence or OpenTelemetry settings into the
+corresponding connector plan. Shared retry and acknowledgement-duration validation borrows the
+entity-owned policy. The destination's validated external-name type passes through the plan into
+connector configuration without normalization. Iceberg resolves its configured storage client into
+the S3, GCS or Azure Blob backend while constructing this plan. The runtime receives that resolved
+backend.
 
 NATS ingestors and emitters take the node's executor from their host handle. Both authenticate
 through the same options owner; mounted credentials reads take filesystem worker admission and
@@ -203,10 +205,12 @@ charge their temporary bytes before allocation. A connector creates no independe
 startup or reconnect.
 
 The registry establishes batching legality and direct-mapping key and type contracts from each
-entity's vocabulary declaration before planning. An emitter that requires `BATCH` therefore receives
-the already-validated batch configuration; planning does not maintain another required-batching
-table. Transport-ingestor ACK, batch and retry durations are likewise validated before admission,
-including the shared schedulable bound, so an unusable policy cannot reach ingestor installation.
+entity's vocabulary declaration before planning. A compile-time assertion ties the leaf's batch
+field to that declaration. The specific batch limits come from the validated statement. The
+connector's declared name supplies the mapping's diagnostic label and its lower-case field
+namespace. Registry validation and the ingestor planner use the same duration checks for broker
+acknowledgements, gathering batches and retry pacing. Composition receives those parsed durations
+and the window count. RabbitMQ's count keeps its AMQP width through that conversion.
 
 An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` clause converted once
 into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one

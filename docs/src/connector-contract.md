@@ -95,8 +95,14 @@ A mismatched declaration fails compilation. One exhaustive match on each side se
 a variant carries; the assertion checks its declared identity, while owner tests and public scenarios
 verify its behavior.
 
-Every unit then takes the same steps, in the same order. An ingestor unit's path parses the
-acknowledgement its delivery mode declares, refuses a node without the resolver its entity requires,
+The registry and planners use the vocabulary and the shared contract. The compiler refuses a
+decision that references a crate declaring `nervix::connector(implementation)`, including through
+a renamed import or a type. Each implementation declares that role and `nervix::input(plans)`
+at its crate root. Composition converts the vocabulary and parsed settings of each leaf into the
+connector's own configuration.
+
+Every unit then takes the same steps, in the same order. An ingestor unit's path takes the typed
+acknowledgement policy from its plan, refuses a node without the resolver its entity requires,
 renders the client it reads through with its templates and resource mounts, prepares what its
 connector reaches on this node beyond the shared services, converts its start plan to its
 connector's plan, opens the connector, and pairs it with the host loop and the intake its entity
@@ -1336,6 +1342,21 @@ ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. 
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration
 refusal before either a PULL or PUSH socket opens; an omitted value selects connect.
 
+The shared ingestor and emitter hosts pass the resolved client settings in each ZeroMQ entity's
+plan. `open` prepares the PULL ingestor or PUSH emitter without binding or connecting. On
+`resume`, the connector creates its socket if it has none and binds or connects as configured.
+A failed bind or connect leaves the same connector instance available for the host to resume
+again.
+
+When a PULL receive or PUSH send fails, the connector drops its socket and reports the failure.
+The host controls when to try again and calls `resume` on the retained instance to acquire a new
+socket before reading or publishing again. Dropping the PUSH socket also ends any partial frame
+write from a timed-out send.
+
+When the host suspends a PULL ingestor, the ingestor keeps its socket open and leaves unread
+messages with the transport. Its declared host policy flushes with the intake group, and the
+host waits for room before taking more messages.
+
 The MySQL offline check also applies the vocabulary's pooled-client reserved-key declaration to
 URL query parameters. A pool override is a value-free refusal naming `POOL SIZE`, before storage
 or connection attempts; the host uses that same declaration for resolved configuration. MySQL's
@@ -2219,9 +2240,11 @@ A driver's retries do not stand beneath the cadence. A connector turns off every
 request its driver would repeat by itself, or gives the driver the policy its plan carries, so the
 host never retries on top of a driver that also retries. Where a driver offers neither, the entity's
 driver limits and its manual section state what it repeats and its bound, and the host's wait paces
-only the next call into it. Two ingestors rest on that today: librdkafka reconnects to its brokers
-between `reconnect.backoff.ms` and `reconnect.backoff.max.ms`, and ZeroMQ's driver retries a refused
-connection. Neither declares it in its driver limits yet.
+only the next call into it. The Kafka ingestor relies on librdkafka to reconnect between
+`reconnect.backoff.ms` and `reconnect.backoff.max.ms`. Those retries are still missing from its
+driver limits. The ZeroMQ PULL declaration lists connecting, including the driver's retries
+after a refused connection, and the handshake as unbounded waits, and the driver limits of both
+ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor host policy
 
@@ -2838,6 +2861,12 @@ owns their families and inspection.
 
 ## Emitter boundary
 
+The [internal-batch host](./emitter-batching.md) owns ordered packing, exact size subdivision,
+the source membership of each prepared payload, and the retry limits on work it holds. The
+emitter role supplies its grouping rules and connector adapter, then confirms the source or routes
+a failure when the adapter answers or a retry limit is reached. A query role can hold and retry
+its requests in the same host while handling their result rows itself.
+
 Each committed domain schedule becomes one complete typed execution revision before it reaches the
 host. That revision carries placement, entrypoint and emitter plans, and the exact ownership-handoff
 fingerprint of the committed schedule. It decides one typed emitter execution plan per scheduled
@@ -2887,6 +2916,14 @@ failure retains a typed lifecycle context and
 its driver cause and is transient. A resume may return `Waiting { retry_after }`; the host waits
 at least that long before trying again. Drivers that own reconnect keep their native client and its
 existing internal reconnect behavior; the host never repeats connector configuration preparation.
+
+The MQTT topic emitter shows how a connector can own its connection. The host calls
+`open(plan, host)` with the emitter's typed fallback client identity and retry policy. Opening
+prepares the client and its event loop locally. The first `resume` starts the event-loop task,
+which connects asynchronously through the node resolver and uses the plan's retry policy to pace
+reconnections. It reports failures and clears its transient status on progress through
+`EmitterHost`. The host still owns record retries, flushes and the emitter's lifecycle. The [shared instance
+configuration](#shared-instance-configuration) follows the same plan boundary on the ingestor side.
 
 The Pulsar emitter keeps the producer its first resume opened. A broker stops holding that producer
 when the connection ends, and when it closes the producer on a connection that stays open, as it does
@@ -4589,6 +4626,15 @@ does for a message above RabbitMQ's `max_message_size`. The capability matrix pr
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
+An entity whose transport carries no answer at all declares `ExternalAnswers::None` as its
+`EXTERNAL_ANSWERS`, and the capability matrix states that in the same `External outcomes` row.
+Such an entity has nothing to classify, so it declares no outcome and no external code, which its
+declaration checks when it compiles. Every failed send or receive is transient, no record is
+rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
+it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
+table that a lookup could confirm. Every other entity keeps the default,
+`ExternalAnswers::Classified`.
+
 ### Verification of provisioned entities
 
 A connected client can still be missing the exact queue, topic or table it was configured to use.
@@ -4632,7 +4678,8 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
-| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `SYSLOG LISTENER`, `ZEROMQ PULL`, `ZEROMQ PUSH`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener, a peer socket or a Nervix client session. | The listener or session's access rules. |
+| `ZEROMQ PULL`, `ZEROMQ PUSH` | None. The entity declares that its peer answers nothing: the address locates a peer socket, not a queue, topic or table a lookup could confirm, so `verify_entity` performs no lookup. | None. |
+| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `SYSLOG LISTENER`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener or a Nervix client session. | The listener or session's access rules. |
 
 The host records each external interaction it owns through the node's connector-interaction metric
 families. The typed outcome used by the data plane also selects the observation. For example, a
@@ -4893,7 +4940,8 @@ drain boundary. This chapter does not redefine those output formats.
 3. For a new integration, add one crate under `crates/connectors/` with its ownership header,
    driver dependencies, and ingestor or emitter contract implementation, with one entity module,
    concrete type and named
-   configuration per entity. An additional entity extends that crate; host-owned endpoint and
+   configuration per entity. Mark the crate with `nervix::input(plans)` and
+   `nervix::connector(implementation)`. An additional entity extends that crate. Host-owned endpoint and
    native-client entities retain their declared host boundary. Declare `IngestorConnector::KIND`
    or the emitter's `KIND` and `EmitterLifecycle::kind()`, and add the plan-to-implementation
    compile-time assertion beside its plan conversion in the server. Derive labels from the vocabulary
@@ -4933,14 +4981,20 @@ delivery semantics rather than assuming a generic envelope or exactly-once exter
 ### Shared instance configuration
 
 The host prepares MQTT's connector plan, rendered client entries and resource mounts once per
-logical ingestor and installed declaration on each node. The connector checks the rendered client
-identities once in that prepared plan. Unit plans share immutable entry arrays, and each unit's
-connector takes its own read-ahead overflow report from its handle; an executing unit retains only
-its selected instance's mount. Input
-replacement compares external sessions once per local logical input and retires only the
+logical ingestor and installed declaration on each node. The composition root creates the
+fallback client identity from the typed domain and entity names for both ingestors and emitters.
+A configured `client_id` takes precedence. Ingestor instances share a subscription group named
+from the fallback identity, and each instance has a distinct fallback client identity when there
+is more than one instance. The connector checks the rendered `client_id` values for duplicates
+in the prepared plan. Unit plans share immutable entry arrays, and each host unit retains only
+its selected instance's mount. The connector takes its resolver and read-ahead overflow report from its host
+handle and connects on `resume`. The [declared ingestor policy](#ingestor-host-policy) tells the
+shared host loop to flush each intake in acknowledged modes.
+
+Input replacement compares external sessions once per local logical input and retires only the
 explicitly ending global indices. This keeps preparation and retirement proportional to the
-declared instance count. A declaration change invalidates the prepared entry; no mutable driver or
-ingestor task is shared between units.
+declared instance count. A declaration change invalidates the prepared entry. Each unit owns its
+driver and ingestor task.
 
 ## Committed Host Bounds
 

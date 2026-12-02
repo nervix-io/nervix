@@ -59,6 +59,35 @@ fn opened_at(last: Option<LogIdOf>) -> OpenedLog {
 }
 
 #[test]
+fn a_tenure_precedes_exactly_what_a_later_leadership_wrote() {
+    let led = tenure("node-2", 5);
+    for written in [
+        position("node-3", 4, 9),
+        position("node-2", 4, 9),
+        // The leader it replaced in its own term.
+        position("node-1", 5, 10),
+        position("node-2", 5, 11),
+    ] {
+        assert!(
+            !led.precedes(&written),
+            "{written:?} is not a later leadership's"
+        );
+    }
+    for written in [
+        // The leader that replaced it in its own term.
+        position("node-3", 5, 12),
+        position("node-1", 6, 13),
+        // The same node, elected again.
+        position("node-2", 6, 13),
+    ] {
+        assert!(
+            led.precedes(&written),
+            "{written:?} is a later leadership's"
+        );
+    }
+}
+
+#[test]
 fn a_state_applied_through_another_leaders_entry_has_not_caught_up() {
     let opened = opened_at(Some(position("node-1", 3, 7)));
     let led = tenure("node-2", 4);

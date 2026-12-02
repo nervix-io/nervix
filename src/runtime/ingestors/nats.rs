@@ -12,11 +12,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
+use nervix_connector::{
+    IngestorAckPolicy, IngestorConnector as _, IngestorHost, ResolvedClientConfig,
+};
 use nervix_connector_nats::{
     NatsStreamIngestor, NatsStreamIngestorPlan, NatsSubjectIngestor, NatsSubjectIngestorPlan,
 };
-use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
@@ -43,10 +44,6 @@ impl IngestorComposition for NatsSubjectIngestorStartPlan {
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
-    }
-
     async fn connector_plan(
         self,
         _unit: &ComposedUnit<'_>,
@@ -66,8 +63,8 @@ impl IngestorComposition for NatsStreamIngestorStartPlan {
     type Loop = BrokerLoop;
     type Client = ResolvedClientConfig;
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
+    fn acknowledgement(&self) -> IngestorAckPolicy {
+        self.acknowledgement.host_policy()
     }
 
     async fn connector_plan(
