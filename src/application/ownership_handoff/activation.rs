@@ -283,6 +283,12 @@ impl SessionServiceImpl {
         }
         self.discard_attempted_ownership_handoff_preparations(&mut handoff.preparations)
             .await;
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .pause_ownership_handoff_release_if_armed(domain)
+            .await;
         self.release_cluster_entity_gates_and_wait_recording(handoff.gate, impact)
             .await
             .map_err(|error| OwnershipHandoffError::transport(format!("{error:#}")))?;

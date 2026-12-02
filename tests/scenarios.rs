@@ -16331,6 +16331,114 @@ async fn when_ownership_handoff_activation_pause_released(
         .release_ownership_handoff_activation_pause(&domain);
 }
 
+#[given(expr = "ownership handoff for domain {string} pauses before releasing its holds")]
+fn given_ownership_handoff_release_pause(world: &mut ScenarioWorld, domain: String) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    world
+        .fault_injection
+        .pause_ownership_handoff_release(domain);
+}
+
+#[then(expr = "the ownership handoff release pause for domain {string} is reached")]
+async fn then_ownership_handoff_release_pause_is_reached(
+    world: &mut ScenarioWorld,
+    domain: String,
+) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_ownership_handoff_release_pause(&domain),
+    )
+    .await
+    .assured("the move activates on its destination before releasing its holds");
+}
+
+#[when(expr = "the ownership handoff release pause for domain {string} is released")]
+fn when_ownership_handoff_release_pause_is_released(world: &mut ScenarioWorld, domain: String) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    world
+        .fault_injection
+        .release_ownership_handoff_release_pause(&domain);
+}
+
+#[given(expr = "ownership handoff releases on node {string} are observed")]
+fn given_ownership_handoff_releases_are_observed(world: &mut ScenarioWorld, node_id: String) {
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is valid");
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    world
+        .fault_injection
+        .observe_ownership_handoff_release(domain, node);
+}
+
+#[then(
+    expr = "within {string} node {string} omits node {string} from its live interconnect targets"
+)]
+async fn then_node_omits_peer_from_live_interconnect_targets(
+    world: &mut ScenarioWorld,
+    duration: String,
+    observer: String,
+    peer: String,
+) {
+    let bound = parse_duration_text(&duration).assured("the step has a valid duration");
+    let observer = expand_placeholders(world, &observer);
+    let peer = expand_placeholders(world, &peer);
+    let observer_node = crate::common::cluster::node_name(&observer);
+    let peer_node = crate::common::cluster::node_name(&peer);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_until_live_targets_omit(&observer_node, &peer_node),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "node '{observer}' still lists '{peer}' as a live interconnect target after {duration}"
+        )
+    });
+}
+
+#[then(expr = "within {string} the ownership handoff release on node {string} shows {string}")]
+async fn then_ownership_handoff_release_is_observed(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    milestone: String,
+) {
+    use nervix_server::OwnershipHandoffReleaseEvent;
+
+    let bound = parse_duration_text(&duration).assured("the step has a valid duration");
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is valid");
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let event = match milestone.as_str() {
+        "an unanswered retry" => OwnershipHandoffReleaseEvent::RetryUnanswered,
+        "the participant left" => OwnershipHandoffReleaseEvent::ParticipantLeft,
+        "the hold ended" => OwnershipHandoffReleaseEvent::HoldEnded,
+        _ => panic!("unknown ownership handoff release observation '{milestone}'"),
+    };
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_ownership_handoff_release(&domain, &node, event),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the move in '{domain}' did not observe {milestone} for '{node_id}' within {duration}"
+        )
+    });
+}
+
 #[given(expr = "the graceful drain of node {string} pauses before it moves its work")]
 async fn given_graceful_drain_pause(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
