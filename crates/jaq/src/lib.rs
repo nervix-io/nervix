@@ -365,17 +365,17 @@ pub enum JaqFormatError {
     #[error("failed to decode {} payload", .format.name())]
     Decode { format: JaqNativeFormat },
     /// The payload holds no value where exactly one is read.
-    #[error("{} payload holds no value", .format.name())]
+    #[error("failed to decode {} payload: it holds no value", .format.name())]
     NoValue { format: JaqNativeFormat },
     /// The payload holds more than one value where exactly one is read.
-    #[error("{} payload holds more than one value", .format.name())]
+    #[error("failed to decode {} payload: it holds more than one value", .format.name())]
     MultipleValues { format: JaqNativeFormat },
     /// The value could not be written in the format. The writer's error, or the conversion's, is
     /// beneath.
     #[error("failed to encode {} payload", .format.name())]
     Encode { format: JaqNativeFormat },
-    /// A `RAW` payload is written from a string value only.
-    #[error("RAW payloads require a string value")]
+    /// A `RAW` payload is written from a string value only, and the value was not one.
+    #[error("failed to encode RAW payload: the value is not a string")]
     RawRequiresString,
 }
 
@@ -756,7 +756,10 @@ mod tests {
                 format: JaqNativeFormat::Json
             }
         );
-        assert_eq!(rendered_chain(&empty), "JSON payload holds no value");
+        assert_eq!(
+            rendered_chain(&empty),
+            "failed to decode JSON payload: it holds no value"
+        );
 
         let multiple = JaqNativeFormat::Json
             .read_single_value(b"1\n2")
@@ -769,7 +772,7 @@ mod tests {
         );
         assert_eq!(
             rendered_chain(&multiple),
-            "JSON payload holds more than one value"
+            "failed to decode JSON payload: it holds more than one value"
         );
     }
 
@@ -1129,7 +1132,7 @@ mod tests {
         assert_eq!(report.current_context(), &JaqFormatError::RawRequiresString);
         assert_eq!(
             rendered_chain(&report),
-            "RAW payloads require a string value"
+            "failed to encode RAW payload: the value is not a string"
         );
     }
 
