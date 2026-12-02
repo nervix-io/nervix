@@ -2414,11 +2414,11 @@ as instance 0 of it, so a `client_id` that names `{{instance}}` for a multi-inst
 renders the same identity for the emitter as for that ingestor's first instance. Choose an explicit
 identity unique to this connection on the broker, including across domains and ingestors.
 
-The emitter authenticates with the client's `username` and `password` where it declares them. A
-broker that refuses the connection, such as for missing or wrong credentials, refuses every
-publish until it accepts one: `DESCRIBE EMITTER` shows the broker's reason, such as
-``Connection refused, return code: `BadUserNamePassword` ``, and the emitter connects again on its
-retry policy. The [MQTT client keys](ingestors.md#mqtt) describe every key a client declares.
+The emitter authenticates with the client's `username` and `password` where it declares them.
+When the broker refuses the login, `DESCRIBE EMITTER` shows `misconfigured` and the broker's reason,
+such as ``Connection refused, return code: `BadUserNamePassword` ``. The emitter retries at the
+maximum delay of its retry policy. A busy or unavailable broker uses the ordinary retry schedule.
+The [MQTT client keys](ingestors.md#mqtt) describe every key a client declares.
 
 Every `CONNECT` asks the broker for the client's `keep_alive_ms`, 60 seconds when omitted, unless
 the broker supplies a Server Keep Alive in `CONNACK`; a broker-supplied zero disables it. The
@@ -2442,6 +2442,12 @@ Use the complete mode bodies from the declaration below: every mode has a retry 
 acknowledged modes also require `ACK TIMEOUT`.
 `SESSION` is written only on an ingestor; the emitter derives it from QoS. The ingest-side
 combination of `NO ACK` with QoS 1 or 2 is not an emitter pairing.
+
+For QoS 1 and 2, a broker that answers `Not authorized` leaves the record pending while the emitter
+shows `misconfigured` and retries at the policy's maximum delay. When a configured `GIVE UP AFTER`
+ends that retry, the error carries the broker's original reason code as `error.external_code`.
+`Topic name invalid` and `Payload format invalid` reject the particular record. `Quota exceeded`, a
+session reset and a full driver request queue leave the work eligible for ordinary retry.
 
 <!-- connector-matrix:emit-mqtt-topic:start -->
 ```plexus,ignore
@@ -2477,6 +2483,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | RETAIN |
 | PROPERTIES keys and exact types | content_type: STRING<br>message_expiry: U32<br>response_topic: STRING<br>correlation_data: BYTES |
 | External code (`error.external_code`) | MQTT 5 reason code: a decimal number, the reason code byte of the broker's PUBACK, PUBREC or PUBCOMP; for example `135` |
+| External outcomes | `CONNACK ProtocolError`: misconfigured<br>`CONNACK UnsupportedProtocolVersion`: misconfigured<br>`CONNACK ClientIdentifierNotValid`: misconfigured<br>`CONNACK BadUserNamePassword`: misconfigured<br>`CONNACK NotAuthorized`: misconfigured<br>`CONNACK ServerUnavailable`: transient<br>`CONNACK ServerBusy`: transient<br>`CONNACK Banned`: misconfigured<br>`CONNACK BadAuthenticationMethod`: misconfigured<br>`CONNACK QuotaExceeded`: transient<br>`CONNACK ConnectionRateExceeded`: transient<br>`135`: misconfigured<br>`144`: record rejection<br>`151`: transient<br>`153`: record rejection<br>`SessionReset`: transient<br>`RequestChannelFull`: transient |
 | Buffers | publishes queued for the driver: set by 1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL; when full, fails the publish for the host to retry |
 | Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>answers to QOS 1 and 2 publishes: `ACK TIMEOUT`<br>writes to the connection: unbounded<br>a silent connection: client key `keep_alive_ms`; two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 s when omitted |
 | Driver limits | Packets above the broker's maximum packet size are rejected.<br>QOS 0 connects a clean session; QOS 1 and 2 connect a persistent one with the maximum Session Expiry Interval, and SESSION is not an emitter option: a publisher without acknowledgement needs no session, and an acknowledged one always keeps it.<br>At QOS 1 and 2 the client sends again by itself, after each reconnect whose CONNACK resumes its session, every publish the broker has not acknowledged, and at QOS 2 the PUBREL of every publish the broker answered with PUBREC. A CONNACK that resumes no session makes it fail them instead, for RETRY POLICY to retry their records. At QOS 0 it sends nothing again.<br>The client keeps a QOS 1 or 2 publish until the broker answers it, also after ACK TIMEOUT has ended the emitter's wait, so the broker can receive that record twice: the kept publish, answered late or sent again, and the new publish RETRY POLICY sends. At QOS 1 the broker also delivers again a publish it acknowledged when the connection lost that PUBACK; at QOS 2 the broker delivers a publish sent again under its packet identifier once.<br>A new client is refused while the broker keeps a session under its identity, since it holds no state to resume it with. |

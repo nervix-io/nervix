@@ -46,6 +46,8 @@ owner change. Its acknowledgement section distinguishes QoS 0 overflow, acknowle
 keep-alive during downstream stalls and the refusal of a broker grant below the declared QoS.
 For MQTT retained publication, typed publish properties and user-property headers, read
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
+For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
+emitter before changing the record, the broker settings or the retry policy.
 For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
 [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,

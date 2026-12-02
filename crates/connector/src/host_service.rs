@@ -36,6 +36,9 @@ pub enum HostServiceError {
     /// The node runs without its resolver, so nothing it hosts can resolve a name.
     #[error("the node DNS resolver is not installed")]
     DnsNotInstalled,
+    /// The emitter's host did not provide a place to report a connection misconfiguration.
+    #[error("the host does not provide emitter misconfiguration status")]
+    EmitterMisconfigurationStatusNotProvided,
     /// The host leased no pooled client before it opened this emitter.
     #[error("the host leased no pooled client for this emitter")]
     PooledClientNotLeased,
