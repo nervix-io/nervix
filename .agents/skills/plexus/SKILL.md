@@ -784,6 +784,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
   configured maximum from the first failure. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
+- Where a transfer can break after part of it was written, the mode must end with `ON LOST IN
+  FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after the retry policy and its `GIVE UP AFTER`: today a
+  `SYSLOG COLLECTOR` emitter over a `tcp` or `tls` client, and never over `udp` or on any other
+  emitter, which refuse it. Ask the user which outcome hurts less: `RESEND` writes the frames that
+  may already have arrived again (duplicates), `ASSUME DELIVERED` counts them as delivered (they may
+  be missing), and `FAIL` hands each to the error arms as `unavailable` / `publish` with its outcome
+  unknown. Moving a collector between `udp` and `tcp` or `tls` writes the clause change in the
+  same `ALTER`, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`. Read [Lost in
+  flight](../../../docs/src/emitters.md#lost-in-flight).
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an

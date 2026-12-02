@@ -213,6 +213,7 @@ def entity_rows(row, side, notes):
             ("Envelope", "\n".join(row["envelope"]) or absent(notes, row, "envelope")),
             ("PROPERTIES keys and exact types", "\n".join(row["properties"]) or absent(notes, row, "properties")),
             ("External code (`error.external_code`)", external_code_text(row, notes)),
+            ("ON LOST IN FLIGHT", lost_in_flight_text(row["lost_in_flight"])),
         ])
         external_code = row["external_code"]
         if external_code is not None:
@@ -229,12 +230,35 @@ def entity_rows(row, side, notes):
     return rows
 
 
+def lost_in_flight_text(declared):
+    """Where a transfer of several messages can break partway, so that a statement must say with
+    `ON LOST IN FLIGHT` what happens to the messages it wrote, or that its statements take no clause."""
+    if declared is None:
+        return "Not taken: its statements write no `ON LOST IN FLIGHT`."
+    modes = series([f"`MODE {mode}`" for mode in declared["modes"]])
+    transports = declared["transports"]
+    if transports is None:
+        where = modes
+    else:
+        choices = alternatives([f"`{choice}`" for choice in transports["choices"]])
+        where = f"{modes} over a client whose `{transports['key']}` is {choices}"
+    actions = ", ".join(f"`{action}`" for action in declared["actions"])
+    return f"Required in {where}, refused elsewhere; the transfer unit is {declared['unit']}; actions {actions}."
+
+
 def external_code_text(row, notes):
     """The code an emitter's outside system answers with, or why it gives none."""
     code = row["external_code"]
     if code is None:
         return absent(notes, row, "external_code")
     return f"{code['space']}: {code['form']}; for example `{code['example']}`"
+
+
+def alternatives(items):
+    """Items as prose offers them: `a`, `a or b`, or `a, b or c`."""
+    if len(items) < 2:
+        return "".join(items)
+    return f"{', '.join(items[:-1])} or {items[-1]}"
 
 
 def series(items):

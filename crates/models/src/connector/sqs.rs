@@ -585,6 +585,7 @@ impl EmitterDeclaration for SqsQueueEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: SqsQueuePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",
             name: LocatorName::External(SqsQueueName::DECLARATION),

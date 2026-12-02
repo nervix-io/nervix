@@ -94,6 +94,9 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// connector. The task holds the guard that cancels it; every clone of this context only
     /// observes it.
     pub(super) task_end: CancellationToken,
+    /// What the host does with the records a transfer that broke had already written, as the
+    /// emitter's `ON LOST IN FLIGHT` declares it; absent where no transfer can break partway.
+    pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
 }
 
 impl EmitterConnectorContext {
@@ -233,6 +236,14 @@ pub(in crate::runtime) enum EmitterRuntimeError {
     UnknownEmitterRecord { record: usize, records: usize },
     #[error("emitter connector answered twice for record {record}")]
     EmitterRecordAnsweredTwice { record: usize },
+    /// The connector said a transfer broke after it wrote `records` records, which only an emitter
+    /// whose entity, mode and client transport can break a transfer partway may say, and that
+    /// emitter declares `ON LOST IN FLIGHT`.
+    #[error(
+        "emitter connector reported {records} records written on a broken transfer, but the \
+         emitter declares no ON LOST IN FLIGHT"
+    )]
+    UndeclaredLostInFlight { records: usize },
     #[error("emitter connector left {unanswered} of {records} records unanswered")]
     UnansweredEmitterRecords { unanswered: usize, records: usize },
     #[error("emitter connector broke its preparation of batch {batch_index}: {violation}")]
@@ -312,6 +323,7 @@ impl EmitterRuntimeError {
             | Self::RowAlreadyPrepared { .. }
             | Self::UnknownEmitterRecord { .. }
             | Self::EmitterRecordAnsweredTwice { .. }
+            | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
             | Self::InvalidConnectorConfig
             | Self::InitializeConnector
@@ -391,6 +403,7 @@ impl EmitterRuntimeError {
             | Self::RowAlreadyPrepared { .. }
             | Self::UnknownEmitterRecord { .. }
             | Self::EmitterRecordAnsweredTwice { .. }
+            | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
             | Self::FlushTiming
             | Self::RetryTiming
@@ -1457,6 +1470,7 @@ impl EmitterTask {
                 udfs,
                 clock: domain_clock.clone(),
                 remote_ack_timing: runtime.remote_ack_timing().clone(),
+                lost_in_flight: plan.lost_in_flight,
             };
             let _registration = super::emitter_supervision::EmitterTaskRegistration::new(&context);
             let failure_status = context.status.clone();

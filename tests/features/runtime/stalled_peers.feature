@@ -338,7 +338,7 @@ Feature: Stalled peers
         'connect_timeout_ms' = '1000'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -387,7 +387,7 @@ Feature: Stalled peers
         'timeout_ms' = '1000'
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """

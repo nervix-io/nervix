@@ -530,6 +530,7 @@ impl EmitterDeclaration for RabbitMqQueueEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: RabbitMqQueuePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",
             name: LocatorName::External(RabbitMqQueueName::DECLARATION),
@@ -580,6 +581,7 @@ impl EmitterDeclaration for RabbitMqExchangeEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: RabbitMqExchangePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "EXCHANGE",
             name: LocatorName::External(RabbitMqExchangeName::DECLARATION),

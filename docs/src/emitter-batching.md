@@ -242,6 +242,7 @@ members the transport actually identifies.
 | The destination definitively refuses a payload | Reject every included member with one shared `refused` / `publish` error reference |
 | A native row write reports row-specific refusal | Preserve identified successes; isolate rows where the native contract requires it and reject only refused members |
 | The answer is missing or an infrastructure attempt fails | Keep unresolved membership and prepared bytes; apply physical retry backoff |
+| A transfer breaks after it wrote some payloads | Settle the payloads it wrote by the emitter's `ON LOST IN FLIGHT`: `RESEND` keeps their membership and prepared bytes, `ASSUME DELIVERED` delivers every member and releases the payload, `FAIL` releases the payload and fails each member as `unavailable` / `publish` with its outcome unknown; the payloads it never wrote stay unresolved, and the attempt is retried |
 | The emitter's `GIVE UP AFTER` passes for a unit that still holds unresolved members | Release the retained payloads that carry them, with every carrier any of those payloads also carries, and fail each unresolved member as `unavailable` / `publish`; confirmed members stay delivered |
 
 An ambiguous retry of a retained codec payload, Sentry envelope, OTEL request or client IPC stream

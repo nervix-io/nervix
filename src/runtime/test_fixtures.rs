@@ -1512,6 +1512,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         ),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
+        lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,

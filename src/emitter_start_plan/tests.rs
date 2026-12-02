@@ -123,6 +123,7 @@ fn iceberg_emitter() -> EmitterEntity {
                     max_backoff: "1s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("upstream"),
@@ -236,6 +237,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -259,6 +261,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -281,6 +284,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -303,6 +307,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -325,6 +330,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -348,6 +354,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -371,6 +378,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -393,6 +401,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -415,6 +424,7 @@ impl EmitterKind {
                                     max_backoff: "1s".to_string(),
                                 },
                                 give_up_after: None,
+                                lost_in_flight: None,
                             },
                         },
                         client: client(),
@@ -437,6 +447,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -461,6 +472,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -483,6 +495,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -511,6 +524,7 @@ impl EmitterKind {
                                     max_backoff: "1s".to_string(),
                                 },
                                 give_up_after: None,
+                                lost_in_flight: None,
                             },
                         },
                         client: client(),
@@ -535,6 +549,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -560,6 +575,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -586,6 +602,7 @@ impl EmitterKind {
                                     max_backoff: "1s".to_string(),
                                 },
                                 give_up_after: None,
+                                lost_in_flight: None,
                             },
                         },
                         client: client(),
@@ -1018,6 +1035,7 @@ fn decides_a_broker_confirmation_window_timeout_and_retry_policy() {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("25ms", "2s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
 
@@ -1059,6 +1077,7 @@ fn decides_transport_specific_mqtt_nats_and_sqs_modes() {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("10ms", "1s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
     let EmitterConnectorPlan::Mqtt(MqttEmitterPlan::Topic(mqtt)) =
@@ -1090,6 +1109,7 @@ fn decides_transport_specific_mqtt_nats_and_sqs_modes() {
             retry_policy: nervix_models::EmitterRetryPolicy {
                 pacing: retry_policy("10ms", "1s"),
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
     }));
@@ -1158,6 +1178,7 @@ fn rejects_an_unusable_retry_policy(
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: policy,
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
 
@@ -1188,6 +1209,7 @@ fn mqtt_acknowledged() -> MqttTopicPublishingMode {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("10ms", "1s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     }
 }
@@ -1197,6 +1219,7 @@ fn mqtt_unacknowledged() -> MqttTopicPublishingMode {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("10ms", "1s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     }
 }
@@ -1291,6 +1314,7 @@ fn rejects_an_unusable_ack_timeout(
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("25ms", "2s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
 

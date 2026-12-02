@@ -200,7 +200,7 @@ impl MappedRowEmitter {
             self.connector.publish(write).await
         };
         let outcome = context.received_outcome(rows, outcome);
-        RowAnswers::from(outcome)
+        RowAnswers::of_rows(outcome, context.lost_in_flight)?
             .apply(context, batches, acknowledgements)
             .await
     }
@@ -345,7 +345,7 @@ impl EmitterConnector for MappedRequestEmitter {
         let outcome = self.connector.publish(records).await;
         let outcome = context.received_outcome(request_count, outcome);
         row_requests
-            .answers(batches, payloads, outcome)?
+            .answers(batches, payloads, outcome, context.lost_in_flight)?
             .apply(context, batches, DeliveredAcknowledgements::Host)
             .await
     }

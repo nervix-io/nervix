@@ -50,6 +50,7 @@ fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRe
     nervix_models::EmitterRetryPolicy {
         pacing,
         give_up_after: None,
+        lost_in_flight: None,
     }
 }
 

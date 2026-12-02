@@ -994,6 +994,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -1166,6 +1167,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named::<ClientName>("api"),
@@ -1187,6 +1189,7 @@ mod tests {
                 retry_policy: nervix_models::EmitterRetryPolicy {
                     pacing: retry_policy(),
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("emitter"),
@@ -1210,6 +1213,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("api"),
@@ -1239,6 +1243,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("queue_client"),
@@ -1264,6 +1269,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -1340,6 +1346,7 @@ mod tests {
                             retry_policy: nervix_models::EmitterRetryPolicy {
                                 pacing: retry_policy(),
                                 give_up_after: None,
+                                lost_in_flight: None,
                             },
                         },
                         client: named("emitter"),
@@ -1441,6 +1448,7 @@ mod tests {
                         retry_policy: nervix_models::EmitterRetryPolicy {
                             pacing: retry_policy(),
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named::<ClientName>("api"),

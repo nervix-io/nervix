@@ -21,9 +21,9 @@ use nervix_models::{
     EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalCodeDeclaration,
     ExternalOutcomeDeclaration, HeaderModel, IngestorDrive, IngestorEntityCapabilities,
     IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind, LocatorDeclaration, LocatorName,
-    OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity,
-    OtelValueField, PollIntakeBatch, RateLimitDeclaration, SYSLOG_FRAME_LIMITS,
-    SyslogEmitterEntity, WaitBound,
+    LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField,
+    PollIntakeBatch, RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -402,6 +402,7 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         batch,
         requires_batch_transformation,
         publishing_modes,
+        lost_in_flight,
         locator: declared_locator,
         options,
         envelope,
@@ -454,8 +455,31 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         "batch_transformation": requires_batch_transformation,
         "envelope": envelope, "properties": properties,
         "external_code": external_code.map(external_code_declaration),
+        "lost_in_flight": lost_in_flight_declaration(lost_in_flight),
         "bounds": bounds(declared_bounds), "template": emitter_template(kind, body),
         "value_contract": otel_value_contract(kind), "frame_limits": frame_limits(kind),
+    })
+}
+
+/// Where an emitter entity's transfers can break partway, so that its statements say with `ON LOST
+/// IN FLIGHT` what happens to the messages they wrote, or nothing where they take no clause.
+fn lost_in_flight_declaration(declared: LostInFlightDeclaration) -> Value {
+    let partial = match declared {
+        LostInFlightDeclaration::Refused => return Value::Null,
+        LostInFlightDeclaration::Partial(partial) => partial,
+    };
+    let modes: Vec<_> = partial.modes.iter().map(|mode| mode.label()).collect();
+    let transports = match partial.transports {
+        LostInFlightTransports::Any => Value::Null,
+        LostInFlightTransports::Choice { key, choices } => json!({"key": key, "choices": choices}),
+    };
+    let actions: Vec<_> = LostInFlightAction::ALL
+        .iter()
+        .map(|action| action.keywords())
+        .collect();
+    json!({
+        "unit": partial.unit.description(), "modes": modes, "transports": transports,
+        "actions": actions,
     })
 }
 

@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], IcebergTablePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(IcebergTablePublishingMode)
+    request_mode!(IcebergTablePublishingMode, IcebergTableEmitter)
 }
 pub(super) fn commit_each<'src>()
 -> impl Parser<'src, &'src [Token], (String, PayloadSizeLimit), extra::Err<ParseError<'src>>> + Clone

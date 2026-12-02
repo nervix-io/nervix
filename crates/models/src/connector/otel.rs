@@ -272,6 +272,8 @@ const fn otel_capabilities(
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes,
+        // One export request is applied whole or not at all.
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options,
         envelope: &[],

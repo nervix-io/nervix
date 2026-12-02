@@ -341,14 +341,33 @@ pub(in crate::registry) fn validate_emitter_client(
     let client = client.configured_client().verified(
         "the caller resolved this Model as a client, and every client Model is configured",
     );
+    let context = || RegistryError::EmitterClientConfig {
+        domain: domain.clone(),
+        emitter: identifier.clone(),
+        kind: emitter.connector.kind(),
+        client: client.name.clone(),
+    };
     client
         .validate_side(ClientConfigSide::Emitter)
-        .change_context_lazy(|| RegistryError::EmitterClientConfig {
-            domain: domain.clone(),
-            emitter: identifier.clone(),
-            kind: emitter.connector.kind(),
-            client: client.name.clone(),
-        })
+        .change_context_lazy(context)?;
+    // Whether a write over the client's transport can break partway decides whether the emitter
+    // must say what happens to the messages it wrote, and is judged on the complete result of
+    // every change, a SET CLIENT or a client replaced in the same transaction included.
+    let kind = emitter.connector.kind();
+    let publishing = emitter.connector.publishing();
+    let chosen = |key: &str| -> Option<String> {
+        let value = client.literal_value(key)?;
+        Some(value.to_string())
+    };
+    match kind.capabilities().lost_in_flight.check(
+        kind,
+        publishing.kind(),
+        publishing.retry_policy().lost_in_flight,
+        &chosen,
+    ) {
+        Ok(()) => Ok(()),
+        Err(refusal) => Err(Report::new(refusal).change_context(context())),
+    }
 }
 
 pub(in crate::registry) fn validate_emitter_publishing_contract(
@@ -388,6 +407,27 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
                 identifier.clone(),
             ),
             issue: ConnectorDeclarationIssue::Publishing(unmet),
+        }));
+    }
+
+    // The client's transport is judged where the emitter binds its client; here the entity and the
+    // publishing mode alone decide whether the clause is refused, or required over every transport.
+    let kind = emitter.connector.kind();
+    let publishing = emitter.connector.publishing();
+    let unwritten = |_: &str| -> Option<String> { None };
+    if let Err(refusal) = kind.capabilities().lost_in_flight.check(
+        kind,
+        publishing.kind(),
+        publishing.retry_policy().lost_in_flight,
+        &unwritten,
+    ) {
+        return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
+            domain: domain.clone(),
+            node: nervix_models::NodeRef::new(
+                nervix_models::ModelKind::Emitter,
+                identifier.clone(),
+            ),
+            issue: ConnectorDeclarationIssue::LostInFlight(refusal),
         }));
     }
 
@@ -2390,6 +2430,10 @@ mod tests;
 #[cfg(test)]
 #[path = "connector_pulsar_tests.rs"]
 mod pulsar_tests;
+
+#[cfg(test)]
+#[path = "connector_lost_in_flight_tests.rs"]
+mod lost_in_flight_tests;
 
 #[cfg(test)]
 #[path = "connector_syslog_tests.rs"]

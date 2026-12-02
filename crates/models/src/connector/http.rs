@@ -722,6 +722,7 @@ impl EmitterDeclaration for HttpRequestEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: HttpRequestPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[
             OptionDeclaration {

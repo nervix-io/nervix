@@ -635,11 +635,14 @@ impl<Id> RejectedEmitterMember<Id> {
 /// host applies the answer to every source row the record or request carries, or a
 /// [`EmitterRecordPosition`] from a row emitter, which answers for each mapped row. A record the connector
 /// neither delivered nor rejected stays unresolved, and only an infrastructure failure explains why
-/// the write left it so.
+/// the write left it so. A transfer that broke after part of it was written also names the records
+/// it had at least partly written, whose outcome nobody knows; the host settles them by the action
+/// the emitter's `ON LOST IN FLIGHT` declares.
 pub struct PerRecordOutcome<Id> {
     delivered: Vec<Id>,
     rejected: Vec<RejectedEmitterMember<Id>>,
     infrastructure_error: Option<Report<EmitterWriteError>>,
+    lost_in_flight: Vec<Id>,
 }
 
 /// The named parts of a [`PerRecordOutcome`] consumed by the host.
@@ -647,6 +650,10 @@ pub struct PerRecordOutcomeParts<Id> {
     pub delivered: Vec<Id>,
     pub rejected: Vec<RejectedEmitterMember<Id>>,
     pub infrastructure_error: Option<Report<EmitterWriteError>>,
+    /// The records a transfer that broke had at least partly written, in the order it wrote them.
+    /// Only a failed write names any: [`PerRecordOutcome::fail_in_flight`] records them together
+    /// with the failure that broke the transfer.
+    pub lost_in_flight: Vec<Id>,
 }
 
 impl<Id> PerRecordOutcome<Id> {
@@ -656,6 +663,7 @@ impl<Id> PerRecordOutcome<Id> {
             delivered: Vec::new(),
             rejected: Vec::new(),
             infrastructure_error: None,
+            lost_in_flight: Vec::new(),
         }
     }
 
@@ -664,6 +672,7 @@ impl<Id> PerRecordOutcome<Id> {
             delivered: Vec::with_capacity(capacity),
             rejected: Vec::new(),
             infrastructure_error: None,
+            lost_in_flight: Vec::new(),
         }
     }
 
@@ -679,6 +688,20 @@ impl<Id> PerRecordOutcome<Id> {
         self.infrastructure_error = Some(error);
     }
 
+    /// Fails the write because `error` broke its transfer after `written` were at least partly
+    /// written, in the order the transfer wrote them. Whether the destination kept them is unknown,
+    /// so the connector decides nothing about them: the host settles them by the emitter's
+    /// declared `ON LOST IN FLIGHT`, and the records the transfer never reached stay unresolved.
+    /// Only an entity whose declaration says its transfers can break partway reports any.
+    pub fn fail_in_flight(
+        &mut self,
+        error: Report<EmitterWriteError>,
+        written: impl IntoIterator<Item = Id>,
+    ) {
+        self.infrastructure_error = Some(error);
+        self.lost_in_flight.extend(written);
+    }
+
     /// Whether this write already failed for a reason the host must retry, which an emitter writing
     /// several chunks reads before it starts the next one.
     pub fn has_infrastructure_error(&self) -> bool {
@@ -690,6 +713,7 @@ impl<Id> PerRecordOutcome<Id> {
             delivered: self.delivered,
             rejected: self.rejected,
             infrastructure_error: self.infrastructure_error,
+            lost_in_flight: self.lost_in_flight,
         }
     }
 }

@@ -146,6 +146,7 @@ mod tests {
                 max_backoff: Duration::from_millis(100),
             },
             give_up_after: None,
+            lost_in_flight: None,
             connector,
         }
     }

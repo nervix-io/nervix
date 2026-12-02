@@ -304,6 +304,7 @@ impl EmitterDeclaration for ClientConsumerEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: ClientConsumerPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[],
         envelope: &[],

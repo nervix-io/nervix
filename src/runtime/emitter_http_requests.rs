@@ -180,7 +180,7 @@ impl EmitterConnector for PreparedRequestEmitter {
             let outcome = self.connector.publish(records).await;
             let outcome = context.received_outcome(request_count, outcome);
             requests
-                .answers(batches, payloads, outcome)?
+                .answers(batches, payloads, outcome, context.lost_in_flight)?
                 .apply(context, batches, DeliveredAcknowledgements::Host)
                 .await?;
         }

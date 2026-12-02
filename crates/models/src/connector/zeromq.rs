@@ -255,6 +255,7 @@ impl EmitterDeclaration for ZeroMqPushEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: ZeroMqPushPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[],
         envelope: &[],

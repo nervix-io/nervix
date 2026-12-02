@@ -39,7 +39,7 @@ fn mongodb_conflict_clause<'src>()
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], MongoDbCollectionPublishingMode, extra::Err<ParseError<'src>>>
 + Clone {
-    request_mode!(MongoDbCollectionPublishingMode)
+    request_mode!(MongoDbCollectionPublishingMode, MongoDbCollectionEmitter)
 }
 pub(super) fn collection_body<'src>() -> impl Parser<
     'src,

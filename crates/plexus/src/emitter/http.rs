@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(HttpRequestPublishingMode)
+    request_mode!(HttpRequestPublishingMode, HttpRequestEmitter)
 }
 
 fn definition<'src>()

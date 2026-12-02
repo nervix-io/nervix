@@ -106,6 +106,7 @@ impl BrokerCase {
                 max_backoff: "1s".to_owned(),
             },
             give_up_after: None,
+            lost_in_flight: None,
         }
     }
 
