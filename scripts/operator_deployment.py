@@ -2,8 +2,9 @@
 
 The operator's main-branch chart and example remain the deployment owners. This check replaces
 only the example's server image, records both resolved images, observes initialization, three
-ready pods and public Raft membership, and checks the requested replica policy across a bootstrap
-pod replacement on its persistent volume. It collects diagnostics before deleting its own profile.
+ready pods and public Raft membership, and checks the requested replica policy and node tags
+across a bootstrap pod replacement on its persistent volume. It collects diagnostics before
+deleting its own profile.
 """
 
 from __future__ import annotations
@@ -62,6 +63,37 @@ def with_server_image(documents: str, image: str) -> dict:
         raise ValueError("the shipped three-node example must request initialClusterParameters.replicaCount: 2")
     clusters[0]["spec"]["image"] = image
     return {"apiVersion": "v1", "kind": "List", "items": items}
+
+
+def example_node_tags(manifest: dict) -> dict[str, dict[str, str]]:
+    spec = next(item["spec"] for item in manifest["items"] if item["kind"] == "NervixCluster")
+    common = spec.get("nodeTags", {})
+    overrides = {node["name"]: node["tags"] for node in spec.get("nodes", [])}
+    expected = {}
+    has_override = False
+    for number in range(1, spec["replicas"] + 1):
+        name = f"node-{number}"
+        tags = overrides.get(name, {})
+        if any(key in common and common[key] != value for key, value in tags.items()):
+            has_override = True
+        expected[name] = common | tags
+    if not has_override:
+        raise ValueError("the shipped example must override a shared node tag on a deployed node")
+    return expected
+
+
+def node_tags_match(output: str, expected: dict[str, dict[str, str]]) -> bool:
+    try:
+        nodes = json.loads(output)["nodes"]
+        observed = {}
+        for node in nodes:
+            name = node["name"]
+            if name in observed or node["live"] is not True:
+                return False
+            observed[name] = node["record"]["tags"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return False
+    return observed == expected
 
 
 def pods_ready(pods: dict, image: str) -> bool:
@@ -186,6 +218,16 @@ class DeploymentCheck:
             self.policy_revision = revision
         return revision == self.policy_revision
 
+    def public_node_tags(self, image: str, endpoint: str, phase: str,
+                         expected: dict[str, dict[str, str]]) -> bool:
+        inspection = self.command(
+            "docker", "run", "--rm", "--name", self.cli_container, "--network", "host",
+            "--entrypoint", "/usr/local/bin/nervix-cli", image, "--server", endpoint,
+            "--password", "nervix", "--command", "SHOW NODES FORMAT JSON;", timeout=45, required=False,
+        )
+        (self.output / f"node-tags-{phase}.json").write_text(inspection.stdout)
+        return inspection.returncode == 0 and node_tags_match(inspection.stdout, expected)
+
     def bootstrap_restarted(self, image: str, previous_uid: str, claim_uid: str) -> bool:
         pods = json.loads(self.kubectl("-n", "nervix", "get", "pods", "-o", "json").stdout)
         claim = json.loads(self.kubectl("-n", "nervix", "get", "pvc/data-nervix-0", "-o", "json").stdout)
@@ -225,7 +267,9 @@ class DeploymentCheck:
         example = self.kubectl("create", "--dry-run=client", "--validate=false", "-f",
                                str(self.source / "examples/nervix-cluster.yaml"), "-o", "json")
         manifest = with_server_image(example.stdout, image)
+        expected_tags = example_node_tags(manifest)
         self.save("deployment.json", manifest)
+        self.save("expected-node-tags.json", expected_tags)
         self.kubectl("apply", "-f", str(self.output / "deployment.json"))
         self.wait("operator initialization", self.initialized, 300)
         self.kubectl("-n", "nervix", "rollout", "status", "statefulset/nervix", "--timeout=300s", timeout=330)
@@ -235,6 +279,8 @@ class DeploymentCheck:
         self.wait("public three-voter cluster status", lambda: self.public_status(image, endpoint), 120)
         self.wait("replica count 2 committed and running on every node",
                   lambda: self.public_policy(image, endpoint, "before-restart"), 120)
+        self.wait("every live node has the example's committed tags",
+                  lambda: self.public_node_tags(image, endpoint, "before-restart", expected_tags), 120)
 
         pod = json.loads(self.kubectl("-n", "nervix", "get", "pod/nervix-0", "-o", "json").stdout)
         claim = json.loads(self.kubectl("-n", "nervix", "get", "pvc/data-nervix-0", "-o", "json").stdout)
@@ -251,6 +297,8 @@ class DeploymentCheck:
                   lambda: self.public_status(image, endpoint), 120)
         self.wait("every node keeps the replica policy and its committed revision after bootstrap restart",
                   lambda: self.public_policy(image, endpoint, "after-restart"), 120)
+        self.wait("every live node has the example's committed tags after bootstrap restart",
+                  lambda: self.public_node_tags(image, endpoint, "after-restart", expected_tags), 120)
 
     def diagnostics(self) -> None:
         if not self.started:
