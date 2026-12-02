@@ -751,7 +751,7 @@ mod tests {
         CarrierSelection as RecordedCarrier, EmitterObservations, FakeEmitter, HandedRequest,
         PublishAnswer as RequestAnswer, PublishScript, RequestPreparation, RowRequests, Rows,
     };
-    use nervix_models::ClickHouseValueMapping;
+    use nervix_models::EmitterValueMapping;
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::*;
@@ -827,8 +827,8 @@ mod tests {
         );
     }
 
-    fn mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-        ClickHouseValueMapping {
+    fn mapping(column: &str, raw: &str) -> EmitterValueMapping {
+        EmitterValueMapping {
             column: column.to_string(),
             expression: expression(raw),
         }

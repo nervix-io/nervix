@@ -1420,11 +1420,11 @@ fn parses_create_emitter_iceberg() {
     assert_eq!(
         destination.values,
         vec![
-            ClickHouseValueMapping {
+            IcebergValueMapping {
                 column: "user_id".to_string(),
                 expression: expression("input.user_id"),
             },
-            ClickHouseValueMapping {
+            IcebergValueMapping {
                 column: "action".to_string(),
                 expression: expression("input.action"),
             },
@@ -1479,11 +1479,11 @@ fn parses_create_emitter_iceberg_gcs() {
     assert_eq!(
         destination.values,
         vec![
-            ClickHouseValueMapping {
+            IcebergValueMapping {
                 column: "user_id".to_string(),
                 expression: expression("input.user_id"),
             },
-            ClickHouseValueMapping {
+            IcebergValueMapping {
                 column: "action".to_string(),
                 expression: expression("input.action"),
             },
@@ -1538,11 +1538,11 @@ fn parses_create_emitter_iceberg_azure_blob() {
     assert_eq!(
         destination.values,
         vec![
-            ClickHouseValueMapping {
+            IcebergValueMapping {
                 column: "user_id".to_string(),
                 expression: expression("input.user_id"),
             },
-            ClickHouseValueMapping {
+            IcebergValueMapping {
                 column: "action".to_string(),
                 expression: expression("input.action"),
             },
@@ -1716,15 +1716,15 @@ fn parses_create_emitter_postgres() {
     assert_eq!(
         destination.values,
         vec![
-            ClickHouseValueMapping {
+            PostgresValueMapping {
                 column: "postgres_user_id".to_string(),
                 expression: expression("input.user_id"),
             },
-            ClickHouseValueMapping {
+            PostgresValueMapping {
                 column: "postgres_now".to_string(),
                 expression: expression("NOW ( ) AS STRING"),
             },
-            ClickHouseValueMapping {
+            PostgresValueMapping {
                 column: "postgres_action".to_string(),
                 expression: expression("LOWER ( input.action )"),
             },
@@ -1947,15 +1947,15 @@ fn parses_create_emitter_mysql() {
     assert_eq!(
         destination.values,
         vec![
-            ClickHouseValueMapping {
+            MySqlValueMapping {
                 column: "mysql_user_id".to_string(),
                 expression: expression("input.user_id"),
             },
-            ClickHouseValueMapping {
+            MySqlValueMapping {
                 column: "mysql_now".to_string(),
                 expression: expression("NOW ( ) AS STRING"),
             },
-            ClickHouseValueMapping {
+            MySqlValueMapping {
                 column: "mysql_action".to_string(),
                 expression: expression("LOWER ( input.action )"),
             },
@@ -2124,15 +2124,15 @@ fn parses_create_emitter_mongodb() {
     assert_eq!(
         destination.values,
         vec![
-            ClickHouseValueMapping {
+            MongoDbValueMapping {
                 column: "mongodb_user_id".to_string(),
                 expression: expression("input.user_id"),
             },
-            ClickHouseValueMapping {
+            MongoDbValueMapping {
                 column: "mongodb_now".to_string(),
                 expression: expression("NOW ( ) AS STRING"),
             },
-            ClickHouseValueMapping {
+            MongoDbValueMapping {
                 column: "mongodb_action".to_string(),
                 expression: expression("LOWER ( input.action )"),
             },
