@@ -382,6 +382,7 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
                     apply_consensus_command_at(
                         &mut state.lock(),
                         &ConsensusCommand::ChangeDomainSchedule {
+                            tenure: None,
                             change: Box::new(captured.model_change(Some(&assignment(16)))),
                             mutation: None,
                         },
