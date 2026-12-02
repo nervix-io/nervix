@@ -4347,6 +4347,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/mqtt/src/topic/ingestor/__fuzz__/topic__ingestor__plan_properties__bolero_rendered_mqtt_ingestor_plan_preserves_every_setting/corpus"
+domain_version = 1
+features = []
+id = "mqtt-ingestor-plan"
+invariant = "A rendered MQTT ingestor plan preserves every configured client entry and instance identity, derives its shared subscription and domain-qualified fallback identities, keeps the declared session and QoS, and bounds the advertised acknowledgement window by the MQTT Receive Maximum."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-connector-mqtt"
+random_iterations = 256
+source = "crates/connectors/mqtt/src/topic/ingestor/plan_properties.rs"
+test = "topic::ingestor::plan_properties::bolero_rendered_mqtt_ingestor_plan_preserves_every_setting"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/mqtt/src/topic/__fuzz__/topic__tests__bolero_measured_packets_are_the_bytes_the_client_writes/corpus"
 domain_version = 2
 features = []
