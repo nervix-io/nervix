@@ -1133,11 +1133,32 @@ Syslog emission and WebSocket-client ingestion retain DNS failures from the node
 their existing infrastructure contexts: `EmitterOpenError::Initialize` while a Syslog sender opens
 and `IngestorError::Resume` while a WebSocket ingestor connects or reconnects. The resolver's typed
 missing-name, no-address, timeout, invalid-name or transport cause stays in the error report.
-Address, TLS and WebSocket-upgrade failures remain connection outcomes. A WebSocket peer whose
+Address and TLS failures of a Syslog sender remain connection outcomes. A WebSocket peer whose
 upgrade answer contradicts the request's subprotocol offer fails resume with the connector's typed
 refusal, which keeps the transport's refusal attached for typed inspection and prints no
 subprotocol, since an offer can carry a credential. None is a record rejection, and a DNS result
 by itself never marks a Syslog record delivered.
+
+Opening a WebSocket connection tries each address the endpoint resolves to, and the connector keeps
+why each attempt failed as a typed `AttemptFailure` that names its address: an upgrade the server
+answered with a status other than `101 Switching Protocols`, which carries that status; a failure of
+TLS, which keeps the rustls error; a connection that could not be made or broke, which keeps the
+driver's error; or an attempt that ran out of its share of `connect_timeout_ms`. Every failure the
+server answered is classified by the [outcomes](connector-contract.md#failure-and-observation) the
+entity declares: a `401`, a `403` and a failure of TLS end the resume beneath
+`IngestorError::Misconfigured`, and everything else ends it beneath `IngestorError::Resume`. A
+misconfiguration decides the opening even where another address failed for another reason.
+Otherwise, an opening that ran out of its deadline keeps `DeadlineElapsed`, and any other keeps its
+last attempt. The other attempts stay attached, and the deciding failure is the innermost cause,
+which `DESCRIBE INGESTOR` shows, such as `the WebSocket endpoint at 203.0.113.7:443 refused the
+upgrade with HTTP status 403 Forbidden`. A failure prints the address of the attempt, and neither the
+endpoint's path nor its query.
+
+A Close from the peer keeps its status code and reason as the typed cause, and the declared outcome
+of the code decides what it is beneath: `IngestorError::Misconfigured` for `1008`, and otherwise the
+failure of the operation, which is `Read` after readiness and `Resume` while the peer's signaling
+handshake runs. A frame the protocol's `FAIL JAQ` guard rejects is no answer of the transport and
+stays a `Resume` failure.
 
 A Redis subscription and a command connection of one client open through one owner, so each failure
 has one typed form in both directions. `RedisClientError` says why the client or the connection could
@@ -1152,20 +1173,22 @@ opens, and beneath `RedisPubSubIngestorError::Connect` and `IngestorError::Resum
 The command pool takes its resolver from the node when its host opens it, and a node that runs without
 one fails the open with `RedisCommandPoolError::MissingNodeResolver` above the host handle's
 `HostServiceError::DnsNotInstalled`. The same pool error type owns `CommandSetup` and `CommandCheck`,
-which retain the Redis driver's cause when it refuses setup or returns a failed checkout `PING`.
+which retain Redis's typed reply when it refuses the login or the database selection, or does not
+answer a `PING` with `PONG`, while the connection opens or when a checkout tests it.
 The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::Client` when it
 opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
 `RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
 failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
 so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
-within its own deadline while `bb8` opens connections in the background. A timeout can report a new
-authentication or permission refusal if the pool has no established connection. Other timeouts keep
+within its own deadline while `bb8` opens connections in the background. A timeout reports the
+authentication or permission refusal Redis last gave if the pool has no established connection. Other
+timeouts keep
 the checkout's `DeadlineElapsed` beneath `EmitterWriteError::Publish` for the emitter host to retry.
 The pool replenishes `POOL SIZE MIN` in the background. When restoration fails, the pool
 reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
 `DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
 name check or failed Redis protocol setup is a connection failure, or a misconfiguration where Redis
-refused the login: none rejects an input message or changes Redis Pub/Sub's server-acceptance
+refused the login, the database selection or the `PING`: none rejects an input message or changes Redis Pub/Sub's server-acceptance
 boundary for `PUBLISH`.
 
 A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
@@ -1214,12 +1237,12 @@ crate's own context. The crate classifies it once, by its prefix or by a declare
 whose prefix is `ERR`, against the [outcomes](connector-contract.md#failure-and-observation) the
 emitter's vocabulary declares. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
 resumes or reads, `EmitterWriteError::Misconfigured` for a publish or the checkout before it, and
-`EmitterOpenError::DestinationMisconfigured`, attached to the pool's failure, for a login refused
-while the pool opens. A size refusal is a record rejection of the `publish` operation with the class
+`EmitterOpenError::DestinationMisconfigured`, attached to the pool's failure, for a refusal while the
+pool opens. Redis's prefix is attached to the failure as its `ExternalErrorCode` in each case, and the
+host keeps it while the emitter is unavailable. A size refusal is a record rejection of the `publish` operation with the class
 `destination_limit`. Any other reply keeps the failed operation's own context and is transient.
 `DESCRIBE` shows the reply as the driver prints it, such as `NoPerm: No permissions to access a
-channel`. The driver keeps the prefix of neither a refused RESP2 login nor a refused `SELECT`, so the
-first is classified by its kind and carries no external code, and the second is transient.
+channel`.
 
 Redis subscription protocol and read failures retain their driver causes beneath
 `RedisPubSubIngestorError::SubscriptionSetup` or `SubscriptionRead`. An unanswered idle probe keeps
@@ -1581,8 +1604,9 @@ operating system refusing a bind because another socket holds the address.
 
 ### Connector Status Observation
 
-An outbound WebSocket peer's Close preserves its status code and reason as a typed resume failure
-during signaling, or a read failure after readiness. A Close without a status has its own typed
+An outbound WebSocket peer's Close preserves its status code and reason as the typed cause of a
+resume failure during signaling or a read failure after readiness, and of a misconfiguration where
+the entity declares its code one. A Close without a status has its own typed
 state, distinct from an ended stream. The signaling engine reports that distinction to its caller;
 the outbound connection flushes the queued reply within the one-second control-frame budget before
 returning the resume failure. Transport failures keep the WebSocket driver's

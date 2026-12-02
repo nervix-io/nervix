@@ -490,6 +490,14 @@ bulk memory or an open bulk stream:
   and admits it together with one share of that class for the steps that may need it
   (`Executor::allowance_of`), so no step waits for the class while the operation holds part of it.
 
+An operation that keeps memory of a class for as long as it runs, and learns only on the way that a
+step needs more of it, gives all of it back before it waits. A restore keeps its archive's
+description in restore metadata and takes the keys of a keyspace it converts at once; when the class
+has no room for them, it gives its description back with them, waits for both as one charge, and opens
+its archive again. It holds that room only in the step that converts keys, until the last of them has
+converted, because its other steps wait for imports and for the work of other nodes, which may need
+the room.
+
 Work an operation waits for on another task, such as a processor's checkpoint a backup cut asks for,
 runs before the operation takes its shares, so the operation never holds a share while that task
 waits for room of its own.

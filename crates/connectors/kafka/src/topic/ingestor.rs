@@ -1,15 +1,16 @@
-//! Kafka ingestor transport.
+//! The Kafka topic ingestor and its driver-side partition inspector.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Kafka consumer configuration, polling, headers and metadata, partition assignment,
-//!   offset acknowledgement in a consumer group or through the domain-owned offsets its host
-//!   keeps, partition inspection and consumer retirement.
-//! - **Depends on.** The connector contract and the host handles through which an instance takes
-//!   the bounded executor and its domain-owned offsets and a partition inspector takes the bounded
-//!   executor, Kafka vocabulary values, the primitive boundary, `error-stack` and `rust-rdkafka`.
+//! - **Owns.** Kafka consumer configuration, polling, headers and metadata, applying partition
+//!   assignments to the consumer, offset acknowledgement, partition metadata lookups and consumer
+//!   retirement.
+//! - **Depends on.** The connector contract, Kafka vocabulary values, the primitive boundary,
+//!   `error-stack` and `rust-rdkafka`. `IngestorHost` supplies the bounded executor and the
+//!   `DomainOffsets` service for domain-offset mode. `PartitionInspectorHost` supplies the
+//!   executor for the inspector's metadata lookups and consumer retirement.
 //! - **Must not know.** Runtime offset-state types, domain execution maps, relays, branches,
-//!   schedules outside the typed Kafka partition schedule, or registry state.
+//!   how the cluster observes and schedules partitions, or registry state.
 
 #![cfg_attr(
     nervix_lint,

@@ -246,6 +246,7 @@ Every public method of a handle hands over one service:
 | `general_errors` | `handle_general_error` | Emitter | The node's general error policy, applied to acknowledgements the emitter retained. |
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
+| `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
 
 `PooledClientHost` hands over `dns`, `executor` and `tls_policy`, and `PartitionInspectorHost`
@@ -3812,11 +3813,23 @@ scheduled, so a capped hint reads shorter there.
 
 ## Integration-specific boundaries
 
-- **Kafka ingestor.** The driver inspects topic partitions and reads or commits Kafka offsets.
-  Every consumer it creates, the ingestor's own and both partition inspectors, sets
-  `allow.auto.create.topics` to `false` after the client's pass-through entries, and the registry
-  refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting ever creates
-  a topic. A topic the broker does not have is the typed missing-topic failure, from the
+- **Kafka connector.** The `KAFKA TOPIC` ingestor and emitter each open from a typed plan and
+  receive services through their [host handles](#host-handles-and-declared-services). The
+  connector owns the Kafka consumer and producer. The ingestor reads records and manages their
+  offsets. In `OFFSET BY DOMAIN` mode it uses the `DomainOffsets` service from `IngestorHost`,
+  backed by state that Nervix stores and replicates. The emitter publishes records, interprets
+  Kafka's delivery reports, and uses the executor from `EmitterHost` for its partition lookups
+  and producer retirement.
+
+  The cluster leader runs the partition watch independently of either entity. It opens a
+  `TopicPartitionInspector`, which takes the executor for Kafka metadata lookups and consumer
+  retirement from `PartitionInspectorHost`. Nervix commits the partition changes it observes
+  and uses them to plan ingestor units. The ingestor follows the committed partition plan.
+
+- **Kafka ingestor.** The connector sets `allow.auto.create.topics` to `false` on the ingestor's
+  consumer and both partition inspectors after applying the client's pass-through entries. The
+  registry refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting
+  ever creates a topic. A topic the broker does not have is the typed missing-topic failure, from the
   subscription's error or from the topic's metadata, and the host shows it as the ingestor's
   transient error until the topic is provisioned.
   Partition inspectors preserve that typed outcome across their admitted control call so their
@@ -4186,15 +4199,20 @@ scheduled, so a capped hint reads shorter there.
 
   An error reply of Redis is read in one place, the crate's outcome owner, against the
   [outcomes](#failure-and-observation) the vocabulary declares for the emitter. By its prefix,
-  `NOAUTH`, `WRONGPASS` and `NOPERM` are misconfigurations on either side. The two declared texts,
-  read only in a reply whose prefix is `ERR`, are a rejection of the record whose `PUBLISH` they
-  answer. Everything else is transient. The ingestor sends its own login, database selection and
-  subscription and so reads Redis's prefix itself. The driver sets a command connection up, and
-  reports a refused RESP2 login without its prefix and a refused `SELECT` under `ERR`: the crate gives
-  the first the outcome declared for `WRONGPASS`, and the second is transient. `bb8` hands a waiting
-  checkout no failure of a connection it opens or tests, so the pool keeps the last failure `bb8`
-  gave its error sink, if that one is a misconfiguration. A checkout that runs out of its deadline
-  reports it when it came after the checkout began and the pool has no connection established.
+  `NOAUTH`, `WRONGPASS` and `NOPERM` are misconfigurations on either side. The declared texts are read
+  only in a reply whose prefix is `ERR`: two are a misconfiguration on either side, a password sent to
+  a server that has none, and two a rejection of the record whose `PUBLISH` they answer. Everything
+  else is transient. Both sides send their own login and database selection, from one owner, and so
+  read the reply Redis gave.
+
+  A command connection's setup is one sending: the login, the database selection, the client library's
+  name, exactly as the driver would send it, and a `PING`. A connection Redis refuses there fails to
+  open, and `bb8` pauses before it opens another. `bb8` makes no pause when the check of a connection
+  it already holds fails, so that check alone must not decide whether Redis accepts the client. `bb8`
+  also hands a waiting checkout no failure of a connection it opens or tests. The pool's connection
+  manager therefore keeps what Redis last refused: a connection that opens clears it, and any other
+  failure replaces it. A checkout that runs out of its deadline reports it when the pool has no
+  connection established.
 
   The ingestor implements `BrokerIngestorConnector`. `open` reads the client: its address, its
   deadlines, its read-ahead capacity and, for a secure address, the files and trust its connections
@@ -4214,7 +4232,8 @@ scheduled, so a capped hint reads shorter there.
   it before the emitter opens. The emitter's `open` takes that lease and the counter of its declared
   event from its handle and performs no I/O. Opening the pool establishes its `POOL SIZE MIN`
   connections; one that cannot be established fails the emitter's initialization, and the host opens
-  the pool again on the emitter's `RETRY POLICY`, after its `MAX` where Redis refused the login. Each
+  the pool again on the emitter's `RETRY POLICY`, after its `MAX` where Redis refused the login, the
+  database or the `PING`. The open's failure carries Redis's prefix as the external code. Each
   record borrows one command connection for its `PUBLISH` through `PooledClientLease::checkout` and
   returns it with Redis's answer. The emitter therefore holds no connection between publishes, its
   `suspend` and `resume` have none to end or acquire, and its `finish` has nothing to send. A
@@ -4281,8 +4300,10 @@ scheduled, so a capped hint reads shorter there.
   successive answers within that budget.
   TLS verifies the configured name, and a WebSocket upgrade retains its original URL authority,
   path and query. The ingestor host cancels a pending resume when shutdown or quiesce changes its
-  lifecycle state. DNS and connection failures remain infrastructure outcomes for the host to retry;
-  a resolved address alone never completes a Syslog record or an input acknowledgement.
+  lifecycle state. DNS and connection failures remain infrastructure outcomes for the host to retry,
+  except that a WebSocket client's [declared outcomes](#failure-and-observation) make some of its
+  server's answers misconfigurations; a resolved address alone never completes a Syslog record or an
+  input acknowledgement.
 - **WebSocket client ingestor.** The WebSocket connector crate supplies the outbound
   `WEBSOCKETS CONNECTION` ingestor through `IngestorConnector` and `BrokerIngestorConnector`. It has
   no emitter or listening endpoint. Its plan carries resolved client configuration and validated
@@ -4332,7 +4353,23 @@ scheduled, so a capped hint reads shorter there.
   a malformed offer prints a subprotocol, since an offer can carry a credential. Every other failed
   connection, TLS handshake or upgrade, an answer other than `101` and an opening response beyond
   the transport's fixed header-count and head-size limits included, gives way to the next resolved
-  address within the same budget; the declaration states those limits as driver limits. Client pings begin after
+  address within the same budget; the declaration states those limits as driver limits.
+
+  The `opening` module keeps why each address attempt failed as a typed `AttemptFailure` that names
+  the address: an HTTP status other than `101`, a failure of TLS, a transport failure or the attempt's
+  share of the deadline. The `outcomes` module reads the answer of a refused upgrade, a failed TLS
+  session and a peer's Close against the outcomes the entity declares: `401`, `403`, a failure of
+  TLS and the close code `1008` are misconfigurations, `1011`, `1012` and `1013` are transient, and an
+  answer the entity declares nothing for is transient. rustls's failure inside the driver's I/O error is
+  a failure of TLS, whether the handshake reports it or the first read of a server that refuses the
+  client's identity, and an I/O error without one is the network's. Where no address opens the
+  connection, an attempt whose answer is a misconfiguration decides the failure over the others;
+  otherwise an opening that ran out of `connect_timeout_ms` keeps its deadline, and any other the last
+  attempt, with the remaining attempts attached. A resume it ends is
+  `IngestorError::Misconfigured` or `IngestorError::Resume`. A peer's Close during signaling or after
+  readiness ends that resume or read beneath the declared outcome of its code, with the code and
+  reason as the typed cause. A message a signaling protocol's `FAIL JAQ` guard rejects is what the
+  protocol declares, no answer of the transport, and stays a resume failure. Client pings begin after
   signaling at the configured cadence, with the close handshake's existing one-second budget
   declared once in the vocabulary and shared by both transport operations, and continue alongside
   data reads. Protocol control frames remain transport concerns.
@@ -4499,7 +4536,8 @@ affected work.
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
 reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
-SQLSTATE or a Prometheus `errorType`, or identified text where a driver provides only text, as AMQP
+SQLSTATE or a Prometheus `errorType`, the name an entity gives a failure that carries no code, such
+as a WebSocket client's `TLS failure`, or identified text where a driver provides only text, as AMQP
 does for a message above RabbitMQ's `max_message_size`. The capability matrix projects these
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.

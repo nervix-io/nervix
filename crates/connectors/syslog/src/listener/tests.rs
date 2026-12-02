@@ -693,16 +693,31 @@ async fn a_failed_accept_keeps_an_established_connection_and_rebinds() {
                 value: "127.0.0.1:5514".to_string(),
             },
         ],
-        |_| bind_addr,
         SyslogListenerSettings::default(),
     )
     .expect("the TCP plan is valid");
-    // A TCP listener takes nothing from its node: only a TLS listener reads the outward TLS policy.
-    let host = nervix_connector_fake::FakeIngestorHost::default().host();
+    // The client's configured address is fixed, so only the address the node's handle gives its
+    // listeners can be the one the ingestor binds.
+    let host = nervix_connector_fake::FakeIngestorHost::default()
+        .with_listener_bind_addr(bind_addr)
+        .host();
     let mut ingestor = SyslogListenerIngestor::open(plan, &host, 0)
         .await
         .expect("the ingestor opens");
     ingestor.resume(&host).await.expect("the listener binds");
+    {
+        let Some(SyslogListener::Stream(listener)) = ingestor.listener.as_ref() else {
+            panic!("the ingestor has a stream listener");
+        };
+        let socket = listener
+            .listener
+            .as_ref()
+            .expect("a resumed listener has its socket");
+        assert_eq!(
+            socket.local_addr().expect("a bound socket has an address"),
+            bind_addr
+        );
+    }
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 6514));
     let (mut client, server) = tokio::io::duplex(128);
     let Some(SyslogListener::Stream(listener)) = ingestor.listener.as_mut() else {

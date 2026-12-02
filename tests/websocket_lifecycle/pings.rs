@@ -54,6 +54,8 @@ async fn pings_follow_signaling(world: &mut ScenarioWorld, pings: u32, interval:
             }
             PeerEvent::OpeningCancelled
             | PeerEvent::SentClose(_)
+            | PeerEvent::RefusedUpgrade(_)
+            | PeerEvent::RejectedSignaling(_)
             | PeerEvent::Upgraded { .. }
             | PeerEvent::UnreadConnectionEnded(_)
             | PeerEvent::UnreadConnectionReplayed(_) => {
