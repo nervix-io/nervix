@@ -20,10 +20,10 @@
     )
 )]
 
-use std::{fmt::Display, io, str::FromStr};
+use std::{borrow::Cow, io, str::FromStr};
 
 use bytes::Bytes;
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use jaq_core::{
     Compiler as JaqCompiler, Ctx as JaqCtx, Filter as JaqFilter, ValXs as JaqValXs,
     Vars as JaqVars, data,
@@ -41,16 +41,33 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::IntoStaticStr;
 use thiserror::Error;
 
+/// Why a program could not be compiled or run, or its value could not be read as JSON.
+///
+/// A conversion that a typed error refuses keeps that error as the frame beneath, recorded once.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum JaqProgramError {
+    /// The program does not compile. jaq's loader and compiler describe the failure with values
+    /// that borrow the program text and implement no error trait, so that description is the
+    /// reason, and no frame lies beneath it.
     #[error("invalid jaq program: {reason}")]
     Compile { reason: String },
     #[error("jaq program produced no output")]
     NoOutput,
     #[error("jaq program produced multiple outputs")]
     MultipleOutputs,
+    /// The program raised an error while it ran. jaq's evaluation error holds jaq values and
+    /// implements no error trait, so its description is the reason, and no frame lies beneath it.
+    /// The description can quote the values the program failed on.
     #[error("jaq program evaluation failed: {reason}")]
     Eval { reason: String },
+    /// The JSON value a program runs on could not become a jaq value. The conversion's error is
+    /// beneath.
+    #[error("failed to convert the program input to a jaq value")]
+    InputConversion,
+    /// The state document a program reads through [`STATE_VAR`] could not become a jaq value. The
+    /// conversion's error is beneath.
+    #[error("failed to convert the program state to a jaq value")]
+    StateConversion,
     #[error("jaq output contains a binary string, which is not valid JSON")]
     BinaryStringNotJson,
     #[error(
@@ -136,16 +153,8 @@ impl TryFrom<JsonValue> for JaqInput {
     type Error = Report<JaqProgramError>;
 
     fn try_from(value: JsonValue) -> Result<Self, Self::Error> {
-        let value = {
-            let mapping_input = serde_json::from_value(value);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.to_string();
-                    Report::new(error).change_context(JaqProgramError::Eval { reason })
-                }),
-            }
-        }?;
+        let value =
+            serde_json::from_value(value).change_context(JaqProgramError::InputConversion)?;
         Ok(Self(value))
     }
 }
@@ -262,16 +271,8 @@ impl StatefulJaqProgram {
     }
 
     fn bind(&self, state: &JsonValue) -> error_stack::Result<Vec<JaqVal>, JaqProgramError> {
-        let state: JaqVal = {
-            let mapping_input = serde_json::from_value(state.clone());
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.to_string();
-                    Report::new(error).change_context(JaqProgramError::Eval { reason })
-                }),
-            }
-        }?;
+        let state: JaqVal = serde_json::from_value(state.clone())
+            .change_context(JaqProgramError::StateConversion)?;
         Ok(vec![state])
     }
 }
@@ -352,18 +353,43 @@ fn run_first(
     JsonValue::try_from(output).map(Some)
 }
 
-#[derive(Debug, Error)]
+/// Why a payload could not be read in its format, or a value could not be written in it.
+///
+/// The context names the format and whether the payload was decoded or encoded. The reader's, the
+/// writer's or the value conversion's own error is the frame beneath it, recorded once; a failure
+/// that has none is a variant of its own. No variant quotes the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum JaqFormatError {
-    #[error("failed to decode {format} payload: {reason}")]
-    Decode {
-        format: &'static str,
-        reason: String,
-    },
-    #[error("failed to encode {format} payload: {reason}")]
-    Encode {
-        format: &'static str,
-        reason: String,
-    },
+    /// A value of the payload could not be read, or a value it holds is not JSON. The reader's
+    /// error, or the conversion's, is beneath.
+    #[error("failed to decode {} payload", .format.name())]
+    Decode { format: JaqNativeFormat },
+    /// The payload holds no value where exactly one is read.
+    #[error("{} payload holds no value", .format.name())]
+    NoValue { format: JaqNativeFormat },
+    /// The payload holds more than one value where exactly one is read.
+    #[error("{} payload holds more than one value", .format.name())]
+    MultipleValues { format: JaqNativeFormat },
+    /// The value could not be written in the format. The writer's error, or the conversion's, is
+    /// beneath.
+    #[error("failed to encode {} payload", .format.name())]
+    Encode { format: JaqNativeFormat },
+    /// A `RAW` payload is written from a string value only.
+    #[error("RAW payloads require a string value")]
+    RawRequiresString,
+}
+
+/// A YAML scalar its tag cannot type, the cause beneath [`JaqFormatError::Decode`].
+///
+/// The YAML reader's own error quotes the scalar, which is payload content, so it is not kept:
+/// this cause stands in for it with the scalar's position and its tag alone.
+#[derive(Debug, Clone, Error)]
+#[error("scalar at {span} is incompatible with tag {tag}")]
+pub struct YamlScalarTagConflict {
+    /// The tag the scalar was declared with.
+    pub tag: Cow<'static, str>,
+    /// Where the scalar starts.
+    pub span: jaq_read::yaml::Span,
 }
 
 macro_rules! declare_jaq_native_formats {
@@ -451,24 +477,13 @@ impl JaqNativeFormat {
         let bytes = Bytes::copy_from_slice(payload);
         let mut values = self.read_values(&bytes);
         let Some(value) = values.next() else {
-            return Err(Report::new(self.decode("payload produced no input values")));
+            return Err(Report::new(JaqFormatError::NoValue { format: self }));
         };
         let value = value?;
         if values.next().is_some() {
-            return Err(Report::new(
-                self.decode("payload produced multiple input values"),
-            ));
+            return Err(Report::new(JaqFormatError::MultipleValues { format: self }));
         }
-        {
-            let mapping_input = jaq_value_to_json(value.0);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(report) => Err({
-                    let reason = report.current_context().to_string();
-                    report.change_context(self.decode(reason))
-                }),
-            }
-        }
+        jaq_value_to_json(value.0).change_context(JaqFormatError::Decode { format: self })
     }
 
     /// Whether a value the reader produced is one of the payload's values.
@@ -488,18 +503,24 @@ impl JaqNativeFormat {
         }
     }
 
-    /// The failure to read one value, described without the payload content a reader's own
-    /// message can quote.
-    fn read_failure(self, error: &io::Error) -> JaqFormatError {
+    /// The report of a failure to read one value: [`JaqFormatError::Decode`] above the reader's
+    /// error.
+    ///
+    /// A YAML scalar its tag cannot type is the exception, because the reader's error quotes the
+    /// scalar: [`YamlScalarTagConflict`] stands beneath in its place, and the scalar is not kept.
+    fn read_failure(self, error: io::Error) -> Report<JaqFormatError> {
+        let context = JaqFormatError::Decode { format: self };
         if let Some(source) = error.get_ref()
             && let Some(jaq_read::yaml::Error::Scalar(tag, _, span)) =
                 source.downcast_ref::<jaq_read::yaml::Error>()
         {
-            return self.decode(format_args!(
-                "scalar at {span} is incompatible with tag {tag}"
-            ));
+            let conflict = YamlScalarTagConflict {
+                tag: tag.clone(),
+                span: *span,
+            };
+            return Report::new(conflict).change_context(context);
         }
-        self.decode(error)
+        Report::new(error).change_context(context)
     }
 
     /// Encode one value as a payload of this format.
@@ -518,33 +539,14 @@ impl JaqNativeFormat {
         value: &JsonValue,
         output: &mut impl io::Write,
     ) -> error_stack::Result<(), JaqFormatError> {
+        let context = JaqFormatError::Encode { format: self };
         if self == Self::Raw {
             let JsonValue::String(value) = value else {
-                return Err(Report::new(
-                    self.encode("RAW payloads require a string value"),
-                ));
+                return Err(Report::new(JaqFormatError::RawRequiresString));
             };
-            return {
-                let mapping_input = output.write_all(value.as_bytes());
-                match mapping_input {
-                    Ok(mapped_value) => Ok(mapped_value),
-                    Err(error) => Err({
-                        let reason = error.to_string();
-                        Report::new(error).change_context(self.encode(reason))
-                    }),
-                }
-            };
+            return output.write_all(value.as_bytes()).change_context(context);
         }
-        let value = {
-            let mapping_input = JaqVal::deserialize(value);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.to_string();
-                    Report::new(error).change_context(self.encode(reason))
-                }),
-            }
-        }?;
+        let value = JaqVal::deserialize(value).change_context(context)?;
         let writer = JaqWriter {
             // JSON-compatible YAML flow syntax quotes every string, preserving its contents.
             format: match self {
@@ -557,30 +559,7 @@ impl JaqNativeFormat {
             },
             join: true,
         };
-        {
-            let mapping_input = jaq_write::write(output, &writer, &value);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.to_string();
-                    Report::new(error).change_context(self.encode(reason))
-                }),
-            }
-        }
-    }
-
-    fn decode(self, reason: impl Display) -> JaqFormatError {
-        JaqFormatError::Decode {
-            format: self.name(),
-            reason: reason.to_string(),
-        }
-    }
-
-    fn encode(self, reason: impl Display) -> JaqFormatError {
-        JaqFormatError::Encode {
-            format: self.name(),
-            reason: reason.to_string(),
-        }
+        jaq_write::write(output, &writer, &value).change_context(context)
     }
 }
 
@@ -602,10 +581,7 @@ impl Iterator for JaqPayloadValues<'_> {
         loop {
             let value = match self.values.next()? {
                 Ok(value) => value,
-                Err(error) => {
-                    let context = self.format.read_failure(&error);
-                    return Some(Err(Report::new(error).change_context(context)));
-                }
+                Err(error) => return Some(Err(self.format.read_failure(error))),
             };
             if self.format.holds_value(&value) {
                 return Some(Ok(JaqInput(value)));
@@ -774,49 +750,138 @@ mod tests {
         let empty = JaqNativeFormat::Json
             .read_single_value(b"")
             .expect_err("a JSON payload must contain one value");
-        assert!(matches!(
+        assert_eq!(
             empty.current_context(),
-            JaqFormatError::Decode { format: "JSON", reason }
-                if reason.contains("no input values")
-        ));
+            &JaqFormatError::NoValue {
+                format: JaqNativeFormat::Json
+            }
+        );
+        assert_eq!(rendered_chain(&empty), "JSON payload holds no value");
+
         let multiple = JaqNativeFormat::Json
             .read_single_value(b"1\n2")
             .expect_err("two JSON values are not one payload value");
-        assert!(matches!(
+        assert_eq!(
             multiple.current_context(),
-            JaqFormatError::Decode { format: "JSON", reason }
-                if reason.contains("multiple input values")
-        ));
+            &JaqFormatError::MultipleValues {
+                format: JaqNativeFormat::Json
+            }
+        );
+        assert_eq!(
+            rendered_chain(&multiple),
+            "JSON payload holds more than one value"
+        );
     }
 
     #[test]
     fn writer_failures_keep_format_and_io_source() {
-        struct RejectWriter;
-
-        impl io::Write for RejectWriter {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("output limit reached"))
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         for (format, value) in [
             (JaqNativeFormat::Raw, json!("raw bytes")),
             (JaqNativeFormat::Json, json!({"value": 1})),
         ] {
             let report = format
-                .write_value_into(&value, &mut RejectWriter)
+                .write_value_into(&value, &mut RefusingWriter)
                 .expect_err("the writer rejects encoded bytes");
-            assert!(matches!(
-                report.current_context(),
-                JaqFormatError::Encode { format: name, reason }
-                    if *name == format.name() && reason.contains("output limit reached")
-            ));
+            assert_eq!(report.current_context(), &JaqFormatError::Encode { format });
             assert!(report.contains::<io::Error>());
         }
+    }
+
+    /// A writer that refuses every byte, as a writer held to an exhausted limit does.
+    struct RefusingWriter;
+
+    impl io::Write for RefusingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("output limit reached"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Every context of `report`, outermost first, as a reporting boundary renders it.
+    fn rendered_chain<C>(report: &Report<C>) -> String {
+        format!("{report:#}")
+    }
+
+    #[test]
+    fn a_decoded_value_that_is_not_json_names_its_conversion_failure_once() {
+        let mut payload = Vec::new();
+        ciborium::into_writer(&ciborium::Value::Bytes(vec![1, 2]), &mut payload)
+            .expect("a CBOR byte string should encode");
+
+        let report = JaqNativeFormat::Cbor
+            .read_single_value(&payload)
+            .expect_err("a byte string has no JSON value");
+
+        assert_eq!(
+            report.current_context(),
+            &JaqFormatError::Decode {
+                format: JaqNativeFormat::Cbor
+            }
+        );
+        assert_eq!(
+            report.downcast_ref::<JaqProgramError>(),
+            Some(&JaqProgramError::BinaryStringNotJson)
+        );
+        assert_eq!(
+            rendered_chain(&report),
+            "failed to decode CBOR payload: jaq output contains a binary string, which is not \
+             valid JSON"
+        );
+    }
+
+    #[test]
+    fn a_malformed_payload_names_its_reader_failure_once() {
+        let bytes = Bytes::from_static(b"{\"id\":");
+        let Some(Err(report)) = JaqNativeFormat::Json.read_values(&bytes).next() else {
+            panic!("a truncated JSON value must fail to read");
+        };
+        let Some(reader_failure) = report.downcast_ref::<io::Error>() else {
+            panic!("the reader's failure must stay beneath the decode context: {report:?}");
+        };
+
+        assert_eq!(
+            rendered_chain(&report),
+            format!("failed to decode JSON payload: {reader_failure}")
+        );
+    }
+
+    #[test]
+    fn a_refused_write_names_its_writer_failure_once() {
+        for (format, value) in [
+            (JaqNativeFormat::Raw, json!("raw bytes")),
+            (JaqNativeFormat::Json, json!({"value": 1})),
+        ] {
+            let report = format
+                .write_value_into(&value, &mut RefusingWriter)
+                .expect_err("the writer refuses every byte");
+
+            assert_eq!(
+                rendered_chain(&report),
+                format!(
+                    "failed to encode {} payload: output limit reached",
+                    format.name()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn no_context_of_a_yaml_tag_conflict_quotes_the_scalar() {
+        let bytes = Bytes::from_static(b"id: !!int confidential\n");
+        let Some(Err(report)) = JaqNativeFormat::Yaml.read_values(&bytes).next() else {
+            panic!("a scalar that conflicts with its tag must fail to read");
+        };
+        let chain = rendered_chain(&report);
+
+        assert!(
+            chain.starts_with("failed to decode YAML payload: scalar at "),
+            "{chain}"
+        );
+        assert!(chain.contains("is incompatible with tag"), "{chain}");
+        assert!(!chain.contains("confidential"), "{chain}");
     }
 
     #[test]
@@ -1057,10 +1122,15 @@ mod tests {
 
     #[test]
     fn rejects_a_non_string_raw_payload() {
-        assert!(matches!(
-            JaqNativeFormat::Raw.write_value(json!({"id": 1})),
-            Err(error) if matches!(error.current_context(), JaqFormatError::Encode { .. })
-        ));
+        let report = JaqNativeFormat::Raw
+            .write_value(json!({"id": 1}))
+            .expect_err("a RAW payload is written from a string");
+
+        assert_eq!(report.current_context(), &JaqFormatError::RawRequiresString);
+        assert_eq!(
+            rendered_chain(&report),
+            "RAW payloads require a string value"
+        );
     }
 
     /// Reads every value of `payload` as JSON, for tests that assert on what a payload holds.
@@ -1165,16 +1235,28 @@ mod tests {
     }
 
     #[test]
-    fn describes_a_yaml_scalar_that_conflicts_with_its_tag_without_quoting_it() {
+    fn describes_a_yaml_scalar_that_conflicts_with_its_tag_by_position_and_tag() {
         let bytes = Bytes::from_static(b"id: !!int confidential\n");
         let mut values = JaqNativeFormat::Yaml.read_values(&bytes);
         let Some(Err(error)) = values.next() else {
             panic!("a scalar that conflicts with its tag must fail to read");
         };
-        let message = error.to_string();
+        let Some(conflict) = error.downcast_ref::<YamlScalarTagConflict>() else {
+            panic!("the conflict must be the cause beneath the decode context: {error:?}");
+        };
 
-        assert!(message.contains("incompatible with tag"), "{message}");
-        assert!(!message.contains("confidential"), "{message}");
+        assert_eq!(
+            error.current_context(),
+            &JaqFormatError::Decode {
+                format: JaqNativeFormat::Yaml
+            }
+        );
+        assert_eq!(conflict.tag, "int");
+        assert_eq!(conflict.span.to_string(), "1:10");
+        assert!(
+            !error.contains::<io::Error>(),
+            "the reader's error quotes the scalar and is not kept: {error:?}"
+        );
     }
 
     #[test]

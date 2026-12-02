@@ -666,7 +666,20 @@ its typed diagnostic code, stable code spelling, operation span, and safe messag
 the model and route context without losing that cause. Roto setup returns `UdfError` reports and
 Roto's VM injector returns runtime reports, so a failing Arrow operation can remain in the chain.
 Jaq returns `JaqProgramError` or `JaqFormatError` reports for compilation, evaluation, and format
-conversion. A codec or runtime caller retains that report under its operation context. VM row
+conversion, and each names its failure once. `JaqFormatError` names the format and whether a payload
+was decoded (`Decode`) or encoded (`Encode`); the reader's, the writer's or the value conversion's
+own error is the frame beneath it, never a copy of its text in a field. A CBOR byte string, which
+JSON cannot hold, renders as `failed to decode CBOR payload: jaq output contains a binary string,
+which is not valid JSON`. A failure with nothing beneath it is a variant of its own: a payload that
+holds no value (`NoValue`) or more than one (`MultipleValues`) where one is read, and a `RAW` value
+that is not a string (`RawRequiresString`). No context quotes the payload: the YAML reader's error
+quotes a scalar its tag cannot type, so `YamlScalarTagConflict` stands beneath `Decode` in its place
+with the scalar's position and tag. `JaqProgramError` keeps the error of a JSON value that cannot
+become a program's input or state beneath `InputConversion` or `StateConversion`. Its `Compile` and
+`Eval` variants carry jaq's own description as their reason, with nothing beneath them, because
+jaq's compiler and evaluation errors borrow the program text or hold jaq values and implement no
+error trait; an evaluation's description can quote the values the program failed on. A codec or
+runtime caller retains that report under its operation context. VM row
 errors remain typed values in the batch outcome and are formatted only when a message error is
 reported; this conversion does not turn them into report allocations per row.
 
@@ -758,6 +771,17 @@ parser or writer error is its `#[source]`,
 such as a simd-json, CBOR, Avro, protobuf, I/O, UTF-8 or timestamp error, leaves that error out of
 its own message: `error-stack` records a context's source as the frame beneath it, so the rendered
 chain names each cause once.
+
+A JAQ-native codec names only itself and keeps the jaq report beneath, which names the format and
+the reader's or writer's failure: `failed to parse payload for codec 'events_codec': failed to
+decode JSON payload: byte offset 12: value expected (input value 0)`, or `failed to encode payload
+for codec 'events_codec': failed to encode TOML payload: ...` beneath the emitter's record. A
+program that does not compile, fails or yields a value with no JSON form keeps its
+`JaqProgramError` beneath `InvalidJaqTransformation` or `JaqTransform`, and a decoded protobuf
+message that cannot become the program's input keeps it beneath `ProtobufJaqInput`. An `ON
+INGESTION` evaluation failure is the exception: `JaqIngestionEvaluation` keeps the report out of the
+rendered chain and records it at trace level, because the evaluator's description can quote the
+values it failed on.
 
 Schemaful JSON parsing has one codec decode failure carrying the simd-json source. Malformed
 syntax, invalid UTF-8, and invalid escapes enter through that failure; object shape, missing or
