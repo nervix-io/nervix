@@ -1,15 +1,13 @@
-//! ZeroMq connector entities: ZeroMqPull, ZeroMqPush.
+//! ZeroMQ emitter transport.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** ZeroMQ push- and pull-socket configuration, whether a socket binds or
-//!   connects, a PUSH socket's connection within its client's `connect_timeout_ms` and each send
-//!   within its `timeout_ms`, reading the first frame of each received message, and per-record
-//!   publication.
-//! - **Depends on.** The connector contract, vocabulary values, `error-stack`, Tokio, and
-//!   `zeromq`.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** Binding or connecting the PUSH socket on resume, the client's `connect_timeout_ms`
+//!   and `timeout_ms` deadlines, per-record publication, and dropping the socket after a failed send.
+//! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
+//!   `nervix-primitives` for deadlines and cooperative scheduling, and the ZeroMQ driver.
+//! - **Must not know.** Host retry cadence, runtime batches, relays, branches, schedules, registry
+//!   state, or another connector implementation.
 
 #![cfg_attr(
     nervix_lint,
