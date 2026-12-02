@@ -2825,11 +2825,17 @@ socket. A send that finds its connection broken fails the publish, and the emitt
 socket on its retry policy, which connects again in connect mode. A record whose send completed is
 not sent again, even when its connection broke before the peer read it. A bound socket sends only
 to peers that have connected to it and finished their handshake, and with none a send fails at
-once. The emitter then retries through a new socket, which must bind the address again. That bind
+once, which `DESCRIBE EMITTER` shows as `no peer is connected to the ZEROMQ PUSH socket`. The
+emitter then retries through a new socket, which must bind the address again. That bind
 fails while the failed socket still holds the address; once a bind succeeds, the retried publish
 goes out at once, usually before any peer has reconnected, and fails the same way. A bound emitter
 can therefore keep failing after a single failed publish, such as one for a record that arrived
 before its first peer connected. Where you can, let the emitter connect to a bound peer instead.
+
+A bind or a connect the driver refuses, and a send it fails, shows the step, the address where the
+step has one, and then the driver's cause, such as a bind of `tcp://127.0.0.1:5555` that the
+operating system refused because another socket holds the address. [Errors And
+Diagnostics](errors-and-diagnostics.md#connectors) describes the typed report beneath it.
 
 ### Syslog
 

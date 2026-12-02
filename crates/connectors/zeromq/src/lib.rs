@@ -1,15 +1,13 @@
-//! ZeroMqPullIngestor, ZeroMqPushEmitter connector entities.
+//! ZeroMQ PULL ingestor and PUSH emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** ZeroMQ push- and pull-socket configuration, whether a socket binds or
-//!   connects, a PUSH socket's connection within its client's `connect_timeout_ms` and each send
-//!   within its `timeout_ms`, reading the first frame of each received message, and per-record
-//!   publication.
-//! - **Depends on.** The connector contract, vocabulary values, `error-stack`, Tokio, and
-//!   `zeromq`.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** Network-free client configuration checks, PULL and PUSH socket setup and teardown,
+//!   first-frame payload extraction, and per-record publication.
+//! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
+//!   `nervix-primitives` for execution primitives, and the ZeroMQ driver.
+//! - **Must not know.** Host retry policy, runtime batches, relays, branches, schedules, registry
+//!   state, or another connector implementation.
 
 #![cfg_attr(
     nervix_lint,
@@ -30,4 +28,4 @@ pub use offline_config::validate_client_configuration;
 pub use pull::{
     ZeroMqPullIngestor, ZeroMqPullIngestorError, ZeroMqPullIngestorMessage, ZeroMqPullIngestorPlan,
 };
-pub use push::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig};
+pub use push::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig, ZeroMqPushEmitterError};

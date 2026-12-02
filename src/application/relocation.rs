@@ -29,7 +29,10 @@ use super::{
     },
     domain_lifecycle::DomainAlterError,
     model_mutation::{command_error, command_ok, quiesce_level_message},
-    ownership_handoff::{mark_complete_ownership_transitions, planned_move_change},
+    ownership_handoff::{
+        PlannedMoveCommit, PlannedOwnershipHandoff, mark_complete_ownership_transitions,
+        planned_move_change,
+    },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
@@ -273,10 +276,17 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        if let Err(error) = self.commit_relocated_schedule(change, mutation).await {
+        if let Err(error) = self
+            .commit_relocated_schedule(handoff.as_ref(), change, mutation)
+            .await
+        {
             if let Some(handoff) = handoff.take() {
-                self.abort_planned_ownership_handoff(domain, handoff, None)
-                    .await;
+                self.abort_planned_ownership_handoff(
+                    handoff,
+                    None,
+                    PlannedMoveCommit::of_failed_write(&error),
+                )
+                .await;
             }
             return self
                 .refused_relocation_commit(&plan.destination, domain, &error)
@@ -333,6 +343,7 @@ impl SessionServiceImpl {
     /// Proposes the relocation's change under the domain mutation the command holds.
     async fn commit_relocated_schedule(
         &self,
+        handoff: Option<&PlannedOwnershipHandoff>,
         change: DomainChange,
         mutation: Option<&DomainMutationLease>,
     ) -> error_stack::Result<(), ConsensusError> {
@@ -346,9 +357,7 @@ impl SessionServiceImpl {
         {
             return Err(Report::new(self.inner.consensus.lapsed_lease_refusal()));
         }
-        self.inner
-            .consensus
-            .change_domain_schedule(change, mutation)
+        self.change_schedule_of_planned_move(handoff, change, mutation)
             .await
     }
 
