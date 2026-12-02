@@ -2375,6 +2375,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured |
 | Buffers | messages read ahead of intake: set by subscription_buffer_messages; when full, holds back what fills it |
 | Network waits | subscription: name resolution, address attempts, TLS, Redis setup and SUBSCRIBE or PSUBSCRIBE: `connect_timeout_ms`; 30s when omitted<br>idle subscription activity, including its PING probe: `idle_timeout_ms`; required |
 | Driver limits | Redis closes a subscription whose unsent messages pass the server's client-output-buffer-limit for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60 seconds; the messages it held are lost. |
@@ -2488,10 +2489,10 @@ expected payload sizes.
 On its connection the ingestor logs in with `AUTH`, or with `HELLO` over RESP3, sends `SELECT` when
 `addr` names a database other than 0, subscribes with `SUBSCRIBE` or `PSUBSCRIBE`, and later sends the
 idle `PING`. Redis refuses any of them with an error reply: a prefix, such as `NOPERM`, then a text.
-The three prefixes and the two texts of an `ERR` reply that the
-[`REDIS PUBSUB` emitter declares](connector-capabilities.md#redis-pubsub-emit) as misconfigured mean
-the same to an ingestor, and every other reply is transient. No reply rejects a record, because a
-subscription sends none.
+The ingestor classifies the three prefixes and the two `ERR` texts below as misconfigured. It reads
+the declaration that also supplies the **External outcomes** row in the [Redis Pub/Sub ingest
+table](connector-capabilities.md#redis-pubsub-ingest). Other replies are transient. The subscription
+only receives records, so these failures describe its connection to Redis.
 
 | What the subscription met | Shown as | `<failure>` |
 | --- | --- | --- |
@@ -3411,7 +3412,7 @@ Prometheus server never answers such a sample, but another server that answers t
 The ingestor consumes it as a [decode rejection](#when-the-codec-refuses-a-payload) of its connector
 under `ON GENERAL ERROR`: it is counted in `nervix_ingestor_decode_rejections_total`, `DESCRIBE
 INGESTOR` shows it as the last decode rejection, such as `connector PROMETHEUS refused the payload:
-prometheus ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
+PROMETHEUS ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
 the samples beside it are delivered. The next poll reads it, and refuses it, again.
 
 `WIRE JSON` declares no nested object, so a codec that reads a label is a JAQ codec, as in the
@@ -3445,7 +3446,7 @@ so its instant stays a gap in the series, and the next query that succeeds clear
 the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query runs:
 
 - A failure a later query can get past is the ingestor's transient error, in the form
-  `transient error: failed to read from prometheus ingestor: <failure>`. The next query runs at the
+  `transient error: failed to read from PROMETHEUS ingestor: <failure>`. The next query runs at the
   next due instant.
 - A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
   answers every query the same way until then, so the next one first waits the longest wait of the

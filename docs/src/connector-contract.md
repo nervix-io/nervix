@@ -1342,6 +1342,14 @@ ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. 
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration
 refusal before either a PULL or PUSH socket opens; an omitted value selects connect.
 
+The shared ingestor and emitter hosts convert the resolved client settings to each ZeroMQ
+entity's plan. `open` prepares the connector and `resume` first tries to bind or connect its
+socket. A refused bind leaves the connector available for another resume. A PULL ingestor
+whose quiesce policy suspends it keeps its socket open and leaves unread messages with the
+transport. Its declared host policy flushes with the intake group, and the host waits for
+room before taking more messages. A failed PUSH send that left a frame partly written
+retires that socket, so the retained emitter resumes with a fresh socket for its next publish.
+
 The MySQL offline check also applies the vocabulary's pooled-client reserved-key declaration to
 URL query parameters. A pool override is a value-free refusal naming `POOL SIZE`, before storage
 or connection attempts; the host uses that same declaration for resolved configuration. MySQL's
@@ -3459,8 +3467,10 @@ pre-commit offline boundary without network I/O, and again when the emitter's pl
 Both the envelope header and the event carry that identity, and every attempt sends the retained
 envelope byte for byte, including after the host resumes the emitter. Preparation checks the final event
 against the vocabulary-owned 1 MB decompressed event limit. It writes every other member with the value it
-read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
-their transport and service failures retain their existing retry boundaries.
+read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float.
+When preparation refuses a payload, every record of it is a record rejection, as it is when Syslog
+refuses a frame. A request that gets no answer, and an answer that neither takes nor rejects its
+event, leave the event to the host's retry policy, as the next paragraph describes.
 
 The HTTP status Sentry answers an envelope with decides the event in it, by the
 [outcome](#failure-and-observation) the entity declares for that status: `400`, `413` and `422`
@@ -4203,13 +4213,14 @@ scheduled, so a capped hint reads shorter there.
   counter, and for that pool the resolver, the executor and the outward TLS policy its
   `PooledClientHost` hands over.
 
-  An error reply of Redis is read in one place, the crate's outcome owner, against the
-  [outcomes](#failure-and-observation) the vocabulary declares for the emitter. By its prefix,
-  `NOAUTH`, `WRONGPASS` and `NOPERM` are misconfigurations on either side. The declared texts are read
-  only in a reply whose prefix is `ERR`: two are a misconfiguration on either side, a password sent to
-  a server that has none, and two a rejection of the record whose `PUBLISH` they answer. Everything
-  else is transient. Both sides send their own login and database selection, from one owner, and so
-  read the reply Redis gave.
+  The Redis reply classifier reads the [outcomes](#failure-and-observation) declared by the entity
+  that called it. The ingestor reads its subscription declaration. The emitter and its command
+  pool read the publish declaration. Both declarations classify `NOAUTH`, `WRONGPASS` and `NOPERM`
+  as misconfigurations, together with the two `ERR` texts for a password sent to a server that has
+  none. The emitter also declares the two `ERR` texts that reject a published record because of its
+  size. Text fragments apply only to replies with the prefix `ERR`. Other replies are transient.
+  Both sides send their own login and database selection through the shared setup code and read the
+  reply Redis gave.
 
   A command connection's setup is one sending: the login, the database selection, the client library's
   name, exactly as the driver would send it, and a `PING`. A connection Redis refuses there fails to
@@ -4293,6 +4304,50 @@ scheduled, so a capped hint reads shorter there.
   only mode, and its position class and acknowledgement confirmation are `none`. Of its two quiesce
   modes, `BUFFER` keeps the host polling while the ingestor is paused and `SUSPEND` does not.
   [Prometheus ingestion](./ingestors.md#prometheus) defines the public behavior.
+- **Sentry event.** `SENTRY EVENT` is an emitter; the crate has no ingestor. It implements
+  `EmitterConnector` and `RecordEmitter`, and the composition root asserts at compile time that its
+  `KIND` is the vocabulary's event entity. Its plan carries configuration only: the project its
+  client's `dsn` names, the platform an event takes when its codec writes none, and the client's
+  other resolved entries in their order. The composition root makes that plan with
+  `SentryEventEmitterConfig::from_rendered_config`, which reads the `dsn` once with Sentry's own
+  parser, the parser the pre-commit check holds the same client to through the crate's
+  `validate_client_configuration`. Entries without a `dsn` that names a project fail the emitter's
+  start as `EmitterOpenError::InvalidConfiguration`, with the parser's cause beneath it and never
+  the DSN's value. The emitter declares the two services it reaches, its node's resolver and
+  outward TLS policy, and takes both in `open`. A node without its resolver fails the start beneath
+  `EmitterOpenError::Initialize`, which the host retries.
+
+  `open` builds the one HTTP client the emitter sends through, with the shared `HttpClientConfig`
+  that [HTTP client transport](#http-client-transport) describes, and derives the envelope endpoint
+  and the `X-Sentry-Auth` header from the `dsn`. It reads the host's trust store and the client's
+  TLS files, and a file it cannot use fails the start as `InvalidConfiguration`. It makes no lookup
+  and no connection. The emitter keeps that HTTP client, whose own pool holds the connections, for
+  as long as it lives. It therefore has nothing to acquire, end or repair, and keeps the contract's
+  defaults for `resume`, `suspend`, `close`, `needs_resume` and `verify_entity`: it is ready before
+  Sentry has answered anything, a Sentry it cannot reach shows as failed writes, a failed write
+  leaves it ready for the next, and a refused key or a missing project shows only in Sentry's
+  answer to an envelope. `finish` answers that it holds nothing, because each envelope is answered
+  before its publish returns.
+
+  `prepare_payload` turns each new payload into its envelope once, before the host retains it, as
+  the Sentry writer paragraph under [Emitter boundary](#emitter-boundary) describes. A write sends
+  the envelopes it is given one at a time and in order, each within the client's `timeout_ms`, and
+  reads each answer's status and headers, never its body. A `2xx` delivers the event, and a status
+  the entity declares as a record rejection rejects it, after which the write goes on. Any other
+  answer, and a request that got no answer, ends the write and leaves that event and every later one
+  unanswered: beneath `EmitterWriteError::Misconfigured` for a status the entity declares as a
+  misconfiguration, and beneath `EmitterWriteError::Publish` otherwise, with the
+  [back-off hint](#back-off-hints) a transient answer states. The connector sends no envelope
+  again; the host's retry policy sends what a write left unanswered, byte for byte. Reading the TLS
+  files and the trust store still runs on the host's asynchronous task rather than on the
+  [node's bounded executor](#blocking-work-and-the-nodes-executor).
+
+  The entity declares `MODE ACK` as its only mode, that it may run as several instances, an
+  optional `BATCH` that requires the codec's batch transformation because an envelope carries one
+  event, no headers, the optional `PLATFORM` with its `other` default, the outcome of each status
+  it names, no buffer between its transport and the host, one wait, for a request, which the
+  required `timeout_ms` bounds, and the 1,000,000-byte event limit.
+  [Sentry emission](./emitters.md#sentry) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;

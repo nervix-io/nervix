@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** The classification of such an answer by its status, the rejection or the failure it
 //!   ends its event's attempt with, and the status as that failure's typed cause and external code.
-//! - **Depends on.** The outcomes the Sentry vocabulary declares, the connector contract's write
-//!   failures and rejections, the back-off hint its emitter reads, and `reqwest`'s status and header
-//!   types.
+//! - **Depends on.** The outcomes the Sentry vocabulary declares, the vocabulary's external codes
+//!   and timestamps, the connector contract's write failures and rejections, the back-off hint its
+//!   emitter reads from the answer's headers, `reqwest`'s status and header types, `error-stack`
+//!   and `thiserror`.
 //! - **Must not know.** How an envelope is prepared or sent, other records of its write, or the
 //!   host's retry policy.
 //!

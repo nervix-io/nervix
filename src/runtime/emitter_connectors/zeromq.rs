@@ -32,8 +32,19 @@ impl EmitterComposition for ZeroMqPushEmitterPlan {
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
     ) -> EmitterStartResult<ZeroMqPushEmitterConfig> {
-        Ok(ZeroMqPushEmitterConfig {
-            config: self.client.config.entries.clone(),
-        })
+        Ok(self.connector_config())
     }
 }
+
+impl ZeroMqPushEmitterPlan {
+    /// The resolved socket settings its connector opens with.
+    fn connector_config(&self) -> ZeroMqPushEmitterConfig {
+        ZeroMqPushEmitterConfig {
+            config: self.client.config.entries.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "zeromq_properties.rs"]
+mod properties;

@@ -4242,6 +4242,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__zeromq__properties__bolero_zeromq_push_plan_keeps_socket_settings_in_order/corpus"
+domain_version = 1
+features = []
+id = "zeromq-emitter-plan"
+invariant = "The PUSH connector receives every resolved client entry, including the exact endpoint, bind value and deadlines, in its original order, and the host's start plan carries the declared batching policy."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/zeromq_properties.rs"
+test = "runtime::emitter_connectors::zeromq::properties::bolero_zeromq_push_plan_keeps_socket_settings_in_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__sentry__properties__bolero_the_plan_a_sentry_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 1
 features = []
@@ -4288,10 +4303,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/redis/src/pubsub/__fuzz__/pubsub__outcomes__tests__bolero_redis_replies_follow_their_declared_outcomes/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "redis-declared-outcomes"
-invariant = "Every declared Redis error reply decodes through the Redis driver's parser and reaches its declared outcome with surrounding diagnostic text. Named Redis codes take precedence over generic size-error text, and an unrelated code remains transient."
+invariant = "Each Redis reply decodes through the driver's parser and reaches the outcome declared by the ingestor or emitter, with mixed case and surrounding text. Named prefixes take precedence, only ERR matches text, and a publish-size reply is transient on the ingestor."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-connector-redis"

@@ -496,6 +496,7 @@ class InventoryTests(unittest.TestCase):
             "mongodb-emitter-conflict-plan",
             "mysql-emitter-conflict-plan",
             "otel-emitter-plan",
+            "zeromq-emitter-plan",
             "emitter-batch-subdivision",
             "emitter-batch-packing",
             "codec-bounded-encodings",
