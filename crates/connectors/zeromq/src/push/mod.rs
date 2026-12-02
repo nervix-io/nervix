@@ -44,15 +44,35 @@ use nervix_connector::{
     EmitterWriteResult, PerRecordOutcome, RecordEmitter, client_config_value,
     optional_bool_client_config_value,
 };
-use nervix_models::ClientConfigEntry;
+use nervix_models::{ClientConfigEntry, ConnectorKind};
 use nervix_primitives::time::{Instant, timeout};
-use zeromq::{PushSocket, Socket, SocketSend, ZmqMessage};
+use thiserror::Error;
+use zeromq::{PushSocket, Socket, SocketSend, ZmqError, ZmqMessage};
 
-const ZEROMQ: &str = "zeromq";
+const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
 /// What one ZeroMQ emitter publishes through: the entries its client configures its socket with.
 pub struct ZeroMqPushEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
+}
+
+/// Why a ZeroMQ emitter could not take up its PUSH socket or send a message on it.
+///
+/// Each variant names its own step, and the address where it has one. A failure the driver
+/// returned stays the frame beneath it, so a caller finds the driver's `ZmqError` by type and the
+/// rendered chain carries the driver's wording.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ZeroMqPushEmitterError {
+    #[error("failed to bind the {kind} socket to '{addr}'", kind = ZeroMqPushEmitter::KIND)]
+    Bind { addr: String },
+    #[error("failed to connect the {kind} socket to '{addr}'", kind = ZeroMqPushEmitter::KIND)]
+    Connect { addr: String },
+    #[error("failed to send a message on the {kind} socket", kind = ZeroMqPushEmitter::KIND)]
+    Send,
+    /// The socket has no peer to send to. The driver hands such a message back with its failure:
+    /// the record's own payload, which the report does not keep.
+    #[error("no peer is connected to the {kind} socket", kind = ZeroMqPushEmitter::KIND)]
+    NoPeer,
 }
 
 pub struct ZeroMqPushEmitter {
@@ -82,16 +102,36 @@ impl ZeroMqPushEmitter {
         })
     }
 
+    /// Binds `socket` to `addr`, where peers connect to it.
+    async fn bind(socket: &mut PushSocket, addr: &str) -> EmitterStartResult<()> {
+        match socket.bind(addr).await {
+            Ok(_) => Ok(()),
+            Err(refused) => Err(Self::start_error(
+                refused,
+                ZeroMqPushEmitterError::Bind {
+                    addr: addr.to_string(),
+                },
+            )),
+        }
+    }
+
     /// Connects `socket` to its peer at `addr` within the client's `connect_timeout_ms`. The driver
     /// retries a refused connection without limit and waits for the peer's ZMTP handshake without
-    /// a deadline, so the deadline is what ends the attempt of a peer that never accepts.
+    /// a deadline, so the deadline is what ends the attempt of a peer that never accepts. An
+    /// address the driver refuses outright fails the connect at once.
     async fn connect(
         socket: &mut PushSocket,
         addr: &str,
         connect_timeout: ConfiguredDeadline,
     ) -> EmitterStartResult<()> {
         match timeout(connect_timeout.bound(), socket.connect(addr)).await {
-            Ok(connected) => connected.map_err(Self::start_error),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refused)) => Err(Self::start_error(
+                refused,
+                ZeroMqPushEmitterError::Connect {
+                    addr: addr.to_string(),
+                },
+            )),
             Err(_) => Err(Self::connect_elapsed(connect_timeout)),
         }
     }
@@ -99,16 +139,18 @@ impl ZeroMqPushEmitter {
     /// The deadline the client's `connect_timeout_ms` sets on connecting to the peer, its ZMTP
     /// handshake included.
     fn connect_timeout(config: &[ClientConfigEntry]) -> EmitterStartResult<ConfiguredDeadline> {
-        ConfiguredDeadline::connect(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: ZEROMQ })
+        ConfiguredDeadline::connect(config).change_context(EmitterOpenError::InvalidConfiguration {
+            connector: ZEROMQ.keyword(),
+        })
     }
 
     /// The deadline the client's `timeout_ms` sets on each send, where it sets one.
     fn send_timeout(
         config: &[ClientConfigEntry],
     ) -> EmitterStartResult<Option<ConfiguredDeadline>> {
-        ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: ZEROMQ })
+        ConfiguredDeadline::timeout(config).change_context(EmitterOpenError::InvalidConfiguration {
+            connector: ZEROMQ.keyword(),
+        })
     }
 
     /// The failure of a connection that ran out of the client's `connect_timeout_ms`, with the
@@ -118,7 +160,9 @@ impl ZeroMqPushEmitter {
         let elapsed = deadline.elapsed("connecting to the ZeroMQ peer");
         let message = elapsed.to_string();
         Report::new(elapsed)
-            .change_context(EmitterOpenError::Initialize { connector: ZEROMQ })
+            .change_context(EmitterOpenError::Initialize {
+                connector: ZEROMQ.keyword(),
+            })
             .attach_printable(message)
     }
 
@@ -130,7 +174,7 @@ impl ZeroMqPushEmitter {
     async fn send(&mut self, payload: Vec<u8>) -> EmitterWriteResult<()> {
         let Some(mut socket) = self.socket.take() else {
             return Err(Report::new(EmitterWriteError::NotInitialized {
-                connector: ZEROMQ,
+                connector: ZEROMQ.keyword(),
             }));
         };
         let send = socket.send(ZmqMessage::from(payload));
@@ -153,20 +197,22 @@ impl ZeroMqPushEmitter {
         let elapsed = deadline.elapsed("sending a message to the ZeroMQ peer");
         let message = elapsed.to_string();
         Report::new(elapsed)
-            .change_context(EmitterWriteError::Publish { connector: ZEROMQ })
+            .change_context(EmitterWriteError::Publish {
+                connector: ZEROMQ.keyword(),
+            })
             .attach_printable(message)
     }
 
     fn addr_from_config(config: &[ClientConfigEntry]) -> EmitterStartResult<String> {
         {
-            let mapping_input = client_config_value(config, "addr", "ZeroMQ");
+            let mapping_input = client_config_value(config, "addr", ZEROMQ.keyword());
             match mapping_input {
                 Ok(mapped_value) => Ok(mapped_value),
                 Err(error) => Err({
                     let message = error.current_context().to_string();
                     error
                         .change_context(EmitterOpenError::InvalidConfiguration {
-                            connector: ZEROMQ,
+                            connector: ZEROMQ.keyword(),
                         })
                         .attach_printable(message)
                 }),
@@ -175,26 +221,43 @@ impl ZeroMqPushEmitter {
     }
 
     fn bind_from_config(config: &[ClientConfigEntry]) -> EmitterStartResult<bool> {
-        let bind = optional_bool_client_config_value(config, "bind")
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: ZEROMQ })?;
+        let bind = optional_bool_client_config_value(config, "bind").change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: ZEROMQ.keyword(),
+            },
+        )?;
         Ok(bind.unwrap_or(false))
     }
 
-    fn start_error(error: zeromq::ZmqError) -> Report<EmitterOpenError> {
-        let description = error.to_string();
-        Report::new(error)
-            .change_context(EmitterOpenError::Initialize { connector: ZEROMQ })
+    /// The failure of a bind or a connect the driver refused: the driver's error beneath the `step`
+    /// that failed, beneath the emitter's start failure. The emitter shows the rendered chain of
+    /// the step, which names the address and then the driver's cause.
+    fn start_error(refused: ZmqError, step: ZeroMqPushEmitterError) -> Report<EmitterOpenError> {
+        let failure = Report::new(refused).change_context(step);
+        let description = format!("{failure:#}");
+        failure
+            .change_context(EmitterOpenError::Initialize {
+                connector: ZEROMQ.keyword(),
+            })
             .attach_printable(description)
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "formats the typed external ZeroMQ driver failure; no \
-                                   internal runtime ownership is inferred")
-    )]
-    fn publish_error(error: impl std::fmt::Display) -> Report<EmitterWriteError> {
-        Report::new(EmitterWriteError::Publish { connector: ZEROMQ })
-            .attach_printable(error.to_string())
+    /// The failure of a send the driver refused, with the driver's error beneath
+    /// [`ZeroMqPushEmitterError::Send`]. A PUSH socket hands a message back only when it has no
+    /// peer to send it to, and its error then holds that message, the record's own payload: that
+    /// failure is [`ZeroMqPushEmitterError::NoPeer`] alone, so the report keeps no payload. The
+    /// emitter shows the rendered chain of the failure.
+    fn publish_error(refused: ZmqError) -> Report<EmitterWriteError> {
+        let failure = match refused {
+            ZmqError::ReturnToSender { .. } => Report::new(ZeroMqPushEmitterError::NoPeer),
+            refused => Report::new(refused).change_context(ZeroMqPushEmitterError::Send),
+        };
+        let description = format!("{failure:#}");
+        failure
+            .change_context(EmitterWriteError::Publish {
+                connector: ZEROMQ.keyword(),
+            })
+            .attach_printable(description)
     }
 }
 
@@ -225,15 +288,12 @@ impl EmitterLifecycle for ZeroMqPushEmitter {
             if self.socket.is_none() {
                 let mut socket = PushSocket::new();
                 let opened = if self.bind {
-                    match socket.bind(&self.addr).await {
-                        Ok(_) => Ok(()),
-                        Err(error) => Err(Self::start_error(error)),
-                    }
+                    Self::bind(&mut socket, &self.addr).await
                 } else {
                     Self::connect(&mut socket, &self.addr, self.connect_timeout).await
                 };
                 opened.change_context(nervix_connector::EmitterLifecycleError::Resume {
-                    connector: ZEROMQ,
+                    connector: ZEROMQ.keyword(),
                 })?;
                 self.socket = Some(socket);
             }
