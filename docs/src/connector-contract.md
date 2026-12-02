@@ -2243,7 +2243,8 @@ driver limits and its manual section state what it repeats and its bound, and th
 only the next call into it. The Kafka ingestor relies on librdkafka to reconnect between
 `reconnect.backoff.ms` and `reconnect.backoff.max.ms`. Those retries are still missing from its
 driver limits. The ZeroMQ PULL declaration lists connecting, including the driver's retries
-after a refused connection, and the handshake as unbounded waits.
+after a refused connection, and the handshake as unbounded waits, and the driver limits of both
+ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor host policy
 
@@ -4625,6 +4626,15 @@ does for a message above RabbitMQ's `max_message_size`. The capability matrix pr
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
+An entity whose transport carries no answer at all declares `ExternalAnswers::None` as its
+`EXTERNAL_ANSWERS`, and the capability matrix states that in the same `External outcomes` row.
+Such an entity has nothing to classify, so it declares no outcome and no external code, which its
+declaration checks when it compiles. Every failed send or receive is transient, no record is
+rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
+it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
+table that a lookup could confirm. Every other entity keeps the default,
+`ExternalAnswers::Classified`.
+
 ### Verification of provisioned entities
 
 A connected client can still be missing the exact queue, topic or table it was configured to use.
@@ -4668,7 +4678,8 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
-| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `SYSLOG LISTENER`, `ZEROMQ PULL`, `ZEROMQ PUSH`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener, a peer socket or a Nervix client session. | The listener or session's access rules. |
+| `ZEROMQ PULL`, `ZEROMQ PUSH` | None. The entity declares that its peer answers nothing: the address locates a peer socket, not a queue, topic or table a lookup could confirm, so `verify_entity` performs no lookup. | None. |
+| `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `SYSLOG LISTENER`, `CLIENT PRODUCER`, `CLIENT CONSUMER` | The operation uses a listener or a Nervix client session. | The listener or session's access rules. |
 
 The host records each external interaction it owns through the node's connector-interaction metric
 families. The typed outcome used by the data plane also selects the observation. For example, a

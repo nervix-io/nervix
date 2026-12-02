@@ -24,18 +24,19 @@ use serde::{Deserialize, Serialize};
 use super::{
     ChoiceRequirement, ClickHouseEmitter, ClickHouseEmitterChange, ClickHouseEmitterEntity,
     ClientEmitter, ClientEmitterChange, ClientEmitterEntity, DeclaredBounds, EnvelopeClauseKind,
-    ExternalCodeDeclaration, HeaderModel, HttpEmitter, HttpEmitterChange, HttpEmitterEntity,
-    IcebergEmitter, IcebergEmitterChange, IcebergEmitterEntity, KafkaEmitter, KafkaEmitterChange,
-    KafkaEmitterEntity, LocatorDeclaration, MongoDbEmitter, MongoDbEmitterChange,
-    MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange, MqttEmitterEntity, MySqlEmitter,
-    MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter, NatsEmitterChange, NatsEmitterEntity,
-    OptionDeclaration, OtelEmitter, OtelEmitterChange, OtelEmitterEntity, PostgresEmitter,
-    PostgresEmitterChange, PostgresEmitterEntity, PropertyDeclaration, PulsarEmitter,
-    PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter, RabbitMqEmitterChange,
-    RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RuntimeCapability,
-    SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SqsEmitter, SqsEmitterChange,
-    SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange, SyslogEmitterEntity, WrittenChoice,
-    ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity, entity_union::emitter_destinations,
+    ExternalAnswers, ExternalCodeDeclaration, HeaderModel, HttpEmitter, HttpEmitterChange,
+    HttpEmitterEntity, IcebergEmitter, IcebergEmitterChange, IcebergEmitterEntity, KafkaEmitter,
+    KafkaEmitterChange, KafkaEmitterEntity, LocatorDeclaration, MongoDbEmitter,
+    MongoDbEmitterChange, MongoDbEmitterEntity, MqttEmitter, MqttEmitterChange, MqttEmitterEntity,
+    MySqlEmitter, MySqlEmitterChange, MySqlEmitterEntity, NatsEmitter, NatsEmitterChange,
+    NatsEmitterEntity, OptionDeclaration, OtelEmitter, OtelEmitterChange, OtelEmitterEntity,
+    PostgresEmitter, PostgresEmitterChange, PostgresEmitterEntity, PropertyDeclaration,
+    PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, RabbitMqEmitter,
+    RabbitMqEmitterChange, RabbitMqEmitterEntity, RedisEmitter, RedisEmitterChange,
+    RedisEmitterEntity, RuntimeCapability, SentryEmitter, SentryEmitterChange, SentryEmitterEntity,
+    SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SyslogEmitter, SyslogEmitterChange,
+    SyslogEmitterEntity, WrittenChoice, ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity,
+    entity_union::emitter_destinations,
 };
 use crate::{
     AlterEmitterError, ClickHouseTableEmitterMode, ClientEmitterMode, ClientName, ConnectorKind,
@@ -457,6 +458,11 @@ pub struct UnmetPublishingRequirement {
 pub trait EmitterDeclaration {
     const CAPABILITIES: EmitterEntityCapabilities;
 
+    /// Whether this entity's outside system answers its connector at all. An entity whose
+    /// transport carries no answer declares [`ExternalAnswers::None`] and, having nothing to
+    /// classify, no external code.
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
+
     /// The requirement of this destination's publishing mode its statement leaves unmet, as its
     /// entity declares the mode.
     fn unmet_publishing(&self) -> Option<UnmetPublishingRequirement>
@@ -522,6 +528,9 @@ pub trait EmitterEntityMetadata {
 
     /// The name of the pair: the connector's keyword, then the entity's.
     fn phrase(&self) -> &'static str;
+
+    /// Whether the entity's outside system answers its connector at all.
+    fn external_answers(&self) -> ExternalAnswers;
 }
 
 emitter_destinations! {
@@ -578,6 +587,11 @@ impl EmitterEntityKind {
     /// The name of this pair: its connector's keyword, then its entity's.
     pub fn phrase(self) -> &'static str {
         self.entity().phrase()
+    }
+
+    /// Whether this pair's outside system answers its connector at all.
+    pub fn external_answers(self) -> ExternalAnswers {
+        self.entity().external_answers()
     }
 }
 

@@ -3039,9 +3039,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | the frame a peer is sending: unbounded |
 | Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat. |
+| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
@@ -3069,13 +3070,21 @@ headers nor peer identity or a position to acknowledge.
 
 The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
 only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
-refused connection on its own, without limit and at most about five seconds apart, and waits for
-the peer's ZMTP handshake without a deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the
-ingestor not ready, and the refused attempts are not reported as a transient error. Any other
-failure to bind or connect, such as another socket holding the address or a host name that does
-not resolve, is the ingestor's transient error. The ingestor then opens a new socket on its
-[retry cadence](#retry-cadence), the node's reconnect policy. A stop or a quiesce change ends a
-connection attempt that is still waiting.
+refused connection on its own, without limit, about 1.4 s after the first refusal and then at most
+about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP handshake without a
+deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not ready, and the refused
+attempts are not reported as a transient error. Any other failure to bind or connect, such as
+another socket holding the address or a host name that does not resolve, is the ingestor's
+transient error. The ingestor then opens a new socket on its [retry cadence](#retry-cadence), the
+node's reconnect policy. A stop or a quiesce change ends a connection attempt that is still waiting.
+
+A ZeroMQ peer answers nothing, and the ingestor declares that as its **External outcomes** in the
+table above. No answer refuses a message or reports a misconfiguration, so every bind, connect or
+receive failure the ingestor reports is its transient error, and `DESCRIBE INGESTOR` never shows
+the ingestor as misconfigured because of its peer. A payload the codec refuses is the ingestor's own
+decode rejection, never an answer of the peer. The address locates a peer socket rather than a
+queue or topic, so the ingestor looks nothing up before it reads; see [Verification of provisioned
+entities](connector-contract.md#verification-of-provisioned-entities).
 
 The driver has no heartbeat and never reconnects. A bound socket accepts every peer that connects,
 including one that reconnects after its connection ended. When several peers push to it, the driver
