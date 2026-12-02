@@ -92,6 +92,15 @@ fn connector_implementation(tcx: TyCtxt<'_>, definition: DefId) -> bool {
         .is_some_and(|kind| kind.as_str() == "implementation")
 }
 
+/// A concrete connector is an engine whose crate receives typed plans from its host.
+fn connector_contract(tcx: TyCtxt<'_>, node: HirId, kind: Option<Symbol>) -> bool {
+    let definition = node.owner.def_id.to_def_id();
+    node == rustc_hir::CRATE_HIR_ID
+        && kind.is_some_and(|kind| kind.as_str() == "implementation")
+        && layer(tcx, definition) == Some(Layer::Engine)
+        && declared(tcx, definition, "input").is_some_and(|kind| kind.as_str() == "plans")
+}
+
 /// The services a `host_services` contract lists: known, distinct and at least one, followed by a
 /// meaningful reason.
 fn listed_services(attribute: &AttrItem) -> Option<Vec<Symbol>> {
@@ -376,14 +385,7 @@ pub fn validate(cx: &LateContext<'_>, node: HirId, attribute: &AttrItem) {
                 || placement.trait_definition)
                 && contract.is_some_and(|kind| kind.as_str() == "plans")
         }
-        "connector" => {
-            let definition = node.owner.def_id.to_def_id();
-            node == rustc_hir::CRATE_HIR_ID
-                && contract.is_some_and(|kind| kind.as_str() == "implementation")
-                && layer(cx.tcx, definition) == Some(Layer::Engine)
-                && declared(cx.tcx, definition, "input")
-                    .is_some_and(|kind| kind.as_str() == "plans")
-        }
+        "connector" => connector_contract(cx.tcx, node, contract),
         "state" => {
             matches!(owner, Node::Field(_))
                 && contract.is_some_and(|kind| matches!(kind.as_str(), "installed" | "mutable"))

@@ -25,14 +25,14 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckWindow, ClientConfigEntry, ClientEndpointContract, ClientName, ClientProducerIngestor,
-    ClientProducerPolicy, ClientResourceMount, ClusterNodeName, CodecName, CreateClientNats,
-    CreateClientWebsockets, CreateIngestor, CreateSchema, DomainName, EndpointIngestMode,
-    EndpointName, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
-    HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode, IngestTimestampSource,
-    IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName, KafkaIngestor,
-    KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName, MqttIngestor,
-    MqttTopicIngestor, NatsIngestor, NatsStreamIngestor, NatsSubjectIngestor, NodePlacement,
-    PrometheusIngestor, PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestor,
+    ClientProducerPolicy, ClientResourceMount, ClusterNodeName, CodecName, CreateClientKafka,
+    CreateClientMqtt, CreateClientNats, CreateClientPulsar, CreateClientWebsockets, CreateIngestor,
+    CreateSchema, DomainName, EndpointIngestMode, EndpointName, FlushPolicy, GeneralErrorPolicy,
+    HttpEndpointIngestor, HttpIngestor, HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode,
+    IngestTimestampSource, IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName,
+    MqttIngestor, MqttTopicIngestor, NatsIngestor, NatsStreamIngestor, NatsSubjectIngestor,
+    NodePlacement, PrometheusIngestor, PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestor,
     RabbitMqQueueIngestor, RedisIngestor, RedisPubSubIngestor, ResolvedParametrization,
     SchemaField, SchemaName, SqsIngestor, SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor,
     Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestor,
@@ -901,6 +901,80 @@ fn client_endpoint_contract(
     ))
 }
 
+impl KafkaTopicIngestorStartPlan {
+    fn decide(
+        delivery: &IngestorDelivery<'_>,
+        source: &KafkaTopicIngestor,
+        client: &CreateClientKafka,
+        primary: Option<&ClusterNodeName>,
+        instances: NonZeroU64,
+    ) -> Result<Self, Report<EntrypointPlanError>> {
+        let offsets = KafkaOffsetPlan::decide(&source.offset_mode, primary);
+        Ok(Self {
+            committed_partitions: None,
+            client: IngestorClientSpec::resolved(
+                delivery.name,
+                &source.client,
+                &client.name,
+                client.mount.as_ref(),
+                &client.config,
+            )?,
+            topic: source.topic.clone(),
+            offsets,
+            instances,
+            acknowledgement: delivery.broker(source.mode.acknowledgement())?,
+        })
+    }
+}
+
+impl PulsarTopicIngestorStartPlan {
+    fn decide(
+        delivery: &IngestorDelivery<'_>,
+        source: &PulsarTopicIngestor,
+        client: &CreateClientPulsar,
+        instances: NonZeroU64,
+    ) -> Result<Self, Report<EntrypointPlanError>> {
+        Ok(Self {
+            assignment: None,
+            client: IngestorClientSpec::resolved(
+                delivery.name,
+                &source.client,
+                &client.name,
+                client.mount.as_ref(),
+                &client.config,
+            )?,
+            topic: source.topic.clone(),
+            subscription: source.subscription.clone(),
+            instances,
+            acknowledgement: delivery.broker(source.mode.acknowledgement())?,
+        })
+    }
+}
+
+impl MqttTopicIngestorStartPlan {
+    fn decide(
+        delivery: &IngestorDelivery<'_>,
+        source: &MqttTopicIngestor,
+        client: &CreateClientMqtt,
+        instances: NonZeroU64,
+    ) -> Result<Self, Report<EntrypointPlanError>> {
+        Ok(Self {
+            client: IngestorClientSpec::resolved(
+                delivery.name,
+                &source.client,
+                &client.name,
+                client.mount.as_ref(),
+                &client.config,
+            )?,
+            topic: source.topic.clone(),
+            instances,
+            session: source.session,
+            qos: source.qos,
+            acknowledgement: delivery.broker(source.mode.acknowledgement())?,
+        })
+    }
+}
+
 impl NatsIngestorStartPlan {
     /// The declared NATS entity's plan, resolved through the NATS client `client`.
     fn decide(
@@ -1027,93 +1101,32 @@ impl IngestorConnectorPlan {
                     every: *every,
                 },
             ))),
-            (
-                IngestorEntity::Kafka(KafkaIngestor::Topic(KafkaTopicIngestor {
-                    client: expected,
-                    topic,
-                    offset_mode,
-                    mode,
-                    ..
-                })),
-                Model::ClientKafka(resolved),
-            ) => {
-                let offsets = KafkaOffsetPlan::decide(
-                    offset_mode,
-                    placement
-                        .unit(unit)
-                        .and_then(|placed| placed.primary_node.as_ref()),
-                );
-                Ok(Self::Kafka(KafkaIngestorStartPlan::Topic(
-                    KafkaTopicIngestorStartPlan {
-                        committed_partitions: None,
-                        client: IngestorClientSpec::resolved(
-                            name,
-                            expected,
-                            &resolved.name,
-                            resolved.mount.as_ref(),
-                            &resolved.config,
-                        )?,
-                        topic: topic.clone(),
-                        offsets,
-                        instances: instance_count,
-                        acknowledgement: delivery.broker(mode.acknowledgement())?,
-                    },
-                )))
+            (IngestorEntity::Kafka(KafkaIngestor::Topic(source)), Model::ClientKafka(resolved)) => {
+                let primary = placement
+                    .unit(unit)
+                    .and_then(|placed| placed.primary_node.as_ref());
+                KafkaTopicIngestorStartPlan::decide(
+                    delivery,
+                    source,
+                    resolved,
+                    primary,
+                    instance_count,
+                )
+                .map(|plan| Self::Kafka(KafkaIngestorStartPlan::Topic(plan)))
             }
             (
-                IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {
-                    client: expected,
-                    topic,
-                    subscription,
-                    mode,
-                    ..
-                })),
+                IngestorEntity::Pulsar(PulsarIngestor::Topic(source)),
                 Model::ClientPulsar(resolved),
-            ) => Ok(Self::Pulsar(PulsarIngestorStartPlan::Topic(
-                PulsarTopicIngestorStartPlan {
-                    assignment: None,
-                    client: IngestorClientSpec::resolved(
-                        name,
-                        expected,
-                        &resolved.name,
-                        resolved.mount.as_ref(),
-                        &resolved.config,
-                    )?,
-                    topic: topic.clone(),
-                    subscription: subscription.clone(),
-                    instances: instance_count,
-                    acknowledgement: delivery.broker(mode.acknowledgement())?,
-                },
-            ))),
-            (
-                IngestorEntity::Mqtt(MqttIngestor::Topic(MqttTopicIngestor {
-                    client: expected,
-                    topic,
-                    session,
-                    qos,
-                    mode,
-                    ..
-                })),
-                Model::ClientMqtt(resolved),
-            ) => Ok(Self::Mqtt(MqttIngestorStartPlan::Topic(
-                MqttTopicIngestorStartPlan {
-                    client: IngestorClientSpec::resolved(
-                        name,
-                        expected,
-                        &resolved.name,
-                        resolved.mount.as_ref(),
-                        &resolved.config,
-                    )?,
-                    topic: topic.clone(),
-                    instances: instance_count,
-                    session: *session,
-                    qos: *qos,
-                    acknowledgement: delivery.broker(mode.acknowledgement())?,
-                },
-            ))),
-            (IngestorEntity::Nats(source), Model::ClientNats(resolved)) => Ok(Self::Nats(
-                NatsIngestorStartPlan::decide(delivery, source, resolved, instance_count)?,
-            )),
+            ) => PulsarTopicIngestorStartPlan::decide(delivery, source, resolved, instance_count)
+                .map(|plan| Self::Pulsar(PulsarIngestorStartPlan::Topic(plan))),
+            (IngestorEntity::Mqtt(MqttIngestor::Topic(source)), Model::ClientMqtt(resolved)) => {
+                MqttTopicIngestorStartPlan::decide(delivery, source, resolved, instance_count)
+                    .map(|plan| Self::Mqtt(MqttIngestorStartPlan::Topic(plan)))
+            }
+            (IngestorEntity::Nats(source), Model::ClientNats(resolved)) => {
+                NatsIngestorStartPlan::decide(delivery, source, resolved, instance_count)
+                    .map(Self::Nats)
+            }
             (
                 IngestorEntity::RabbitMq(RabbitMqIngestor::Queue(RabbitMqQueueIngestor {
                     client: expected,

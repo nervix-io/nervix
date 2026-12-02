@@ -39,6 +39,27 @@ pub struct ContractCompiler {
     metadata: PathBuf,
 }
 
+/// The provider compiled before a fixture that checks an external crate's source contracts.
+fn fixture_callee(name: &str) -> Option<&'static str> {
+    match name {
+        "architecture_connector_allowed" | "architecture_connector_use" => {
+            Some("architecture_connector")
+        }
+        "architecture_metadata_use" => Some("architecture_metadata"),
+        "architecture_foreign_use" => Some("architecture_foreign"),
+        "error_replacement_metadata_allowed" | "error_replacement_metadata_rejected" => {
+            Some("error_replacement_metadata")
+        }
+        "error_metadata_caller" => Some("error_metadata_callee"),
+        "error_metadata_rejected" => Some("error_metadata_failure"),
+        "cross_crate_caller" | "cross_crate_expected" => Some("cross_crate_callee"),
+        "host_services_metadata_allowed" | "host_services_metadata_use" => {
+            Some("host_services_metadata")
+        }
+        _ => None,
+    }
+}
+
 impl ContractCompiler {
     pub fn new(root: &Path, target: &Path, mode: &str) -> Result<Self> {
         let runner = Runner::new(root, target, false)?;
@@ -294,25 +315,8 @@ impl ContractCompiler {
             if callees.contains(name.as_str()) {
                 continue;
             }
-            let callee = match name.as_str() {
-                "architecture_connector_allowed" | "architecture_connector_use" => {
-                    Some("architecture_connector")
-                }
-                "architecture_metadata_use" => Some("architecture_metadata"),
-                "architecture_foreign_use" => Some("architecture_foreign"),
-                "error_replacement_metadata_allowed" | "error_replacement_metadata_rejected" => {
-                    Some("error_replacement_metadata")
-                }
-                "error_metadata_caller" => Some("error_metadata_callee"),
-                "error_metadata_rejected" => Some("error_metadata_failure"),
-                "cross_crate_caller" | "cross_crate_expected" => Some("cross_crate_callee"),
-                "host_services_metadata_allowed" | "host_services_metadata_use" => {
-                    Some("host_services_metadata")
-                }
-                _ => None,
-            };
             let mut arguments = Vec::new();
-            if let Some(callee) = callee {
+            if let Some(callee) = fixture_callee(&name) {
                 arguments.push(format!(
                     "--extern=callee={}",
                     self.directory(callee).join("libcallee.rmeta").display()
