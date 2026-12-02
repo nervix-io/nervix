@@ -254,10 +254,14 @@ impl BrokerIngestorConnector for ZeroMqPullIngestor {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
 
     use meticulous::ResultExt as _;
-    use nervix_primitives::net::TcpListener;
+    use nervix_connector_fake::FakeIngestorHost;
+    use nervix_primitives::{net::TcpListener, time::timeout};
 
     use super::*;
 
@@ -310,7 +314,8 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_bind_another_listener_refuses_names_the_address_and_keeps_the_cause() {
+    async fn a_pull_ingestor_binds_on_resume_and_recovers_on_the_same_owner() {
+        const BIND_BOUND: Duration = Duration::from_secs(60);
         let Ok(holder) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await else {
             panic!("loopback has no free ephemeral port");
         };
@@ -324,14 +329,25 @@ mod tests {
         };
         let addr = format!("tcp://{taken}");
         let plan = ZeroMqPullIngestorPlan::new(vec![entry("addr", &addr), entry("bind", "true")]);
+        let host = FakeIngestorHost::default().host();
+        let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
+            .await
+            .assured("opening a plan completes without waiting for the socket")
+            .assured("opening a plan needs no free port");
+        assert!(ingestor.needs_resume());
 
-        let error = match plan.pull_socket().await {
-            Ok(_) => panic!("the PULL socket bound {addr} while another socket listens on it"),
-            Err(error) => error,
-        };
-
-        let ZeroMqPullIngestorError::Bind { addr: refused, .. } = error.current_context() else {
-            panic!("a refused bind reports a bind failure: {error:?}");
+        let error = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a bind to an occupied loopback port returns")
+            .expect_err("the first listener still holds the port");
+        assert_eq!(
+            error.current_context(),
+            &IngestorError::Resume { connector: ZEROMQ }
+        );
+        let Some(ZeroMqPullIngestorError::Bind { addr: refused, .. }) =
+            error.downcast_ref::<ZeroMqPullIngestorError>()
+        else {
+            panic!("a refused resume carries the typed bind failure: {error:?}");
         };
         assert_eq!(refused, &addr);
         let rendered = format!("{error:#}");
@@ -339,7 +355,30 @@ mod tests {
             rendered.contains(&refusal.to_string()),
             "the rendered chain carries the refusal '{refusal}': {rendered}"
         );
+        assert!(ingestor.needs_resume());
         drop(holder);
+
+        let resumed = timeout(BIND_BOUND, ingestor.resume(&host))
+            .await
+            .assured("a loopback bind completes")
+            .assured("the retained ingestor can bind once the port is free");
+        assert_eq!(resumed, IngestorResume::Ready);
+        assert!(!ingestor.needs_resume());
+
+        ingestor
+            .suspend()
+            .await
+            .assured("suspension keeps the socket");
+        assert!(!ingestor.needs_resume());
+        assert!(
+            TcpListener::bind(taken).await.is_err(),
+            "the suspended ingestor still owns the port"
+        );
+        ingestor
+            .close()
+            .await
+            .assured("the ingestor can close its socket");
+        assert!(ingestor.needs_resume());
     }
 
     #[nervix_primitives::test]
