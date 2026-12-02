@@ -129,7 +129,7 @@ use super::{
     dependencies::{
         DependencyEndpoints, KAFKA_ADDR, MQTT_ADDR, NATS_ADDR, NATS_TLS_ADDR, PULSAR_ADDR,
         PULSAR_ADMIN_ADDR, PULSAR_AUTH_ADDR, PULSAR_AUTH_TOKEN, PULSAR_TLS_ADDR, RABBITMQ_ADDR,
-        REDIS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
+        REDIS_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     },
     kafka_group_member::ExternalKafkaGroupMember,
     nats_observer::NatsObserver,
@@ -3981,7 +3981,16 @@ impl Cluster {
     }
 
     pub(crate) async fn observe_redis(&self, channel: &str) -> io::Result<BrokerObserver> {
-        observe_redis(&self.dependencies, channel).await
+        observe_redis(&self.dependencies, REDIS_ADDR, channel).await
+    }
+
+    /// Observes `channel` on the separate Redis instance that refuses a bulk string longer than one
+    /// MiB.
+    pub(crate) async fn observe_redis_with_small_bulk_limit(
+        &self,
+        channel: &str,
+    ) -> io::Result<BrokerObserver> {
+        observe_redis(&self.dependencies, REDIS_SMALL_BULK_LIMIT_ADDR, channel).await
     }
 
     pub(crate) async fn observe_kafka(&self, topic: &str) -> io::Result<BrokerObserver> {
@@ -8300,11 +8309,13 @@ fn rabbitmq_delivery_headers(properties: &BasicProperties) -> Vec<(String, Strin
     headers
 }
 
+/// Observes `channel` on the Redis instance published under `endpoint`.
 async fn observe_redis(
     dependencies: &DependencyEndpoints,
+    endpoint: &str,
     channel: &str,
 ) -> io::Result<BrokerObserver> {
-    let client = redis::Client::open(dependencies.get(REDIS_ADDR)?).map_err(io::Error::other)?;
+    let client = redis::Client::open(dependencies.get(endpoint)?).map_err(io::Error::other)?;
     let mut pubsub = client.get_async_pubsub().await.map_err(io::Error::other)?;
     pubsub.subscribe(channel).await.map_err(io::Error::other)?;
     let (payload_tx, payload_rx) = mpsc::channel(16);
