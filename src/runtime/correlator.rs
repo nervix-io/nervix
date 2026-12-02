@@ -2387,7 +2387,9 @@ mod tests {
                 };
                 let mut reference = WaitingReference::default();
                 let mut completions = BTreeMap::new();
-                for (record, step) in (0_u32..).zip(bytes.chunks_exact(2)) {
+                // Two bytes script one arrival; a last odd byte scripts nothing.
+                let (steps, _) = bytes.as_chunks::<2>();
+                for (record, step) in (0_u32..).zip(steps) {
                     let side = if step[0] & 1 == 0 {
                         CorrelatorSide::Left
                     } else {
