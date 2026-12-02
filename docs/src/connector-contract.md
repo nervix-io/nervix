@@ -4197,13 +4197,14 @@ scheduled, so a capped hint reads shorter there.
   counter, and for that pool the resolver, the executor and the outward TLS policy its
   `PooledClientHost` hands over.
 
-  An error reply of Redis is read in one place, the crate's outcome owner, against the
-  [outcomes](#failure-and-observation) the vocabulary declares for the emitter. By its prefix,
-  `NOAUTH`, `WRONGPASS` and `NOPERM` are misconfigurations on either side. The declared texts are read
-  only in a reply whose prefix is `ERR`: two are a misconfiguration on either side, a password sent to
-  a server that has none, and two a rejection of the record whose `PUBLISH` they answer. Everything
-  else is transient. Both sides send their own login and database selection, from one owner, and so
-  read the reply Redis gave.
+  The Redis reply classifier reads the [outcomes](#failure-and-observation) declared by the entity
+  that called it. The ingestor reads its subscription declaration. The emitter and its command
+  pool read the publish declaration. Both declarations classify `NOAUTH`, `WRONGPASS` and `NOPERM`
+  as misconfigurations, together with the two `ERR` texts for a password sent to a server that has
+  none. The emitter also declares the two `ERR` texts that reject a published record because of its
+  size. Text fragments apply only to replies with the prefix `ERR`. Other replies are transient.
+  Both sides send their own login and database selection through the shared setup code and read the
+  reply Redis gave.
 
   A command connection's setup is one sending: the login, the database selection, the client library's
   name, exactly as the driver would send it, and a `PING`. A connection Redis refuses there fails to

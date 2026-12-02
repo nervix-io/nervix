@@ -37,8 +37,8 @@ Feature: Redis ingestion
       | 3            |
 
   @redis_outcome
-  Scenario Outline: A Redis ingestor that sends a password to a server without one is misconfigured
-    Given a Redis client refused for its "needless password" connects at placeholder "refused_redis_addr"
+  Scenario Outline: A Redis ingestor reports <refusal> as misconfigured
+    Given a Redis client refused for its "<refusal>" connects at placeholder "refused_redis_addr"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -56,7 +56,7 @@ Feature: Redis ingestion
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR refused
-        FROM redis_main CHANNEL 'needless_{{test_id}}' MODE NO ACK
+        FROM redis_main CHANNEL 'refused_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
@@ -64,13 +64,17 @@ Feature: Redis ingestion
       """
     Then within "20s" DESCRIBE INGESTOR "refused" on the leader node contains
       """
-      misconfigured: ResponseError: AUTH
+      misconfigured: <failure>
       """
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | refusal           | cluster_size | failure             |
+      | needless password | 1            | ResponseError: AUTH |
+      | needless password | 3            | ResponseError: AUTH |
+      | missing password  | 1            | "NOAUTH":           |
+      | missing password  | 3            | "NOAUTH":           |
+      | SELECT permission | 1            | NoPerm: User        |
+      | SELECT permission | 3            | NoPerm: User        |
 
   @redis_subscription_backpressure @deloxide_stress
   Scenario Outline: Redis subscription intake stays bounded under <handling>
