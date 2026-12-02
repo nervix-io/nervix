@@ -18,7 +18,13 @@ use nervix_models::{
     ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
     ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind, DeclaredBounds,
     DeclaredPolls, EmitterBatchLegality, EmitterBodyForm, EmitterEntityCapabilities,
-    EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch, RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalAnswers,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, IngestorDrive,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind,
+    LocatorDeclaration, LocatorName, LostInFlightAction, LostInFlightDeclaration,
+    LostInFlightTransports, OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence,
+    OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch, RateLimitDeclaration,
+    SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;

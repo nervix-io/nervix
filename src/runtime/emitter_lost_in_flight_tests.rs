@@ -23,8 +23,10 @@ use super::{
     },
     *,
 };
-use crate::metrics::EmitterWork;
-use crate::runtime::test_fixtures::{emitter_context, input_schema};
+use crate::{
+    metrics::EmitterWork,
+    runtime::test_fixtures::{emitter_context, input_schema},
+};
 
 /// One buffered batch whose rows each carry an acknowledgement root of their own, and the
 /// completions of those roots in row order.
