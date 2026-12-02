@@ -15,7 +15,7 @@ use nervix_connector_mysql::MySqlConflictAction as MySqlAction;
 use nervix_connector_otel::{
     OtelAggregationTemporality, OtelExportConfig, OtelLiteral, OtelMetric, OtelMetricKind,
 };
-use nervix_connector_postgres::PostgresConflictAction as PgAction;
+use nervix_connector_postgres::{PostgresConflictAction as PgAction, PostgresTableEmitterConfig};
 use nervix_models::{
     BatchMessageLimit, EmitterBatchPolicy, EmitterValueMapping,
     OtelAggregationTemporality as DeclaredTemporality, OtelMetricKind as DeclaredKind, ParseAsType,
@@ -183,21 +183,81 @@ fn conflict_targets(generator: &mut Arbitrary<'_>) -> Vec<String> {
 
 #[test]
 fn bolero_postgres_conflict_plan() {
-    use nervix_models::PostgresConflictAction as Declared;
+    use nervix_models::{
+        BatchMessageLimit, ByteSizeUnit, ClientPoolBounds, ConnectorKind, EmitterBatchPolicy,
+        EmitterValueMapping, POSTGRES_MESSAGE_SIZE_MAXIMUM, PayloadSizeLimit,
+        PostgresConflictAction as Declared,
+    };
+
+    let client = EmitterClientSpec {
+        name: named("postgres_pool"),
+        config: ResolvedClientConfig {
+            entries: Vec::new(),
+            mounts: None,
+        },
+    };
+    let pool = ClientPoolBounds::new(0, std::num::NonZeroU32::MIN)
+        .assured("the minimum fits the declared pool");
+    let mapping = MappedValuesPlan::decide(
+        &named("writer"),
+        &crate::emitter_start_plan::EmitterPlanLabel::new(ConnectorKind::Postgres),
+        &[EmitterValueMapping {
+            column: "value".to_string(),
+            expression: crate::runtime::test_fixtures::expression("input.value"),
+        }],
+    )
+    .assured("the Postgres values mapping has one column");
+
     bolero::check!()
         .with_iterations(CASES)
         .with_max_len(CASE_BYTES)
         .for_each(|input| {
             let mut generator = Arbitrary::new(input, Domain::Vocabulary);
             let targets = conflict_targets(&mut generator);
+            let entropy = generator.entropy();
+            let messages = entropy.boundary_biased(1..=u64::from(BatchMessageLimit::MAX));
+            let unit = entropy.pick([
+                ByteSizeUnit::B,
+                ByteSizeUnit::KB,
+                ByteSizeUnit::KiB,
+                ByteSizeUnit::MB,
+                ByteSizeUnit::MiB,
+                ByteSizeUnit::GB,
+            ]);
+            let maximum = POSTGRES_MESSAGE_SIZE_MAXIMUM.bytes().get() / unit.bytes();
+            let count = NonZeroU64::new(entropy.boundary_biased(1..=maximum))
+                .assured("the generated size is positive");
+            let batch = EmitterBatchPolicy {
+                max_messages: BatchMessageLimit::try_from(messages)
+                    .assured("the generating range is the supported message limit"),
+                max_size: PayloadSizeLimit::new(count, unit)
+                    .assured("whole units within the Postgres message limit fit in bytes"),
+            };
+            let table = generator.postgres_table_name();
             for policy in [
                 Declared::None,
+                Declared::DoNothing { target: Vec::new() },
                 Declared::DoNothing {
                     target: targets.clone(),
                 },
                 Declared::DoUpdate { target: targets },
             ] {
-                let read_back = match PostgresTableEmitterPlan::connector_conflict_action(&policy) {
+                let PostgresTableEmitterConfig {
+                    table: opened_table,
+                    conflict_action,
+                    batch: opened_batch,
+                } = PostgresTableEmitterPlan {
+                    client: client.clone(),
+                    pool,
+                    table: table.clone(),
+                    mapping: mapping.clone(),
+                    conflict_action: policy.clone(),
+                    batch,
+                }
+                .connector_config();
+                assert_eq!(opened_table, table);
+                assert_eq!(opened_batch, batch);
+                let read_back = match conflict_action {
                     PgAction::None => Declared::None,
                     PgAction::DoNothing { target } => Declared::DoNothing { target },
                     PgAction::DoUpdate { target } => Declared::DoUpdate { target },
