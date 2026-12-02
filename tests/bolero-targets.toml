@@ -4183,10 +4183,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_postgres_conflict_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "postgres-emitter-conflict-plan"
-invariant = "The Postgres connector conflict action preserves each write policy and every conflict target in written order."
+invariant = "The Postgres connector plan preserves the table, both batch limits including the size unit, each conflict action and every target in written order."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
