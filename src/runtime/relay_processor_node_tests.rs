@@ -475,25 +475,66 @@ async fn a_row_whose_order_key_fails_is_refused_alone_and_never_held() {
             "{reported}"
         );
     }
-    let processor = node
-        .branch
-        .processors
-        .get_mut(&named::<ModelName>("node"))
-        .assured("the branch still owns its processor");
-    let RelayProcessorOperationNode::Reorderer { output_buffers, .. } = &mut processor.operation
-    else {
-        panic!("the fixture installs a reorderer");
-    };
     assert_eq!(
-        output_buffers
-            .iter()
-            .map(ReordererOutputBuffer::held_rows)
-            .sum::<u64>(),
+        reorderer_held_rows(&node),
         2,
         "only the rows whose order key computed wait for release"
     );
+
+    let (batch, completions) = keyed_batch(&[
+        KeyedRow {
+            region: Some("east"),
+            value: 1,
+            divisor: 0,
+        },
+        KeyedRow {
+            region: None,
+            value: 2,
+            divisor: 0,
+        },
+    ]);
+    node.hand(batch).await;
+
+    let refused = outcomes(completions).await;
+    for outcome in &refused {
+        assert!(
+            refused_for_division_by_zero(outcome, "reorderer 'node' BY"),
+            "every row of a batch whose order keys all fail is refused: {refused:?}"
+        );
+    }
+    for _ in &refused {
+        let reported = node.reported().await;
+        assert!(
+            reported.starts_with(
+                "reorderer 'node' message error in domain 'default': reorderer 'node' BY side \
+                 error division_by_zero: "
+            ),
+            "{reported}"
+        );
+    }
+    assert_eq!(
+        reorderer_held_rows(&node),
+        2,
+        "a batch whose order keys all fail leaves nothing to wait for release"
+    );
     // The held rows resolve only when their route releases them, which this test never asks.
     drop(held);
+}
+
+/// Every row the fixture's reorderer holds for release, across its output buffers.
+fn reorderer_held_rows(node: &OneProcessorBranch) -> u64 {
+    let processor = node
+        .branch
+        .processors
+        .get(&named::<ModelName>("node"))
+        .assured("the branch still owns its processor");
+    let RelayProcessorOperationNode::Reorderer { output_buffers, .. } = &processor.operation else {
+        panic!("the fixture installs a reorderer");
+    };
+    output_buffers
+        .iter()
+        .map(ReordererOutputBuffer::held_rows)
+        .sum::<u64>()
 }
 
 fn text_batch(acks: AckSet) -> RelayRecordBatch {
