@@ -28,31 +28,34 @@ use nervix_connector::{
     IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders, client_config_value,
     optional_bool_client_config_value,
 };
-use nervix_models::ClientConfigEntry;
+use nervix_models::{ClientConfigEntry, ConnectorKind};
 use thiserror::Error;
 use zeromq::{PullSocket, Socket, SocketRecv, ZmqError, ZmqMessage};
 
-const ZEROMQ: &str = "zeromq";
+const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
 /// Why a ZeroMQ ingestor could not open or read its socket. Each driver failure stays the ingestor of
 /// its variant, so a rendered report carries the cause, such as another socket holding the address.
 #[derive(Debug, Error)]
 pub enum ZeroMqPullIngestorError {
-    #[error("invalid ZeroMQ client configuration")]
+    #[error("invalid {connector} client configuration", connector = ConnectorKind::ZeroMq)]
     ClientConfig,
-    #[error("failed to bind ZeroMQ client to '{addr}'")]
+    #[error("failed to bind {connector} client to '{addr}'", connector = ConnectorKind::ZeroMq)]
     Bind {
         addr: String,
         #[source]
         source: ZmqError,
     },
-    #[error("failed to connect ZeroMQ client to '{addr}'")]
+    #[error(
+        "failed to connect {connector} client to '{addr}'",
+        connector = ConnectorKind::ZeroMq
+    )]
     Connect {
         addr: String,
         #[source]
         source: ZmqError,
     },
-    #[error("failed to receive a ZeroMQ message")]
+    #[error("failed to receive a {connector} message", connector = ConnectorKind::ZeroMq)]
     Receive {
         #[source]
         source: ZmqError,
@@ -95,7 +98,7 @@ impl ZeroMqPullIngestorPlan {
     }
 
     fn addr_from_config(config: &[ClientConfigEntry]) -> ZeroMqPullIngestorResult<String> {
-        client_config_value(config, "addr", "ZeroMQ")
+        client_config_value(config, "addr", ZEROMQ.keyword())
             .change_context(ZeroMqPullIngestorError::ClientConfig)
     }
 
@@ -185,7 +188,9 @@ impl IngestorConnector for ZeroMqPullIngestor {
                 .plan
                 .pull_socket()
                 .await
-                .change_context(IngestorError::Resume { connector: ZEROMQ })?;
+                .change_context(IngestorError::Resume {
+                    connector: ZEROMQ.keyword(),
+                })?;
             self.socket = Some(socket);
         }
         Ok(IngestorResume::Ready)
@@ -225,7 +230,9 @@ impl BrokerIngestorConnector for ZeroMqPullIngestor {
                 Err(source) => {
                     self.socket = None;
                     return Err(Report::new(ZeroMqPullIngestorError::Receive { source })
-                        .change_context(IngestorError::Read { connector: ZEROMQ }));
+                        .change_context(IngestorError::Read {
+                            connector: ZEROMQ.keyword(),
+                        }));
                 }
             };
             if message.get(0).is_none() {
@@ -291,7 +298,7 @@ mod tests {
             ZeroMqPullIngestorError::ClientConfig
         ));
         assert!(
-            format!("{error:?}").contains("missing ZeroMQ client config key 'addr'"),
+            format!("{error:?}").contains("missing ZEROMQ client config key 'addr'"),
             "the cause names the missing key: {error:?}"
         );
     }
@@ -342,7 +349,9 @@ mod tests {
             .expect_err("the first listener still holds the port");
         assert_eq!(
             error.current_context(),
-            &IngestorError::Resume { connector: ZEROMQ }
+            &IngestorError::Resume {
+                connector: ZEROMQ.keyword()
+            }
         );
         let Some(ZeroMqPullIngestorError::Bind { addr: refused, .. }) =
             error.downcast_ref::<ZeroMqPullIngestorError>()
