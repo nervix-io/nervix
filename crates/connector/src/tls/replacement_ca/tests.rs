@@ -38,7 +38,7 @@ async fn connection(client: &ReplacementCaTls) -> StdArc<RustlsClientConfig> {
 
 /// The store jobs `executor` has admitted to its filesystem workers.
 fn file_work(executor: &Executor) -> u64 {
-    executor.snapshot().filesystem_storage.admitted
+    executor.ordinary_blocking().submitted
 }
 
 #[nervix_primitives::test]

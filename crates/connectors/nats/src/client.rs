@@ -212,7 +212,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn credentials_preparation_uses_the_node_filesystem_class_and_releases_its_bytes() {
         let executor = nervix_execution::Executor::default();
-        let before = executor.snapshot().filesystem_storage.admitted;
+        let before = executor.ordinary_blocking().submitted;
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../docker/nats/auth-user.creds"
@@ -226,7 +226,7 @@ mod tests {
         )
         .await
         .expect("valid mounted credentials prepare without connecting");
-        assert_eq!(executor.snapshot().filesystem_storage.admitted, before + 1);
+        assert_eq!(executor.ordinary_blocking().submitted, before + 1);
         assert_eq!(
             executor
                 .memory(nervix_execution::MemoryClass::Credentials)

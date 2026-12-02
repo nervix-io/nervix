@@ -49,7 +49,6 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
     AdmissionError, BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
-    StorageClass,
 };
 use nervix_models::RemoteRuntimeRecordMetadata;
 use nervix_primitives::sync::{Arc, StdArc};
@@ -1968,27 +1967,23 @@ impl<'a> SealedSource<'a> {
             .take()
             .assured("the selected checkpoint is held between storage reads");
         let result = executor
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |charge, cancellation| {
-                    let result = (|| {
-                        cancellation
-                            .check()
-                            .change_context(MaterializedSnapshotError::Execution)?;
-                        let capacity =
-                            usize::try_from(length).map_err(MaterializedSnapshotError::decoding)?;
-                        let mut bytes = vec![0; capacity];
-                        source
-                            .read_exact(&mut bytes)
-                            .map_err(MaterializedSnapshotError::decoding)?;
-                        Ok::<_, Report<MaterializedSnapshotError>>(ChargedBytes::from_owned(
-                            bytes, charge,
-                        ))
-                    })();
-                    (source, result)
-                },
-            )
+            .run_blocking(charge, move |charge, cancellation| {
+                let result = (|| {
+                    cancellation
+                        .check()
+                        .change_context(MaterializedSnapshotError::Execution)?;
+                    let capacity =
+                        usize::try_from(length).map_err(MaterializedSnapshotError::decoding)?;
+                    let mut bytes = vec![0; capacity];
+                    source
+                        .read_exact(&mut bytes)
+                        .map_err(MaterializedSnapshotError::decoding)?;
+                    Ok::<_, Report<MaterializedSnapshotError>>(ChargedBytes::from_owned(
+                        bytes, charge,
+                    ))
+                })();
+                (source, result)
+            })
             .await
             .change_context(MaterializedSnapshotError::Execution)?;
         *reader = Some(result.0);

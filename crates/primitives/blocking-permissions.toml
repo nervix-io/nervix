@@ -5,9 +5,9 @@
 # `unmodeled::thread::Builder`.
 #
 # A node runs its variable-size encoding, decoding, validation, hashing, compilation and synchronous
-# filesystem or database work through `nervix-execution`, which admits it into a CPU or storage
-# class, charges its memory and cancels it between bounded units; the executor's worker pools are
-# the only built-in owner of the pool, for the storage jobs they admit, and nothing owns
+# filesystem or database work through `nervix-execution`, which charges its memory and cancels it
+# between bounded units. Only the executor's blocking dispatch owns the pool by default. It also
+# dispatches CPU jobs and ordered consensus writes on reserved native threads. Nothing owns
 # `block_in_place` by default. A permission names a file whose work stays outside the executor, the
 # blocking items its owner names by their paths below `nervix_primitives`, the owner, why that owner
 # cannot be admitted, and what bounds the work instead. A file whose owners block in different ways

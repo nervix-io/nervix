@@ -555,16 +555,12 @@ impl Runtime {
         // A stored materialized read feeds work the graph already accepted, so a full queue holds
         // the read back rather than failing that work.
         let reader = executor
-            .run_storage(
-                nervix_execution::StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(RuntimePersistenceError::Cancelled)?;
-                    store.checkpoint_reader(&selected)
-                },
-            )
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)?;
+                store.checkpoint_reader(&selected)
+            })
             .await
             .change_context(MaterializedReadError::StoredSnapshot {
                 placement: placement.clone(),

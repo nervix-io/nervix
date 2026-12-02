@@ -683,7 +683,7 @@ class InventoryTests(unittest.TestCase):
             "registry-stored-models": 71,
             "registry-stored-models-corruption": 71,
             "cluster-identity-record-rkyv": 5,
-            "node-settings-command-line": 34,
+            "node-settings-command-line": 35,
             "node-losses": 2,
             "node-records": 30,
             "runtime-state-replication-wire": 35,

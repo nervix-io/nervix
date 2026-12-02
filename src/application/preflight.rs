@@ -25,7 +25,9 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use nervix_dns::{DnsConfiguration, DnsResolver};
-use nervix_execution::{ExecutionConfig, ExecutionSettings, Executor, MemoryClass, StorageClass};
+use nervix_execution::{
+    BlockingRuntime, ExecutionConfig, ExecutionSettings, Executor, MemoryClass,
+};
 use nervix_models::SettingDefinition as _;
 use thiserror::Error;
 use tracing::{Instrument as _, info};
@@ -191,6 +193,7 @@ impl Preflight<'_> {
     /// Runs every check, refusing the node at the first one that fails.
     pub(in crate::application) async fn run(
         self,
+        protected_blocking: Option<BlockingRuntime>,
     ) -> Result<PreflightOutcome, Report<PreflightError>> {
         self.settings
             .execution
@@ -204,7 +207,7 @@ impl Preflight<'_> {
             .runtime_threads
             .validate()
             .change_context(PreflightError::RuntimeCapacity)?;
-        // Capacity detection uses only a bounded filesystem turn before the final executor exists.
+        // Capacity detection makes one blocking call before the node's final executor exists.
         let executor = Executor::new(ExecutionConfig::default())
             .change_context(PreflightError::ExecutionLimits)?;
 
@@ -231,10 +234,11 @@ impl Preflight<'_> {
             .listeners
             .validate_intake(config.budgets.intake)
             .change_context(PreflightError::ListenerLimits)?;
-        super::RuntimeThreadSettings::resolve(
+        let runtime_threads = super::RuntimeThreadSettings::resolve(
             self.settings.runtime_threads,
             cpu_count,
             config.workers,
+            config.connector_blocking_permits,
             memory_bytes,
         )
         .change_context(PreflightError::RuntimeCapacity)?;
@@ -257,7 +261,14 @@ impl Preflight<'_> {
                 .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?,
         );
         drop(executor);
-        let executor = Executor::new(config).change_context(PreflightError::ExecutionLimits)?;
+        let protected_blocking = match protected_blocking {
+            Some(pool) => pool,
+            None => runtime_threads
+                .start_embedded_blocking()
+                .change_context(PreflightError::RuntimeCapacity)?,
+        };
+        let executor = Executor::with_blocking_runtime(config, protected_blocking)
+            .change_context(PreflightError::ExecutionLimits)?;
         self.settings
             .consensus_operations
             .validate_execution(executor.limits())
@@ -393,7 +404,7 @@ async fn run_filesystem_work<T: Send + 'static>(
         .await
         .change_context(PreflightError::Execution)?;
     executor
-        .run_storage(StorageClass::Filesystem, reservation, move |_, _| work())
+        .run_blocking(reservation, move |_, _| work())
         .await
         .change_context(PreflightError::Execution)
 }

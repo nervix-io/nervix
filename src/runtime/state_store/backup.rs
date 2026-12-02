@@ -1562,65 +1562,60 @@ mod tests {
             .await
             .assured("fixed work fits the default budget");
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    assert_eq!(
-                        measured_executor.snapshot().bulk_memory.reserved_bytes,
-                        RESTORE_STATE_WORKING_BYTES
-                    );
-                    let began = nervix_primitives::time::Instant::now();
-                    let (allocations, result) = alloc_count::alloc_count!({
-                        work_store.stage_restored_checkpoint(
-                            &authority,
-                            &guest,
-                            CheckpointMetadata {
-                                lsm: 10,
-                                length,
-                                digest,
-                            },
-                            std::io::repeat(7).take(length),
-                            || {
-                                cancellation
-                                    .check()
-                                    .change_context(RuntimePersistenceError::Cancelled)
-                            },
-                        )
-                    });
-                    result.assured("a large guest stages without a full-payload allocation");
-                    eprintln!(
-                        "restore generation measurement: payload_bytes={length} \
-                         staging_elapsed={:?} staging_allocations={allocations:?} \
-                         reserved_bytes={RESTORE_STATE_WORKING_BYTES}",
-                        began.elapsed()
-                    );
-                    let began = nervix_primitives::time::Instant::now();
-                    let (allocations, result) = alloc_count::alloc_count!({
-                        work_store.publish_restored_state(
-                            &domain,
-                            &authority,
-                            RestoreStateInventory {
-                                checkpoints: 1,
-                                payload_bytes: length,
-                            },
-                            || {
-                                cancellation
-                                    .check()
-                                    .change_context(RuntimePersistenceError::Cancelled)
-                            },
-                        )
-                    });
-                    result
-                        .assured("the complete large generation publishes in the same reservation");
-                    eprintln!(
-                        "restore generation measurement: payload_bytes={length} \
-                         publication_elapsed={:?} publication_allocations={allocations:?} \
-                         reserved_bytes={RESTORE_STATE_WORKING_BYTES}",
-                        began.elapsed()
-                    );
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                assert_eq!(
+                    measured_executor.snapshot().bulk_memory.reserved_bytes,
+                    RESTORE_STATE_WORKING_BYTES
+                );
+                let began = nervix_primitives::time::Instant::now();
+                let (allocations, result) = alloc_count::alloc_count!({
+                    work_store.stage_restored_checkpoint(
+                        &authority,
+                        &guest,
+                        CheckpointMetadata {
+                            lsm: 10,
+                            length,
+                            digest,
+                        },
+                        std::io::repeat(7).take(length),
+                        || {
+                            cancellation
+                                .check()
+                                .change_context(RuntimePersistenceError::Cancelled)
+                        },
+                    )
+                });
+                result.assured("a large guest stages without a full-payload allocation");
+                eprintln!(
+                    "restore generation measurement: payload_bytes={length} staging_elapsed={:?} \
+                     staging_allocations={allocations:?} \
+                     reserved_bytes={RESTORE_STATE_WORKING_BYTES}",
+                    began.elapsed()
+                );
+                let began = nervix_primitives::time::Instant::now();
+                let (allocations, result) = alloc_count::alloc_count!({
+                    work_store.publish_restored_state(
+                        &domain,
+                        &authority,
+                        RestoreStateInventory {
+                            checkpoints: 1,
+                            payload_bytes: length,
+                        },
+                        || {
+                            cancellation
+                                .check()
+                                .change_context(RuntimePersistenceError::Cancelled)
+                        },
+                    )
+                });
+                result.assured("the complete large generation publishes in the same reservation");
+                eprintln!(
+                    "restore generation measurement: payload_bytes={length} \
+                     publication_elapsed={:?} publication_allocations={allocations:?} \
+                     reserved_bytes={RESTORE_STATE_WORKING_BYTES}",
+                    began.elapsed()
+                );
+            })
             .await
             .assured("the admitted storage job completes");
         assert_eq!(store.executor.snapshot().bulk_memory.reserved_bytes, 0);

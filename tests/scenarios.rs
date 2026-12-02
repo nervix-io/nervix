@@ -596,8 +596,6 @@ struct ScenarioWorld {
     restore_reply_validation: Option<Box<backup::restore_reply_validation::RestoreValidation>>,
     /// A restore stream a scenario sent in the background.
     background_restore: Option<crate::backup::restore::BackgroundRestore>,
-    /// Real filesystem capacity held while an accepted restore tries its client inspection.
-    restore_inspection_capacity: Option<backup::client_inspection::FilesystemHold>,
     /// A leadership move a scenario armed underneath the next durably admitted command.
     leadership_move: Option<AbortOnDropHandle<std::io::Result<()>>>,
     /// Consensus connectivity a scenario blocked for one node until another node leads.
@@ -41254,7 +41252,6 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
 
                 world.enter_phase(ScenarioPhase::TeardownStarted, "");
                 world.stop_consensus_load();
-                world.restore_inspection_capacity = None;
                 world.fault_injection.release_all_health_responses();
                 world.fault_injection.release_all_domain_clock_progress();
                 world.fault_injection.release_all_command_pauses();

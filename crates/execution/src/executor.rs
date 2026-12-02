@@ -7,9 +7,13 @@ use nervix_primitives::sync::{Arc, StdArc};
 use thiserror::Error;
 
 use crate::{
-    AdmissionError, Cancellation, CapacityWaits, ChargedBytes, CpuClass, ExecutionConfig,
-    ExecutionConfigError, ExecutionError, MemoryBudgetSnapshot, MemoryClass, OperationLimits,
-    Reservation, StorageClass, WorkerClassSnapshot, memory::MemoryBudget, workers::WorkerPool,
+    AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, Cancellation,
+    CapacityWaits, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot, CpuClass,
+    ExecutionConfig, ExecutionConfigError, ExecutionError, MemoryBudgetSnapshot, MemoryClass,
+    OperationLimits, Reservation, RuntimeThreadStackSize, WorkerClassSnapshot, blocking,
+    limits::ValidatedConfig,
+    memory::MemoryBudget,
+    workers::{QueueOwner, WorkerPool},
 };
 
 /// What admits a job whose memory its caller cannot charge up front, such as code a library
@@ -58,9 +62,9 @@ struct ExecutorInner {
     data_cpu: WorkerPool,
     extension_cpu: WorkerPool,
     bulk_cpu: WorkerPool,
-    consensus_storage: WorkerPool,
-    filesystem_storage: WorkerPool,
-    connector_storage: WorkerPool,
+    blocking_runtime: BlockingRuntime,
+    connector: blocking::ConnectorBlocking,
+    ordinary_io: Arc<blocking::BlockingCallCounts>,
     management_memory: MemoryBudget,
     commands_memory: MemoryBudget,
     relay_memory: MemoryBudget,
@@ -83,9 +87,6 @@ pub struct ExecutorSnapshot {
     pub data_cpu: WorkerClassSnapshot,
     pub extension_cpu: WorkerClassSnapshot,
     pub bulk_cpu: WorkerClassSnapshot,
-    pub consensus_storage: WorkerClassSnapshot,
-    pub filesystem_storage: WorkerClassSnapshot,
-    pub connector_storage: WorkerClassSnapshot,
     pub management_memory: MemoryBudgetSnapshot,
     pub commands_memory: MemoryBudgetSnapshot,
     pub relay_memory: MemoryBudgetSnapshot,
@@ -100,40 +101,13 @@ pub struct ExecutorSnapshot {
 
 impl ExecutorSnapshot {
     /// What every independently owned worker class is doing, and its configured workers.
-    pub fn worker_classes(&self) -> [(crate::limits::WorkerClassName, WorkerClassSnapshot); 8] {
+    pub fn worker_classes(&self) -> [(CpuClass, WorkerClassSnapshot); 5] {
         [
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Control),
-                self.control_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Credentials),
-                self.credentials_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Data),
-                self.data_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Extension),
-                self.extension_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Cpu(CpuClass::Bulk),
-                self.bulk_cpu,
-            ),
-            (
-                crate::limits::WorkerClassName::Storage(StorageClass::Consensus),
-                self.consensus_storage,
-            ),
-            (
-                crate::limits::WorkerClassName::Storage(StorageClass::Filesystem),
-                self.filesystem_storage,
-            ),
-            (
-                crate::limits::WorkerClassName::Storage(StorageClass::Connector),
-                self.connector_storage,
-            ),
+            (CpuClass::Control, self.control_cpu),
+            (CpuClass::Credentials, self.credentials_cpu),
+            (CpuClass::Data, self.data_cpu),
+            (CpuClass::Extension, self.extension_cpu),
+            (CpuClass::Bulk, self.bulk_cpu),
         ]
     }
 
@@ -161,23 +135,6 @@ impl ExecutorSnapshot {
             CpuClass::Data => self.data_cpu,
             CpuClass::Extension => self.extension_cpu,
             CpuClass::Bulk => self.bulk_cpu,
-        }
-    }
-
-    /// What one storage class is doing.
-    pub fn storage_class(&self, class: StorageClass) -> WorkerClassSnapshot {
-        match class {
-            StorageClass::Consensus => self.consensus_storage,
-            StorageClass::Filesystem => self.filesystem_storage,
-            StorageClass::Connector => self.connector_storage,
-        }
-    }
-
-    /// What one worker class, CPU or storage, is doing.
-    pub fn worker_class(&self, class: crate::limits::WorkerClassName) -> WorkerClassSnapshot {
-        match class {
-            crate::limits::WorkerClassName::Cpu(class) => self.cpu_class(class),
-            crate::limits::WorkerClassName::Storage(class) => self.storage_class(class),
         }
     }
 }
@@ -208,35 +165,42 @@ impl Executor {
     /// on the first one.
     pub fn new(config: ExecutionConfig) -> Result<Self, Report<ExecutionConfigError>> {
         let validated = config.validate()?;
-        Ok(Self {
+        let blocking = BlockingRuntime::new(
+            validated.blocking,
+            RuntimeThreadStackSize::native_default(),
+            false,
+        )?;
+        Ok(Self::from_validated(validated, blocking))
+    }
+
+    /// Use the blocking dispatch constructed by node startup for the same resolved capacity.
+    pub fn with_blocking_runtime(
+        config: ExecutionConfig,
+        blocking_runtime: BlockingRuntime,
+    ) -> Result<Self, Report<ExecutionConfigError>> {
+        let validated = config.validate()?;
+        if validated.blocking != blocking_runtime.capacity() {
+            return Err(Report::new(ExecutionConfigError::BlockingCapacityMismatch));
+        }
+        Ok(Self::from_validated(validated, blocking_runtime))
+    }
+
+    fn from_validated(validated: ValidatedConfig, blocking_runtime: BlockingRuntime) -> Self {
+        let cpu =
+            |class, count| WorkerPool::new(QueueOwner::Cpu(class), count, blocking_runtime.clone());
+        Self {
             scope: None,
             inner: Arc::new(ExecutorInner {
-                control_cpu: WorkerPool::new(
-                    CpuClass::Control.into(),
-                    validated.workers.control_cpu,
+                control_cpu: cpu(CpuClass::Control, validated.workers.control_cpu),
+                credentials_cpu: cpu(CpuClass::Credentials, validated.workers.credentials_cpu),
+                data_cpu: cpu(CpuClass::Data, validated.workers.data_cpu),
+                extension_cpu: cpu(CpuClass::Extension, validated.workers.extension_cpu),
+                bulk_cpu: cpu(CpuClass::Bulk, validated.workers.bulk_cpu),
+                connector: blocking::ConnectorBlocking::new(
+                    validated.blocking.connector_permits().value().get(),
                 ),
-                credentials_cpu: WorkerPool::new(
-                    CpuClass::Credentials.into(),
-                    validated.workers.credentials_cpu,
-                ),
-                data_cpu: WorkerPool::new(CpuClass::Data.into(), validated.workers.data_cpu),
-                extension_cpu: WorkerPool::new(
-                    CpuClass::Extension.into(),
-                    validated.workers.extension_cpu,
-                ),
-                bulk_cpu: WorkerPool::new(CpuClass::Bulk.into(), validated.workers.bulk_cpu),
-                consensus_storage: WorkerPool::new(
-                    StorageClass::Consensus.into(),
-                    validated.workers.consensus_storage,
-                ),
-                filesystem_storage: WorkerPool::new(
-                    StorageClass::Filesystem.into(),
-                    validated.workers.filesystem_storage,
-                ),
-                connector_storage: WorkerPool::new(
-                    StorageClass::Connector.into(),
-                    *validated.workers.connector_storage.value(),
-                ),
+                ordinary_io: Arc::default(),
+                blocking_runtime,
                 management_memory: MemoryBudget::new(
                     MemoryClass::Management,
                     validated.budgets.management,
@@ -271,7 +235,7 @@ impl Executor {
                 limits: validated.limits,
             }),
             waits: None,
-        })
+        }
     }
 
     /// The per-operation maxima every decoder and writer bounds itself by.
@@ -401,38 +365,45 @@ impl Executor {
             .await
     }
 
-    /// Run one storage job on `class`'s workers. The consensus class has a single worker, so its
-    /// jobs execute in the order they were admitted.
-    ///
-    /// A job that finds every worker of `class` busy waits for one, as with [`Self::run_cpu`].
-    pub async fn run_storage<T>(
+    /// Run synchronous file or database work on the runtime's shared blocking threads.
+    /// The job keeps its working charge until it ends, including after caller cancellation.
+    pub async fn run_blocking<T: Send + 'static>(
         &self,
-        class: StorageClass,
         reservation: Reservation,
         job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
-    ) -> Result<T, Report<ExecutionError>>
-    where
-        T: Send + 'static,
-    {
-        self.storage_pool(class)
-            .run(self.waits.as_ref(), reservation, job)
+    ) -> Result<T, Report<ExecutionError>> {
+        blocking::BlockingCallCounts::run(
+            &self.inner.ordinary_io,
+            &self.inner.blocking_runtime.shared,
+            reservation,
+            job,
+        )
+        .await
+    }
+
+    /// Take the node-wide connector turn in FIFO order. The waiter takes no blocking thread.
+    pub async fn connector_blocking_permit(&self) -> ConnectorBlockingPermit {
+        self.inner
+            .connector
+            .acquire(self.waits.as_ref(), &self.inner.blocking_runtime.shared)
             .await
     }
 
-    /// Submit one storage job and return once it is running off the async workers.
-    ///
-    /// The job waits for a worker when every worker of `class` is busy, like every job. Unlike
-    /// [`Self::run_storage`], dropping the async caller after this returns does not cancel the job.
-    /// The job owns its reservation until it exits.
-    pub async fn submit_storage(
-        &self,
-        class: StorageClass,
-        reservation: Reservation,
-        job: impl FnOnce(Reservation) + Send + 'static,
-    ) -> Result<(), Report<ExecutionError>> {
-        self.storage_pool(class)
-            .submit(self.waits.as_ref(), reservation, job)
-            .await
+    pub fn blocking_capacity(&self) -> BlockingCapacity {
+        self.inner.blocking_runtime.capacity()
+    }
+
+    pub fn connector_blocking(&self) -> ConnectorBlockingSnapshot {
+        self.inner.connector.snapshot()
+    }
+
+    pub fn ordinary_blocking(&self) -> BlockingIoSnapshot {
+        self.inner.ordinary_io.snapshot()
+    }
+
+    /// Create the lane that one consensus store owns and shares with its log and state machine.
+    pub fn ordered_consensus_io(&self) -> crate::OrderedConsensusIo {
+        crate::OrderedConsensusIo::new(self.inner.blocking_runtime.clone(), self.waits.clone())
     }
 
     pub fn snapshot(&self) -> ExecutorSnapshot {
@@ -443,9 +414,6 @@ impl Executor {
             data_cpu: self.inner.data_cpu.snapshot(),
             extension_cpu: self.inner.extension_cpu.snapshot(),
             bulk_cpu: self.inner.bulk_cpu.snapshot(),
-            consensus_storage: self.inner.consensus_storage.snapshot(),
-            filesystem_storage: self.inner.filesystem_storage.snapshot(),
-            connector_storage: self.inner.connector_storage.snapshot(),
             management_memory: self.inner.management_memory.snapshot(),
             commands_memory: self.inner.commands_memory.snapshot(),
             relay_memory: self.inner.relay_memory.snapshot(),
@@ -558,14 +526,6 @@ impl Executor {
             CpuClass::Data => &self.inner.data_cpu,
             CpuClass::Extension => &self.inner.extension_cpu,
             CpuClass::Bulk => &self.inner.bulk_cpu,
-        }
-    }
-
-    pub(crate) fn storage_pool(&self, class: StorageClass) -> &WorkerPool {
-        match class {
-            StorageClass::Consensus => &self.inner.consensus_storage,
-            StorageClass::Filesystem => &self.inner.filesystem_storage,
-            StorageClass::Connector => &self.inner.connector_storage,
         }
     }
 }

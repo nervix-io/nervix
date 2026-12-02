@@ -395,8 +395,8 @@ builds the ordinary server.
 ## Blocking Work Outside The Executor
 
 A node runs its variable-size encoding, decoding, validation, hashing, compilation, program
-execution and synchronous filesystem or database work through the bounded executor, which admits
-each job into a CPU or storage class, charges its memory, and gives it the cancellation it checks
+execution and synchronous filesystem or database work through the bounded executor, which charges
+each job's memory and gives it the cancellation it checks
 between its bounded units. Operator-supplied code the node cannot bound, a Roto UDF call, a JAQ
 transformation, an inferencer's model run or the scratch WASM guest a state inspection renders a
 committed checkpoint on, takes the extension class, so a program that never returns holds only that
@@ -404,19 +404,17 @@ class's workers. Password hashing takes the credentials class and its own budget
 reach a listener spends only those, and saturated data, extension or bulk work never delays a login.
 A PBKDF2-HMAC-SHA-512 password operation charges its 64-byte verifier buffer; the Credentials memory
 class also carries mounted NATS credentials files and has a separate 19 MiB capacity. The executor's
-storage workers are the one built-in owner of the runtime's blocking pool, and no file owns
+dispatch is the built-in owner of the runtime's blocking pool. No file owns
 `task::block_in_place`, which blocks the runtime worker thread that calls it.
 
-Connector network control calls use a storage class of their own, with two admitted workers by
-default and the same admission as other classes. Kafka ingestor metadata, watermarks,
-timestamp queries, seeks, assignments and consumer-group commits use it, and so does the destruction
-of a Kafka consumer or producer whose last handle is gone. A synchronous commit may
-outlive its caller's thirty-second wait, so sharing filesystem or consensus worker permits would
-let an unavailable broker hold those operations behind it. The connector class bounds those jobs
-without taking another class's admission. All classes still use the process-wide blocking pool;
-admission isolation does not reserve physical threads.
+One node-wide FIFO semaphore admits blocking connector calls before they use a blocking thread.
+Kafka metadata, watermarks, timestamp queries, seeks, assignments, consumer-group commits and
+destruction of native clients take permits. A call can outlive the caller's wait and keeps its
+permit until the native work returns. Ordinary filesystem and database calls use the same I/O
+threads directly, with space left when the connector permits are full. CPU jobs and ordered
+consensus I/O have protected blocking threads within the node's derived total.
 
-NATS authentication reads its immutable mounted credentials file on filesystem storage workers.
+NATS authentication reads its immutable mounted credentials file through ordinary blocking I/O.
 Ingestor composition and the emitter host supply the actual node executor. The file's length is
 charged to credentials memory before its bytes are allocated, and the charge stays until the
 zeroizing temporary buffer is cleared. Admission, worker and cancellation failures retain typed
@@ -510,13 +508,12 @@ state. [Node Settings](node-settings.md#execution-capabilities) owns the sizing 
 admission check covers defaults, a tuned quantum larger than a pool fraction, and an odd-byte pool.
 
 
-Every class holds a bounded FIFO of admitted jobs. A worker takes the next job directly after its
-current callback exits, retaining the same blocking-pool dispatch while a backlog remains. The
-consensus storage class has one worker and executes jobs in admission order. CPU workers use
-`task::spawn_cpu`: its callback runs one job and returns whether another has been selected. In
-ordinary and Shuttle builds the boundary drains those callbacks on one blocking-pool task. Under
-Turmoil it yields on the simulated host between callbacks, preserving one bounded body per
-simulation step. Storage workers drain through `task::spawn_blocking` in every mode.
+The CPU worker pools and the consensus store's single lane dispatch jobs in admission order. A
+worker takes the next job directly after its current callback exits, retaining the same blocking
+dispatch while a backlog remains. In a native node `task::spawn_blocking_on` runs these
+callbacks on protected threads while preserving the submitting runtime's services. Shuttle uses
+its blocking pool to observe both, and Turmoil yields on the simulated host between admitted CPU
+callbacks. Connector and ordinary I/O use `task::spawn_blocking` through the executor.
 
 A worker class is a fixed number of workers, like the permits of a semaphore, and nothing else: it
 has no queue of its own with places to fill. A job that finds a free worker takes it at once; one

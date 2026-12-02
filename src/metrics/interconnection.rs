@@ -876,40 +876,12 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
             budget: executor.credentials_memory,
         },
     ];
-    let workers = [
-        WorkerClassSample {
-            class: "control_cpu",
-            workers: executor.control_cpu,
-        },
-        WorkerClassSample {
-            class: "credentials_cpu",
-            workers: executor.credentials_cpu,
-        },
-        WorkerClassSample {
-            class: "data_cpu",
-            workers: executor.data_cpu,
-        },
-        WorkerClassSample {
-            class: "extension_cpu",
-            workers: executor.extension_cpu,
-        },
-        WorkerClassSample {
-            class: "bulk_cpu",
-            workers: executor.bulk_cpu,
-        },
-        WorkerClassSample {
-            class: "consensus_storage",
-            workers: executor.consensus_storage,
-        },
-        WorkerClassSample {
-            class: "filesystem_storage",
-            workers: executor.filesystem_storage,
-        },
-        WorkerClassSample {
-            class: "connector_storage",
-            workers: executor.connector_storage,
-        },
-    ];
+    let workers = executor
+        .worker_classes()
+        .map(|(class, workers)| WorkerClassSample {
+            class: class.as_str(),
+            workers,
+        });
 
     let mut limits = families.open("nervix_execution_operation_limit_bytes");
     for (operation, bytes) in [

@@ -149,7 +149,7 @@ Every other wait of a shutdown has a bound of its own:
   on, as [Observability](#observability) describes. The interconnect drains its transport within the
   task grace period. Closing the node's databases synchronizes their journals and blocks until their
   background workers have left, so the services that own them are dropped last, as one job on the
-  node's filesystem storage workers; a node that cannot take that job reports teardown `Abandoned`.
+  node's blocking runtime; a node that cannot take that job reports teardown `Abandoned`.
   A background worker whose flush or compaction failed never holds that close open; see [Terminal
   Teardown](#terminal-teardown).
 
@@ -1026,7 +1026,7 @@ its coordinator answers; a later commit waits for that same answer first. Cancel
 does not cancel or replace that native job. An ingestor ended at its stop grace while its commit is
 unanswered can leave the commit's outcome uncertain. `OFFSET BY DOMAIN` instead waits for Nervix's
 assigned state replicas; it commits no consumer-group offset on Kafka. Neither mode's commit
-confirmation waits for native client destruction, which runs separately on the connector workers.
+confirmation waits for native client destruction, which runs separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
@@ -1354,7 +1354,7 @@ when a process crashes.
 
 Runtime teardown stops a Kafka ingestor's instances like any other ingestor's, and a Kafka emitter
 like any other emitter, and each stopped instance hands its consumer, and each emitter its producer,
-to its retirement on the connector storage workers; see
+to its retirement under the executor's connector semaphore; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement). Teardown does not wait
 for those retirements. The process's runtime does, as it stops once the application has returned: a
 retirement already running finishes, within the five seconds a joined consumer's coordinator has to

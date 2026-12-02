@@ -20,7 +20,7 @@ use nervix_connector::{
     OutwardTlsPolicy, PartitionInspectorHost,
 };
 use nervix_connector_fake::FakeIngestorHost;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, StorageClass};
+use nervix_execution::{AdmissionError, Executor, MemoryClass};
 use nervix_models::{ClientConfigEntry, KafkaTopicName};
 use nervix_primitives::sync::oneshot;
 use rdkafka::{mocking::MockCluster, producer::DefaultProducerContext, types::RDKafkaRespErr};
@@ -90,7 +90,7 @@ async fn a_partition_inspection_runs_its_lookup_on_the_executor_its_handle_hands
     )
     .await
     .assured("the inspector accepts the test broker configuration");
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     let partitions = inspector
         .partitions("orders")
@@ -98,10 +98,10 @@ async fn a_partition_inspection_runs_its_lookup_on_the_executor_its_handle_hands
         .assured("the mock broker serves the test topic's metadata");
 
     assert_eq!(partitions, vec![0]);
-    let after = executor.snapshot().connector_storage;
+    let after = executor.connector_blocking();
     assert_eq!(
-        after.admitted,
-        before.admitted + 1,
+        after.submitted,
+        before.submitted + 1,
         "the lookup is one job of the handle's executor: {after:?}"
     );
 }
@@ -124,7 +124,7 @@ async fn rejecting_a_delivered_record_admits_its_seek_and_reads_that_offset_agai
         nervix_connector::IngestorResume::Ready
     ));
     let positions = read_positions(&mut ingestor, &host).await;
-    let admitted = executor.snapshot().connector_storage.admitted;
+    let admitted = executor.connector_blocking().submitted;
 
     ingestor
         .reject(&positions)
@@ -132,7 +132,7 @@ async fn rejecting_a_delivered_record_admits_its_seek_and_reads_that_offset_agai
         .assured("the rejected partition is still assigned");
 
     assert_eq!(
-        executor.snapshot().connector_storage.admitted,
+        executor.connector_blocking().submitted,
         admitted + 1,
         "all rejected partitions seek through one admitted control job"
     );
@@ -318,7 +318,7 @@ async fn a_full_command_budget_holds_the_control_job_back_until_its_deadline() {
         report.downcast_ref::<AdmissionError>().is_none(),
         "a full class held the job back without refusing it: {report:?}"
     );
-    assert_eq!(executor.snapshot().connector_storage.admitted, 0);
+    assert_eq!(executor.connector_blocking().submitted, 0);
 }
 
 /// A control job that finds the only connector worker busy waits for it rather than being refused,
@@ -355,7 +355,9 @@ async fn control_admission_waits_for_a_place_and_spends_the_client_deadline_on_i
         .assured("the occupying envelope fits");
     let running = nervix_primitives::task::spawn(async move {
         occupied
-            .run_storage(StorageClass::Connector, charge, move |_, _| {
+            .connector_blocking_permit()
+            .await
+            .run(charge, move |_, _| {
                 started.send(()).assured("the test awaits worker admission");
                 released
                     .blocking_recv()
@@ -412,7 +414,7 @@ async fn a_cancelled_control_call_finishes_before_the_next_can_mutate_its_consum
 
     let mut second = Box::pin(ingestor.control.run(&ingestor.consumer, |_, _| Ok(())));
     let poll = poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
-    let admitted_before_release = executor.snapshot().connector_storage.admitted;
+    let admitted_before_release = executor.connector_blocking().submitted;
     release
         .send(())
         .assured("the first operation remains held until the second is polled");
