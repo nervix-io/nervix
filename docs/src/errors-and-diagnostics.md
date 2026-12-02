@@ -1593,7 +1593,10 @@ beneath `VerifyConsumer`. A pull request the server refuses is `PullRefused` wit
 holding the server's status and the description it gave, if any, beneath `IngestorError::Read`, and a lost connection is `ConnectionLost`.
 An acknowledgement or a negative acknowledgement the server does not answer keeps the client's
 `RequestError` beneath `Acknowledge` or `NegativelyAcknowledge`, and one without a connection to
-send it on is `Disconnected`. A
+send it on is `Disconnected`. A pull release that reaches the client's `timeout_ms` keeps
+`DeadlineElapsed` beneath `NatsStreamIngestorError::Release`, reported through
+`IngestorError::Suspend` or `IngestorError::Close`. Those lifecycle reports also preserve a lost
+connection or the driver's typed inbox-drain or flush failure. A
 NATS STREAM opening reports `EmitterOpenError::MissingExternalEntity` with the stream name if its
 lookup finds no stream; its public emitter status uses that typed error's value-free display text
 to name the missing stream. Other lookup failures keep the driver's typed cause beneath `Initialize`.

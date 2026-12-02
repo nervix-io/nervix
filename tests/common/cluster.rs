@@ -3642,6 +3642,34 @@ impl Cluster {
             .await
     }
 
+    /// Waits for an empty stream's consumer to have an outstanding pull at the broker.
+    pub(crate) async fn wait_for_nats_pull_request(
+        &self,
+        stream: &str,
+        consumer: &str,
+        duration: Duration,
+    ) -> io::Result<()> {
+        timeout(duration, async {
+            let client = nats_client(&self.dependencies).await?;
+            let stream = async_nats::jetstream::new(client)
+                .get_stream_no_info(stream)
+                .await
+                .map_err(io::Error::other)?;
+            loop {
+                let state = stream
+                    .consumer_info(consumer)
+                    .await
+                    .map_err(io::Error::other)?;
+                if state.num_waiting > 0 {
+                    return Ok(());
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     /// Whether the NATS server holds JetStream stream `stream`.
     pub(crate) async fn nats_stream_exists(&self, stream: &str) -> io::Result<bool> {
         nats_stream_exists(&self.dependencies, stream).await

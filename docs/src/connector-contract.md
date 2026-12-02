@@ -1541,15 +1541,21 @@ at a time asks for at most the host's window, and at most the consumer's `MaxReq
 waits without expiry or for the consumer's `MaxRequestExpires`, so the deliveries it holds ahead of
 the host stay within one window. Each delivery is settled individually: acknowledging sends `+ACK`
 and rejecting sends `-NAK` to the delivery's own subject as a request, and each returns once the
-server answered, within the client's request timeout. Suspending or closing an instance drains its
-inbox: the unsubscription ends the consumer's deliveries to it, and every delivery the client had
-already received is returned with `-NAK`, so the consumer delivers it again at once rather than
-once its `AckWait` passes. The driver ends the subscription as soon as it has written the
-unsubscription, so a delivery still travelling then, and one an instance held when its connection
-was lost, is delivered again once that `AckWait` passes. The
-stream's unit tests drive these paths through a scripted server, and one-/three-node public
-scenarios through a JetStream server qualify delivery, redelivery, suspension, missing entities
-and failover.
+server answered, within the client's request timeout. Suspending or closing releases the pull.
+The driver enqueues the drain command. The connection task queues an unsubscribe frame and checks for
+incoming deliveries before it closes the inbox. Nervix reads the deliveries already handed to the
+inbox, queues each one's `-NAK`, and waits for the driver to flush the writes to its socket. Local
+flush completes the release while the server can still be processing those writes. A `-NAK` the
+server receives makes its delivery eligible for immediate redelivery. Otherwise a delivery that is
+still unacknowledged becomes eligible again at the consumer's `AckWait`, within the operator's
+retention and delivery limits.
+
+The client's optional `timeout_ms` covers the whole release from the drain command through the final
+flush. Loss of that connection also ends the release, including when the driver is still trying to
+reconnect. Without `timeout_ms`, the release can wait on a connection the driver still considers
+live. On expiry, Nervix reports the release failure and leaves settlement of any remaining deliveries
+to JetStream. The scripted owner tests and one- and three-node JetStream scenarios cover delivery,
+redelivery, suspension, the release deadline, missing entities and failover.
 
 A `NATS STREAM` emitter names an operator-provisioned stream and one literal publication subject.
 Opening looks up the stream and reports the missing external entity if it is absent. Every record
