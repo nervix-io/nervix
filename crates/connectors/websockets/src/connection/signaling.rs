@@ -26,9 +26,9 @@
     nervix::input(plans, reason = "the host supplies a decided signaling plan")
 )]
 
-use std::{future::Future, time::Duration};
+use std::{fmt, future::Future, time::Duration};
 
-use error_stack::{AttachmentKind, FrameKind, Report, ResultExt as _};
+use error_stack::{Report, ResultExt as _};
 use futures_util::{SinkExt, StreamExt};
 use nervix_jaq::{JaqNativeFormat, StatefulJaqProgram};
 use nervix_models::SignalingProtocolName;
@@ -201,73 +201,58 @@ fn protobuf_message_to_json(
     })
 }
 
-fn signaling_frame_encode_error_message(error: &Report<SignalingFrameEncodeError>) -> String {
-    let printable = error.frames().find_map(|frame| match frame.kind() {
-        FrameKind::Attachment(AttachmentKind::Printable(attachment)) => {
-            Some(attachment.to_string())
-        }
-        FrameKind::Context(_) | FrameKind::Attachment(_) => None,
-    });
-    if let Some(detail) = printable {
-        return detail;
-    }
-    let causes = error
-        .frames()
-        .filter_map(|frame| match frame.kind() {
-            FrameKind::Context(context) => Some(context.to_string()),
-            FrameKind::Attachment(_) => None,
-        })
-        .skip(1)
-        .collect::<Vec<_>>();
-    if causes.is_empty() {
-        error.current_context().to_string()
-    } else {
-        causes.join(": ")
-    }
-}
-
+/// A program of the protocol that does not compile. Its jaq failure is the cause beneath it.
 #[derive(Debug, Error)]
 pub enum SignalingProtocolCompileError {
-    #[error("signaling protocol '{protocol}' {clause} program #{index} is invalid: {reason}")]
+    #[error("signaling protocol '{protocol}' {clause} program #{index} is invalid")]
     InvalidJaqProgram {
         protocol: SignalingProtocolName,
         clause: &'static str,
         index: usize,
-        reason: String,
     },
 }
 
+/// Why a signaling handshake failed. A failure of one of the protocol's own programs, or of its
+/// format, keeps that failure as the cause beneath it and names only which program failed.
 #[derive(Debug, Error)]
 pub enum WebsocketSignalingError {
     #[error("failed to send signaling frame")]
     Send(#[source] Box<WebSocketError>),
     #[error("failed to receive signaling frame")]
     Receive(#[source] Box<WebSocketError>),
-    #[error("SEND JAQ program #{index} failed: {reason}")]
-    SendProgram { index: usize, reason: String },
-    #[error("SEND JAQ program #{index} output cannot be encoded as {format}: {reason}")]
-    SendEncode {
-        index: usize,
-        format: &'static str,
-        reason: String,
-    },
+    /// A `SEND JAQ` program did not produce exactly one value.
+    #[error("SEND JAQ program #{index} failed")]
+    SendProgram { index: usize },
+    /// The protocol's format cannot encode what a `SEND JAQ` program produced.
+    #[error("SEND JAQ program #{index} output cannot be encoded as {format}")]
+    SendEncode { index: usize, format: &'static str },
     #[error("SEND JAQ program #{index} encodes {bytes} bytes, above max_message_size {maximum}")]
     SendTooLarge {
         index: usize,
         bytes: usize,
         maximum: usize,
     },
+    /// A `FAIL JAQ` matcher rejected a message of the peer, with the value it produced from it.
     #[error("signaling rejected by FAIL JAQ matcher '{matcher}': {reason}")]
-    Rejected { matcher: String, reason: String },
-    #[error("CAPTURE program '{capture}' failed: {reason}")]
-    Capture { capture: String, reason: String },
+    Rejected {
+        matcher: SignalingProgram,
+        reason: SignalingRejectionReason,
+    },
+    /// A `CAPTURE` program failed on the message its matcher accepted.
+    #[error("CAPTURE program '{capture}' failed")]
+    Capture { capture: SignalingProgram },
+    /// A `CAPTURE` program produced a value that is not an object, which the handshake state
+    /// cannot take in.
+    #[error("CAPTURE program '{capture}' did not produce an object")]
+    CaptureNotObject { capture: SignalingProgram },
+    /// The protocol's `TIMEOUT` passed while the current step still waited. The timer's expiry is
+    /// attached, so this stays the deepest context and names the bound and the matchers.
     #[error(
-        "signaling timed out after {timeout:?}; unsatisfied WAIT JAQ matchers: [{}]",
-        unsatisfied.join("; ")
+        "signaling timed out after {timeout:?}; unsatisfied WAIT JAQ matchers: [{unsatisfied}]"
     )]
     Timeout {
         timeout: Duration,
-        unsatisfied: Vec<String>,
+        unsatisfied: UnsatisfiedMatchers,
     },
     #[error("peer closed before signaling completed with code {code}: {reason}")]
     PeerClosed { code: CloseCode, reason: String },
@@ -275,6 +260,110 @@ pub enum WebsocketSignalingError {
     PeerClosedWithoutStatus,
     #[error("connection ended before signaling completed")]
     Ended,
+}
+
+/// One jaq program of a compiled signaling protocol, as a failure names it: by the text the
+/// protocol declares it with.
+#[derive(Debug, Clone)]
+pub struct SignalingProgram(Arc<StatefulJaqProgram>);
+
+impl SignalingProgram {
+    pub(crate) fn of(program: &Arc<StatefulJaqProgram>) -> Self {
+        Self(Arc::clone(program))
+    }
+
+    /// The text the protocol declares the program with.
+    pub fn source(&self) -> &str {
+        self.0.source()
+    }
+}
+
+impl fmt::Display for SignalingProgram {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.source())
+    }
+}
+
+/// The `WAIT JAQ` matchers a step still waited for when the protocol's `TIMEOUT` passed, in the
+/// order the step declares them.
+#[derive(Debug, Clone)]
+pub struct UnsatisfiedMatchers(Vec<SignalingProgram>);
+
+impl UnsatisfiedMatchers {
+    pub(crate) fn waited_for(pending: &[&Arc<StatefulJaqProgram>]) -> Self {
+        let mut matchers = Vec::with_capacity(pending.len());
+        for matcher in pending {
+            matchers.push(SignalingProgram::of(matcher));
+        }
+        Self(matchers)
+    }
+
+    /// The matchers, in the order the step declares them.
+    pub fn programs(&self) -> &[SignalingProgram] {
+        &self.0
+    }
+}
+
+impl fmt::Display for UnsatisfiedMatchers {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (position, matcher) in self.0.iter().enumerate() {
+            if position > 0 {
+                formatter.write_str("; ")?;
+            }
+            fmt::Display::fmt(matcher, formatter)?;
+        }
+        Ok(())
+    }
+}
+
+/// The value a `FAIL JAQ` matcher produced from a message of the peer, which the rejection carries
+/// as its reason. The peer chose it, so it is external data: a string is kept as it is and any
+/// other value as its JSON text, and only up to `MAX_REJECTION_REASON_BYTES` of that text, cut on
+/// a character boundary, so a peer cannot grow the diagnostic without bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignalingRejectionReason {
+    /// The value's text, or its first bytes where it was longer.
+    kept: String,
+    /// Whether the value's text was longer than what is kept.
+    cut: bool,
+}
+
+impl SignalingRejectionReason {
+    pub(crate) fn of(output: &JsonValue) -> Self {
+        match output {
+            JsonValue::String(text) => Self::quoting(text),
+            other => Self::quoting(&other.to_string()),
+        }
+    }
+
+    fn quoting(text: &str) -> Self {
+        let end = text.floor_char_boundary(MAX_REJECTION_REASON_BYTES);
+        Self {
+            kept: text[..end].to_string(),
+            cut: end < text.len(),
+        }
+    }
+
+    /// The value's text, or its first bytes where it was longer.
+    pub fn text(&self) -> &str {
+        &self.kept
+    }
+
+    /// Whether the value's text was longer than [`Self::text`].
+    pub fn is_cut(&self) -> bool {
+        self.cut
+    }
+}
+
+/// The kept text, marked with `…` where the value went on.
+impl fmt::Display for SignalingRejectionReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.kept)?;
+        if self.cut {
+            formatter.write_str("…")?;
+        }
+        Ok(())
+    }
 }
 
 /// Running position of each clause kind, for one-based diagnostics across all phases.
@@ -325,20 +414,14 @@ impl ProgramCompiler {
         index: usize,
         program: &str,
     ) -> error_stack::Result<Arc<StatefulJaqProgram>, SignalingProtocolCompileError> {
-        match StatefulJaqProgram::compile(program) {
-            Ok(compiled) => Ok(Arc::new(compiled)),
-            Err(error) => {
-                let reason = error.current_context().to_string();
-                Err(
-                    error.change_context(SignalingProtocolCompileError::InvalidJaqProgram {
-                        protocol: self.protocol.clone(),
-                        clause,
-                        index,
-                        reason,
-                    }),
-                )
+        let compiled = StatefulJaqProgram::compile(program).change_context_lazy(|| {
+            SignalingProtocolCompileError::InvalidJaqProgram {
+                protocol: self.protocol.clone(),
+                clause,
+                index,
             }
-        }
+        })?;
+        Ok(Arc::new(compiled))
     }
 
     /// Compiles every matcher of one clause, which share the number of that clause.
@@ -748,13 +831,13 @@ impl WebsocketSignalingSession {
 
         match outcome {
             Ok(result) => result,
-            Err(_) => Err(Report::new(WebsocketSignalingError::Timeout {
+            // The expiry is a fieldless signal. It stays attached for typed inspection, so the
+            // timeout naming the protocol's bound and the matchers stays the deepest context.
+            Err(elapsed) => Err(Report::new(WebsocketSignalingError::Timeout {
                 timeout: self.protocol.timeout,
-                unsatisfied: pending
-                    .iter()
-                    .map(|matcher| matcher.source().to_string())
-                    .collect(),
-            })),
+                unsatisfied: UnsatisfiedMatchers::waited_for(&pending),
+            })
+            .attach(elapsed)),
         }
     }
 
@@ -776,33 +859,15 @@ impl WebsocketSignalingSession {
                 CompiledSignalingStep::Send(programs) => {
                     for program in programs {
                         sent += 1;
-                        let value = {
-                            let mapping_input = program.run_single(JsonValue::Null, &session.state);
-                            match mapping_input {
-                                Ok(mapped_value) => Ok(mapped_value),
-                                Err(error) => Err({
-                                    let reason = error.current_context().to_string();
-                                    error.change_context(WebsocketSignalingError::SendProgram {
-                                        index: sent,
-                                        reason,
-                                    })
-                                }),
-                            }
-                        }?;
-                        let frame = {
-                            let mapping_input = self.protocol.encode_frame(value);
-                            match mapping_input {
-                                Ok(mapped_value) => Ok(mapped_value),
-                                Err(error) => Err({
-                                    let reason = signaling_frame_encode_error_message(&error);
-                                    error.change_context(WebsocketSignalingError::SendEncode {
-                                        index: sent,
-                                        format: self.protocol.format_name(),
-                                        reason,
-                                    })
-                                }),
-                            }
-                        }?;
+                        let value = program
+                            .run_single(JsonValue::Null, &session.state)
+                            .change_context(WebsocketSignalingError::SendProgram { index: sent })?;
+                        let frame = self.protocol.encode_frame(value).change_context(
+                            WebsocketSignalingError::SendEncode {
+                                index: sent,
+                                format: self.protocol.format_name(),
+                            },
+                        )?;
                         self.admit(sent, &frame)?;
                         websocket.send(frame).await?;
                     }
@@ -907,8 +972,8 @@ impl WebsocketSignalingSession {
             let output = matcher.run_first(value.clone(), state).ok().flatten()?;
             is_truthy(&output).then(|| {
                 Report::new(WebsocketSignalingError::Rejected {
-                    matcher: matcher.source().to_string(),
-                    reason: rejection_reason(&output),
+                    matcher: SignalingProgram::of(matcher),
+                    reason: SignalingRejectionReason::of(&output),
                 })
             })
         })
@@ -920,27 +985,18 @@ impl WebsocketSignalingSession {
 /// The matcher already accepted the frame, so a capture that cannot run or does not describe an
 /// object is operator error rather than a mismatched frame, and fails the handshake.
 fn merge_capture(
-    capture: &StatefulJaqProgram,
+    capture: &Arc<StatefulJaqProgram>,
     value: &JsonValue,
     state: &mut JsonValue,
 ) -> error_stack::Result<(), WebsocketSignalingError> {
-    let captured = {
-        let mapping_input = capture.run_single(value.clone(), state);
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let reason = error.current_context().to_string();
-                error.change_context(WebsocketSignalingError::Capture {
-                    capture: capture.source().to_string(),
-                    reason,
-                })
-            }),
-        }
-    }?;
+    let captured = capture
+        .run_single(value.clone(), state)
+        .change_context_lazy(|| WebsocketSignalingError::Capture {
+            capture: SignalingProgram::of(capture),
+        })?;
     let JsonValue::Object(captured) = captured else {
-        return Err(Report::new(WebsocketSignalingError::Capture {
-            capture: capture.source().to_string(),
-            reason: "CAPTURE program must produce an object".to_string(),
+        return Err(Report::new(WebsocketSignalingError::CaptureNotObject {
+            capture: SignalingProgram::of(capture),
         }));
     };
     let JsonValue::Object(state) = state else {
@@ -970,27 +1026,6 @@ fn is_truthy(value: &JsonValue) -> bool {
     !matches!(value, JsonValue::Null | JsonValue::Bool(false))
 }
 
-fn rejection_reason(value: &JsonValue) -> String {
-    let rendered = match value {
-        JsonValue::String(reason) => reason.clone(),
-        other => other.to_string(),
-    };
-    truncate_on_char_boundary(rendered, MAX_REJECTION_REASON_BYTES)
-}
-
-fn truncate_on_char_boundary(mut value: String, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value.truncate(end);
-    value.push('…');
-    value
-}
-
 #[cfg(test)]
 #[path = "signaling/representation_tests.rs"]
 #[cfg_attr(
@@ -1008,7 +1043,11 @@ mod representation_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_primitives::sync::{StdArc, blocking::Mutex};
+    use error_stack::FrameKind;
+    use nervix_primitives::{
+        sync::{StdArc, blocking::Mutex},
+        time::error::Elapsed,
+    };
     use prost_reflect::{
         DescriptorPool,
         prost_types::{
@@ -1071,31 +1110,6 @@ mod tests {
         async fn accept(&self, frame: WebsocketDataFrame) {
             self.accepted.lock().push(frame);
         }
-    }
-
-    #[test]
-    fn signaling_frame_error_message_prefers_printable_source_detail() {
-        let source = Report::new(SignalingFrameEncodeError::Native { format: "JSON" })
-            .attach_printable("invalid frame value");
-        assert_eq!(
-            signaling_frame_encode_error_message(&source),
-            "invalid frame value"
-        );
-
-        let context = Report::new(SignalingFrameEncodeError::Text { format: "RAW" });
-        assert_eq!(
-            signaling_frame_encode_error_message(&context),
-            "failed to encode RAW signaling frame as UTF-8 text"
-        );
-
-        let opaque = Report::new(SignalingFrameEncodeError::Protobuf {
-            message: "events.Envelope".to_string(),
-        })
-        .attach(17_u64);
-        assert_eq!(
-            signaling_frame_encode_error_message(&opaque),
-            "failed to encode signaling frame as protobuf message 'events.Envelope'"
-        );
     }
 
     /// What a step waits for when it waits for `matchers` alone.
@@ -1208,9 +1222,10 @@ mod tests {
             )
         );
         assert_eq!(
-            signaling_frame_encode_error_message(&unencodable),
+            format!("{unencodable:#}"),
             format!(
-                "failed to deserialize the protobuf message 'nervix.test.Level' from JSON: \
+                "failed to encode signaling frame as protobuf message 'nervix.test.Level': failed \
+                 to deserialize the protobuf message 'nervix.test.Level' from JSON: \
                  {deserialize_cause}"
             )
         );
@@ -1364,11 +1379,16 @@ mod tests {
                 protocol,
                 clause,
                 index,
-                reason,
             } = error.current_context();
             assert_eq!((*clause, *index), expected);
             assert_eq!(protocol.as_str(), "handshake");
-            assert!(reason.starts_with("invalid jaq program: "), "{reason}");
+            assert!(
+                matches!(
+                    error.downcast_ref::<nervix_jaq::JaqProgramError>(),
+                    Some(nervix_jaq::JaqProgramError::Compile { .. })
+                ),
+                "the compiler's failure is the cause beneath: {error:#}"
+            );
         }
     }
 
@@ -1500,26 +1520,61 @@ mod tests {
 
     #[test]
     fn renders_a_rejection_reason_from_a_string_or_json_output() {
-        assert_eq!(
-            rejection_reason(&json!("subscribe rejected")),
-            "subscribe rejected"
-        );
-        assert_eq!(rejection_reason(&json!({"code": 2})), r#"{"code":2}"#);
+        let text = SignalingRejectionReason::of(&json!("subscribe rejected"));
+        assert_eq!(text.text(), "subscribe rejected");
+        assert!(!text.is_cut());
+        assert_eq!(text.to_string(), "subscribe rejected");
+
+        let object = SignalingRejectionReason::of(&json!({"code": 2}));
+        assert_eq!(object.text(), r#"{"code":2}"#);
+        assert!(!object.is_cut());
+        assert_eq!(object.to_string(), r#"{"code":2}"#);
     }
 
     #[test]
-    fn truncates_an_overlong_rejection_reason_on_a_char_boundary() {
-        let reason = rejection_reason(&JsonValue::String("é".repeat(400)));
+    fn keeps_a_rejection_reason_up_to_its_bound_and_cuts_a_longer_one_on_a_char_boundary() {
+        let at_bound = "a".repeat(MAX_REJECTION_REASON_BYTES);
+        let kept = SignalingRejectionReason::of(&JsonValue::String(at_bound.clone()));
+        assert_eq!(kept.text(), at_bound);
+        assert!(!kept.is_cut());
+        assert_eq!(kept.to_string(), at_bound);
 
-        assert!(reason.len() <= MAX_REJECTION_REASON_BYTES + '…'.len_utf8());
-        assert!(reason.ends_with('…'));
+        let one_more = format!("{at_bound}b");
+        let cut = SignalingRejectionReason::of(&JsonValue::String(one_more));
+        assert_eq!(cut.text(), at_bound);
+        assert!(cut.is_cut());
+        assert_eq!(cut.to_string(), format!("{at_bound}…"));
+
+        // Two-byte characters put the bound in the middle of the 257th.
+        let wide = "é".repeat(400);
+        let cut = SignalingRejectionReason::of(&JsonValue::String(wide.clone()));
+        assert_eq!(cut.text(), "é".repeat(MAX_REJECTION_REASON_BYTES / 2));
+        assert!(cut.is_cut());
+        assert!(wide.starts_with(cut.text()));
+        assert!(cut.to_string().ends_with('…'));
+    }
+
+    /// The text of each matcher a timeout names, in order.
+    fn sources(matchers: &UnsatisfiedMatchers) -> Vec<&str> {
+        let mut sources = Vec::new();
+        for program in matchers.programs() {
+            sources.push(program.source());
+        }
+        sources
+    }
+
+    /// The program `source` compiled, as the protocol holds it.
+    fn compiled_program(source: &str) -> Arc<StatefulJaqProgram> {
+        Arc::new(StatefulJaqProgram::compile(source).expect("the fixture program compiles"))
     }
 
     #[test]
     fn reports_unsatisfied_matchers_in_the_timeout_error() {
+        let first = compiled_program(".id == 1");
+        let second = compiled_program(".id == 2");
         let error = WebsocketSignalingError::Timeout {
             timeout: Duration::from_secs(5),
-            unsatisfied: vec![".id == 1".to_string(), ".id == 2".to_string()],
+            unsatisfied: UnsatisfiedMatchers::waited_for(&[&first, &second]),
         };
 
         assert_eq!(
@@ -1626,7 +1681,7 @@ mod tests {
             matches!(
                 error.current_context(),
                 WebsocketSignalingError::Timeout { unsatisfied, .. }
-                    if unsatisfied == &vec![".id == 2".to_string()]
+                    if sources(unsatisfied) == [".id == 2"]
             ),
             "unexpected error: {error}"
         );
@@ -1718,7 +1773,7 @@ mod tests {
             matches!(
                 error.current_context(),
                 WebsocketSignalingError::Timeout { unsatisfied, .. }
-                    if unsatisfied == &vec![r#".acked == "first""#.to_string()]
+                    if sources(unsatisfied) == [r#".acked == "first""#]
             ),
             "unexpected error: {error}"
         );
@@ -1829,7 +1884,10 @@ mod tests {
         .expect_err("the step guard must reject");
 
         assert!(
-            matches!(error.current_context(), WebsocketSignalingError::Rejected { matcher, .. } if matcher == ".denied"),
+            matches!(
+                error.current_context(),
+                WebsocketSignalingError::Rejected { matcher, .. } if matcher.source() == ".denied"
+            ),
             "unexpected error: {error}"
         );
     }
@@ -1890,8 +1948,16 @@ mod tests {
         .expect_err("a non-object capture must fail");
 
         assert!(
-            matches!(error.current_context(), WebsocketSignalingError::Capture { capture, .. } if capture == ".id"),
+            matches!(
+                error.current_context(),
+                WebsocketSignalingError::CaptureNotObject { capture } if capture.source() == ".id"
+            ),
             "unexpected error: {error}"
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "CAPTURE program '.id' did not produce an object",
+            "the failure names its program and is the deepest cause a status shows"
         );
     }
 
@@ -1944,9 +2010,116 @@ mod tests {
             matches!(
                 error.current_context(),
                 WebsocketSignalingError::Rejected { matcher, reason }
-                    if matcher == ".error" && reason == "subscription denied"
+                    if matcher.source() == ".error"
+                        && reason.text() == "subscription denied"
+                        && !reason.is_cut()
             ),
             "unexpected error: {error}"
+        );
+    }
+
+    /// Asserts that the context of `error` names only its own operation: no cause beneath it is
+    /// printed in it again, so the rendered chain names each cause once.
+    fn assert_names_its_causes_once<C: error_stack::Context>(error: &Report<C>) {
+        let mut contexts = Vec::new();
+        for frame in error.frames() {
+            if let FrameKind::Context(context) = frame.kind() {
+                contexts.push(context.to_string());
+            }
+        }
+        let (own, causes) = contexts
+            .split_first()
+            .expect("a report has a context of its own");
+        assert!(!causes.is_empty(), "'{own}' keeps its cause beneath it");
+        for cause in causes {
+            assert!(
+                !own.contains(cause.as_str()),
+                "'{own}' prints its cause '{cause}' again"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_failed_program_keeps_its_cause_beneath_and_names_it_once() {
+        let send = run_against_peer(
+            one_exchange(JaqNativeFormat::Json, &["empty"], &[], &[]),
+            Vec::new(),
+        )
+        .await
+        .expect_err("a SEND JAQ program must produce a frame");
+        assert!(matches!(
+            send.current_context(),
+            WebsocketSignalingError::SendProgram { index: 1, .. }
+        ));
+        assert_names_its_causes_once(&send);
+
+        let encode = run_against_peer(
+            one_exchange(JaqNativeFormat::Raw, &["{id: 1}"], &[], &[]),
+            Vec::new(),
+        )
+        .await
+        .expect_err("RAW SEND requires a string");
+        assert!(matches!(
+            encode.current_context(),
+            WebsocketSignalingError::SendEncode { index: 1, .. }
+        ));
+        assert_names_its_causes_once(&encode);
+
+        let capture = run_against_peer(
+            SignalingPlan {
+                steps: captured_steps(&["{id: 1}"], ".id == 1", "empty"),
+                ..plan(JaqNativeFormat::Json)
+            },
+            vec![
+                PeerStep::Expect(r#"{"id": 1}"#.to_string()),
+                PeerStep::Send(Message::Text(r#"{"id":1}"#.to_string())),
+            ],
+        )
+        .await
+        .expect_err("a CAPTURE program must produce a value");
+        assert!(matches!(
+            capture.current_context(),
+            WebsocketSignalingError::Capture { .. }
+        ));
+        assert_names_its_causes_once(&capture);
+
+        let compile = CompiledSignalingProtocol::compile(one_exchange(
+            JaqNativeFormat::Json,
+            &["{id: 1}", ".["],
+            &[".id == 1"],
+            &[],
+        ))
+        .expect_err("an invalid program does not compile");
+        assert_names_its_causes_once(&compile);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_timeout_keeps_its_expiry_attached_beneath_the_bound_it_names() {
+        let error = run_against_peer(
+            SignalingPlan {
+                steps: steps(&["{id: 1}"], &[".id == 1"]),
+                timeout: Duration::from_millis(100),
+                ..plan(JaqNativeFormat::Json)
+            },
+            vec![PeerStep::Expect(r#"{"id": 1}"#.to_string())],
+        )
+        .await
+        .expect_err("an unanswered matcher must time out");
+
+        assert!(
+            error.contains::<Elapsed>(),
+            "the timer's expiry stays attached: {error:?}"
+        );
+        let mut deepest = None;
+        for frame in error.frames() {
+            if let FrameKind::Context(context) = frame.kind() {
+                deepest = Some(context.to_string());
+            }
+        }
+        assert_eq!(
+            deepest.as_deref(),
+            Some("signaling timed out after 100ms; unsatisfied WAIT JAQ matchers: [.id == 1]"),
+            "a status shows the bound and the matchers, not the bare expiry"
         );
     }
 }

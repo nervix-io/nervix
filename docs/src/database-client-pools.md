@@ -145,13 +145,14 @@ so neither key is a deadline for the entire flush or its retries. See the
 A Redis publish checks its connection out within the client's
 `connect_timeout_ms`, 30 seconds by default, the same deadline that bounds opening each new command
 connection: a checkout that runs out of it reports `checking out a Redis command connection did not
-finish within connect_timeout_ms` with the bound, or the login or the `PING` Redis refused meanwhile,
-as [Redis answers and outcomes](emitters.md#redis-answers-and-outcomes) describes. Every Redis
+finish within connect_timeout_ms` with the bound, or the login, database selection or `PING` Redis
+refused, as [Redis answers and outcomes](emitters.md#redis-answers-and-outcomes) describes. Every Redis
 checkout tests the connection it hands over with a `PING`, which Redis must answer within the
 driver's 500 ms, as it must answer the `PUBLISH` that follows. A connection that fails the test is
 closed, and the checkout takes another idle connection or opens a new one within the same deadline.
-The pool tries again by itself to open a connection that failed, after 400 ms and then twice as long
-each time, at most half of `connect_timeout_ms`, and stops at the first failure after
+A new connection is open once Redis has answered its login, its database selection and a first
+`PING`. The pool tries again by itself to open a connection that failed, one Redis refused included,
+after 400 ms and then twice as long each time, at most half of `connect_timeout_ms`, and stops at the first failure after
 `connect_timeout_ms` has passed since its first try; a checkout that ends without a connection fails
 its publish once, for the emitter's `RETRY POLICY` to try again. No key turns the test off, as a
 Postgres client's `pool_test_before_acquire` does. Because Redis must answer the test first, every

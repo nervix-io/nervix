@@ -79,12 +79,6 @@ impl EmitterConnectorStarter {
         }
     }
 
-    /// Refuses, while the emitter is built, a plan whose connector can already tell that it will
-    /// never open. Every other emitter reports its client when it opens.
-    pub(super) fn check_client_config(plan: &EmitterStartPlan) -> EmitterRuntimeResult<()> {
-        Self::composed(&plan.connector).check()
-    }
-
     /// Opens the connector `plan` names.
     #[cfg_attr(
         nervix_lint,
@@ -133,7 +127,7 @@ mod tests {
         EmitterOpenError, EmitterStartResult, ParsedRetryPolicy, ResolvedClientConfig,
     };
     use nervix_connector_fake::{EmitterLifecycleOperation, FakeEmitter, Records, Rows};
-    use nervix_models::ClientConfigEntry;
+    use nervix_models::{ClientConfigEntry, ConnectorKind};
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::{
@@ -172,47 +166,6 @@ mod tests {
         }
     }
 
-    /// Syslog reads its transport from its configuration alone, so a configuration it could never
-    /// open is rejected while the emitter is built, and every other emitter reports its client only
-    /// when it opens.
-    #[test]
-    fn only_a_syslog_client_that_could_never_open_is_rejected_before_the_emitter_starts() {
-        let valid = plan(EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(
-            SyslogCollectorEmitterPlan {
-                client: client(&[("protocol", "udp"), ("addr", "127.0.0.1:5514")]),
-                batch: None,
-            },
-        )));
-        assert!(EmitterConnectorStarter::check_client_config(&valid).is_ok());
-
-        let unopenable = plan(EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(
-            SyslogCollectorEmitterPlan {
-                client: client(&[("protocol", "tcp"), ("addr", "missing-port")]),
-                batch: None,
-            },
-        )));
-        let Err(error) = EmitterConnectorStarter::check_client_config(&unopenable) else {
-            panic!("a Syslog address without a port must fail the client check")
-        };
-        assert_eq!(
-            *error.current_context(),
-            EmitterRuntimeError::InvalidConnectorConfig
-        );
-        let reason = emitter_error_message(&error);
-        assert!(
-            reason.contains("addr"),
-            "the rejection names the key the connector refused: {reason}"
-        );
-
-        let unchecked = plan(EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(
-            ZeroMqPushEmitterPlan {
-                client: client(&[]),
-                batch: None,
-            },
-        )));
-        assert!(EmitterConnectorStarter::check_client_config(&unchecked).is_ok());
-    }
-
     /// A Sentry client whose DSN names no project makes no plan, so nothing of its connector opens,
     /// and the host judges it as the connector would: a configuration it never opens again.
     #[nervix_primitives::test]
@@ -232,11 +185,10 @@ mod tests {
             *error.current_context(),
             EmitterRuntimeError::InitializeConnector
         );
+        let connector = ConnectorKind::Sentry.keyword();
         assert_eq!(
             error.downcast_ref::<EmitterOpenError>(),
-            Some(&EmitterOpenError::InvalidConfiguration {
-                connector: "sentry"
-            })
+            Some(&EmitterOpenError::InvalidConfiguration { connector })
         );
         assert!(
             crate::runtime::emitter_publishing::EmitterConnectorState::refuses_configuration(
@@ -244,7 +196,7 @@ mod tests {
             )
         );
         let reason = emitter_error_message(&error);
-        assert_eq!(reason, "invalid sentry emitter configuration");
+        assert_eq!(reason, format!("invalid {connector} emitter configuration"));
         assert!(
             !format!("{error:#}").contains("private-key"),
             "a refused DSN is never shown: {error:#}"

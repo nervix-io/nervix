@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** The classification of such an answer by its status, the rejection or the failure it
 //!   ends its event's attempt with, and the status as that failure's typed cause and external code.
-//! - **Depends on.** The outcomes the Sentry vocabulary declares, the connector contract's write
-//!   failures and rejections, the back-off hint its emitter reads, and `reqwest`'s status and header
-//!   types.
+//! - **Depends on.** The outcomes the Sentry vocabulary declares, the vocabulary's external codes
+//!   and timestamps, the connector contract's write failures and rejections, the back-off hint its
+//!   emitter reads from the answer's headers, `reqwest`'s status and header types, `error-stack`
+//!   and `thiserror`.
 //! - **Must not know.** How an envelope is prepared or sent, other records of its write, or the
 //!   host's retry policy.
 //!
@@ -36,7 +37,7 @@ use nervix_models::{
 use reqwest::{StatusCode, header::HeaderMap};
 use thiserror::Error;
 
-use super::{SENTRY, SentryEventEmitter};
+use super::SentryEventEmitter;
 
 /// Why an answer left its event unsent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -77,13 +78,14 @@ impl RefusedEnvelope<'_> {
         &self,
         record: &EmitterRecord,
     ) -> EmitterWriteResult<RejectedEmitterMember<EmitterRecordId>> {
+        let connector = SentryEventEmitter::connector_label();
         match self.outcome() {
             ConnectorOutcome::RecordRejection => Ok(self.rejection(record)),
             ConnectorOutcome::Misconfiguration => {
-                Err(self.unsent(EmitterWriteError::Misconfigured { connector: SENTRY }))
+                Err(self.unsent(EmitterWriteError::Misconfigured { connector }))
             }
             ConnectorOutcome::Transient => {
-                let failure = self.unsent(EmitterWriteError::Publish { connector: SENTRY });
+                let failure = self.unsent(EmitterWriteError::Publish { connector });
                 match SentryEventEmitter::backoff_hint(self.headers, self.received_at) {
                     Some(hint) => Err(failure.attach(hint)),
                     None => Err(failure),

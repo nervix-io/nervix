@@ -31,7 +31,7 @@ pub use ingestor::{
 };
 pub use signaling::{
     CompiledSignalingProtocol, SignalingDataEmitter, SignalingFrameEncodeError, SignalingPlan,
-    SignalingPlanStep, SignalingPlanWait, SignalingProtobufDescriptors,
-    SignalingProtocolCompileError, SignalingWire, WebsocketDataFrame, WebsocketSessionSocket,
-    WebsocketSignalingError, WebsocketSignalingSession,
+    SignalingPlanStep, SignalingPlanWait, SignalingProgram, SignalingProtobufDescriptors,
+    SignalingProtocolCompileError, SignalingRejectionReason, SignalingWire, UnsatisfiedMatchers,
+    WebsocketDataFrame, WebsocketSessionSocket, WebsocketSignalingError, WebsocketSignalingSession,
 };

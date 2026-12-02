@@ -36,6 +36,46 @@ Feature: Redis ingestion
       | 1            |
       | 3            |
 
+  @redis_outcome
+  Scenario Outline: A Redis ingestor reports <refusal> as misconfigured
+    Given a Redis client refused for its "<refusal>" connects at placeholder "refused_redis_addr"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
+        'addr' = '{{refused_redis_addr}}',
+        'subscription_buffer_messages' = '2',
+        'idle_timeout_ms' = '30000'
+      };
+      CREATE REDIS PUBSUB INGESTOR refused
+        FROM redis_main CHANNEL 'refused_{{test_id}}' MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "refused" on the leader node contains
+      """
+      misconfigured: <failure>
+      """
+
+    Examples:
+      | refusal           | cluster_size | failure             |
+      | needless password | 1            | ResponseError: AUTH |
+      | needless password | 3            | ResponseError: AUTH |
+      | missing password  | 1            | "NOAUTH":           |
+      | missing password  | 3            | "NOAUTH":           |
+      | SELECT permission | 1            | NoPerm: User        |
+      | SELECT permission | 3            | NoPerm: User        |
+
   @redis_subscription_backpressure @deloxide_stress
   Scenario Outline: Redis subscription intake stays bounded under <handling>
     Given Redis is running

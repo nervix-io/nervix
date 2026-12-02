@@ -230,8 +230,6 @@ pub(crate) enum EmitterStartError {
     Envelope,
     #[error("the FROM WHERE of input relay '{relay}' did not compile")]
     SourceFilter { relay: RelayName },
-    #[error("the emitter's client configuration is invalid")]
-    ClientConfig,
     #[error("the input collection policy is invalid")]
     CollectPolicy,
 }

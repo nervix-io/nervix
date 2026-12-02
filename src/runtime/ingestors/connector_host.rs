@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The provider behind the `IngestorHost` a unit's connector is composed, opened,
 //!   resumed and read with: the status the connector publishes beside its loop's, its error
-//!   events, the node's bounded executor, resolver and outward TLS policy, the end of the instance,
+//!   events, the node's bounded executor, resolver and outward TLS policy, the address its listeners bind, the end of the instance,
 //!   its declared event recorders and read-ahead overflow record, and the entity-specific services
 //!   its composer prepared.
 //! - **Depends on.** The connector contract's host services and the node-wide owners the runtime
@@ -17,7 +17,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{any::Any, time::Duration};
+use std::{any::Any, net::SocketAddr, time::Duration};
 
 use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, DomainOffsets, IngestorHost,
@@ -249,6 +249,26 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
         match &self.entity.signaling_protocol {
             Some(protocol) => Some(protocol.as_ref()),
             None => None,
+        }
+    }
+
+    /// The configured address, unless the test harness gave this node's listeners another one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr {
+        let dispatcher = self.runtime.inner.remote_dispatcher.load();
+        match dispatcher.as_deref() {
+            Some(dispatcher) => self
+                .runtime
+                .inner
+                .fault_injection
+                .listener_bind_addr(dispatcher.local_node_id(), configured),
+            None => configured,
         }
     }
 }
