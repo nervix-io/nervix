@@ -1342,12 +1342,13 @@ pub(super) async fn handle_correlator_timeout_action(
 )]
 mod tests {
     use ahash::HashMap;
+    use futures_util::FutureExt as _;
     use nervix_models::ParseAsType;
     use nervix_primitives::sync::Arc;
 
     use super::*;
     use crate::{
-        runtime_ack::{AckOutcome, AckSet},
+        runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
         runtime_schema::{
             RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue, test_runtime_row,
         },
@@ -1522,6 +1523,277 @@ mod tests {
             1,
             "a left-side arrival must also batch all candidate pairs"
         );
+    }
+
+    /// `correlate_where` compiled for a left side of `left` fields and a right side of `right`
+    /// fields.
+    fn where_program(
+        correlate_where: &str,
+        left: &[(&str, ParseAsType)],
+        right: &[(&str, ParseAsType)],
+    ) -> CompiledCorrelatorWhereProgram {
+        compile_correlator_where_program(
+            &named("join_payments"),
+            &expression(correlate_where),
+            &[named("orders")],
+            test_schema(left).arrow_schema(),
+            &[named("payments")],
+            test_schema(right).arrow_schema(),
+            runtime_udf_compile_options(
+                None,
+                VmCompileOptions {
+                    settings: offloaded_vm_settings(),
+                    ..VmCompileOptions::default()
+                },
+            ),
+        )
+        .expect("the CORRELATE WHERE should compile")
+    }
+
+    /// A record of `fields` that waits for its partner, with the completion its source observes.
+    fn observed_pending(
+        received_at: Timestamp,
+        fields: Vec<(&str, RuntimeValue)>,
+    ) -> (CorrelatorPendingMessage, AckCompletion) {
+        let (acks, completion) = AckSet::root();
+        let pending = CorrelatorPendingMessage {
+            received_at,
+            message: RelayMessage {
+                key: None,
+                record: test_runtime_row(
+                    fields
+                        .into_iter()
+                        .map(|(field, value)| (field.to_string(), value)),
+                ),
+                acks,
+            },
+            materialized_state: Arc::new(HashMap::default()),
+        };
+        (pending, completion)
+    }
+
+    /// Whether the record behind `completion` has been answered, read without waiting: a record
+    /// that still waits for its partner only reports that it is alive.
+    fn answered(completion: &mut AckCompletion) -> bool {
+        loop {
+            match completion.wait_for_progress().now_or_never() {
+                None => return false,
+                Some(AckProgress::Alive) => {}
+                Some(AckProgress::Complete(_)) => return true,
+            }
+        }
+    }
+
+    /// The `marker` of every record waiting on the left, in the order they wait.
+    fn waiting_left_markers(state: &CorrelatorBranchState) -> Vec<Option<RuntimeValue>> {
+        state
+            .pending_left
+            .iter()
+            .map(|pending| row_value(&pending.message.record, "marker"))
+            .collect()
+    }
+
+    /// What became of an incoming record, in words an assertion compares.
+    fn described(
+        outcome: &Result<
+            Option<(CorrelatorPendingMessage, CorrelatorPendingMessage)>,
+            CorrelatorFailure,
+        >,
+    ) -> String {
+        match outcome {
+            Ok(Some((left, _right))) => format!(
+                "matched the waiting record {:?}",
+                row_value(&left.message.record, "marker")
+            ),
+            Ok(None) => "waits for its partner".to_string(),
+            Err(_) => "failed".to_string(),
+        }
+    }
+
+    /// Compares `payment` with three waiting orders through `program`, the earliest match first,
+    /// and returns what became of it with the orders still waiting and their completions.
+    async fn correlate_payment_with_three_orders(
+        program: &CompiledCorrelatorWhereProgram,
+        orders: [Vec<(&str, RuntimeValue)>; 3],
+        payment: Vec<(&str, RuntimeValue)>,
+    ) -> (
+        Result<Option<(CorrelatorPendingMessage, CorrelatorPendingMessage)>, CorrelatorFailure>,
+        CorrelatorBranchState,
+        Vec<AckCompletion>,
+    ) {
+        let now = Timestamp::now();
+        let mut state = CorrelatorBranchState {
+            pending_left: Vec::new(),
+            pending_right: Vec::new(),
+        };
+        let mut completions = Vec::new();
+        for order in orders {
+            let (pending, completion) = observed_pending(now, order);
+            state.pending_left.push(pending);
+            completions.push(completion);
+        }
+        let (incoming, incoming_completion) = observed_pending(now, payment);
+        completions.push(incoming_completion);
+        let executor = single_worker_executor();
+        let outcome = accepted_work_after_cpu_room(
+            &executor,
+            nervix_execution::CpuClass::Data,
+            correlate_incoming_message(
+                ProgramRun {
+                    executor: &executor,
+                    now,
+                    ack_timing: &SharedRemoteAckTiming::default(),
+                },
+                program,
+                CorrelatorSide::Right,
+                nervix_models::CorrelatorMatchPolicy::Earliest,
+                &mut state,
+                incoming,
+            ),
+        )
+        .await;
+        (outcome, state, completions)
+    }
+
+    #[nervix_primitives::test]
+    async fn a_comparison_the_incoming_record_cannot_complete_fails_it_alone_and_keeps_every_waiting_record()
+     {
+        // A payment of divisor zero cannot be compared with any waiting order.
+        let program = where_program(
+            "left.id = right.id / right.divisor",
+            &[("id", ParseAsType::I64), ("marker", ParseAsType::I64)],
+            &[("id", ParseAsType::I64), ("divisor", ParseAsType::I64)],
+        );
+        let order = |id, marker| {
+            vec![
+                ("id", RuntimeValue::I64(id)),
+                ("marker", RuntimeValue::I64(marker)),
+            ]
+        };
+        let (outcome, state, mut completions) = correlate_payment_with_three_orders(
+            &program,
+            [order(1, 1), order(2, 2), order(1, 3)],
+            vec![
+                ("id", RuntimeValue::I64(1)),
+                ("divisor", RuntimeValue::I64(0)),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            (described(&outcome), waiting_left_markers(&state)),
+            (
+                "failed".to_string(),
+                vec![
+                    Some(RuntimeValue::I64(1)),
+                    Some(RuntimeValue::I64(2)),
+                    Some(RuntimeValue::I64(3))
+                ]
+            ),
+            "a comparison the incoming record cannot complete fails that record alone, and every \
+             waiting record stays, in the order it waits"
+        );
+        for (order, completion) in completions.iter_mut().take(3).enumerate() {
+            assert!(
+                !answered(completion),
+                "waiting order {order} is still waiting for its partner"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_comparison_that_fails_against_one_waiting_record_fails_the_incoming_record_and_keeps_every_waiting_record()
+     {
+        // The second order's zero divisor cannot be compared with any payment; the first order
+        // matches the payment and the third does not.
+        let program = where_program(
+            "left.id / left.divisor = right.id",
+            &[
+                ("id", ParseAsType::I64),
+                ("divisor", ParseAsType::I64),
+                ("marker", ParseAsType::I64),
+            ],
+            &[("id", ParseAsType::I64)],
+        );
+        let order = |id, divisor, marker| {
+            vec![
+                ("id", RuntimeValue::I64(id)),
+                ("divisor", RuntimeValue::I64(divisor)),
+                ("marker", RuntimeValue::I64(marker)),
+            ]
+        };
+        let (outcome, state, mut completions) = correlate_payment_with_three_orders(
+            &program,
+            [order(1, 1, 1), order(5, 0, 2), order(3, 1, 3)],
+            vec![("id", RuntimeValue::I64(1))],
+        )
+        .await;
+
+        assert_eq!(
+            (described(&outcome), waiting_left_markers(&state)),
+            (
+                "failed".to_string(),
+                vec![
+                    Some(RuntimeValue::I64(1)),
+                    Some(RuntimeValue::I64(2)),
+                    Some(RuntimeValue::I64(3))
+                ]
+            ),
+            "a comparison that fails against one waiting record fails the incoming record, which \
+             emits no pair even with the record it matched, and every waiting record stays"
+        );
+        for (order, completion) in completions.iter_mut().take(3).enumerate() {
+            assert!(
+                !answered(completion),
+                "waiting order {order} is still waiting for its partner"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_comparison_whose_input_cannot_be_built_fails_the_incoming_record_and_keeps_every_waiting_record()
+     {
+        let program = where_program(
+            "left.id = right.id",
+            &[("id", ParseAsType::I64), ("marker", ParseAsType::I64)],
+            &[("id", ParseAsType::I64)],
+        );
+        let order = |id, marker| {
+            vec![
+                ("id", RuntimeValue::I64(id)),
+                ("marker", RuntimeValue::I64(marker)),
+            ]
+        };
+        // The second order carries a field its side's schema lacks, so the orders cannot form the
+        // one batch the comparison runs over.
+        let mut stray = order(2, 2);
+        stray.push(("note", RuntimeValue::String("stray".to_string())));
+        let (outcome, state, mut completions) = correlate_payment_with_three_orders(
+            &program,
+            [order(1, 1), stray, order(1, 3)],
+            vec![("id", RuntimeValue::I64(1))],
+        )
+        .await;
+
+        assert_eq!(
+            (described(&outcome), waiting_left_markers(&state)),
+            (
+                "failed".to_string(),
+                vec![
+                    Some(RuntimeValue::I64(1)),
+                    Some(RuntimeValue::I64(2)),
+                    Some(RuntimeValue::I64(3))
+                ]
+            ),
+            "a comparison whose input cannot be built fails the incoming record, and every \
+             waiting record stays, in the order it waits"
+        );
+        for (order, completion) in completions.iter_mut().take(3).enumerate() {
+            assert!(
+                !answered(completion),
+                "waiting order {order} is still waiting for its partner"
+            );
+        }
     }
 
     #[nervix_primitives::test]
