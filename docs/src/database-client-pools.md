@@ -55,8 +55,9 @@ separate budgets even when their addresses match, and clients in different domai
 
 A pool is materialized only when the node has a local user that needs pooled operations.
 Registering a client, or replicating its definition to a node with no local user, opens no
-connections. Removing one user preserves the pool for the others; removing the last one closes it
-and releases its resource mounts.
+connections. When startup is cancelled while a writer waits for the pool to open, the writer gives
+up its claim. Other writers keep their own claims while starting or running. When the last writer
+leaves, Nervix closes the pool and releases its resource mounts.
 
 Placement therefore decides how many pools exist. A client with `POOL SIZE MIN 2 MAX 8` and local
 users on three nodes maintains six connections cluster-wide and may reach 24. The bounds are not a
