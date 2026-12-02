@@ -536,7 +536,7 @@ Feature: Stalled peers
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SENTRY CLIENT sentry_main CONFIG {
-        'dsn' = 'http://public@{{sentry_peer}}/1',
+        'dsn' = 'http://public@{{sentry_peer}}/private-project-route/1',
         'timeout_ms' = 1000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
@@ -553,6 +553,10 @@ Feature: Stalled peers
     And within "20s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
       """
       transient error: Sentry envelope request failed
+      """
+    And the last command output does not contain
+      """
+      private-project-route
       """
 
     Examples:
