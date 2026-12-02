@@ -4242,6 +4242,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_clickhouse_table_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "clickhouse-table-emitter-plan"
+invariant = "The plan a ClickHouse table emitter's connector opens with keeps the client's entries in their order, the table name with each part as written, and the exact MAX MESSAGES and MAX SIZE of its BATCH."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_clickhouse_table_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__rabbitmq__properties__bolero_rabbitmq_ingestor_plan/corpus"
 domain_version = 1
 features = []

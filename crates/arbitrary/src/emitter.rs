@@ -200,7 +200,9 @@ impl Arbitrary<'_> {
         EmitterBody::Values
     }
 
-    pub(crate) fn batch_policy(&mut self) -> EmitterBatchPolicy {
+    /// An emitter's `BATCH` policy: a message limit biased to its bounds and a size limit in any
+    /// unit.
+    pub fn batch_policy(&mut self) -> EmitterBatchPolicy {
         let messages = self
             .entropy
             .boundary_biased(1..=u64::from(BatchMessageLimit::MAX));
