@@ -922,7 +922,7 @@ mod tests {
         entropy: &mut Entropy<'_>,
         part_kinds: &[GeneratedPartKind],
     ) -> AdmittedKey {
-        if entropy.byte() % 4 == 0 {
+        if entropy.byte().is_multiple_of(4) {
             return AdmittedKey::Failed;
         }
         let mut parts = Vec::with_capacity(part_kinds.len());
@@ -1083,7 +1083,7 @@ mod tests {
                 };
                 let mut now_nanos = 1_000_i64;
                 for _ in 0..entropy.count(32) {
-                    if entropy.byte() % 3 == 0 {
+                    if entropy.byte().is_multiple_of(3) {
                         let advance = i64::from(entropy.byte() % 26);
                         now_nanos = now_nanos
                             .checked_add(advance)
