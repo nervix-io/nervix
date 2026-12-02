@@ -3411,7 +3411,7 @@ Prometheus server never answers such a sample, but another server that answers t
 The ingestor consumes it as a [decode rejection](#when-the-codec-refuses-a-payload) of its connector
 under `ON GENERAL ERROR`: it is counted in `nervix_ingestor_decode_rejections_total`, `DESCRIBE
 INGESTOR` shows it as the last decode rejection, such as `connector PROMETHEUS refused the payload:
-prometheus ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
+PROMETHEUS ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
 the samples beside it are delivered. The next poll reads it, and refuses it, again.
 
 `WIRE JSON` declares no nested object, so a codec that reads a label is a JAQ codec, as in the
@@ -3445,7 +3445,7 @@ so its instant stays a gap in the series, and the next query that succeeds clear
 the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query runs:
 
 - A failure a later query can get past is the ingestor's transient error, in the form
-  `transient error: failed to read from prometheus ingestor: <failure>`. The next query runs at the
+  `transient error: failed to read from PROMETHEUS ingestor: <failure>`. The next query runs at the
   next due instant.
 - A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
   answers every query the same way until then, so the next one first waits the longest wait of the
