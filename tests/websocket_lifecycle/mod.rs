@@ -20,6 +20,7 @@ use crate::common::websocket_close::reply_to_close;
 
 mod bounds;
 mod idle_resume;
+mod outcomes;
 mod peer;
 mod pings;
 mod signaling;
@@ -120,10 +121,12 @@ async fn peer_receives_close(world: &mut ScenarioWorld) {
             | PeerEvent::SignalingCompleted(_)
             | PeerEvent::ReceivedPing(_)
             | PeerEvent::UnreadConnectionEnded(_)
-            | PeerEvent::UnreadConnectionReplayed(_) => {
+            | PeerEvent::UnreadConnectionReplayed(_)
+            | PeerEvent::RefusedUpgrade(_)
+            | PeerEvent::RejectedSignaling(_) => {
                 panic!(
-                    "the lifecycle peer reports neither subprotocol offers, pings nor unread \
-                     connections"
+                    "the lifecycle peer reports neither subprotocol offers, pings, unread \
+                     connections nor refused clients"
                 )
             }
         }
