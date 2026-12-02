@@ -69,8 +69,9 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, MQTT_MAXIMUM_PACKET_BYTES, MqttBroker, MqttClientConfig,
-    MqttQos, MqttSession,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalOutcomeDeclaration,
+    ExternalResponseCode, IngestorDeclaration, MQTT_MAXIMUM_PACKET_BYTES,
+    MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE, MqttBroker, MqttClientConfig, MqttQos, MqttSession,
 };
 use nervix_primitives::{
     sync::{
@@ -89,6 +90,7 @@ use thiserror::Error;
 
 use crate::topic::{
     MqttDefaultClientId, client_options::MqttClientOptions, connection::MqttConnectionError,
+    reason_byte,
 };
 
 /// Admission releases or copies a packet's frame bytes before the client decodes another packet.
@@ -121,8 +123,10 @@ pub enum MqttTopicIngestorError {
     Connect,
     #[error("failed to subscribe MQTT ingestor")]
     Subscribe,
-    #[error("the MQTT broker refused the subscription")]
-    SubscriptionRefused,
+    #[error("the MQTT broker refused the subscription: {reasons:?}")]
+    SubscriptionRefused { reasons: Vec<SubscribeReasonCode> },
+    #[error("the MQTT broker does not support shared subscriptions")]
+    SharedSubscriptionsNotSupported,
     #[error(
         "the {connector} broker granted QOS {granted} below requested QOS {requested}",
         connector = ConnectorKind::Mqtt,
@@ -170,6 +174,46 @@ pub enum MqttTopicIngestorError {
 type MqttTopicIngestorResult<T> = Result<T, Report<MqttTopicIngestorError>>;
 
 impl MqttTopicIngestorError {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(
+            outcome,
+            reason = "the broker's setup answer or capability selects the ingestor's retry class"
+        )
+    )]
+    fn resume_outcome(error: &Report<Self>) -> ConnectorOutcome {
+        match error.current_context() {
+            Self::SharedSubscriptionsNotSupported => MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE.outcome,
+            Self::SubscriptionRefused { reasons } => {
+                // This instance asks for one filter, which leaves one SUBACK reason.
+                let [reason] = reasons.as_slice() else {
+                    return ConnectorOutcome::Transient;
+                };
+                let Some(code) = reason_byte(*reason) else {
+                    return ConnectorOutcome::Transient;
+                };
+                ExternalOutcomeDeclaration::outcome_of(
+                    nervix_models::MqttTopicIngestor::EXTERNAL_OUTCOMES,
+                    ExternalResponseCode::Number(code.into()),
+                )
+                .unwrap_or(ConnectorOutcome::Transient)
+            }
+            _ => match error.downcast_ref::<MqttConnectionError>() {
+                Some(connection) => connection.outcome(),
+                None => ConnectorOutcome::Transient,
+            },
+        }
+    }
+
+    fn report_resume(error: Report<Self>) -> Report<IngestorError> {
+        let context = if Self::resume_outcome(&error) == ConnectorOutcome::Misconfiguration {
+            IngestorError::Misconfigured { connector: MQTT }
+        } else {
+            IngestorError::Resume { connector: MQTT }
+        };
+        error.change_context(context)
+    }
+
     /// The typed cause of a connection the client's event loop ended with `error`.
     fn lost_connection(error: ConnectionError) -> Report<Self> {
         MqttConnectionError::report(error).change_context(Self::Receive)
@@ -458,6 +502,15 @@ impl UnstartedConnection {
             nervix_primitives::task::consume_budget().await;
             match self.eventloop.poll().await {
                 Ok(Event::Incoming(Incoming::ConnAck(connack))) => {
+                    // Every ingestor uses a shared subscription. An absent capability means that
+                    // the broker supports it. A zero means sending SUBSCRIBE would be an error.
+                    if let Some(properties) = connack.properties
+                        && properties.shared_subscription_available == Some(0)
+                    {
+                        return Err(Report::new(
+                            MqttTopicIngestorError::SharedSubscriptionsNotSupported,
+                        ));
+                    }
                     return Ok(connack.session_present);
                 }
                 Ok(Event::Incoming(_) | Event::Outgoing(_) | Event::Auth(_)) => {}
@@ -488,8 +541,11 @@ impl UnstartedConnection {
                     // One SUBSCRIBE requests exactly this one filter.
                     let [SubscribeReasonCode::Success(granted)] = suback.return_codes.as_slice()
                     else {
-                        return Err(Report::new(MqttTopicIngestorError::SubscriptionRefused)
-                            .attach_printable(format!("{suback:?}")));
+                        let answer = format!("{suback:?}");
+                        return Err(Report::new(MqttTopicIngestorError::SubscriptionRefused {
+                            reasons: suback.return_codes,
+                        })
+                        .attach_printable(answer));
                     };
                     if *granted < qos {
                         let requested = match qos {
@@ -1213,7 +1269,7 @@ impl IngestorConnector for MqttTopicIngestor {
                 self.plan
                     .retire(host, self.instance_index)
                     .await
-                    .change_context(IngestorError::Resume { connector: MQTT })?;
+                    .map_err(MqttTopicIngestorError::report_resume)?;
                 // Keep retirement debt through the cancellable connection phase, until its
                 // subscription exchange is published below. A cancelled replacement may have
                 // left another empty persistent session behind.
@@ -1225,7 +1281,7 @@ impl IngestorConnector for MqttTopicIngestor {
             let session_present = connection
                 .connect()
                 .await
-                .change_context(IngestorError::Resume { connector: MQTT })?;
+                .map_err(MqttTopicIngestorError::report_resume)?;
             if session_present {
                 // Broker-only resume keeps its accepted grant and queued QoS publishes, without
                 // allocating another outbound packet identifier.
@@ -1246,12 +1302,12 @@ impl IngestorConnector for MqttTopicIngestor {
                 Err(error) => {
                     self.connection = match error.downcast_ref::<MqttTopicIngestorError>() {
                         Some(
-                            MqttTopicIngestorError::SubscriptionRefused
+                            MqttTopicIngestorError::SubscriptionRefused { .. }
                             | MqttTopicIngestorError::SubscriptionDowngraded { .. },
                         ) => MqttIngestorConnection::RetiringSubscription,
                         _ => self.phase_after_lost_setup(),
                     };
-                    return Err(error.change_context(IngestorError::Resume { connector: MQTT }));
+                    return Err(MqttTopicIngestorError::report_resume(error));
                 }
             };
             self.install_connection(connection);

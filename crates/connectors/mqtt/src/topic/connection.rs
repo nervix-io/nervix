@@ -44,8 +44,9 @@ use error_stack::Report;
 use nervix_dns::{
     DnsLookupError, DnsLookupFailure, DnsLookupReport, DnsResolver, LookupShare, OperationBudget,
 };
+use nervix_models::{ConnectorOutcome, MqttConnectRefusal};
 use nervix_primitives::{net::TcpStream, time::timeout};
-use rumqttc::{ConnectionError, MqttOptions, NetworkOptions};
+use rumqttc::{ConnectReturnCode, ConnectionError, MqttOptions, NetworkOptions};
 use thiserror::Error;
 
 /// Why an MQTT client's event loop could not connect to its broker, or lost the connection.
@@ -67,6 +68,45 @@ pub enum MqttConnectionError {
 }
 
 impl MqttConnectionError {
+    /// Classifies a typed CONNACK refusal for both ends of the connector. A connection that
+    /// failed without a declared broker answer follows its ordinary retry policy.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(
+            outcome,
+            reason = "the broker's typed connection refusal selects the declared retry class"
+        )
+    )]
+    pub(super) fn outcome(&self) -> ConnectorOutcome {
+        let Self::Driver(ConnectionError::ConnectionRefused(reason)) = self else {
+            return ConnectorOutcome::Transient;
+        };
+        let refusal = match reason {
+            ConnectReturnCode::ProtocolError => MqttConnectRefusal::ProtocolError,
+            ConnectReturnCode::RefusedProtocolVersion
+            | ConnectReturnCode::UnsupportedProtocolVersion => {
+                MqttConnectRefusal::UnsupportedProtocolVersion
+            }
+            ConnectReturnCode::BadClientId | ConnectReturnCode::ClientIdentifierNotValid => {
+                MqttConnectRefusal::ClientIdentifierNotValid
+            }
+            ConnectReturnCode::BadUserNamePassword => MqttConnectRefusal::BadUserNamePassword,
+            ConnectReturnCode::NotAuthorized => MqttConnectRefusal::NotAuthorized,
+            ConnectReturnCode::ServerUnavailable | ConnectReturnCode::ServiceUnavailable => {
+                MqttConnectRefusal::ServerUnavailable
+            }
+            ConnectReturnCode::ServerBusy => MqttConnectRefusal::ServerBusy,
+            ConnectReturnCode::Banned => MqttConnectRefusal::Banned,
+            ConnectReturnCode::BadAuthenticationMethod => {
+                MqttConnectRefusal::BadAuthenticationMethod
+            }
+            ConnectReturnCode::QuotaExceeded => MqttConnectRefusal::QuotaExceeded,
+            ConnectReturnCode::ConnectionRateExceeded => MqttConnectRefusal::ConnectionRateExceeded,
+            _ => return ConnectorOutcome::Transient,
+        };
+        refusal.outcome()
+    }
+
     /// The failure the driver reported as `error`. A failed lookup of the broker host is found
     /// among its causes, where the socket connector left it, and keeps the resolver's own error
     /// beneath it.

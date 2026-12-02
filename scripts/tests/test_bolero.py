@@ -517,6 +517,7 @@ class InventoryTests(unittest.TestCase):
             "http-poll-response-headers",
             "http-emitter-requests",
             "mqtt-ingestor-plan",
+            "mqtt-broker-outcomes",
             "mqtt-publish-packets",
             "mqtt-publish-properties",
             "mqtt-publish-metadata",

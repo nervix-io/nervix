@@ -2547,6 +2547,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
+| External outcomes | `CONNACK ProtocolError`: misconfigured<br>`CONNACK UnsupportedProtocolVersion`: misconfigured<br>`CONNACK ClientIdentifierNotValid`: misconfigured<br>`CONNACK BadUserNamePassword`: misconfigured<br>`CONNACK NotAuthorized`: misconfigured<br>`CONNACK ServerUnavailable`: transient<br>`CONNACK ServerBusy`: transient<br>`CONNACK Banned`: misconfigured<br>`CONNACK BadAuthenticationMethod`: misconfigured<br>`CONNACK QuotaExceeded`: transient<br>`CONNACK ConnectionRateExceeded`: transient<br>`CONNACK shared subscriptions unavailable`: misconfigured<br>`135`: misconfigured<br>`151`: transient<br>`158`: misconfigured |
 | Buffers | each raw MQTT frame, whose protocol bound every CONNECT advertises as its Maximum Packet Size; one packet is decoded before admission: at most 268435460 bytes; when full, its peer, told this capacity, discards what does not fit instead of sending it<br>each admitted publish including its packet headers, copied out of raw framing: set by max_packet_size, 10240 bytes when omitted; when full, drops and counts what does not fit<br>ACK-mode QoS 1/2 outcomes in the packet-ordered read-ahead queue: set by the Receive Maximum every CONNECT advertises, ACK PARALLEL MAX or 1 under ACK SEQUENTIAL plus node setting mqtt-read-ahead-headroom up to 65,535; when full, holds back what fills it<br>ACK-mode QoS 0 outcomes alongside the reserved acknowledged capacity in the same packet-ordered read-ahead queue: set by node setting `--mqtt-read-ahead-headroom`; when full, drops and counts what does not fit<br>NO ACK outcomes in the packet-ordered read-ahead queue: set by node setting `--mqtt-read-ahead-headroom`; when full, holds back what fills it<br>the next classified packet outcome held for room in read-ahead: at most 1 outcome; when full, holds back what fills it<br>a deferred or in-progress size rejection retained across reads: at most 1 discard; when full, holds back what fills it<br>SUBSCRIBE, PUBACK and PUBREC requests for the connection: set by the Receive Maximum, or 1 under NO ACK; when full, holds back what fills it |
 | Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>SUBACK: unbounded<br>retire a refused or downgraded subscription, or a session its preceding input left with another subscription, before subscribing: driver default, 5 s<br>ordinary and oversized-discard acknowledgements written to the connection: client key `keep_alive_ms`; one interval of it, or of the broker's Server Keep Alive; 60 s when omitted<br>a silent connection: client key `keep_alive_ms`; two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 s when omitted |
 | Driver limits | A publish above the admission bound is acknowledged before it is counted as oversized; its topic, payload and properties never enter read-ahead. The raw framing bound is MQTT's protocol maximum, separate from the admission bound.<br>ACK-mode QoS 0 overflow is counted immediately and never consumes an acknowledged outcome's reserved capacity. An oversized QoS 0 publish refused here counts as overflow only. NO ACK retains backpressure. |
@@ -2578,10 +2579,12 @@ of their own, and `CREATE MQTT CLIENT` refuses any key it does not declare:
 | `max_packet_size` | The largest complete publish, in bytes, an ingestor admits; see the oversized publishes below. From 1 through 268,435,460, `10240` when omitted. Emitters do not read it. |
 | `tls_ca_file`, `tls_cert_file`, `tls_key_file` | The TLS files of an `mqtts` connection, refused with `mqtt`. An `mqtts` client requires `tls_ca_file`, its only trust root, and writes the certificate and key together. |
 
-A broker that refuses a client's credentials, or a client that writes none to a broker requiring
-them, refuses its connection. The ingestor reports the broker's reason as its transient error, such
-as ``Connection refused, return code: `BadUserNamePassword` ``, and connects again on its
-[retry cadence](#retry-cadence); it never subscribes meanwhile.
+If a broker refuses the client's credentials or protocol, `DESCRIBE INGESTOR` shows
+`misconfigured` and the broker's reason, such as
+``Connection refused, return code: `BadUserNamePassword` ``. The ingestor waits the maximum delay
+on its [retry cadence](#retry-cadence) from the first refusal. It also reports `misconfigured` when
+the broker says shared subscriptions are unavailable or refuses a subscription for lack of
+permission. The ingestor stays unready until it has a valid subscription.
 
 Every `CONNECT` asks the broker for the client's `keep_alive_ms`. A broker that supplies a Server
 Keep Alive in `CONNACK` replaces it for that connection. The connection pings its broker after one

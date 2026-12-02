@@ -4557,6 +4557,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/mqtt/src/topic/__fuzz__/topic__tests__bolero_mqtt_broker_reasons_keep_the_code_and_outcome/corpus"
+domain_version = 1
+features = []
+id = "mqtt-broker-outcomes"
+invariant = "The MQTT driver's rejected PUBACK and PUBREC reason codes, failed PUBCOMP and connection refusals round trip with the same reason and declared outcome. A publish failure retains the typed cause and the original decimal code."
+manifest = "Cargo.toml"
+max_input_bytes = 8
+package = "nervix-connector-mqtt"
+random_iterations = 128
+source = "crates/connectors/mqtt/src/topic/mod.rs"
+test = "topic::tests::bolero_mqtt_broker_reasons_keep_the_code_and_outcome"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/mqtt/src/topic/__fuzz__/topic__tests__bolero_measured_packets_are_the_bytes_the_client_writes/corpus"
 domain_version = 2
 features = []

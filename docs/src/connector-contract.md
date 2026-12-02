@@ -241,7 +241,7 @@ Every public method of a handle hands over one service:
 
 | Service | Handle methods | Side | What it is |
 | --- | --- | --- | --- |
-| `status` | `record_transient_error`, `clear_transient_error`, `report_error` | Both | The transient status the entity shows and the error events it reports. A connector publishes beside the host task that drives it, and each withdraws only what it published: a read that succeeds never hides a connection its connector still reports lost, and a connector that recovers never clears its host's failure. |
+| `status` | `record_transient_error`, `clear_transient_error`, `report_error`. Emitters can also report `record_misconfiguration` and withdraw their status with `clear_connector_error`. | Both | The failure status the entity shows and the error events it reports. A connector publishes beside the host task that drives it, and each withdraws only what it published. A successful read leaves a connector's separate connection failure visible. A connector that recovers withdraws its own status. |
 | `readiness` | `mark_ready`, `mark_unready` | Emitter | The readiness of the exact emitter instance. |
 | `executor` | `executor` | Both | The node's bounded executor, as [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) describes. |
 | `dns` | `dns` | Both | The node's resolver, through which a connector dials every host it names. |
@@ -2462,6 +2462,14 @@ registry lookup, allocation or wait. Prometheus keeps the same local series acro
 [Ingestor intake and payload
 handling](metrics-and-observability.md#ingestor-intake-and-payload-handling) lists this counter and
 the other intake observations.
+
+Both MQTT topic entities classify the driver's typed `CONNACK` refusal through the connection
+outcomes in the vocabulary. Refused credentials or an unsupported protocol are misconfigurations.
+The retained emitter client reports these through its host and counts the refused connection as a
+misconfigured transport open. The ingestor reports a misconfiguration through its resume. When a
+broker explicitly advertises that shared subscriptions are unavailable, the ingestor refuses that
+connection before sending `SUBSCRIBE`. A `SUBACK` that refuses permission or shared subscriptions
+also reports a misconfiguration. Each misconfiguration retries at the applicable maximum delay.
 
 Every MQTT subscription checks the successful `SUBACK` grant against its declared QoS before
 publishing readiness, including under `NO ACK`. A lower grant is

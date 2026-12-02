@@ -1352,14 +1352,16 @@ connection wrote nothing for a keep-alive interval fails as
 ingestor read acknowledges an oversized publish: they remain beneath `IngestorError::Read`, and the
 ingestor drops the connection. A successfully acknowledged oversized publish is an ordinary
 `IngestorBatch::Oversized` outcome, counted by the host without a diagnostic or codec rejection.
-An emitter's event
-loop records the connection error's message as the emitter's transient error, which
-`DESCRIBE EMITTER` shows, and reconnects on the emitter's retry policy. None rejects a record or
-acknowledges input. A QoS 1 or 2 publish keeps the driver's `ClientError` when the client refuses
-to take a record, and its `PublishNoticeError` when an answer leaves a record unresolved, beneath
-`EmitterWriteError::Publish`, each with the connector's description of the failure for the
-emitter's transient error. A missed `ACK TIMEOUT` is the confirmation window's
-`ConfirmationWindowError`, which the window describes the same way.
+An emitter's event loop records the connection error as transient or misconfigured according to the
+broker's typed answer. `DESCRIBE EMITTER` shows the reason. The ingestor reports a setup refusal
+beneath `IngestorError::Misconfigured`, including an explicit advertisement that the broker lacks
+shared subscriptions.
+
+A QoS 1 or 2 publish keeps the driver's `ClientError` when the client refuses to take a record and
+its `PublishNoticeError` when a broker answer leaves the record unresolved. A permission refusal
+uses `EmitterWriteError::Misconfigured` and retains its decimal reason code. Other unresolved
+publish failures use `EmitterWriteError::Publish`. A missed `ACK TIMEOUT` is the confirmation
+window's `ConfirmationWindowError`.
 
 An MQTT broker's successful `SUBACK` with a grant below the requested QoS fails readiness with
 `MqttTopicIngestorError::SubscriptionDowngraded { requested, granted }` beneath

@@ -1858,7 +1858,7 @@ feature = "tests/features/runtime/mqtt_client_keys.feature"
 id = "scenario.mqtt-client-credentials-refused"
 invariant = "An MQTT client that writes no credentials to a broker requiring them never subscribes or publishes, and its source and emitter keep reporting the broker's refusal while they connect again."
 invocation = "scenarios"
-scenario = "The broker refuses an MQTT client without credentials, and its source and emitter report the refusal"
+scenario = "Both MQTT connectors report <authentication> as misconfigured"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3534,7 +3534,7 @@ feature = "tests/features/runtime/mqtt_client_keys.feature"
 id = "stress.mqtt-client-credentials-refused"
 invariant = "An MQTT client that writes no credentials to a broker requiring them never subscribes or publishes, and its source and emitter keep reporting the broker's refusal while they connect again."
 invocation = "stress-scenarios"
-scenario = "The broker refuses an MQTT client without credentials, and its source and emitter report the refusal"
+scenario = "Both MQTT connectors report <authentication> as misconfigured"
 selections = ["deloxide-stress"]
 
 [[workload]]

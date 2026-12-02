@@ -14,8 +14,8 @@ use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, EmitterBoundedExecution, EmitterEventReporter,
     EmitterGeneralErrorHandler, EmitterHost, EmitterNameResolution, EmitterOutwardTls,
     EmitterPayloadMeasurement, EmitterPayloadObserver, EmitterRecordAcknowledgements,
-    EmitterStagingDirectory, EmitterTaskEnd, EmitterTransientErrorStatus, OutwardTlsPolicy,
-    PooledClient, PooledClientLease, UndeclaredConnectorEvent,
+    EmitterStagingDirectory, EmitterTaskEnd, EmitterTransientErrorStatus, HostServiceError,
+    OutwardTlsPolicy, PooledClient, PooledClientLease, UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
@@ -34,6 +34,8 @@ pub struct EmitterHostObservations {
     pub events: BTreeMap<ConnectorEvent, u64>,
     /// The transient status the emitter shows now, as `DESCRIBE EMITTER` would.
     pub transient_error: Option<String>,
+    /// The retained client's configuration failure, if it reported one.
+    pub misconfiguration: Option<String>,
     /// Every error event the emitter reported, in order.
     pub reported_errors: Vec<String>,
     /// Every failure the emitter handed to the node's general error policy, in order.
@@ -200,7 +202,29 @@ impl EmitterTransientErrorStatus for FakeEmitterHost {
         )
     )]
     fn record_transient_error(&self, reason: String, _retry_after: Duration) {
-        self.observations.lock().transient_error = Some(reason);
+        let mut observations = self.observations.lock();
+        observations.transient_error = Some(reason);
+        observations.misconfiguration = None;
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one native emitter observation log",
+            bound = "one synchronous status replacement; no guard crosses await",
+            reason = "the harness records the retained client's configuration failure"
+        )
+    )]
+    fn record_misconfiguration(
+        &self,
+        reason: String,
+        _retry_after: Duration,
+    ) -> error_stack::Result<(), HostServiceError> {
+        let mut observations = self.observations.lock();
+        observations.transient_error = None;
+        observations.misconfiguration = Some(reason);
+        Ok(())
     }
 
     #[cfg_attr(
@@ -213,7 +237,9 @@ impl EmitterTransientErrorStatus for FakeEmitterHost {
         )
     )]
     fn clear_transient_error(&self) {
-        self.observations.lock().transient_error = None;
+        let mut observations = self.observations.lock();
+        observations.transient_error = None;
+        observations.misconfiguration = None;
     }
 }
 
