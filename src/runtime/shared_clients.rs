@@ -2,8 +2,8 @@
 //!
 //! Layer: data plane.
 //! Owns: the pooled-client service of the emitter host: the instance behind each named client on
-//! this node, whatever connector opened it, the interest its local users hold in it, and the wait
-//! a user publishes between asking for a connection and being handed one.
+//! this node, whatever connector opened it, the interest its local users hold in it, its optional
+//! minimum-connection maintenance, and the wait a user publishes while borrowing a connection.
 //! Depends on: the vocabulary that names a domain, a client and a connector, the declared pool
 //! bounds, the resolved client configuration, and the connector contract's pooled client, through
 //! which a connector crate says how its client opens.
@@ -35,7 +35,7 @@ use nervix_connector::{
     ClientResourceMounts, PooledClient, PooledClientHost, PooledClientWaits, ResolvedClientConfig,
 };
 use nervix_models::{ClientPoolBounds, ConnectorKind};
-use nervix_primitives::collections::dash_map::Entry;
+use nervix_primitives::{collections::dash_map::Entry, task::spawn};
 use url::Url;
 
 use super::*;
@@ -110,6 +110,8 @@ pub(in crate::runtime) enum SharedClientError {
 
 /// One named client's instance on this node, together with everything it needs to stay usable.
 pub(in crate::runtime) struct SharedClient {
+    /// The one maintenance task the host runs for a driver that needs help filling its minimum.
+    _maintenance: Option<AbortOnDropHandle<()>>,
     /// The pooled client its connector opened, behind the type only that connector's crate and
     /// the composition root name: the shared `Arc` of its [`PooledClient`].
     instance: Box<dyn Any + Send + Sync>,
@@ -336,7 +338,20 @@ impl Runtime {
         let pooled = K::open(config, bounds, &host)
             .await
             .change_context_lazy(unopened)?;
+        let maintenance = match pooled.minimum_maintenance() {
+            Some(work) => {
+                let mounts = resolved.mounts.clone();
+                let task = spawn(async move {
+                    // Aborting is asynchronous. Keep the paths alive until the work actually ends.
+                    let _mounts = mounts;
+                    work.await;
+                });
+                Some(AbortOnDropHandle::new(task))
+            }
+            None => None,
+        };
         Ok(StdArc::new(SharedClient {
+            _maintenance: maintenance,
             instance: Box::new(Arc::new(pooled)),
             _mounts: resolved.mounts.clone(),
         }))
@@ -456,6 +471,93 @@ mod tests {
         )
     }
 
+    #[derive(Default)]
+    struct MaintenanceSignals {
+        scheduled: AtomicUsize,
+        started: Notify,
+        finished: Notify,
+        stopped: AtomicBool,
+    }
+
+    struct RunningMaintenance(Arc<MaintenanceSignals>);
+
+    impl Drop for RunningMaintenance {
+        fn drop(&mut self) {
+            self.0.stopped.store(true, Ordering::SeqCst);
+            self.0.finished.notify_one();
+        }
+    }
+
+    #[derive(Default)]
+    struct MaintainedPool {
+        signals: Arc<MaintenanceSignals>,
+    }
+
+    #[async_trait::async_trait]
+    impl PooledClient for MaintainedPool {
+        const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
+        type OpenError = FakePooledClientError;
+
+        async fn open(
+            _config: &[ClientConfigEntry],
+            _bounds: ClientPoolBounds,
+            _host: &PooledClientHost,
+        ) -> Result<Self, Report<Self::OpenError>> {
+            Ok(Self::default())
+        }
+
+        fn minimum_maintenance(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+            self.signals.scheduled.fetch_add(1, Ordering::SeqCst);
+            let signals = self.signals.clone();
+            Some(async move {
+                let _running = RunningMaintenance(signals.clone());
+                signals.started.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn shared_pool_maintenance_ends_with_its_last_lease() {
+        let runtime = Runtime::new();
+        let domain = domain("pool_wait");
+        let spec = client("database", &[]);
+        let bounds = ClientPoolBounds::new(1, nonzero_ext::nonzero!(1u32))
+            .assured("the maintenance pool has a fixed size of one");
+        let first = runtime
+            .lease_shared_client::<MaintainedPool>(&domain, &spec, bounds)
+            .await
+            .assured("the first emitter starts the shared pool");
+        let second = runtime
+            .lease_shared_client::<MaintainedPool>(&domain, &spec, bounds)
+            .await
+            .assured("the second emitter takes its own lease on that pool");
+
+        assert!(Arc::ptr_eq(&first.pooled, &second.pooled));
+        let pooled = first.pooled.clone();
+        let signals = &pooled.signals;
+        let bound = Duration::from_secs(30);
+        nervix_primitives::time::timeout(bound, signals.started.notified())
+            .await
+            .assured("the host runs the shared pool's maintenance");
+        assert_eq!(signals.scheduled.load(Ordering::SeqCst), 1);
+
+        drop(first);
+        assert!(!signals.stopped.load(Ordering::SeqCst));
+        drop(second);
+
+        nervix_primitives::time::timeout(bound, signals.finished.notified())
+            .await
+            .assured("dropping the last lease stops its maintenance task");
+        assert!(signals.stopped.load(Ordering::SeqCst));
+        assert!(
+            !runtime
+                .inner
+                .shared_clients
+                .contains_key(&client_key("database"))
+        );
+    }
+
     struct PendingPool;
 
     #[async_trait::async_trait]
@@ -557,7 +659,7 @@ mod tests {
                         .lease_shared_client::<OtherFakePooledClient>(&domain, &spec, bounds())
                         .await
                         .assured("the first writer opens the pool");
-                    let releasing = nervix_primitives::task::spawn(async move { drop(first) });
+                    let releasing = spawn(async move { drop(first) });
                     let joined = runtime
                         .lease_shared_client::<OtherFakePooledClient>(&domain, &spec, bounds())
                         .await

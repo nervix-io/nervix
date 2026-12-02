@@ -131,6 +131,14 @@ pub trait PooledClient: Send + Sync + Sized + 'static {
         bounds: ClientPoolBounds,
         host: &PooledClientHost,
     ) -> Result<Self, Report<Self::OpenError>>;
+
+    /// The maintenance the host runs when the driver cannot fill the declared minimum itself.
+    ///
+    /// Constructing the work neither starts it nor holds a lease. The host starts one task for
+    /// the shared instance, keeps it while a user holds a lease, and cancels it on final release.
+    fn minimum_maintenance(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        None::<std::future::Ready<()>>
+    }
 }
 
 /// The host's publication of one emitter's wait for a pooled connection.

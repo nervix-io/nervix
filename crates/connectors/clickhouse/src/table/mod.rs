@@ -382,7 +382,7 @@ impl ClickHouseTableEmitter {
                 connector: CLICKHOUSE,
             })
         };
-        let addr = client_config_value(config, "addr", "ClickHouse")
+        let addr = client_config_value(config, "addr", ConnectorKind::ClickHouse)
             .map_err(|error| invalid().attach_printable(error.to_string()))?;
         let request_timeout = ConfiguredDeadline::timeout(config)
             .change_context(EmitterOpenError::InvalidConfiguration {

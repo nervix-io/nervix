@@ -336,7 +336,10 @@ or a failed open releases that emitter's interest. An open failure keeps the con
 cause beneath `failed to open client '<name>'`, and a waiting or later emitter can attempt the open
 again. Each starting or running emitter keeps its own interest. The last release checks the count
 and removes the slot in one registry update, so an emitter that has already joined keeps the pool.
-When the last emitter leaves, the pool closes and releases its resource mounts.
+
+If the driver needs help reaching the declared minimum, its connector supplies the maintenance
+work with its validated interval. The host starts that work once per shared client and cancels it
+when the last emitter leaves. The maintenance task keeps its resource mounts until it ends.
 
 ### Host test fixtures
 
@@ -433,8 +436,13 @@ paths.
   ingestor and emitter entity names come from their vocabulary declarations. Configuration errors,
   transport and HTTP-client labels, metrics, logs, dataflow identifiers and `DESCRIBE` output
   derive their names from those sources. A required namespace or prefix is derived once and
-  reused, rather than introducing another spelling or case table. Protocol field names and
-  external configuration passed through to a driver retain their external contract.
+  reused, rather than introducing another spelling or case table. The contract's lookup of a
+  required client key, `client_config_value`, takes the client's `ConnectorKind`, so a key a
+  client leaves out is reported under that display; an endpoint's dispatch diagnostics name the
+  connector its `EndpointType` serves; and a dataflow graph's external nodes are named by the
+  referenced model kind, or by `ConnectorKind::Client` for the applications a client ingestor
+  serves. Protocol field names and external configuration passed through to a driver retain their
+  external contract.
 - **Typed causes until reporting.** A connector owns semantic error enums using `thiserror` and
   propagates context with `error-stack`. Preserve a driver's typed error beneath the connector's
   operation context instead of replacing it with its `Display` text. A cause that Nervix can
