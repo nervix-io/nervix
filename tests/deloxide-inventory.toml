@@ -18,6 +18,50 @@
 # longer acquires one is removed.
 
 [[invocation]]
+bound_seconds = 600
+concurrency = 1
+evidence = true
+id = "postgres-pool-wait"
+inputs = ["tests/features/runtime/client_pool_sharing.feature"]
+kind = "cucumber"
+package = "nervix-scenarios"
+selections = ["deloxide", "deloxide-order"]
+tags = ["@postgres_pool_wait"]
+target = "test:scenarios"
+
+[[invocation]]
+bound_seconds = 600
+concurrency = 1
+evidence = true
+id = "stress-postgres-pool-wait"
+inputs = ["tests/features/runtime/client_pool_sharing.feature"]
+kind = "cucumber"
+package = "nervix-scenarios"
+selections = ["deloxide-stress", "deloxide-stress-restore"]
+tags = ["@postgres_pool_wait"]
+target = "test:scenarios"
+
+[[workload]]
+coverage = "One node opens two emitters on a named Postgres client. A real table lock holds the pool's only connection while DESCRIBE and the wait metrics observe the second borrower. The pool registry, the driver checkout and SQL locks are outside Deloxide's tracked surface."
+examples = 1
+feature = "tests/features/runtime/client_pool_sharing.feature"
+id = "scenario.postgres-pool-wait"
+invariant = "Two emitters share one connection, and a borrower reports its wait and writes when the connection becomes available."
+invocation = "postgres-pool-wait"
+scenario = "A borrower waiting on a full pool reports the wait and recovers"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: The Postgres pool wait scenario exercises the shared lease, wait publication and completed write in both stress selections. The pool registry, the driver checkout and SQL locks are outside Deloxide's tracked surface."
+examples = 1
+feature = "tests/features/runtime/client_pool_sharing.feature"
+id = "stress.postgres-pool-wait"
+invariant = "Two emitters share one connection, and a borrower reports its wait and writes when the connection becomes available."
+invocation = "stress-postgres-pool-wait"
+scenario = "A borrower waiting on a full pool reports the wait and recovers"
+selections = ["deloxide-stress", "deloxide-stress-restore"]
+
+[[invocation]]
 bound_seconds = 120
 evidence = true
 id = "rate-limit-store"

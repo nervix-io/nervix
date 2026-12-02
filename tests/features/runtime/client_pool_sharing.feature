@@ -61,7 +61,7 @@ Feature: Shared database client pools
       """
     And Postgres never reports more than 2 connections for application "nervix_shared_{{test_id}}"
 
-  @retained_task_handles @emitter_outcomes
+  @retained_task_handles @emitter_outcomes @postgres_pool_wait
   Scenario: A borrower waiting on a full pool reports the wait and recovers
     Given Postgres table "contended_pool_out_{{test_id}}" exists
     When these Plexus commands are executed
