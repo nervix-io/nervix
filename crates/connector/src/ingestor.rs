@@ -27,6 +27,7 @@ use std::{
     any::Any,
     fmt::Debug,
     future::Future,
+    net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
     time::Duration,
 };
@@ -962,6 +963,15 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     /// The signaling protocol the host compiled for this ingestor, for an entity that names one,
     /// as the shared value its connector reads.
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)>;
+    /// The address a listener of this node binds for the `configured` one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr;
 }
 
 struct IngestorHostInner {
@@ -1152,6 +1162,27 @@ impl IngestorHost {
                 HostServiceError::SignalingProtocolOfOtherConnector,
             )),
         }
+    }
+
+    /// The address a listener of this node binds for the `configured` one its client declares.
+    ///
+    /// A connector that binds a listener takes it once when it opens and binds it on every resume.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            listener,
+            reason = "hands over the address a listener of this node binds"
+        )
+    )]
+    pub fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr {
+        self.inner.services.listener_bind_addr(configured)
     }
 }
 

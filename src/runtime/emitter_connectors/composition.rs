@@ -69,12 +69,6 @@ pub(super) trait EmitterComposition: Sync {
     /// The input the host prepares for the connector.
     type Input: EmitterInput<Self>;
 
-    /// Refuses, while the emitter is built, a plan whose connector can already tell that it will
-    /// never open.
-    fn check(&self) -> EmitterRuntimeResult<()> {
-        Ok(())
-    }
-
     /// The handle the connector reaches its node through.
     fn host(
         &self,
@@ -281,9 +275,6 @@ where
 /// A start plan behind the one place its variant is selected.
 #[async_trait]
 pub(super) trait ComposedEmitter: Sync {
-    /// Refuses, while the emitter is built, a plan that can never open.
-    fn check(&self) -> EmitterRuntimeResult<()>;
-
     /// Opens the plan's connector for `unit`.
     async fn open(&self, unit: &EmitterUnit<'_>)
     -> EmitterRuntimeResult<Box<dyn EmitterConnector>>;
@@ -294,10 +285,6 @@ impl<P> ComposedEmitter for P
 where
     P: EmitterComposition,
 {
-    fn check(&self) -> EmitterRuntimeResult<()> {
-        EmitterComposition::check(self)
-    }
-
     async fn open(
         &self,
         unit: &EmitterUnit<'_>,

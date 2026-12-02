@@ -245,6 +245,7 @@ pub fn host_service(name: &str) -> bool {
             | "domain_offsets"
             | "executor"
             | "general_errors"
+            | "listener"
             | "metrics"
             | "pool"
             | "readiness"

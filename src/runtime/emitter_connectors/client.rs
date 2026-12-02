@@ -20,10 +20,6 @@ use super::{
 
 #[async_trait]
 impl ComposedEmitter for ClientConsumerEmitterPlan {
-    fn check(&self) -> EmitterRuntimeResult<()> {
-        Ok(())
-    }
-
     async fn open(
         &self,
         unit: &EmitterUnit<'_>,
