@@ -121,7 +121,7 @@ struct AcquisitionPass {
     report: Arc<Mutex<CompilerReport>>,
 }
 
-impl_lint_pass!(AcquisitionPass => [SYNC_ACQUISITION, LIFECYCLE_CALL, UNKNOWN_EFFECT, INVALID_CONTRACT, errors::BARE_ERROR_SIGNATURE, errors::DISCARDED_OUTCOME, errors::BARE_PANIC, errors::REPLACED_ERROR, errors::PARTIAL_REPORT_FIELD, architecture::MODEL_IN_DATA_PLANE, architecture::PARSER_DEPENDENCY, architecture::CLUSTER_AWAIT, architecture::NODE_IDENTITY, architecture::INSTALLED_STATE, architecture::STATE_CONTRACT, architecture::UNDECLARED_HOST_SERVICE, api::CLAMPED_ARITHMETIC, api::COMBINATOR_CONTROL_FLOW, branches::BRANCH_INVERSION, tunables::HIDDEN_TUNABLE]);
+impl_lint_pass!(AcquisitionPass => [SYNC_ACQUISITION, LIFECYCLE_CALL, UNKNOWN_EFFECT, INVALID_CONTRACT, errors::BARE_ERROR_SIGNATURE, errors::DISCARDED_OUTCOME, errors::BARE_PANIC, errors::REPLACED_ERROR, errors::PARTIAL_REPORT_FIELD, architecture::MODEL_IN_DATA_PLANE, architecture::PARSER_DEPENDENCY, architecture::CONNECTOR_DEPENDENCY, architecture::CLUSTER_AWAIT, architecture::NODE_IDENTITY, architecture::INSTALLED_STATE, architecture::STATE_CONTRACT, architecture::UNDECLARED_HOST_SERVICE, api::CLAMPED_ARITHMETIC, api::COMBINATOR_CONTROL_FLOW, branches::BRANCH_INVERSION, tunables::HIDDEN_TUNABLE]);
 
 /// Why a span has no authored source location.
 enum Exclusion {
@@ -513,6 +513,17 @@ impl<'tcx> LateLintPass<'tcx> for AcquisitionPass {
             if let rustc_hir::ItemKind::Use(tree) = item.kind {
                 self.imports(cx, &tree, item.hir_id(), item.span);
             }
+            if let rustc_hir::ItemKind::ExternCrate(..) = item.kind
+                && let Some(krate) = cx.tcx.extern_mod_stmt_cnum(item.owner_id.def_id)
+            {
+                self.architecture.reference(
+                    cx,
+                    item.hir_id(),
+                    item.span,
+                    krate.as_def_id(),
+                    &mut self.flow,
+                );
+            }
         }
         if let rustc_hir::ItemKind::Use(tree) = item.kind {
             self.validate_imports(cx, &tree);
@@ -858,6 +869,7 @@ impl Callbacks for Analysis {
                 errors::PARTIAL_REPORT_FIELD,
                 architecture::MODEL_IN_DATA_PLANE,
                 architecture::PARSER_DEPENDENCY,
+                architecture::CONNECTOR_DEPENDENCY,
                 architecture::CLUSTER_AWAIT,
                 architecture::NODE_IDENTITY,
                 architecture::INSTALLED_STATE,
@@ -1009,6 +1021,7 @@ fn main() -> anyhow::Result<()> {
                 "-Wnervix::partial_report_field",
                 "-Wnervix::model_in_data_plane",
                 "-Wnervix::parser_dependency",
+                "-Wnervix::connector_dependency",
                 "-Wnervix::cluster_await",
                 "-Wnervix::node_identity",
                 "-Wnervix::installed_state",

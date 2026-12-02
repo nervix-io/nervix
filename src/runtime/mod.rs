@@ -76,10 +76,10 @@ use nervix_models::{
     OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
     RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
     RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ResourceId, ResourceName, RetryPolicy, RouteConstruction,
-    SchemaFingerprint, SignalingProtocolName, SignalingWireFormat, StructuredMessageError,
-    SubscriptionName, Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy,
-    WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope, message_error_scope,
+    ResolvedParametrizerPartitions, ResourceId, ResourceName, RouteConstruction, SchemaFingerprint,
+    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
+    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateResetScope, message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(

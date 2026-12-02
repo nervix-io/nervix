@@ -1732,8 +1732,9 @@ mod tests {
         }];
         let mapping = crate::emitter_start_plan::MappedValuesPlan::decide(
             &emitter,
-            "ClickHouse",
-            "clickhouse",
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
             &values,
         )
         .assured("the fixture maps its integer input unchanged");

@@ -403,6 +403,8 @@ pub const ALLOWED: &[&str] = &[
     "api_allowed",
     "api_expected",
     "architecture_allowed",
+    "architecture_connector",
+    "architecture_connector_allowed",
     "architecture_expected",
     "architecture_foreign",
     "architecture_metadata",

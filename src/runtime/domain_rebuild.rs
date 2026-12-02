@@ -416,23 +416,6 @@ impl Runtime {
         let resource_plans = &revision.resources;
         let entrypoints = &revision.entrypoints;
         let emitter_plans = &revision.emitters;
-        for plan in entrypoints.ingestors() {
-            // A client ingestor's window and durations are already typed in its plan.
-            let Some(acknowledgement) = plan.transport_acknowledgement() else {
-                continue;
-            };
-            if let Err(report) =
-                Self::parse_ingest_acknowledgement(domain, &plan.ingestor.name, acknowledgement)
-            {
-                self.record_ingestor_transient_error(
-                    domain,
-                    &plan.ingestor.name,
-                    plan.ingestor.unit,
-                    format!("{report:#}"),
-                );
-                return Err(report.change_context(build()));
-            }
-        }
         for (processor, wasm) in &resource_plans.wasm {
             Box::pin(self.prepare_wasm_module(&wasm.module))
                 .await
