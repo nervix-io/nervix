@@ -31,6 +31,7 @@ nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
+rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde_json = { workspace = true }
 shuttle = { workspace = true, optional = true }
@@ -55,3 +56,4 @@ nervix-primitives = { workspace = true, features = ["test-util"] }
 nervix-test-environment = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+tokio-rustls = { workspace = true }

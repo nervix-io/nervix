@@ -17,7 +17,7 @@
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_execution::ChargedBytes;
+use nervix_execution::{ChargedBytes, Executor};
 
 use super::{SnapshotStaging, SnapshotStagingError, StagedArtifact};
 
@@ -113,17 +113,19 @@ impl StagedPieces {
         self.pieces.extend(other.pieces);
     }
 
-    /// Concatenate every piece, in order, into one artifact. Each piece is released as soon as it
+    /// Concatenate every piece, in order, into one artifact, reading the pieces back through
+    /// `executor`, which may draw from its caller's allowance. Each piece is released as soon as it
     /// has been copied.
-    pub(crate) async fn concatenate(self) -> Result<StagedArtifact, Report<SnapshotStagingError>> {
+    pub(crate) async fn concatenate(
+        self,
+        executor: &Executor,
+    ) -> Result<StagedArtifact, Report<SnapshotStagingError>> {
         let mut writer = self.staging.try_stage(self.length).await?;
+        let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
         for piece in self.pieces {
             nervix_primitives::task::consume_budget().await;
-            let mut reader = piece.open_reader().await?;
-            while let Some(chunk) = reader
-                .next_chunk(self.staging.executor.limits().bulk_chunk_bytes.as_u64())
-                .await?
-            {
+            let mut reader = piece.open_reader_with(executor).await?;
+            while let Some(chunk) = reader.next_chunk(chunk_bytes).await? {
                 nervix_primitives::task::consume_budget().await;
                 writer.write_chunk(chunk).await?;
             }
@@ -139,7 +141,7 @@ impl StagedPieces {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
+    use nervix_execution::{ExecutionConfig, MemoryClass};
 
     use super::*;
     use crate::runtime::snapshot_staging::SnapshotStagingLimits;
@@ -196,7 +198,10 @@ mod tests {
             first.length(),
             u64::try_from(expected.len()).assured("fits")
         );
-        let artifact = first.concatenate().await.assured("the pieces concatenate");
+        let artifact = first
+            .concatenate(&executor)
+            .await
+            .assured("the pieces concatenate");
         assert_eq!(
             artifact.length(),
             u64::try_from(expected.len()).assured("fits")
@@ -270,10 +275,60 @@ mod tests {
             .stage(charged(&executor, b"again".to_vec()).await)
             .await
             .assured("the piece stages again");
-        let artifact = pieces.concatenate().await.assured("the pieces concatenate");
+        let artifact = pieces
+            .concatenate(&executor)
+            .await
+            .assured("the pieces concatenate");
         assert_eq!(
             std::fs::read(artifact.path()).assured("the artifact reads"),
             b"keptagain"
         );
+    }
+
+    /// The copy reads within the share its operation holds. A class full but for that share never
+    /// makes it wait beside the share, where the operation's own bytes could be what it waits for.
+    #[nervix_primitives::test]
+    async fn pieces_concatenate_within_the_share_their_operation_holds() {
+        let directory = tempfile::tempdir().assured("the staging directory opens");
+        let executor = Executor::new(ExecutionConfig::default()).assured("default limits validate");
+        let staging = SnapshotStaging::new(
+            directory.path().to_path_buf(),
+            executor.clone(),
+            SnapshotStagingLimits::default(),
+        );
+        let copied = vec![5_u8; 150 * 1024];
+        let mut pieces = StagedPieces::new(staging);
+        pieces
+            .stage(charged(&executor, copied.clone()).await)
+            .await
+            .assured("a piece larger than one chunk stages");
+        let share = executor
+            .reserve_allowance(
+                MemoryClass::Bulk,
+                executor.limits().bulk_chunk_bytes.as_u64(),
+            )
+            .await
+            .assured("an untouched class grants one chunk");
+        let held = executor
+            .try_reserve(
+                MemoryClass::Bulk,
+                executor.memory(MemoryClass::Bulk).available_bytes(),
+            )
+            .assured("the test holds the class but the operation's share");
+
+        let artifact = nervix_primitives::time::timeout(
+            std::time::Duration::from_secs(20),
+            pieces.concatenate(&share),
+        )
+        .await
+        .expect("the copy draws its chunk from the share instead of waiting beside it")
+        .assured("the pieces concatenate");
+
+        assert_eq!(
+            std::fs::read(artifact.path()).assured("the artifact reads"),
+            copied
+        );
+        drop((share, held));
+        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
     }
 }

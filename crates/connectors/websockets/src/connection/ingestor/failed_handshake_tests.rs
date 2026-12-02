@@ -371,6 +371,10 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
             code: CloseCode::Policy,
             reason: "subscription refused".into(),
         }),
+        Some(CloseFrame {
+            code: CloseCode::Restart,
+            reason: "service restart".into(),
+        }),
         None,
     ] {
         let protocol = compiled(SignalingPlan {
@@ -414,7 +418,7 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
             answer, expected,
             "the reply echoes the exact status and reason"
         );
-        match expected {
+        match &expected {
             Some(frame) => {
                 let Some(WebsocketSignalingError::PeerClosed { code, reason }) =
                     report.downcast_ref::<WebsocketSignalingError>()
@@ -431,10 +435,14 @@ async fn a_peer_close_during_signaling_is_answered_before_the_connection_is_rele
                 Some(WebsocketSignalingError::PeerClosedWithoutStatus)
             )),
         }
-        assert!(matches!(
-            report.current_context(),
-            IngestorError::Resume { .. }
-        ));
+        let connector = WEBSOCKETS.keyword();
+        let context = match &expected {
+            Some(frame) if frame.code == CloseCode::Policy => {
+                IngestorError::Misconfigured { connector }
+            }
+            Some(_) | None => IngestorError::Resume { connector },
+        };
+        assert_eq!(*report.current_context(), context, "{expected:?}");
         assert!(ingestor.needs_resume());
         assert!(ingestor.pending.is_empty());
     }

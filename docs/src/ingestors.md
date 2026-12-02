@@ -3880,6 +3880,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`TLS failure`: misconfigured<br>`1008`: misconfigured<br>`1011`: transient<br>`1012`: transient<br>`1013`: transient |
 | Buffers | accepted signaling frames retained for ingestor reads: set by handshake_buffer_capacity messages (default 16), each at most max_message_size bytes; when full, holds back what fills it<br>one accepted frame waiting for handoff room: set by max_message_size bytes (default 67108864); when full, holds back what fills it<br>one data frame read while the host holds the ingestor's loop, which keeps the connection answering pings: set by max_message_size bytes (default 67108864); when full, holds back what fills it<br>the incoming message assembled by the transport: set by max_message_size bytes (default 67108864), with each frame bounded by max_frame_size bytes (default 16777216); when exceeded, fails the read and reconnects on the retry policy<br>outgoing frames the transport has not written yet: signaling messages, pings, pong replies and the Close: set by write_buffer_size bytes (default 131072), plus max_message_size bytes (default 67108864) or 125, whichever is larger, plus 14 bytes of frame header; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS and the opening upgrade: `connect_timeout_ms`; 30s when omitted<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame, including one catch-up response window after a missed client ping: `idle_timeout_ms`; when omitted, three ping_interval_ms intervals, or 30 s without configured pings<br>writing a configured ping: fixed 1s<br>close: fixed 1s |
 | Driver limits | The opening upgrade response carries at most 124 header fields, and at most 64 KiB arrives before its head ends; a larger response fails that connection attempt.<br>The response head arrives within 512 reads that, after the 64th, average at least 128 bytes; a peer that trickles it fails that connection attempt. |
@@ -4064,7 +4065,9 @@ failed, is released without a Close.
 When the peer sends a Close during signaling, Nervix writes out what the transport already holds
 and then the queued reply before releasing the connection, within the same one-second
 control-frame budget used after readiness. The reply echoes
-the peer's status and reason, and the transient resume failure retains both as typed values. A
+the peer's status and reason, and the resume failure retains both as typed values. The status
+decides whether that failure is a misconfiguration or a transient one, as [WebSocket answers and
+outcomes](#websocket-answers-and-outcomes) lists. A
 Close without a status remains distinct from a stream that ended without one. The failed attempt
 still discards its accepted payloads, and the host reconnects on the ingestor's
 [retry cadence](#retry-cadence).
@@ -4078,7 +4081,9 @@ An address whose connection, TLS handshake or upgrade fails, including an answer
 limits above, gives way to the next address within the same budget; only a refused subprotocol
 offer ends the attempts at once.
 An expired DNS answer is refreshed on a new attempt, while a healthy connection stays open.
-Resolution, connection and read failures are transient ingestor failures. Nervix answers a peer's
+Resolution, connection and read failures are transient ingestor failures, except where the server's
+answer says that the setup is wrong, as [WebSocket answers and
+outcomes](#websocket-answers-and-outcomes) lists. Nervix answers a peer's
 Close before releasing the connection and reports any supplied code and reason in `DESCRIBE INGESTOR`;
 EOF also triggers recovery. This `MODE NO ACK` ingestor reconnects on its
 [retry cadence](#retry-cadence), the node's reconnect policy. A successful upgrade alone does not
@@ -4160,6 +4165,37 @@ Invalid signaling programs fail validation with the protocol, clause, step, and 
 Handshake send, capture, encoding, and transport failures retain their causes in the ingestor
 diagnostic. A failed handshake delivers no frame to the relay. A `WEBSOCKETS CLIENT` connection
 whose handshake fails ends with a Close frame naming why, with the statuses listed above.
+
+#### WebSocket answers and outcomes
+
+Where a server refuses a `WEBSOCKETS CONNECTION` ingestor or ends its connection, the server's answer
+says whether the ingestor only has to wait or an operator has to change something, such as the login,
+the permission, the client's certificates or what the client sends first. `DESCRIBE INGESTOR` shows
+`misconfigured: <failure>` or `transient error: <failure>`.
+
+| What the connection met | Shown as | `<failure>` |
+| --- | --- | --- |
+| A `401` or `403` to the opening upgrade: the server refuses the client's access | misconfigured | `the WebSocket endpoint at 203.0.113.7:443 refused the upgrade with HTTP status 403 Forbidden` |
+| A failure of TLS while the connection opens: a certificate the client does not trust, a client identity the server refuses, or a server that speaks no TLS | misconfigured | `TLS with the WebSocket endpoint at 203.0.113.7:443 failed: invalid peer certificate: UnknownIssuer` |
+| A Close with code `1008` (policy violation) | misconfigured | `WebSocket peer closed with code 1008: subscribe first`, or during signaling `peer closed before signaling completed with code 1008: subscribe first` |
+| Any other HTTP status to the opening upgrade, such as `404` or `503` | transient error | `the WebSocket endpoint at 203.0.113.7:443 refused the upgrade with HTTP status 503 Service Unavailable` |
+| A Close with any other code, such as `1001`, `1011`, `1012` or `1013` | transient error | `WebSocket peer closed with code 1012: service restart` |
+| A Close without a code, or a connection that ended without a Close or broke | transient error | `WebSocket peer closed without a status`, `WebSocket peer ended its connection`, or the transport's own cause |
+| An address that accepts no connection, or breaks it while it opens | transient error | `opening a connection to the WebSocket endpoint at 203.0.113.7:443 failed: IO error: Connection refused (os error 111)` |
+| A failed name lookup, or an opening that runs out of `connect_timeout_ms` | transient error | The lookup's own cause, or the elapsed deadline |
+| A message a `FAIL JAQ` guard of the signaling protocol rejects, or a handshake that outlasts its `TIMEOUT` | transient error | `signaling rejected by FAIL JAQ matcher '.error': subscription refused` |
+
+After a transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence).
+After a misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first
+failure until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
+Close during signaling clears once a connection is ready. A server that closes a ready connection with
+`1008` lets each new one in first, so that failure stays shown until the ingestor takes in a batch.
+
+An endpoint's name can resolve to several addresses, and the ingestor connects to the first that
+accepts it. Where none does, an address that refused the client's access or failed its TLS decides
+the failure, whatever the other addresses met. A signaling protocol's `FAIL JAQ` guards and its
+`TIMEOUT` judge the messages the two sides exchange. They are no answer of the transport, so what
+they end stays a transient failure.
 
 ### Data Arriving During The Handshake
 
