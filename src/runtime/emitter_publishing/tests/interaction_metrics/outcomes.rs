@@ -51,6 +51,7 @@ async fn emitter_outcomes_count_every_typed_finish_and_its_exact_deadline() {
     assert_eq!(observations.lock().finishes, [deadline; 4]);
     let mut unavailable = EmitterConnectorState::Unavailable {
         reason: "not acquired".to_owned(),
+        external_code: None,
         retry_open: None,
     };
     assert!(matches!(
@@ -141,6 +142,19 @@ async fn emitter_outcomes_keep_the_code_of_a_refused_acquisition_until_one_succe
         .await
         .assured("retained driver recovers");
     assert_eq!(connector.unavailable_code(), None);
+}
+
+#[test]
+fn emitter_outcomes_keep_the_code_of_a_connector_that_could_not_open() {
+    let code = ExternalErrorCode::new("NOAUTH").assured("the fixture's code is not empty");
+    for expected in [Some(code), None] {
+        let connector = EmitterConnectorState::Unavailable {
+            reason: "refused".to_owned(),
+            external_code: expected.clone(),
+            retry_open: None,
+        };
+        assert_eq!(connector.unavailable_code(), expected);
+    }
 }
 
 #[nervix_primitives::test]

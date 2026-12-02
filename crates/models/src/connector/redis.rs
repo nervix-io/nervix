@@ -381,6 +381,16 @@ pub const REDIS_PUBSUB_EXTERNAL_CODES: ExternalCodeDeclaration = ExternalCodeDec
             outcome: ConnectorOutcome::Misconfiguration,
         },
         ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Text(
+                "called without any password configured for the default user",
+            ),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Text("client sent auth, but no password is set"),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
             answer: ExternalResponseCode::Text("protocol error: invalid bulk length"),
             outcome: ConnectorOutcome::RecordRejection,
         },
