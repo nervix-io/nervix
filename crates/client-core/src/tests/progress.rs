@@ -5,8 +5,15 @@
 use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_wire::{ClientMessage, ClientRequest, ProgressInterval};
-use nervix_primitives::{task::JoinHandle, time::Instant};
+use nervix_client_wire::{
+    ClientMessage, ClientRequest, CommandDisposition, ProgressInterval, ReplyBody, WaitingOperation,
+};
+use nervix_models::{Timestamp, WaitingOperationKind};
+use nervix_primitives::{
+    sync::{StdArc, blocking::Mutex},
+    task::JoinHandle,
+    time::Instant,
+};
 
 use super::{Loopback, command_reply, completed, reference};
 use crate::{ClientError, CommandOutcome};
@@ -84,6 +91,74 @@ async fn a_command_the_server_keeps_reporting_outlives_its_request_and_call_time
         outcome.succeeded(),
         "the command's own answer ends the call"
     );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_waiting_commands_operation_is_heard_and_ended_by_the_same_client() {
+    let mut loopback = Loopback::new(None);
+    let client = loopback.client.clone();
+    let heard = StdArc::new(Mutex::new(Vec::new()));
+    let observed = heard.clone();
+    let execution = client
+        .prepare_execution("STOP;")
+        .await
+        .with_reference(reference("command-1"))
+        .with_wait_observer(move |waiting| observed.lock().push(waiting));
+    let stopping = client.clone();
+    let waiting =
+        nervix_primitives::task::spawn(async move { stopping.execute_prepared(&execution).await });
+    let stop = loopback.next_request().await;
+
+    let operation = WaitingOperation {
+        id: Some(reference("command-1")),
+        kind: WaitingOperationKind::Stop,
+        since: Timestamp::from_unix_nanos(7),
+    };
+    let observer = loopback
+        .pending
+        .lock()
+        .report_progress(stop.request_id)
+        .assured("the command's waiter keeps its wait observer");
+    observer.hear(operation.clone());
+    assert_eq!(heard.lock().as_slice(), [operation]);
+
+    // The client's commands run one at a time, and the waiting STOP is one of them: its CANCEL
+    // still goes out at once, under an execution of its own and outside any transaction.
+    let cancelling =
+        nervix_primitives::task::spawn(async move { client.execute("CANCEL 'command-1';").await });
+    let cancel = loopback.next_request().await;
+    let ClientRequest::Command(request) = &cancel.request else {
+        panic!("a CANCEL is sent as a command");
+    };
+    assert_eq!(request.query, "CANCEL 'command-1';");
+    assert_eq!(request.expected_transaction_position, None);
+    assert_ne!(request.execution_reference, reference("command-1"));
+    let mut outcome = super::wire_outcome(
+        request.execution_reference.as_str(),
+        completed(),
+        "cancelled STOP 'command-1'",
+    );
+    outcome.execution_reference = request.execution_reference.clone();
+    loopback
+        .answer(cancel.request_id, ReplyBody::Command(Box::new(outcome)))
+        .await;
+    let cancelled = cancelling
+        .await
+        .assured("the CANCEL's task runs to its end")
+        .assured("the CANCEL is answered while the STOP still waits");
+    assert!(cancelled.succeeded());
+    assert!(!waiting.is_finished(), "the STOP waits for its own outcome");
+    loopback
+        .answer(
+            stop.request_id,
+            command_reply(CommandDisposition::Failed, "the stop was cancelled"),
+        )
+        .await;
+    let stopped = waiting
+        .await
+        .assured("the STOP's task runs to its end")
+        .assured("the STOP is answered");
+    assert_eq!(stopped.message, "the stop was cancelled");
 }
 
 #[nervix_primitives::test(start_paused = true)]

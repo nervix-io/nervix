@@ -298,6 +298,7 @@ mod session_tls;
 mod standalone_transaction;
 mod start_placement;
 mod subscription_restoration;
+mod waiting_operations;
 mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
@@ -542,6 +543,7 @@ struct ScenarioWorld {
     /// The worker classes the scenario holds full, with each node's refusals once its class was
     /// full.
     worker_saturation: worker_saturation::SaturatedClasses,
+    whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
     unread_session: Option<session_protocol::UnreadSession>,
     /// A bounded next-row reader installed before the publication whose delay it measures.

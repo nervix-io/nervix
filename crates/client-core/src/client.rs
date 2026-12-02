@@ -25,7 +25,7 @@ use nervix_client_wire::{
     ClientRequest, CommandDisposition, CommandRequest, DetachDomainClockRequest,
     DomainClockAttachOutcome, DomainClockDetachOutcome, DomainInfo, InspectTransactionRequest,
     InspectionOutcome, Leadership, ProgressInterval, ReplyBody, SubscribeRequest, SubscriptionType,
-    UnsubscribeRequest, WasmStateRecord,
+    UnsubscribeRequest, WaitingOperation, WasmStateRecord,
 };
 use nervix_models::{
     Backup, CommandExecutionReference, CreateSubscription, DomainName, ResourceUploadIdentity,
@@ -54,8 +54,8 @@ use crate::{
     error::{ClientError, EventStreamKind, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRequest},
     exchange::{
-        EventQueueError, Exchange, ExchangeRequests, RequestSilence, SessionEvents,
-        WasmRecordObserver,
+        EventQueueError, Exchange, ExchangeRequests, RequestObservers, RequestSilence,
+        SessionEvents, WaitObserver, WasmRecordObserver,
     },
     outcome::{CommandOutcome, Routing},
     restoration::Restoration,
@@ -110,7 +110,7 @@ pub struct ExecutionHandle {
     domain: Option<DomainName>,
     expectation: TransactionExpectation,
     upload_identity: ResourceUploadIdentity,
-    wasm_records: Option<Arc<WasmRecordObserver>>,
+    observers: RequestObservers,
 }
 
 impl ExecutionHandle {
@@ -142,10 +142,28 @@ impl ExecutionHandle {
         self
     }
 
+    /// The same execution, calling `observe` with the operation its command waits with whenever the
+    /// server reports that it waits, the first time as soon as the wait begins. Such a wait has no
+    /// time limit of its own: `CANCEL '<id>'` calls the operation off and `ENFORCE '<id>'` forces
+    /// it through, from this client or any other.
+    ///
+    /// The callback runs on the session reader and must return promptly. A report is repeated, so
+    /// the callback may be called more than once for one wait.
+    pub fn with_wait_observer(
+        mut self,
+        observe: impl Fn(WaitingOperation) + Send + Sync + 'static,
+    ) -> Self {
+        self.observers.waits = Some(Arc::new(WaitObserver::new(observe)));
+        self
+    }
+
     pub(crate) fn can_have_admitted_command(&self) -> bool {
         matches!(
             self.route,
-            StatementRoute::Command | StatementRoute::Backup(_) | StatementRoute::Restore(_)
+            StatementRoute::Command
+                | StatementRoute::ResolveOperation
+                | StatementRoute::Backup(_)
+                | StatementRoute::Restore(_)
         )
     }
 }
@@ -224,6 +242,9 @@ enum StatementRoute {
     Refused(&'static str),
     /// Statements the server executes as one command.
     Command,
+    /// One `CANCEL '<id>'` or `ENFORCE '<id>'` alone, which the server serves beside the commands
+    /// the session waits for, so the client sends it beside its own commands too.
+    ResolveOperation,
     /// A BACKUP statement: the server executes it as a command, and the client downloads the
     /// archive it assembled to the file the statement names.
     Backup(Backup),
@@ -275,8 +296,13 @@ impl StatementRoute {
         }
     }
 
-    fn is_subscription(&self) -> bool {
-        matches!(self, Self::Subscribe { .. } | Self::Unsubscribe(_))
+    /// Whether the client serves this route beside its commands, rather than one at a time with
+    /// them.
+    fn runs_beside_commands(&self) -> bool {
+        matches!(
+            self,
+            Self::Subscribe { .. } | Self::Unsubscribe(_) | Self::ResolveOperation
+        )
     }
 
     /// Classifies the statements `query` parsed into.
@@ -325,6 +351,7 @@ impl StatementRoute {
             ),
             ClientStatement::Server(Statement::Backup(backup)) => Self::Backup(backup),
             ClientStatement::Server(Statement::Restore(restore)) => Self::Restore(restore),
+            ClientStatement::Server(Statement::ResolveOperation(_)) => Self::ResolveOperation,
             ClientStatement::BeginTransaction
             | ClientStatement::CommitTransaction
             | ClientStatement::RevertTransaction
@@ -520,7 +547,7 @@ impl Client {
     ) -> error_stack::Result<CommandOutcome, ClientError> {
         let route = Self::route(&query);
         let deadline = CallDeadline::starting_now(route.wait_timeout(&self.inner.connector));
-        if route.is_subscription() {
+        if route.runs_beside_commands() {
             let execution = self.prepare_execution_with_route(query, route).await;
             return self
                 .execute_prepared_after_lock(&execution, &deadline, CallCancellation::NONE)
@@ -531,7 +558,7 @@ impl Client {
             .await
             .map_err(|_| Report::new(ClientError::RetryDeadline))?;
         let mut execution = self.prepare_execution_with_route(query, route).await;
-        execution.wasm_records = output;
+        execution.observers.wasm_records = output;
         self.execute_prepared_after_lock(&execution, &deadline, CallCancellation::NONE)
             .await
     }
@@ -579,7 +606,11 @@ impl Client {
             "a hyphenated UUID is 36 ASCII hex digits and hyphens, within the execution reference \
              grammar",
         );
-        let expectation = self.transaction_expectation().await;
+        let expectation = match route {
+            // An operation command is no part of the session's transaction.
+            StatementRoute::ResolveOperation => TransactionExpectation::default(),
+            _ => self.transaction_expectation().await,
+        };
         ExecutionHandle {
             query,
             route,
@@ -588,7 +619,7 @@ impl Client {
             expectation,
             upload_identity: ResourceUploadIdentity::parse(uuid::Uuid::now_v7().to_string())
                 .assured("a UUID string satisfies the upload identity grammar"),
-            wasm_records: None,
+            observers: RequestObservers::default(),
         }
     }
 
@@ -636,7 +667,7 @@ impl Client {
     ) -> error_stack::Result<CommandOutcome, ClientError> {
         let deadline =
             CallDeadline::starting_now(execution.route.wait_timeout(&self.inner.connector));
-        if execution.route.is_subscription() {
+        if execution.route.runs_beside_commands() {
             return self
                 .execute_prepared_after_lock(execution, &deadline, cancellation)
                 .await;
@@ -948,6 +979,7 @@ impl Client {
             let result = self.execute_once(execution, deadline, cancellation).await;
             attempts.observe(&result);
             if execution
+                .observers
                 .wasm_records
                 .as_ref()
                 .is_some_and(|observer| observer.delivered())
@@ -1164,7 +1196,9 @@ impl Client {
                     std::pin::pin!(self.run_restore(restore, &execution.reference, |_| {}));
                 cancellation.unless_requested(restoring).await?
             }
-            StatementRoute::Command | StatementRoute::Backup(_) => {
+            StatementRoute::Command
+            | StatementRoute::ResolveOperation
+            | StatementRoute::Backup(_) => {
                 let request = ClientRequest::Command(CommandRequest {
                     query: query.to_string(),
                     domain: execution.domain.clone(),
@@ -1177,13 +1211,13 @@ impl Client {
                     _ => None,
                 };
                 match self
-                    .request_until_with_wasm_records(
+                    .request_until_observed(
                         request,
                         None,
                         wait,
                         cancellation,
                         Some(deadline),
-                        execution.wasm_records.clone(),
+                        &execution.observers,
                     )
                     .await?
                 {
@@ -1417,18 +1451,25 @@ impl Client {
         cancellation: CallCancellation<'_>,
         call: Option<&CallDeadline>,
     ) -> error_stack::Result<ReplyBody, ClientError> {
-        self.request_until_with_wasm_records(request, captured, timeout, cancellation, call, None)
-            .await
+        self.request_until_observed(
+            request,
+            captured,
+            timeout,
+            cancellation,
+            call,
+            &RequestObservers::default(),
+        )
+        .await
     }
 
-    async fn request_until_with_wasm_records(
+    async fn request_until_observed(
         &self,
         request: ClientRequest,
         captured: Option<Arc<ExchangeRequests>>,
         timeout: Option<Duration>,
         cancellation: CallCancellation<'_>,
         call: Option<&CallDeadline>,
-        output: Option<Arc<WasmRecordObserver>>,
+        observers: &RequestObservers,
     ) -> error_stack::Result<ReplyBody, ClientError> {
         let kind = RequestKind::from(&request);
         let read_only = matches!(
@@ -1464,8 +1505,7 @@ impl Client {
             };
             let sent = async {
                 // Register before sending so a prompt reply always finds its waiter.
-                let Some(mut registered) =
-                    exchange.register_with_wasm_records(&request, output.clone())
+                let Some(mut registered) = exchange.register_observed(&request, observers.clone())
                 else {
                     return Err(Report::new(exchange.pending.lock().failure()));
                 };

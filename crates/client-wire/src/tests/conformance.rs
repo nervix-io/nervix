@@ -638,6 +638,22 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_command_operations_refused.nxsm",
+            reply(
+                23,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Failed);
+                    outcome.state = Some(Box::new(crate::StateInspection {
+                        entity: crate::StateInspectionEntity::ClusterOperations,
+                        result: crate::StateInspectionResult::Rejected(
+                            crate::StateInspectionRejection::NotReady,
+                        ),
+                    }));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_nodes.nxsm",
             reply(
                 31,
@@ -1018,6 +1034,24 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             "server_request_progress.nxsm",
             crate::RequestProgress {
                 request_id: request(9),
+                waiting: None,
+            }
+            .encode(&limits())
+            .assured("a progress report fits the default limits")
+            .into_bytes(),
+        ),
+        (
+            "server_request_waiting.nxsm",
+            crate::RequestProgress {
+                request_id: request(9),
+                waiting: Some(crate::WaitingOperation {
+                    id: Some(
+                        nervix_models::CommandExecutionReference::parse("stop-orders")
+                            .assured("the literal is a valid reference"),
+                    ),
+                    kind: nervix_models::WaitingOperationKind::Stop,
+                    since: nervix_models::Timestamp::from_unix_nanos(1_700_000_000_000_000_000),
+                }),
             }
             .encode(&limits())
             .assured("a progress report fits the default limits")
@@ -1881,7 +1915,21 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
             ));
         }
         ServerMessage::Progress(progress) => {
-            lines.push(format!("REPLY {} PROGRESS", progress.request_id.get()));
+            let id = progress.request_id.get();
+            match &progress.waiting {
+                None => lines.push(format!("REPLY {id} PROGRESS")),
+                Some(waiting) => {
+                    let operation = match &waiting.id {
+                        Some(operation) => operation.as_str(),
+                        None => "none",
+                    };
+                    lines.push(format!(
+                        "REPLY {id} PROGRESS WAITING id={operation} kind={} since={}",
+                        schema_name(wire::WaitingOperationKind::from(waiting.kind).variant_name()),
+                        waiting.since.unix_nanos()
+                    ));
+                }
+            }
         }
         other => panic!("the corpus holds no {other:?} message"),
     }
@@ -2513,6 +2561,9 @@ fn render_state_inspection(state: &crate::StateInspection, lines: &mut Vec<Strin
         )),
         crate::StateInspectionEntity::ClusterLicense => {
             lines.push("STATE scope=cluster_license kind=LICENSE".to_string())
+        }
+        crate::StateInspectionEntity::ClusterOperations => {
+            lines.push("STATE scope=cluster_operations kind=OPERATIONS".to_string())
         }
     }
     let crate::StateInspectionResult::Page(page) = &state.result else {

@@ -1506,7 +1506,7 @@ async fn kafka_offset_snapshot_task_owns_persistence() {
 
     runtime
         .commit_domain_kafka_offset(
-            &originator,
+            &UnitOffsetOriginator::new(originator.clone()),
             DomainOffsetPosition {
                 topic: "orders".to_string(),
                 partition: 3,

@@ -100,12 +100,13 @@ acknowledgement its delivery mode declares, refuses a node without the resolver 
 renders the client it reads through with its templates and resource mounts, prepares what its
 connector reaches on this node beyond the shared services, converts its start plan to its
 connector's plan, opens the connector, and pairs it with the host loop and the intake its entity
-[declares](#ingestor-host-policy). A plan that pairs its entity with a loop the entity does not
-declare fails compilation. An emitter's path prepares the input the host hands the connector, which
-is its codec, its request body or its compiled `VALUES` columns, takes the handle with the lease of a
-client its entity shares, converts its start plan to its connector's plan, opens the connector, and
-pairs it with that input. Either conversion can refuse a plan its connector could never open with,
-before anything of that connector opens.
+[declares](#ingestor-host-policy). Preparing those services refuses a node that does not originate
+the domain offsets a unit keeps its positions in. A plan that pairs its entity with a loop the entity
+does not declare fails compilation. An emitter's path prepares the input the host hands the
+connector, which is its codec, its request body or its compiled `VALUES` columns, takes the handle
+with the lease of a client its entity shares, converts its start plan to its connector's plan, opens
+the connector, and pairs it with that input. Either conversion can refuse a plan its connector could
+never open with, before anything of that connector opens.
 A plan that prepares another input than the body its entity declares fails compilation too.
 A step that fails ends the composition before the next one runs, and an ingestor unit is registered
 only after the last, so one that cannot start leaves nothing running.
@@ -113,6 +114,12 @@ only after the last, so one that cannot start leaves nothing running.
 A leaf plan supplies only what its statement decided and what is particular to its connector: the
 client it reads through, the domain offsets or compiled signaling protocol its connector reaches, the
 input its connector takes, and the conversion itself. It states nothing of how the host runs it.
+One owner serves the domain offsets of every unit that keeps its positions in its domain,
+`runtime::ingestors::domain_offsets`: a leaf plan names the topic, the instances and the originating
+node, and that owner provides the service behind the connector's handle and keeps the originator the
+running unit commits through. Neither the composition path nor a running unit's registration names
+the connector those offsets belong to, and their failures name it from the entity the unit's
+statement declares.
 Rendering a client for the unit that connects is one function on both sides, which names the unit's
 index only for a connector whose clients render it. The MQTT ingestor's connector compares the
 sessions of all its instances, so its node renders every instance once and shares that rendering
@@ -2053,7 +2060,8 @@ The host runs four ingestor loop families, with a listener using the broker loop
 
 The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
 converted for that unit alone. A connector can move the parts it keeps for the life of its instance
-out of that plan, as the [Prometheus query](#integration-specific-boundaries) ingestor does. Units
+out of that plan, as the [Prometheus query and Kafka topic](#integration-specific-boundaries)
+ingestors do. Units
 whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
@@ -3447,6 +3455,16 @@ against the vocabulary-owned 1 MB decompressed event limit. It writes every othe
 read, a number exactly within the 64-bit integer range and otherwise as the nearest 64-bit float. Both classify a definite local refusal as a record rejection;
 their transport and service failures retain their existing retry boundaries.
 
+The HTTP status Sentry answers an envelope with decides the event in it, by the
+[outcome](#failure-and-observation) the entity declares for that status: `400`, `413` and `422`
+reject the event, `401`, `403` and `404` are misconfigurations, and `429` is transient. A status the
+entity does not name, such as a `5xx` or a redirect, is transient too. The crate reads an answer
+that did not take its envelope in one place, where the status still has its type, and never reads
+the body. A rejection settles its event, and the write goes on with the next envelope. Any other
+answer ends the write beneath `EmitterWriteError::Misconfigured` or `EmitterWriteError::Publish` and
+leaves its event and every later one unanswered, and only a transient one keeps the
+[back-off hint](#back-off-hints) its headers state.
+
 The host owns that membership. It keeps every payload it offers the emitter, with its exact bytes,
 key, headers, ordering group, envelope and member positions, in the buffer beside the batches the
 members came from, and marks the members prepared so that no later attempt packs them again. A
@@ -3555,8 +3573,9 @@ The shared client owns that file through its last clone; its final drop deletes 
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
-bytes, and `sentry-emitter-plan` the plan the composition root converts a client and its platform
-to. The one- and three-node Sentry scenarios qualify those bytes through a resumed connector after
+bytes, `sentry-refused-envelopes` what each answer that did not take its envelope means, and
+`sentry-emitter-plan` the plan the composition root converts a client and its platform to. The one-
+and three-node Sentry scenarios qualify those bytes through a resumed connector after
 a mock endpoint's `503` response, and the client that sends them, whose TLS files are removed before
 the retry, as the one the emitter opened with. See
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#behavioral-properties).
@@ -3756,7 +3775,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every retried status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -3836,6 +3855,11 @@ scheduled, so a capped hint reads shorter there.
   the consumer holds. An eager assignment lists every partition the group gives the consumer, so
   a floor it omits is forgotten, and the member it went to resumes the partition from the
   committed offset; a cooperative assignment lists only what it adds and forgets nothing.
+  The plan of a consumer group carries the partitions the cluster committed for its topic as the
+  vocabulary's `ExternalPartitionSet`, with nothing of a running reader. An instance builds the reader
+  that holds back records of partitions not committed yet when it opens. The leader watches the
+  topic's partitions and commits a changed set, which changes the plan, so the host starts the unit
+  again over the new set.
   With `OFFSET BY DOMAIN`, the host supplies typed access to replicated next-offset state and a
   committed partition schedule. The leader observes partition topology and commits assignments;
   executing ingestors follow that schedule. An explicit `START AT` resolves every partition once per
@@ -3878,6 +3902,10 @@ scheduled, so a capped hint reads shorter there.
   the existing assignment publication. The host's announcer retains its route and follows replica
   assignment changes without reading node-wide state or execution registries. The Kafka commit and
   acknowledgement boundary remains the state's highest durable replica progress.
+  A change of the offsets' replicas rebinds them while the unit keeps running on its node. The unit
+  holds the originator of the new binding before that rebinding ends, so a commit the change overtakes
+  is recorded under it. The change itself refuses no commit and so has no record delivered again, as
+  [Incremental changes and rebuilds](execution-plans.md#incremental-changes-and-rebuilds) describes.
 
 - **Kafka client build.** Kafka clients, ingestors and emitters run librdkafka 2.12.1 through
   Nervix's fork of `rust-rdkafka`, `nervix-io/rust-rdkafka`, which carries the librdkafka backport
@@ -4259,8 +4287,10 @@ scheduled, so a capped hint reads shorter there.
   successive answers within that budget.
   TLS verifies the configured name, and a WebSocket upgrade retains its original URL authority,
   path and query. The ingestor host cancels a pending resume when shutdown or quiesce changes its
-  lifecycle state. DNS and connection failures remain infrastructure outcomes for the host to retry;
-  a resolved address alone never completes a Syslog record or an input acknowledgement.
+  lifecycle state. DNS and connection failures remain infrastructure outcomes for the host to retry,
+  except that a WebSocket client's [declared outcomes](#failure-and-observation) make some of its
+  server's answers misconfigurations; a resolved address alone never completes a Syslog record or an
+  input acknowledgement.
 - **WebSocket client ingestor.** The WebSocket connector crate supplies the outbound
   `WEBSOCKETS CONNECTION` ingestor through `IngestorConnector` and `BrokerIngestorConnector`. It has
   no emitter or listening endpoint. Its plan carries resolved client configuration and validated
@@ -4310,7 +4340,23 @@ scheduled, so a capped hint reads shorter there.
   a malformed offer prints a subprotocol, since an offer can carry a credential. Every other failed
   connection, TLS handshake or upgrade, an answer other than `101` and an opening response beyond
   the transport's fixed header-count and head-size limits included, gives way to the next resolved
-  address within the same budget; the declaration states those limits as driver limits. Client pings begin after
+  address within the same budget; the declaration states those limits as driver limits.
+
+  The `opening` module keeps why each address attempt failed as a typed `AttemptFailure` that names
+  the address: an HTTP status other than `101`, a failure of TLS, a transport failure or the attempt's
+  share of the deadline. The `outcomes` module reads the answer of a refused upgrade, a failed TLS
+  session and a peer's Close against the outcomes the entity declares: `401`, `403`, a failure of
+  TLS and the close code `1008` are misconfigurations, `1011`, `1012` and `1013` are transient, and an
+  answer the entity declares nothing for is transient. rustls's failure inside the driver's I/O error is
+  a failure of TLS, whether the handshake reports it or the first read of a server that refuses the
+  client's identity, and an I/O error without one is the network's. Where no address opens the
+  connection, an attempt whose answer is a misconfiguration decides the failure over the others;
+  otherwise an opening that ran out of `connect_timeout_ms` keeps its deadline, and any other the last
+  attempt, with the remaining attempts attached. A resume it ends is
+  `IngestorError::Misconfigured` or `IngestorError::Resume`. A peer's Close during signaling or after
+  readiness ends that resume or read beneath the declared outcome of its code, with the code and
+  reason as the typed cause. A message a signaling protocol's `FAIL JAQ` guard rejects is what the
+  protocol declares, no answer of the transport, and stays a resume failure. Client pings begin after
   signaling at the configured cadence, with the close handshake's existing one-second budget
   declared once in the vocabulary and shared by both transport operations, and continue alongside
   data reads. Protocol control frames remain transport concerns.
@@ -4477,7 +4523,8 @@ affected work.
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
 reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
-SQLSTATE or a Prometheus `errorType`, or identified text where a driver provides only text, as AMQP
+SQLSTATE or a Prometheus `errorType`, the name an entity gives a failure that carries no code, such
+as a WebSocket client's `TLS failure`, or identified text where a driver provides only text, as AMQP
 does for a message above RabbitMQ's `max_message_size`. The capability matrix projects these
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
@@ -4707,7 +4754,7 @@ configuration that does not resolve, a connector plan that fails, such as a Sysl
 Pulsar or SQS plan, a signaling protocol whose descriptors do not load or whose programs do not
 compile, an instance whose `open` fails, and a domain cadence that does not bind all stay beneath
 the ingestor's initialize failure, which names the ingestor and its domain. Host-owned refusals,
-such as a missing node resolver or endpoint, Kafka `DOMAIN` offsets this node does not own, or a
+such as a missing node resolver or endpoint, `DOMAIN` offsets this node does not originate, or a
 delivery-mode duration that does not parse, are typed causes in the same place. Host decoding
 returns the codec's report through the ingest group unchanged, and the decode rejection that
 replaces the refused payload renders its whole chain once as the rejection's message; the host never

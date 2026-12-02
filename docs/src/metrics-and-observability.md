@@ -256,6 +256,22 @@ no refusal event to these four reasons. No execution identity, domain or user ap
 See [Bounded History And Expired Identities](./client-session-protocol.md#bounded-history-and-expired-identities)
 for retention and admission semantics.
 
+## Waiting Operations
+
+An operation an operator requested, such as a `STOP`, waits with no time limit of its own. Every node
+exposes the requests its applied state holds:
+
+| Family | Kind and labels | Meaning |
+| --- | --- | --- |
+| `nervix_waiting_operations` | Gauge, `domain` and `kind` (`stop`) | Requests that still wait. |
+| `nervix_waiting_operations_oldest_seconds` | Gauge, `domain` and `kind` | How long the oldest of them has waited, on the observing node's clock. |
+
+A domain without a waiting request has no series. The gauges describe replicated state, so use the
+leader's values rather than summing copies across nodes. Alert on the second when a forgotten wait
+should be noticed; no operation id, request or user appears in a label. `SHOW OPERATIONS` names the
+ids, and [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) ends them.
+
 ## Licensing Metrics
 
 The `nervix_licensing_` families expose the published policy and the leader's licensing requests.

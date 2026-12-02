@@ -977,7 +977,7 @@ that compare restored and re-exported state.
 | Deduplicator key group / window input group / window argument group | 8 MiB each; capture fills a group to at most half that bound, and a single larger row takes a group of its own |
 | Selected stored branch checkpoint capture | One checkpoint per owner at a time. Before opening, `restore_metadata` admits three times its stored length to cover an inline value's copies. Three 64 KiB bulk blocks and 8 KiB of framing, beside the staged writer's output buffer of one resolved bulk chunk of at least 64 KiB, cover staging. The complete immutable mapping and its retained indexes remain admitted; selected key parts and decoded columns have separate temporary metadata charges. |
 | Stored window structure conversion | `restore_metadata` admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
-| One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's key parts and values are charged to `restore_metadata` while it converts, beside the fixed per-key share admitted with the description; a window conversion holds one archived section at a time |
+| One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's keys are charged to `restore_metadata` while it converts, each with its entry, parts, values and encoding, beside the archive's metadata; a window conversion holds one archived section at a time |
 | Window checkpoint identity record | 1 MiB of row identities; a larger archived group splits into groups that fit |
 | Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or worker queue holds a conversion back without limit and never ends it |
 | Restored window rows a branch reopens | No row ceiling of their own; their row views are charged to the independent state-read memory class while the branch reopens the window |
@@ -1114,8 +1114,9 @@ reason, and changed nothing. The reasons are:
   its restored model gives it, or its conversion cannot be admitted, naming the entity; a dry run
   runs the same conversion. A deduplicator or window conversion the node refuses only for room is
   converted again first, and is refused only once that refusal has lasted its 30-second wait
-- the archive's metadata, including the fixed share of every archived deduplicator key, exceeds the
-  node's available restore preparation budget
+- the archive's metadata exceeds the node's whole restore preparation budget, or the keys of one of
+  its deduplicator keyspaces need more than the metadata leaves of it, naming the deduplicator, the
+  bytes its keys need and the bytes the node has
 
 A restore that failed at a step reports `restore failed at step '<step>':`, the reason, and that the
 steps before it stay applied, together with the report of every step. The reasons are a consensus
@@ -1126,8 +1127,10 @@ cap that its Models exceed, lookup data that does not load at its path or TLS ma
 not load, and state that does not convert or install. A node that applies the installation
 revision slowly costs the step latency, never a failure. Installation converts
 each keyspace and window as planning did, with the same wait for room, so a momentarily busy node
-does not fail the step; a refusal for room that outlasts the wait does. An admitted restore that
-cannot reach its first step not recorded, because the leader no longer holds its archive or the
+does not fail the step; a refusal for room that outlasts the wait does. A node whose restore
+preparation budget has no room for a keyspace's keys now delays the step: the restore gives back all
+the memory it holds of that budget while it waits, and goes on from the step. An admitted restore
+that cannot reach its first step not recorded, because the leader no longer holds its archive or the
 restore no longer plans against the cluster, reports `restore failed:`, the reason, and that the
 steps it recorded stay applied. A restore whose archive no client sent to a new leader before the
 retry validity of its execution reference ended reports `restore stopped after the steps it

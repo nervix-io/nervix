@@ -69,7 +69,7 @@ impl IngestorComposition for WebsocketsConnectionIngestorStartPlan {
                     .change_context_lazy(|| unit.ingestor.initialize_failure())?
             }
         };
-        services.entity.signaling_protocol = Some(Box::new(protocol));
+        services.signaling_protocol = Some(Box::new(protocol));
         Ok(services)
     }
 

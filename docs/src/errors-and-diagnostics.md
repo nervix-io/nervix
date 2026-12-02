@@ -1131,11 +1131,32 @@ Syslog emission and WebSocket-client ingestion retain DNS failures from the node
 their existing infrastructure contexts: `EmitterOpenError::Initialize` while a Syslog sender opens
 and `IngestorError::Resume` while a WebSocket ingestor connects or reconnects. The resolver's typed
 missing-name, no-address, timeout, invalid-name or transport cause stays in the error report.
-Address, TLS and WebSocket-upgrade failures remain connection outcomes. A WebSocket peer whose
+Address and TLS failures of a Syslog sender remain connection outcomes. A WebSocket peer whose
 upgrade answer contradicts the request's subprotocol offer fails resume with the connector's typed
 refusal, which keeps the transport's refusal attached for typed inspection and prints no
 subprotocol, since an offer can carry a credential. None is a record rejection, and a DNS result
 by itself never marks a Syslog record delivered.
+
+Opening a WebSocket connection tries each address the endpoint resolves to, and the connector keeps
+why each attempt failed as a typed `AttemptFailure` that names its address: an upgrade the server
+answered with a status other than `101 Switching Protocols`, which carries that status; a failure of
+TLS, which keeps the rustls error; a connection that could not be made or broke, which keeps the
+driver's error; or an attempt that ran out of its share of `connect_timeout_ms`. Every failure the
+server answered is classified by the [outcomes](connector-contract.md#failure-and-observation) the
+entity declares: a `401`, a `403` and a failure of TLS end the resume beneath
+`IngestorError::Misconfigured`, and everything else ends it beneath `IngestorError::Resume`. A
+misconfiguration decides the opening even where another address failed for another reason.
+Otherwise, an opening that ran out of its deadline keeps `DeadlineElapsed`, and any other keeps its
+last attempt. The other attempts stay attached, and the deciding failure is the innermost cause,
+which `DESCRIBE INGESTOR` shows, such as `the WebSocket endpoint at 203.0.113.7:443 refused the
+upgrade with HTTP status 403 Forbidden`. A failure prints the address of the attempt, and neither the
+endpoint's path nor its query.
+
+A Close from the peer keeps its status code and reason as the typed cause, and the declared outcome
+of the code decides what it is beneath: `IngestorError::Misconfigured` for `1008`, and otherwise the
+failure of the operation, which is `Read` after readiness and `Resume` while the peer's signaling
+handshake runs. A frame the protocol's `FAIL JAQ` guard rejects is no answer of the transport and
+stays a `Resume` failure.
 
 A Redis subscription and a command connection of one client open through one owner, so each failure
 has one typed form in both directions. `RedisClientError` says why the client or the connection could
@@ -1581,8 +1602,9 @@ operating system refusing a bind because another socket holds the address.
 
 ### Connector Status Observation
 
-An outbound WebSocket peer's Close preserves its status code and reason as a typed resume failure
-during signaling, or a read failure after readiness. A Close without a status has its own typed
+An outbound WebSocket peer's Close preserves its status code and reason as the typed cause of a
+resume failure during signaling or a read failure after readiness, and of a misconfiguration where
+the entity declares its code one. A Close without a status has its own typed
 state, distinct from an ended stream. The signaling engine reports that distinction to its caller;
 the outbound connection flushes the queued reply within the one-second control-frame budget before
 returning the resume failure. Transport failures keep the WebSocket driver's
@@ -2544,6 +2566,17 @@ retries, whatever code tonic reports for it. An answered status other than `INVA
 `RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
 failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
 `misconfigured:` line.
+
+The Sentry emitter classifies an answer that did not take its envelope once, where its status still
+has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity
+declares. A `400`, `413` or `422` rejects its event with the status as its code, a
+`destination_limit` one for `413` and a `refused` one for the others. A `401`, `403` or `404` ends
+the write as a misconfiguration and every other status as a transient failure, a status the entity
+does not name included. Both keep the status as their typed cause and as the code a given-up event
+reports, such as `Sentry envelope request returned HTTP status 401 Unauthorized` with the code `401`,
+which `DESCRIBE EMITTER` shows on its `misconfigured:` or `transient error:` line. Only a transient
+failure keeps the back-off hint its answer stated. A request that got no answer is a transient
+failure without a code.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,

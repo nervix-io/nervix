@@ -80,6 +80,8 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("node_id", "nx-node"),
     ("number", "1"),
     ("number_literal", "1"),
+    // An operation is named by the execution reference it was requested under.
+    ("operation_id", "'nx-operation'"),
     ("otel_metric_description", "'nx metric description'"),
     ("otel_metric_name", "'nx.metric'"),
     ("otel_metric_unit", "'1'"),

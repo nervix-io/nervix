@@ -121,6 +121,18 @@ pub(crate) enum DomainMutationAdmission {
     Conflict(DomainMutationLease),
 }
 
+/// The waiting requests a stopping domain's refusal names, with how each is ended by hand.
+fn waiting_text(waiting: &[CommandExecutionReference]) -> String {
+    let mut text = String::new();
+    for reference in waiting {
+        text.push_str(&format!(
+            "; STOP '{reference}' waits: CANCEL '{reference}' calls it off, ENFORCE '{reference}' \
+             forces it through"
+        ));
+    }
+    text
+}
+
 /// A replicated mutation request that does not hold the domain's authoritative lease.
 #[derive(
     Debug,
@@ -146,8 +158,13 @@ pub enum DomainMutationError {
         owner: DomainMutationOwner,
     },
     /// A stopping domain admits no other mutation until its stop ends or is called off.
-    #[error("domain '{domain}' is stopping")]
-    Stopping { domain: DomainName },
+    /// It names every operator request that waits, so whoever is refused knows what to call off or
+    /// force through.
+    #[error("domain '{domain}' is stopping{}", waiting_text(.waiting))]
+    Stopping {
+        domain: DomainName,
+        waiting: Vec<CommandExecutionReference>,
+    },
 }
 
 impl DomainMutationAdmission {

@@ -3049,6 +3049,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `400` |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`422`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | a request: name resolution, connection, TLS and the response headers: `timeout_ms`; required |
 | Driver limits | An event above 1,000,000 bytes is rejected. |
@@ -3105,10 +3106,9 @@ inherits its transport contract:
 - No proxy is used. A `SENTRY CLIENT` declares no `proxy`, and the proxy environment variables
   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms are never read,
   as [Connection Identity](name-resolution.md#connection-identity) describes.
-- No redirect is followed, so the envelope and its `X-Sentry-Auth` header go only to the DSN's
-  host. A `3xx` answer is the answer to its envelope and is retried, as the table below retries
-  every status it does not list, so a `dsn` whose host redirects holds the emitter in retry until
-  it names the host that accepts envelopes.
+- The envelope and its `X-Sentry-Auth` header go only to the DSN's host. The emitter treats a
+  redirect (`3xx`) as a transient failure and retries the original request under the
+  [Sentry retry rules](#sentry-outcomes-and-retries).
 
 #### Sentry events
 
@@ -3153,12 +3153,14 @@ require explicit leakage for sensitive event fields.
 
 #### Sentry outcomes and retries
 
-Preparation refuses an event before anything is sent when the payload is not a JSON object, when
-a field is one the Sentry event protocol cannot read, such as a numeric `level`, an `event_id`
-that is not a UUID or a `timestamp` that is neither Unix seconds nor an RFC 3339 string, and when
-the event exceeds the 1,000,000-byte limit. Every record the payload carries then follows
-the error arms with one `refused` message error of the `publish` operation, which names the
-cause; the envelope is neither sent nor retained for a retry.
+If preparing an envelope fails, all records in its payload follow the error arms with the same
+message error for the `publish` operation. The error class identifies the cause.
+
+- `validation` covers invalid event JSON, including a payload that is not an object or a field
+  Sentry cannot read. Examples include a numeric `level`, an `event_id` that is not a UUID, and a
+  `timestamp` that is neither Unix seconds nor an RFC 3339 string.
+- `destination_limit` means the prepared event exceeds 1,000,000 bytes.
+- `codec` means Nervix could not write the event or its envelope framing.
 
 A write sends its envelopes one at a time, in order, and the answer to each decides its event:
 
@@ -3166,17 +3168,27 @@ A write sends its envelopes one at a time, in order, and the answer to each deci
 | --- | --- |
 | A `2xx` status | The event is delivered and its records are acknowledged. |
 | `400`, `413` or `422` | Sentry rejected the event. Its records follow the error arms with a message error of the `publish` operation naming the status, `destination_limit` for `413`, which refuses an event larger than Sentry takes, and `refused` for the others, and the write continues with the next envelope. |
-| Any other status, such as `401`, `403`, `404`, `408`, `429` or a `5xx` | The write stops. This event and every later one stay retained and are sent again on the mode's `RETRY POLICY`, while the events delivered before it stay delivered. |
-| No answer within `timeout_ms`, or a failed lookup, connection or TLS handshake | As for a retried status. |
+| `401`, `403` or `404` | Sentry refuses the project's key or cannot find the project. The write stops with this event and every later one held for retry. `DESCRIBE EMITTER` reports `misconfigured:`, and each retry uses the policy's `MAX` delay, starting with the first. |
+| Any other non-success status, including `429`, `5xx` and redirects | The write stops with this event and every later one held for retry. `DESCRIBE EMITTER` reports `transient error:`. The retry policy and any valid back-off hint set the delay. |
+| No answer within `timeout_ms`, or a failed lookup, connection or TLS handshake | The write stops with this event and every later one held for retry. `DESCRIBE EMITTER` reports `transient error:`. The retry policy sets the delay. |
 
-Such an event is sent again until Sentry delivers or rejects it, so a revoked key or a deleted
-project holds the emitter in retry until an operator repairs its client. On every retried status,
-Nervix reads `Retry-After` the one way every connector reads it, as whole seconds or an HTTP date
-taken against actual UTC, and `X-Sentry-Rate-Limits`, taking the longest delay any of its quotas
-names, whatever their categories. When the longer of the two exceeds the policy's next backoff
-delay, the next attempt waits for it instead, up to `MAX` and no further; a value Nervix cannot
-read, such as fractional `Retry-After` seconds or a date in a zone other than `GMT`, extends
-nothing.
+Only held events are sent again. When Sentry replies, the error includes its status, for example
+`misconfigured: Sentry envelope request returned HTTP status 401 Unauthorized`. A rejected or
+given-up event carries the failing answer's three-digit status in `error.external_code`. A request
+that fails without an HTTP answer leaves that field empty.
+
+Nervix retries each held event byte for byte until Sentry accepts or rejects it, or the emitter
+reaches its configured [`GIVE UP AFTER`](#giving-up) limit. If the project accepts a revoked key
+again before that limit, the next retry can deliver the held event. To send future events to another
+project, use `SET CLIENT` or replace the client the emitter names. Either change first tries to
+drain held events through the current client. If Sentry is still refusing an event when the drain
+deadline passes, the change fails and the emitter retains the event.
+
+Nervix reads `Retry-After` and `X-Sentry-Rate-Limits` only on transient HTTP answers. `Retry-After`
+can give whole seconds or an HTTP date in `GMT`, measured against actual UTC when the answer
+arrives. `X-Sentry-Rate-Limits` can give several waits. Nervix uses the longest one across all quota
+categories. The next retry waits for the longest valid delay from either header or the policy's
+ordinary backoff, capped at `MAX`. See the [shared back-off hint rules](connector-contract.md#back-off-hints).
 
 ### OTEL
 

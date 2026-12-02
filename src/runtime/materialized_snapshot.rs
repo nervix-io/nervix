@@ -581,7 +581,7 @@ impl MaterializedGeneration {
         let artifact = container
             .finish(executor)
             .await?
-            .concatenate()
+            .concatenate(executor)
             .await
             .change_context(MaterializedSnapshotError::Execution)?;
         let artifact = Arc::new(artifact);

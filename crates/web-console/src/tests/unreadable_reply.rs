@@ -48,6 +48,7 @@ fn another_kind(request: &ClientMessage) -> VerifiedFrame<ServerFrame> {
         request_id: request.request_id,
         body: ReplyBody::DomainList(DomainList {
             domains: vec![DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain,
                 status: DomainStatus::Running,

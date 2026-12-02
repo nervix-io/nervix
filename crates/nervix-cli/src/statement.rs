@@ -18,7 +18,7 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::{io, io::Write, ops::Range, path::PathBuf};
+use std::{convert::Infallible, io, io::Write, ops::Range, path::PathBuf};
 
 use arch_into::ArchInto as _;
 use ariadne::{Color, Config, IndexType, Label, Report, ReportKind, Source};
@@ -40,6 +40,7 @@ use nervix_recovery::{Discarded as _, Reported as _};
 use super::{
     ClientError, backup,
     interrupt::{interrupted, unless_interrupted},
+    operation_wait::OperationWait,
     restore,
     status::RunEnd,
 };
@@ -165,8 +166,9 @@ impl StatementRunner {
     }
 
     /// Sends a statement the server runs, or the client serves itself, and prints its outcome.
-    /// The first Ctrl-C asks the server to cancel the command and waits for what the server
-    /// decided; a second one stops waiting.
+    /// The first Ctrl-C calls off the operation the statement waits with, by its id, or asks the
+    /// server to cancel a command that does not wait, and then waits for what the server decided;
+    /// a second one stops waiting.
     async fn run_command(
         &self,
         client: &Client,
@@ -174,15 +176,28 @@ impl StatementRunner {
         query: &str,
     ) -> Result<RunEnd, StackReport<ClientError>> {
         let cancellation = CancellationToken::new();
+        let wait = OperationWait::default();
+        let observed = wait.clone();
+        let execution = execution
+            .clone()
+            .with_wait_observer(move |waiting| observed.observe(&waiting));
         let mut running =
-            std::pin::pin!(client.execute_prepared_with_cancellation(execution, &cancellation));
+            std::pin::pin!(client.execute_prepared_with_cancellation(&execution, &cancellation));
         let result = nervix_primitives::select! {
             result = &mut running => result,
             interrupt = interrupted() => {
                 interrupt?;
-                cancellation.cancel();
+                let calling_off = async {
+                    match wait.operation() {
+                        Some(operation) => call_off(client, &operation).await,
+                        None => cancellation.cancel(),
+                    }
+                    // Only the statement's own outcome, or another Ctrl-C, ends the wait for it.
+                    std::future::pending::<Infallible>().await
+                };
                 nervix_primitives::select! {
                     result = &mut running => result,
+                    never = calling_off => match never {},
                     interrupt = interrupted() => {
                         interrupt?;
                         emit_terminal_line("interrupted: stopped waiting for the server's answer");
@@ -407,6 +422,17 @@ impl StatementRunner {
                  --execution-reference {reference} to download its archive."
             ),
         }
+    }
+}
+
+/// Calls off the operation the running statement waits with. The statement's own outcome tells
+/// what became of it, so only a refusal is printed here.
+async fn call_off(client: &Client, operation: &CommandExecutionReference) {
+    emit_terminal_line(format!("interrupted: CANCEL '{operation}'"));
+    match client.execute(format!("CANCEL '{operation}';")).await {
+        Ok(outcome) if outcome.succeeded() => {}
+        Ok(outcome) => emit_terminal_line(format!("error: {}", outcome.message)),
+        Err(report) => emit_terminal_line(format!("error: {report:#}")),
     }
 }
 

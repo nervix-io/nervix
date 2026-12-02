@@ -90,6 +90,7 @@ tests = [
   "transport::partition_claims::a_partition_claim_keeps_the_released_row_until_its_forget_arrives_through_loss_and_repair",
   "transport::progress::application_progress_reaches_the_leader_through_a_partition_a_held_reply_and_repair",
   "transport::stop::a_stop_waits_for_a_node_that_answers_late_and_collects_its_report_after_repair",
+  "transport::stop::a_waiting_stop_whose_owner_is_lost_goes_on_with_the_next_owner",
   "transport::node_loss::a_node_that_answers_probes_while_gossip_never_reaches_it_is_never_lost",
   "transport::node_loss::a_partitioned_node_is_lost_after_the_interval_and_found_again_after_repair",
   "transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out",

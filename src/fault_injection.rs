@@ -141,7 +141,7 @@ pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
 use entity_drain::ForcedEntityDrainTimeout;
 pub(crate) use entity_drain::ObservedEntityDrain;
-use entity_swap::{EntitySwapFaultKey, EntitySwapReplacementPause};
+use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
 use handoff_gate_link::HandoffGateLink;
 use interest_visibility::InterestVisibilityRefusal;
@@ -301,10 +301,10 @@ struct FaultInjectionState {
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
-    /// One-swap pauses armed for one node and domain, held while a swap replaces the named
-    /// processor.
-    entity_swap_replacement_pauses:
-        DashMap<EntitySwapFaultKey, EntitySwapReplacementPause, RandomState>,
+    /// One-swap pauses armed for one node and domain, held while a swap replaces the named entity.
+    entity_swap_replacement_pauses: EntitySwapPauses,
+    /// One-swap pauses armed for one node and domain, held once a swap rebound the named entity.
+    entity_rebind_pauses: EntitySwapPauses,
     transaction_binding_drops: DashMap<ClusterNodeName, (), RandomState>,
     /// One-shot waits, keyed by a stopping node, that the leader spends before it releases the
     /// cordon that node's own graceful shutdown drain set.
@@ -642,7 +642,8 @@ impl Default for FaultInjection {
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
-                entity_swap_replacement_pauses: DashMap::default(),
+                entity_swap_replacement_pauses: EntitySwapPauses::default(),
+                entity_rebind_pauses: EntitySwapPauses::default(),
                 transaction_binding_drops: DashMap::default(),
                 delayed_shutdown_cordon_releases: DashMap::default(),
                 delayed_ingestor_confirmations: DashMap::default(),
@@ -740,9 +741,13 @@ impl FaultInjection {
     }
 
     /// Hold the restore of `domain` after its models are applied and its branch lifecycles are
-    /// staged, before it converts its first archived deduplicator keyspace or window.
-    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName) {
-        self.arm_command_pause(CommandPausePoint::RestoreBranchStateConversion(domain));
+    /// staged, before it converts an archived deduplicator keyspace or window: the one after the
+    /// first `converted`, which it converts and installs.
+    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName, converted: usize) {
+        self.inner.command_pauses.insert(
+            CommandPausePoint::RestoreBranchStateConversion(domain),
+            Arc::new(TestPause::after(converted)),
+        );
     }
 
     pub async fn wait_for_restore_branch_state_conversion_pause(&self, domain: &DomainName) {
@@ -2807,7 +2812,7 @@ impl FaultInjection {
         else {
             return;
         };
-        if pause.claimed.swap(true, Ordering::AcqRel) {
+        if pause.lets_by() || pause.claimed.swap(true, Ordering::AcqRel) {
             return;
         }
         pause.reach();
