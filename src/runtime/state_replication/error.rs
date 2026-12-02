@@ -114,3 +114,57 @@ impl StateReplicationError {
         nervix_interconnect::RemoteOperationFailure::failed(subject, self.to_string())
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "tests state replication error rendering")
+)]
+mod tests {
+    use nervix_models::{ModelKind, UnitKind};
+
+    use super::*;
+    use crate::runtime::test_fixtures::{domain, named};
+
+    #[test]
+    fn connector_diagnostics_name_the_replicated_kafka_start_and_offset() {
+        let unit = Unit::try_from(UnitKind::Instance(2)).expect("instance 2 is representable");
+        let placement = RuntimeStatePlacement {
+            domain: domain("shop"),
+            state: RuntimeState::KafkaOffset,
+            kind: ModelKind::Ingestor,
+            identifier: named("source"),
+            unit,
+            branch_key: None,
+        };
+        assert_eq!(
+            StateReplicationError::KafkaStartFrozen {
+                placement: placement.clone(),
+            }
+            .to_string(),
+            format!("KAFKA start for {placement} is paused by ownership capture")
+        );
+        assert_eq!(
+            StateReplicationError::KafkaStart {
+                domain: domain("shop"),
+                ingestor: named("source"),
+                unit,
+            }
+            .to_string(),
+            "failed to coordinate KAFKA start for ingestor 'source' in domain 'shop' instance 2"
+        );
+        let expected = format!(
+            "failed to commit KAFKA offset 14 for topic 'events' partition 0 in {placement}"
+        );
+        assert_eq!(
+            StateReplicationError::CommitKafkaOffset {
+                placement,
+                topic: "events".to_owned(),
+                partition: 0,
+                next_offset: 14,
+            }
+            .to_string(),
+            expected
+        );
+    }
+}
