@@ -1,15 +1,28 @@
-//! Sentry emitter connector.
+//! Sentry event emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The Sentry DSN and envelope endpoint, envelope encoding with its event defaults,
-//!   one event identity per prepared payload, the requests a write sends and where an answer ends
-//!   it, and the wait a rate-limited project's `X-Sentry-Rate-Limits` asks for.
-//! - **Depends on.** The answer owner beside it, the connector contract, its back-off hint and one
-//!   reading of `Retry-After` included, vocabulary values, `error-stack`, Tokio, `reqwest` and
-//!   `sentry-types`.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** The plan a Sentry event emitter opens from and its conversion from a client's
+//!   rendered entries and platform, which reads the client's `dsn` once with Sentry's own parser,
+//!   the same network-free check of a `dsn` before a client is committed, and the one HTTP client
+//!   the emitter sends through, with the envelope endpoint and the `X-Sentry-Auth` header the `dsn`
+//!   gives. Each payload's envelope: its event with the defaults it lacked and its one identity,
+//!   prepared once before the host retains it. The requests a write sends, one envelope at a time,
+//!   where an answer ends the write, and the wait a rate-limited project's `X-Sentry-Rate-Limits`
+//!   asks for. What an answer that did not take its envelope means belongs to the `answer` module.
+//! - **Depends on.** The `answer` module beside it; the connector contract's record emitter, host
+//!   handle, shared HTTP client configuration, reading of client entries, back-off hint with its
+//!   one reading of `Retry-After`, and physical time; the node's DNS resolver and outward TLS
+//!   policy, which the host handle hands over; vocabulary values; the primitives boundary's
+//!   cooperative budget and instants; and `async-trait`, `error-stack`, `thiserror`, `reqwest`,
+//!   `sentry-types`, `serde_json`, `url` and `uuid`.
+//! - **Must not know.** How a name is looked up or a connection secured, the cadence the host
+//!   publishes on or what it makes of a failed write, runtime batches, relays, branches, schedules,
+//!   registry state, placement, or another connector implementation.
+//!
+//! Current boundary violation: opening the emitter reads its client's TLS files and the host's
+//! trust store on the host's asynchronous task. The connector contract gives such work to the
+//! node's bounded executor.
 
 #![cfg_attr(
     nervix_lint,
