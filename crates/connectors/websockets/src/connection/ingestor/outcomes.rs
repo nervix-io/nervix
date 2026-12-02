@@ -52,6 +52,7 @@ impl ServerAnswer {
             | WebsocketSignalingError::SendTooLarge { .. }
             | WebsocketSignalingError::Rejected { .. }
             | WebsocketSignalingError::Capture { .. }
+            | WebsocketSignalingError::CaptureNotObject { .. }
             | WebsocketSignalingError::Timeout { .. }
             | WebsocketSignalingError::PeerClosedWithoutStatus
             | WebsocketSignalingError::Ended => None,
