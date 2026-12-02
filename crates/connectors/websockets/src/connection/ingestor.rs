@@ -6,7 +6,8 @@
 //!   buffer and cap, DNS-backed resume within the client's `connect_timeout_ms`, the typed refusal
 //!   of an upgrade answer that contradicts the request's subprotocol offer, signaling before
 //!   readiness and the ending of a connection whose handshake fails, accepted-frame storage,
-//!   payload delivery, and suspend and close operations.
+//!   payload delivery, and suspend and close operations. The `opening` module owns why a connection
+//!   could not be opened, and the `outcomes` module what a server's answers mean.
 //! - **Depends on.** The ingestor contract, typed plans and host services, compiled signaling engine,
 //!   vocabulary values, execution primitives, TLS configuration, and WebSocket transport.
 //! - **Must not know.** Configuration Models, Plexus, runtime collectors, relays, branches,
@@ -45,11 +46,11 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMessageMetadata,
-    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
-    IngestorReadHold, IngestorResult, IngestorResume, RetainedIngestHeaders,
-    RustlsClientConfigProvider,
+    BrokerIngestorConnector, ConfiguredDeadline, DeadlineElapsed, IngestMessageHeaders,
+    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
+    IngestorMessage, IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
+    RetainedIngestHeaders, RustlsClientConfigProvider,
 };
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
@@ -353,8 +354,12 @@ pub struct WebsocketsConnectionIngestor {
 
 mod connection;
 mod handshake;
+mod opening;
+mod outcomes;
 mod pings;
 use connection::{ConnectionEnding, OwnFrames as _, WebsocketConnection, WebsocketRead};
+use opening::{AttemptFailure, FailedAttempts};
+use outcomes::ServerAnswer;
 
 enum WebsocketPingOutcome {
     Sent,
@@ -401,29 +406,15 @@ impl WebsocketsConnectionIngestor {
         }
     }
 
-    /// Why a resume opened no connection: when the attempts ran out of the client's
-    /// `connect_timeout_ms`, the failure names it beneath the resume's.
-    fn unconnected(
-        &self,
-        budget: &OperationBudget,
-        failures: Vec<String>,
-    ) -> Report<IngestorError> {
-        let resume = IngestorError::Resume {
-            connector: WEBSOCKETS.keyword(),
-        };
-        let mut report = if budget.remaining().is_zero() {
-            Report::new(
-                self.connect_timeout
-                    .elapsed("opening the WebSocket connection"),
-            )
-            .change_context(resume)
-        } else {
-            Report::new(resume)
-        };
-        for failure in failures {
-            report = report.attach_printable(failure);
+    /// The deadline the attempts of one opening ran out of, if they did.
+    fn elapsed_opening(&self, budget: &OperationBudget) -> Option<DeadlineElapsed> {
+        if !budget.remaining().is_zero() {
+            return None;
         }
-        report
+        let elapsed = self
+            .connect_timeout
+            .elapsed("opening the WebSocket connection");
+        Some(elapsed)
     }
 
     async fn close_transport(
@@ -469,6 +460,7 @@ impl WebsocketsConnectionIngestor {
     /// The read failure of a connection whose peer sent Close, after the reply the transport
     /// queued has had its bounded chance to reach the peer.
     async fn peer_closed(&mut self, frame: Option<CloseFrame<'_>>) -> Report<IngestorError> {
+        let answer = frame.as_ref().map(|frame| ServerAnswer::Closed(frame.code));
         let failure = match frame {
             Some(frame) => WebsocketsConnectionIngestorFailure::PeerClosed {
                 code: u16::from(frame.code),
@@ -491,8 +483,12 @@ impl WebsocketsConnectionIngestor {
             Ok(Err(error)) => report.attach_printable(error),
             Err(error) => report.attach_printable(error),
         };
-        report.change_context(IngestorError::Read {
+        let read = IngestorError::Read {
             connector: WEBSOCKETS.keyword(),
+        };
+        report.change_context(match answer {
+            Some(answer) => answer.failure_of(read),
+            None => read,
         })
     }
 
@@ -660,7 +656,7 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
             .change_context(IngestorError::Resume {
                 connector: WEBSOCKETS.keyword(),
             })?;
-        let mut failures = Vec::new();
+        let mut failures = FailedAttempts::default();
         let mut connected = None;
         for attempt in budget.attempts(&addresses) {
             nervix_primitives::task::consume_budget().await;
@@ -696,15 +692,15 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
                             }),
                     );
                 }
-                Ok(Err(error)) => failures.push(format!("{}: {error}", attempt.address)),
-                Err(_) => failures.push(format!(
-                    "{}: no WebSocket connection within {:?}",
-                    attempt.address, attempt.budget
-                )),
+                Ok(Err(error)) => failures.push(AttemptFailure::of(attempt.address, error)),
+                Err(_) => failures.push(AttemptFailure::TimedOut {
+                    address: attempt.address,
+                    budget: attempt.budget,
+                }),
             }
         }
         let Some((mut relay, response)) = connected else {
-            return Err(self.unconnected(&budget, failures));
+            return Err(failures.into_report(self.elapsed_opening(&budget)));
         };
         let headers = WebsocketConnection::capture_headers(response.headers());
         if let Some(protocol) = self.signaling_protocol.as_ref() {
@@ -739,8 +735,13 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
                             "offering a WebSocket peer whose signaling handshake failed a Close",
                         );
                     }
-                    return Err(failure.change_context(IngestorError::Resume {
+                    let resume = IngestorError::Resume {
                         connector: WEBSOCKETS.keyword(),
+                    };
+                    let answer = ServerAnswer::of_signaling(failure.current_context());
+                    return Err(failure.change_context(match answer {
+                        Some(answer) => answer.failure_of(resume),
+                        None => resume,
                     }));
                 }
             }
@@ -1389,14 +1390,14 @@ mod tests {
         assert!(ingestor.needs_resume());
     }
 
-    struct DnsFixture {
+    pub(super) struct DnsFixture {
         authority: DnsAuthority,
         resolver: DnsResolver,
         _files: TempDir,
     }
 
     impl DnsFixture {
-        async fn start() -> Self {
+        pub(super) async fn start() -> Self {
             let authority = DnsAuthority::start_on_loopback()
                 .await
                 .assured("a loopback UDP port is available");
@@ -1426,7 +1427,7 @@ mod tests {
             }
         }
 
-        fn answer(&self, addresses: Vec<IpAddr>) {
+        pub(super) fn answer(&self, addresses: Vec<IpAddr>) {
             self.authority.set(
                 "websocket.nervix.test",
                 DnsAnswer::Addresses {
@@ -1438,14 +1439,14 @@ mod tests {
 
         /// The handle of one ingestor on a node whose resolver is this fixture's, with the default
         /// outward TLS policy and no signaling protocol.
-        fn host(&self) -> IngestorHost {
+        pub(super) fn host(&self) -> IngestorHost {
             FakeIngestorHost::default()
                 .with_dns(self.resolver.clone())
                 .host()
         }
     }
 
-    fn endpoint(value: String) -> Vec<ClientConfigEntry> {
+    pub(super) fn endpoint(value: String) -> Vec<ClientConfigEntry> {
         vec![ClientConfigEntry {
             key: "endpoint".to_string(),
             value,
@@ -1828,6 +1829,12 @@ mod connection_tests;
 
 #[cfg(test)]
 mod failed_handshake_tests;
+
+#[cfg(test)]
+mod opening_tests;
+
+#[cfg(test)]
+mod outcomes_tests;
 
 #[cfg(test)]
 mod outgoing_tests;

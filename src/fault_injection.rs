@@ -741,9 +741,13 @@ impl FaultInjection {
     }
 
     /// Hold the restore of `domain` after its models are applied and its branch lifecycles are
-    /// staged, before it converts its first archived deduplicator keyspace or window.
-    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName) {
-        self.arm_command_pause(CommandPausePoint::RestoreBranchStateConversion(domain));
+    /// staged, before it converts an archived deduplicator keyspace or window: the one after the
+    /// first `converted`, which it converts and installs.
+    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName, converted: usize) {
+        self.inner.command_pauses.insert(
+            CommandPausePoint::RestoreBranchStateConversion(domain),
+            Arc::new(TestPause::after(converted)),
+        );
     }
 
     pub async fn wait_for_restore_branch_state_conversion_pause(&self, domain: &DomainName) {
@@ -2808,7 +2812,7 @@ impl FaultInjection {
         else {
             return;
         };
-        if pause.claimed.swap(true, Ordering::AcqRel) {
+        if pause.lets_by() || pause.claimed.swap(true, Ordering::AcqRel) {
             return;
         }
         pause.reach();

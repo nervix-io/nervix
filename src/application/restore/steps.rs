@@ -27,15 +27,17 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::DescribedRuntimeState;
 use nervix_consensus::{CommandExecution, ConsensusError, RestoreStepEffect};
+use nervix_execution::Executor;
 use nervix_interconnect::{RuntimeState, StatePlacementEnvelope, backup::RestoreStateInventory};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, CoordinationIdentity, DomainName, ModelKind, NodeRef,
-    ResourceId, ResourceUploadIdentity, ResourceUploadKey, RestoreState, RestoreStateAuthority,
-    RestoreStep, SchemaFingerprint, UserName,
+    BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CoordinationIdentity, DomainName,
+    ModelKind, NodeRef, ResourceId, ResourceUploadIdentity, ResourceUploadKey, RestoreState,
+    RestoreStateAuthority, RestoreStep, SchemaFingerprint, UserName,
 };
 use nervix_primitives::sync::Arc;
 
 use super::{
+    branch_state::BranchStateRestoreError,
     materialized::ArchivedMaterializedUnit,
     partitions::{RegroupedLifecycle, RestoredPartitions},
     prepare::{RestoredParametrizations, VerifiedArchive, create_statements},
@@ -73,6 +75,31 @@ struct ArchivedLifecycles {
     length: u64,
 }
 
+/// One attempt to install a restored domain's state: the authority its checkpoints are staged
+/// under, the schedule they are staged for, and what each node holds of them so far.
+struct StateInstallation {
+    authority: RestoreStateAuthority,
+    schedule: ClusterSchedule,
+    inventories: std::collections::BTreeMap<ClusterNodeName, RestoreStateInventory>,
+}
+
+/// A state installation that stopped at an archived keyspace whose keys found no room.
+struct InterruptedInstallation {
+    installation: StateInstallation,
+    /// The archived state the installation goes on with: every one before it is staged.
+    next: usize,
+}
+
+/// What a run of a restore's steps takes over from one that ended for want of room, and what it
+/// leaves to the next when it ends so itself. All of it is the first step's the run applies, the one
+/// that found no room.
+#[derive(Default)]
+pub(super) struct StepResumption {
+    /// Draws restore metadata from the room the restore waited for.
+    pub(super) room: Option<Executor>,
+    installation: Option<InterruptedInstallation>,
+}
+
 /// The steps of one admitted restore, taking effect in consensus and the stores this leader
 /// writes.
 pub(super) struct ServerRestoreSteps<'a> {
@@ -81,10 +108,11 @@ pub(super) struct ServerRestoreSteps<'a> {
     pub(super) plan: &'a RestorePlan,
     pub(super) archive: &'a VerifiedArchive,
     pub(super) state: RestoreState,
+    pub(super) resumption: StepResumption,
 }
 
 impl RestoreSteps for ServerRestoreSteps<'_> {
-    async fn apply(&self, step: &RestoreStep) -> Result<(), StepFailure> {
+    async fn apply(&mut self, step: &RestoreStep) -> Result<(), StepFailure> {
         #[cfg(feature = "testing")]
         self.service
             .inner
@@ -92,7 +120,14 @@ impl RestoreSteps for ServerRestoreSteps<'_> {
             .pause_restore_step_if_armed(self.service.inner.consensus.local_node_id(), step)
             .await;
         self.service
-            .apply_restore_step(self.execution, self.plan, step, self.archive, self.state)
+            .apply_restore_step(
+                self.execution,
+                self.plan,
+                step,
+                self.archive,
+                self.state,
+                &mut self.resumption,
+            )
             .await
     }
 }
@@ -122,6 +157,21 @@ pub(super) fn remote_branch_key(
         .map_fields(nervix_backup::StateField::into_remote)
 }
 
+/// Reads one chunk of a staged checkpoint that a request carries to another node.
+///
+/// The chunk's charge goes back before the request is sent: encoding the request waits for bulk
+/// memory of its own, and never waits for it while the chunk holds part of the class.
+pub(super) async fn read_sent_chunk(
+    artifact: Arc<StagedArtifact>,
+    position: u64,
+    length: u64,
+) -> Result<Vec<u8>, StepFailure> {
+    let chunk = StagedArtifact::read_window(artifact, position, length)
+        .await
+        .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
+    Ok(chunk.to_vec())
+}
+
 /// The planned domain restored under `target`.
 fn planned_domain<'plan>(
     plan: &'plan RestorePlan,
@@ -136,7 +186,9 @@ fn planned_domain<'plan>(
 }
 
 impl SessionServiceImpl {
-    /// Applies `step` of the restore `execution` records, and records it.
+    /// Applies `step` of the restore `execution` records, and records it. A step that installs state
+    /// goes on with what `resumption` holds, and leaves its installation there when a keyspace it
+    /// converts finds no room.
     async fn apply_restore_step(
         &self,
         execution: &CommandExecution,
@@ -144,6 +196,7 @@ impl SessionServiceImpl {
         step: &RestoreStep,
         archive: &VerifiedArchive,
         state: RestoreState,
+        resumption: &mut StepResumption,
     ) -> Result<(), StepFailure> {
         match step {
             RestoreStep::Users => {
@@ -179,7 +232,7 @@ impl SessionServiceImpl {
                 self.apply_restored_models(execution, domain, archive)
                     .await?;
                 let authority = self
-                    .install_restored_state(execution, domain, archive, state)
+                    .install_restored_state(execution, domain, archive, state, resumption)
                     .await?;
                 self.record_restore_step(
                     execution,
@@ -194,25 +247,13 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Installs state only after models have published their new stopped-domain schedule. A
-    /// retry stages a new fenced generation and replaces the complete stopped-domain set.
-    async fn install_restored_state(
+    /// Begins installing `domain`'s state under a new fenced generation, for the schedule its models
+    /// published.
+    async fn begin_state_installation(
         &self,
         execution: &CommandExecution,
         domain: &PlannedDomain,
-        archive: &VerifiedArchive,
-        state: RestoreState,
-    ) -> Result<RestoreStateAuthority, StepFailure> {
-        struct RestoredStateSection {
-            reference: NodeRef,
-            unit: nervix_models::Unit,
-            schema: SchemaFingerprint,
-            branch_fingerprint: Option<BranchKeyFingerprint>,
-            branch_key: nervix_models::RemoteBranchKey,
-            runtime_state: RuntimeState,
-            revision: u64,
-        }
-
+    ) -> Result<StateInstallation, StepFailure> {
         let authority = match self
             .inner
             .consensus
@@ -224,11 +265,61 @@ impl SessionServiceImpl {
         };
         let mut nodes = self.inner.cluster.live_node_ids().await;
         nodes.push(self.inner.consensus.local_node_id().clone());
-        let mut inventories = nodes
+        let inventories = nodes
             .into_iter()
             .map(|node| (node, RestoreStateInventory::default()))
             .collect::<std::collections::BTreeMap<_, _>>();
         let schedule = self.inner.consensus.current_schedule().await;
+        Ok(StateInstallation {
+            authority,
+            schedule,
+            inventories,
+        })
+    }
+
+    /// Installs state only after models have published their new stopped-domain schedule. A
+    /// retry stages a new fenced generation and replaces the complete stopped-domain set.
+    ///
+    /// The keyspaces converted on the way take their restore metadata from the room `resumption`
+    /// holds, when the restore waited for that, and from what the class has free otherwise. One that
+    /// finds no room leaves the installation in `resumption`, and the step goes on from that
+    /// keyspace once the restore waited for its room: what is staged stays staged.
+    async fn install_restored_state(
+        &self,
+        execution: &CommandExecution,
+        domain: &PlannedDomain,
+        archive: &VerifiedArchive,
+        state: RestoreState,
+        resumption: &mut StepResumption,
+    ) -> Result<RestoreStateAuthority, StepFailure> {
+        struct RestoredStateSection {
+            reference: NodeRef,
+            unit: nervix_models::Unit,
+            schema: SchemaFingerprint,
+            branch_fingerprint: Option<BranchKeyFingerprint>,
+            branch_key: nervix_models::RemoteBranchKey,
+            runtime_state: RuntimeState,
+            revision: u64,
+        }
+
+        let StepResumption { room, installation } = std::mem::take(resumption);
+        let conversions = match room {
+            Some(room) => room,
+            None => self.inner.runtime.executor().clone(),
+        };
+        let room = archive.conversion_room(conversions, [domain]);
+        let (installation, resumed_at) = match installation {
+            Some(interrupted) => (interrupted.installation, Some(interrupted.next)),
+            None => (
+                self.begin_state_installation(execution, domain).await?,
+                None,
+            ),
+        };
+        let StateInstallation {
+            authority,
+            schedule,
+            mut inventories,
+        } = installation;
         let scheduled = schedule.domain(&domain.target);
         // Planning checked these keys against the schedule it planned; the published schedule is
         // the one installation stages under, so no key it would not route is staged.
@@ -258,7 +349,10 @@ impl SessionServiceImpl {
             if state == RestoreState::ConfigurationOnly {
                 break;
             }
-            if let (Some(partitions), Some(scheduled)) = (partitions.as_ref(), scheduled) {
+            // An installation stops only at a keyspace, once its regrouped state is staged.
+            if resumed_at.is_none()
+                && let (Some(partitions), Some(scheduled)) = (partitions.as_ref(), scheduled)
+            {
                 let regrouped = RegroupedState {
                     domain,
                     archive,
@@ -279,6 +373,13 @@ impl SessionServiceImpl {
                 let is_lifecycle =
                     matches!(archived, DescribedRuntimeState::BranchLifecycle { .. });
                 if is_lifecycle != first_lifecycle {
+                    continue;
+                }
+                // Lifecycles are staged before any other state, so an installation that stopped at
+                // a keyspace staged every one of them, and every other state before the keyspace.
+                if let Some(next) = resumed_at
+                    && (is_lifecycle || index < next)
+                {
                     continue;
                 }
                 let RestoredStateSection {
@@ -525,20 +626,36 @@ impl SessionServiceImpl {
                             .runtime
                             .pause_restore_branch_state_conversion_if_armed(&domain.target)
                             .await;
-                        let artifact = Arc::new(
-                            super::branch_state::prepare_deduplicator_checkpoint(
-                                &self.inner.runtime,
-                                archive,
-                                descriptor,
-                                groups,
-                                key_schema,
-                                super::branch_state::RestoreAdmissionPolicy::new(
-                                    &self.inner.operational.control_plane,
-                                ),
-                            )
-                            .await
-                            .map_err(|error| StepFailure::Failed(format!("{error:#}")))?,
-                        );
+                        let converted = super::branch_state::prepare_deduplicator_checkpoint(
+                            &self.inner.runtime,
+                            archive,
+                            &room,
+                            descriptor,
+                            groups,
+                            key_schema,
+                            super::branch_state::RestoreAdmissionPolicy::new(
+                                &self.inner.operational.control_plane,
+                            ),
+                        )
+                        .await;
+                        let artifact = match converted {
+                            Ok(artifact) => Arc::new(artifact),
+                            Err(error) => {
+                                let Some(missing) = BranchStateRestoreError::missing_room(&error)
+                                else {
+                                    return Err(StepFailure::Failed(format!("{error:#}")));
+                                };
+                                resumption.installation = Some(InterruptedInstallation {
+                                    installation: StateInstallation {
+                                        authority,
+                                        schedule,
+                                        inventories,
+                                    },
+                                    next: index,
+                                });
+                                return Err(StepFailure::MissingRoom { room: missing });
+                            }
+                        };
                         let length = artifact.length();
                         let digest = artifact.digest();
                         (artifact, 0, length, digest)
@@ -611,6 +728,8 @@ impl SessionServiceImpl {
                 .await?;
             }
         }
+        // Every keyspace is converted, so their room goes back before the nodes publish.
+        drop(room);
         // No published checkpoint changes until every compatible section has staged successfully.
         let local = self.inner.consensus.local_node_id().clone();
         let local_inventory = inventories
@@ -907,20 +1026,15 @@ impl SessionServiceImpl {
                     u64::try_from(RESTORE_STATE_CHUNK_BYTES)
                         .assured("the 64 KiB checkpoint chunk fits u64"),
                 );
-            let chunk = StagedArtifact::read_window(artifact.clone(), position, length)
-                .await
-                .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
-            let length = u64::try_from(chunk.len())
-                .verified("read_window returned at most the requested 64 KiB");
+            let payload = read_sent_chunk(artifact.clone(), position, length).await?;
+            let length = u64::try_from(payload.len())
+                .verified("read_sent_chunk returned at most the requested 64 KiB");
             self.send_restored_state_action(
                 node,
                 &coordination,
                 &domain,
                 authority,
-                InstallRestoredStateAction::Chunk {
-                    offset,
-                    payload: chunk.to_vec(),
-                },
+                InstallRestoredStateAction::Chunk { offset, payload },
             )
             .await?;
             offset = offset.checked_add(length).ok_or_else(|| {
