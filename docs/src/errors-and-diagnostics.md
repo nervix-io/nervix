@@ -953,8 +953,15 @@ Syslog TLS material reports keep the file, certificate or rustls cause, and stre
 remain beneath the connection failure. Its configured accept capability maps socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
 injector follows the same typed path. WebSocket signaling compilation and execution retain jaq,
-frame encoding and transport causes. The runtime's Syslog ingestor-plan and signaling compilation
-errors keep those reports as typed fields while preserving their startup messages.
+frame encoding and transport causes beneath a context that names only which program failed, by
+its clause and number or by the text the protocol declares it with, and the format, so a rendered
+chain names each cause once. A `FAIL JAQ` rejection carries what the matcher produced from the
+peer's message as a typed `SignalingRejectionReason`: external data, kept to its first 512 bytes. A
+`CAPTURE` program that produces no object has a failure of its own. A handshake that outlasts its
+`TIMEOUT` names the matchers it still waited for and keeps the timer's expiry attached, so the
+timeout remains the innermost context `DESCRIBE INGESTOR` shows. The runtime's Syslog ingestor-plan
+and signaling compilation errors keep those reports as typed fields while preserving their startup
+messages.
 
 A Syslog listener that cannot decode the subject of a verified TLS client certificate keeps the
 X.509 parser's typed cause beneath `SyslogConnectionError::TlsPeerCertificate`. It ends that
@@ -1607,8 +1614,10 @@ state, distinct from an ended stream. The signaling engine reports that distinct
 the outbound connection flushes the queued reply within the one-second control-frame budget before
 returning the resume failure. Transport failures keep the WebSocket driver's
 error beneath `IngestorError::Read`. A locally initiated close whose handshake exceeds its one-second
-budget keeps a typed timeout beneath the suspend or close context. The broker host retains a read
-failure and its growing retry delay across successful reconnects until a batch is accepted. A
+budget keeps a typed timeout beneath the suspend or close context, and one whose transport fails
+keeps the driver's error beneath `WebsocketsConnectionIngestorFailure::CloseTransport`. The broker
+host retains a read failure and its growing retry delay across successful reconnects until a batch
+is accepted. A
 broker ingestor's acknowledgement that its transport fails to confirm, and a rejection it fails to
 take back, become the ingestor's transient status with the innermost context of the ingestor's
 report as the reason, and only a later confirmed acknowledgement clears it.
@@ -1629,8 +1638,12 @@ shows, for the task that currently runs the unit.
 A WebSockets connection's idle expiry keeps `DeadlineElapsed` with the explicit
 `idle_timeout_ms` key, or `WebsocketsConnectionIngestorFailure::IdleTimeout` with its derived effective budget,
 beneath `IngestorError::Read`. The fieldless timer expiry is retained as a typed attachment, so the
-innermost context projected into `DESCRIBE` still names the actionable key or bound. Oversized
-frames or messages retain the driver's typed capacity failure and end that connection's read.
+innermost context projected into `DESCRIBE` still names the actionable key or bound. A ping the
+transport does not take within the one-second control-frame budget, and a close handshake that does
+not finish within it, keep their expiry the same way beneath
+`WebsocketsConnectionIngestorFailure::PingTimeout` or `CloseTimeout`, which name that budget.
+Oversized frames or messages retain the driver's typed capacity failure and end that connection's
+read.
 
 Each ingestor or emitter publishes its safe transient error and optional retry together. An emitter
 retains task-owned and connector-owned failures independently in one atomic publication. A publish
