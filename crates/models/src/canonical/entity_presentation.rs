@@ -341,7 +341,7 @@ impl EntityPresentation {
     }
 }
 
-impl IngestAcknowledgement<'_> {
+impl<Maximum: std::fmt::Display> IngestAcknowledgement<'_, Maximum> {
     /// The complete MODE value of a transport ingestor.
     pub fn to_canonical_plexus(self) -> String {
         let phrase = self.kind().phrase();

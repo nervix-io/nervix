@@ -20,6 +20,10 @@
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::connector(implementation, reason = "owns a concrete connector and its driver")
+)]
 
 mod offline_config;
 pub mod pull;
@@ -28,4 +32,4 @@ pub use offline_config::validate_client_configuration;
 pub use pull::{
     ZeroMqPullIngestor, ZeroMqPullIngestorError, ZeroMqPullIngestorMessage, ZeroMqPullIngestorPlan,
 };
-pub use push::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig};
+pub use push::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig, ZeroMqPushEmitterError};

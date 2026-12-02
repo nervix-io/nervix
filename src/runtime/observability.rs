@@ -1664,14 +1664,17 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn describe_ingestor_surfaces_instantiation_error_when_runtime_is_missing() {
+    async fn describe_ingestor_uses_the_current_failure_when_runtime_is_missing() {
         let runtime = Runtime::new();
         let domain = domain("default");
         let ingestor = named("mqtt_notifications");
-        runtime.inner.domain_instantiation_errors.insert(
-            domain.clone(),
-            "failed to build domain execution for 'default': ingestor start failed".to_string(),
-        );
+        let unit = Unit::FIRST_INSTANCE;
+        let domain_error = "failed to build domain execution for 'default': lookup load failed";
+        let connector_error = "the MQTT broker could not be reached";
+        runtime
+            .inner
+            .domain_instantiation_errors
+            .insert(domain.clone(), domain_error.to_string());
         install_test_domain_execution(
             &runtime,
             &domain,
@@ -1679,26 +1682,32 @@ mod tests {
             DomainRoutingSnapshot::default(),
         );
 
-        let describe = runtime
-            .describe_local_ingestor(
-                &domain,
-                &ingestor,
-                nervix_models::Unit::SINGLE,
-                nervix_models::IngestorEntityKind::Http(
-                    nervix_models::HttpIngestorEntity::Endpoint,
-                ),
-            )
-            .expect("describe should succeed");
+        let describe = || {
+            runtime
+                .describe_local_ingestor(
+                    &domain,
+                    &ingestor,
+                    unit,
+                    nervix_models::IngestorEntityKind::Mqtt(
+                        nervix_models::MqttIngestorEntity::Topic,
+                    ),
+                )
+                .expect("describe should succeed")
+        };
 
-        assert!(!describe.running);
-        assert!(
-            describe
-                .connection_error
-                .as_deref()
-                .is_some_and(|error| error.contains("ingestor start failed")),
-            "describe should expose domain instantiation error, got {:?}",
-            describe.connection_error
+        let initial = describe();
+        assert!(!initial.running);
+        assert!(!initial.ready);
+        assert_eq!(initial.connection_error.as_deref(), Some(domain_error));
+
+        runtime.record_ingestor_transient_error(&domain, &ingestor, unit, connector_error);
+        assert_eq!(
+            describe().connection_error.as_deref(),
+            Some(connector_error)
         );
+
+        runtime.clear_ingestor_transient_error(&domain, &ingestor, unit);
+        assert_eq!(describe().connection_error.as_deref(), Some(domain_error));
     }
 
     #[nervix_primitives::test]

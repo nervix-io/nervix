@@ -16,12 +16,14 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfig};
+use nervix_connector::{
+    IngestorAckPolicy, IngestorConnector as _, IngestorHost, ResolvedClientConfig,
+};
 use nervix_connector_pulsar::{
     PulsarAckReceipts, PulsarSubscriptionRemoval, PulsarTopicIngestor, PulsarTopicIngestorPlan,
     PulsarTopicIngestorSettings,
 };
-use nervix_models::{ClientConfigEntry, IngestAcknowledgement};
+use nervix_models::ClientConfigEntry;
 
 use super::{
     super::*,
@@ -44,8 +46,11 @@ impl IngestorComposition for PulsarTopicIngestorStartPlan {
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
+    fn acknowledgement(&self) -> IngestorAckPolicy {
+        match self.acknowledgement {
+            Some(policy) => policy.host_policy(),
+            None => IngestorAckPolicy::None,
+        }
     }
 
     async fn connector_plan(
@@ -204,10 +209,9 @@ impl PulsarTopicIngestorStartPlan {
     ) -> PulsarTopicIngestorSettings<'a> {
         // A mode without an acknowledgement tree reads one message at a time, so only an
         // acknowledged mode waits for the broker to answer what it acknowledges.
-        let ack_receipts = match &self.mode {
-            nervix_models::PulsarIngestMode::NoAck => PulsarAckReceipts::Unawaited,
-            nervix_models::PulsarIngestMode::AckSequential { .. }
-            | nervix_models::PulsarIngestMode::AckParallel { .. } => PulsarAckReceipts::Awaited,
+        let ack_receipts = match self.acknowledgement {
+            None => PulsarAckReceipts::Unawaited,
+            Some(_) => PulsarAckReceipts::Awaited,
         };
         PulsarTopicIngestorSettings {
             config,

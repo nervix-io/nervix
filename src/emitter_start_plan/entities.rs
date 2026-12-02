@@ -2,8 +2,8 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** Entity-specific plan data and the conversion from declared to resolved clients.
-//! - **Depends on.** Vocabulary values, connector policy values and the parent planner's types.
-//! - **Must not know.** Runtime tasks, I/O, locks, placement or connector lifecycle execution.
+//! - **Depends on.** Vocabulary values, the shared client contract and the parent planner's types.
+//! - **Must not know.** Concrete connectors, tasks, I/O, locks, placement or lifecycle execution.
 
 #![cfg_attr(
     nervix_lint,
@@ -62,10 +62,22 @@ single_client_emitter_plan! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BrokerPublication {
     NoAck,
-    Ack {
-        window: AckWindow,
-        ack_timeout: Duration,
-    },
+    Ack(PublicationConfirmation),
+}
+
+/// The window and timeout a decided acknowledging publication carries to its connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublicationConfirmation {
+    pub(crate) window: AckWindow,
+    pub(crate) timeout: Duration,
+}
+
+/// A decided MQTT publishing mode, with an acknowledgement window only for a confirmed QoS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MqttPublication {
+    Qos0,
+    Qos1(PublicationConfirmation),
+    Qos2(PublicationConfirmation),
 }
 
 single_client_emitter_plan! {
@@ -84,7 +96,7 @@ single_client_emitter_plan! {
     /// learns that a record was accepted.
     RabbitMqQueueEmitterPlan {
         queue: nervix_models::RabbitMqQueueName,
-        mode: BrokerPublishingMode,
+        publication: BrokerPublication,
         batch: Option<EmitterBatchPolicy>,
     }
 }
@@ -94,7 +106,7 @@ single_client_emitter_plan! {
     /// was accepted. The key each record is routed by travels with the record's envelope.
     RabbitMqExchangeEmitterPlan {
         exchange: nervix_models::RabbitMqExchangeName,
-        mode: BrokerPublishingMode,
+        publication: BrokerPublication,
         batch: Option<EmitterBatchPolicy>,
     }
 }
@@ -112,7 +124,7 @@ single_client_emitter_plan! {
     /// An MQTT emitter: the topic it publishes to, and the quality of service it publishes at.
     MqttTopicEmitterPlan {
         topic: nervix_models::MqttTopicName,
-        mode: MqttPublishingMode,
+        publication: MqttPublication,
         batch: Option<EmitterBatchPolicy>,
     }
 }
@@ -130,7 +142,7 @@ single_client_emitter_plan! {
     NatsStreamEmitterPlan {
         stream: nervix_models::NatsStreamName,
         subject: nervix_models::NatsPublishSubjectName,
-        confirmation: AckConfirmation,
+        confirmation: PublicationConfirmation,
         batch: Option<EmitterBatchPolicy>,
     }
 }
@@ -172,8 +184,8 @@ single_client_emitter_plan! {
         mapping: MappedValuesPlan,
         values: Vec<String>,
         attributes: Vec<String>,
-        resource: Vec<OtelResourceAttribute>,
-        scope: Option<OtelScope>,
+        resource: Vec<OtelResourcePlan>,
+        scope: Option<nervix_models::OtelScope>,
         batch: Option<EmitterBatchPolicy>,
     }
 }
@@ -192,7 +204,25 @@ pub(crate) struct OtelTracesEmitterPlan<Config = ResolvedClientConfig> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OtelMetricsEmitterPlan<Config = ResolvedClientConfig> {
     pub(crate) export: OtelExportPlan<Config>,
-    pub(crate) metric: OtelMetric,
+    pub(crate) metric: nervix_models::OtelMetric,
+}
+
+/// An OpenTelemetry resource attribute lowered to a value independent of the input records.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OtelResourcePlan {
+    pub(crate) key: String,
+    pub(crate) value: OtelResourceValue,
+}
+
+/// The literal values OpenTelemetry resource attributes admit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OtelResourceValue {
+    I64(i64),
+    F64(f64),
+    Bool(bool),
+    String(String),
+    Array(Vec<Self>),
+    Null,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,16 +230,6 @@ pub(crate) enum OtelEmitterPlan<Config = ResolvedClientConfig> {
     Logs(OtelLogsEmitterPlan<Config>),
     Traces(OtelTracesEmitterPlan<Config>),
     Metrics(OtelMetricsEmitterPlan<Config>),
-}
-
-impl<Config> OtelEmitterPlan<Config> {
-    pub(super) fn export(&self) -> &OtelExportPlan<Config> {
-        match self {
-            Self::Logs(plan) => &plan.export,
-            Self::Traces(plan) => &plan.export,
-            Self::Metrics(plan) => &plan.export,
-        }
-    }
 }
 
 impl OtelEmitterPlan<DeclaredClientConfig> {
@@ -251,7 +271,7 @@ single_client_emitter_plan! {
         pool: ClientPoolBounds,
         table: nervix_models::PostgresTableName,
         mapping: MappedValuesPlan,
-        conflict_action: PostgresConflictAction,
+        conflict_action: nervix_models::PostgresConflictAction,
         batch: EmitterBatchPolicy,
     }
 }
@@ -263,7 +283,7 @@ single_client_emitter_plan! {
         pool: ClientPoolBounds,
         table: nervix_models::MySqlTableName,
         mapping: MappedValuesPlan,
-        conflict_action: MySqlConflictAction,
+        conflict_action: nervix_models::MySqlConflictAction,
         batch: EmitterBatchPolicy,
     }
 }
@@ -276,7 +296,14 @@ single_client_emitter_plan! {
         pool: ClientPoolBounds,
         collection: nervix_models::MongoDbCollectionName,
         mapping: MappedValuesPlan,
-        conflict_action: MongoDbConflictAction,
+        conflict_action: nervix_models::MongoDbConflictAction,
         batch: EmitterBatchPolicy,
     }
+}
+
+/// How often and at what staged size an Iceberg emitter commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IcebergCommitPlan {
+    pub(crate) interval: Duration,
+    pub(crate) max_size: std::num::NonZeroU64,
 }

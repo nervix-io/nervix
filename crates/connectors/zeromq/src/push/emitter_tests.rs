@@ -5,13 +5,14 @@
 //! connection, a listener that takes a connection and never greets it, or a PULL socket that
 //! completes the ZMTP handshake and then reads a connection only while something receives from it.
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _, EmitterOpenError, EmitterRecord,
-    EmitterRecordId, EmitterStartResult, EmitterWriteError, PerRecordOutcomeParts, RecordEmitter,
+    DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _, EmitterLifecycleError,
+    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
+    PerRecordOutcomeParts, RecordEmitter,
 };
 use nervix_models::{ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, DeadlineKey, Timestamp};
 use nervix_primitives::{
@@ -19,9 +20,9 @@ use nervix_primitives::{
     task::spawn,
     time::{Instant, pause, resume, sleep, timeout},
 };
-use zeromq::{PullSocket, Socket as _, SocketRecv as _};
+use zeromq::{PullSocket, Socket as _, SocketRecv as _, ZmqError};
 
-use super::{ZEROMQ, ZeroMqPushEmitter};
+use super::{ZEROMQ, ZeroMqPushEmitter, ZeroMqPushEmitterError};
 
 /// How long a test waits for an open or a publish before it reports that nothing bounded the
 /// wait. On a paused clock it passes as soon as nothing else is pending.
@@ -94,6 +95,34 @@ async fn connected(
     Ok(emitter)
 }
 
+/// The description the emitter host shows for `failure`: its first printable attachment.
+fn description<C>(failure: &Report<C>) -> &String {
+    failure
+        .frames()
+        .find_map(|frame| frame.downcast_ref::<String>())
+        .assured("the failure carries a message")
+}
+
+/// Asserts that the driver's failure is the typed frame beneath `step`, and that the description
+/// the emitter shows names the step and then that failure, which it returns as text.
+fn assert_driver_cause_beneath<C>(failure: &Report<C>, step: &ZeroMqPushEmitterError) -> String {
+    assert_eq!(
+        failure.downcast_ref::<ZeroMqPushEmitterError>(),
+        Some(step),
+        "{failure:?}"
+    );
+    let cause = failure
+        .downcast_ref::<ZmqError>()
+        .assured("the driver's failure stays the typed frame beneath the step")
+        .to_string();
+    let shown = description(failure);
+    assert!(
+        shown.starts_with(&format!("{step}: {cause}")),
+        "the emitter shows the step and then the driver's cause '{cause}': {shown}"
+    );
+    cause
+}
+
 #[nervix_primitives::test]
 async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
     let occupied = TcpListener::bind("127.0.0.1:0")
@@ -110,7 +139,29 @@ async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
     let Err(refused) = resumed else {
         panic!("another listener owns the configured address");
     };
-    assert!(refused.downcast_ref::<zeromq::ZmqError>().is_some());
+    assert_eq!(
+        refused.current_context(),
+        &EmitterLifecycleError::Resume {
+            connector: ZEROMQ.keyword()
+        }
+    );
+    assert_eq!(
+        refused.downcast_ref::<EmitterOpenError>(),
+        Some(&EmitterOpenError::Initialize {
+            connector: ZEROMQ.keyword()
+        })
+    );
+    let cause = assert_driver_cause_beneath(
+        &refused,
+        &ZeroMqPushEmitterError::Bind {
+            addr: address.clone(),
+        },
+    );
+    let rendered = format!("{refused:#}");
+    assert!(
+        rendered.contains(&address) && rendered.contains(&cause),
+        "the rendered chain names the address and the driver's cause: {rendered}"
+    );
     assert!(emitter.needs_resume());
     drop(occupied);
     timeout(READ_BOUND, emitter.resume())
@@ -147,11 +198,45 @@ async fn invalid_bind_is_a_configuration_refusal_before_the_socket_opens() {
         Ok(_) => panic!("an invalid bind value cannot open a socket"),
         Err(error) => error,
     };
-    assert!(matches!(
+    assert_eq!(
         error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ZEROMQ }
-    ));
+        &EmitterOpenError::InvalidConfiguration {
+            connector: ZEROMQ.keyword()
+        }
+    );
     assert!(error.contains::<nervix_connector::ClientConfigError>());
+}
+
+#[nervix_primitives::test]
+async fn a_connect_the_driver_refuses_names_the_address_and_keeps_the_cause() {
+    // The driver refuses an endpoint whose port it cannot read before it dials anything, so no
+    // deadline is involved.
+    let address = "tcp://127.0.0.1:not-a-port";
+
+    let failure = connected(&[("addr", address)])
+        .await
+        .err()
+        .assured("the driver cannot connect to an endpoint without a port");
+
+    assert_eq!(
+        failure.current_context(),
+        &EmitterLifecycleError::Resume {
+            connector: ZEROMQ.keyword()
+        }
+    );
+    assert_eq!(
+        failure.downcast_ref::<EmitterOpenError>(),
+        Some(&EmitterOpenError::Initialize {
+            connector: ZEROMQ.keyword()
+        })
+    );
+    assert_driver_cause_beneath(
+        &failure,
+        &ZeroMqPushEmitterError::Connect {
+            addr: address.to_string(),
+        },
+    );
+    assert!(!failure.contains::<DeadlineElapsed>(), "{failure:?}");
 }
 
 /// Publishes one record of `size` bytes, and fails the test if nothing bounds the publish.
@@ -182,11 +267,7 @@ fn assert_elapsed<C>(failure: &Report<C>, key: DeadlineKey, bound: Duration, mes
         .assured("the elapsed deadline stays beneath the failure");
     assert_eq!(elapsed.key, key);
     assert_eq!(elapsed.bound, bound);
-    let leading = failure
-        .frames()
-        .find_map(|frame| frame.downcast_ref::<String>())
-        .assured("the failure carries a message");
-    assert_eq!(leading, message);
+    assert_eq!(description(failure), message);
 }
 
 #[nervix_primitives::test(start_paused = true)]
@@ -200,10 +281,12 @@ async fn a_resume_whose_peer_refuses_every_connection_fails_at_connect_timeout_m
         .assured("a peer that refuses every connection never accepts the emitter");
 
     assert_eq!(started.elapsed(), Duration::from_secs(1));
-    assert!(matches!(
+    assert_eq!(
         failure.current_context(),
-        nervix_connector::EmitterLifecycleError::Resume { connector: ZEROMQ }
-    ));
+        &EmitterLifecycleError::Resume {
+            connector: ZEROMQ.keyword()
+        }
+    );
     assert_elapsed(
         &failure,
         DeadlineKey::ConnectTimeout,
@@ -237,10 +320,12 @@ async fn a_resume_whose_peer_never_answers_its_handshake_fails_at_connect_timeou
         .assured("a peer that never greets the emitter never completes the handshake");
 
     assert_eq!(started.elapsed(), Duration::from_secs(1));
-    assert!(matches!(
+    assert_eq!(
         failure.current_context(),
-        nervix_connector::EmitterLifecycleError::Resume { connector: ZEROMQ }
-    ));
+        &EmitterLifecycleError::Resume {
+            connector: ZEROMQ.keyword()
+        }
+    );
     assert_elapsed(
         &failure,
         DeadlineKey::ConnectTimeout,
@@ -281,11 +366,11 @@ async fn a_deadline_that_breaks_the_rule_fails_the_open_as_invalid_configuration
                     .await
                     .err()
                     .assured("a deadline that breaks the rule never opens a socket");
-                assert!(
-                    matches!(
-                        failure.current_context(),
-                        EmitterOpenError::InvalidConfiguration { connector: ZEROMQ }
-                    ),
+                assert_eq!(
+                    failure.current_context(),
+                    &EmitterOpenError::InvalidConfiguration {
+                        connector: ZEROMQ.keyword()
+                    },
                     "bind {bind}, {key} {value:?}: {failure:?}"
                 );
             }
@@ -321,10 +406,12 @@ async fn a_send_to_a_peer_that_stops_reading_fails_at_timeout_ms() {
     let failure = outcome
         .infrastructure_error
         .assured("a send the peer never reads fails the publish");
-    assert!(matches!(
+    assert_eq!(
         failure.current_context(),
-        EmitterWriteError::Publish { connector: ZEROMQ }
-    ));
+        &EmitterWriteError::Publish {
+            connector: ZEROMQ.keyword()
+        }
+    );
     assert_elapsed(
         &failure,
         DeadlineKey::Timeout,
@@ -393,4 +480,58 @@ async fn a_send_without_timeout_ms_waits_for_its_peer_to_read() {
     assert!(outcome.infrastructure_error.is_none());
     let received = reader.await.assured("the peer read the whole message");
     assert_eq!(received, LARGER_THAN_THE_CONNECTION);
+}
+
+#[nervix_primitives::test]
+async fn a_send_with_no_peer_connected_fails_without_holding_the_message() {
+    // A bound PUSH socket that no peer has connected to. The driver hands every message back.
+    let mut connector = connected(&[("addr", "tcp://127.0.0.1:0"), ("bind", "true")])
+        .await
+        .assured("a loopback TCP port is available");
+
+    let outcome = publish(&mut connector, 1_024).await;
+
+    assert!(outcome.delivered.is_empty());
+    assert!(connector.needs_resume(), "a failed send retires its socket");
+    let failure = outcome
+        .infrastructure_error
+        .assured("a send without a peer fails the publish");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Publish {
+            connector: ZEROMQ.keyword()
+        }
+    );
+    assert_eq!(
+        failure.downcast_ref::<ZeroMqPushEmitterError>(),
+        Some(&ZeroMqPushEmitterError::NoPeer)
+    );
+    // The driver's failure carries the unsent message, which is the record's payload.
+    assert!(
+        !failure.contains::<ZmqError>(),
+        "the report keeps none of the driver's returned message: {failure:?}"
+    );
+    assert_eq!(
+        description(&failure),
+        &ZeroMqPushEmitterError::NoPeer.to_string()
+    );
+}
+
+#[test]
+fn a_send_the_driver_refuses_keeps_its_typed_cause() {
+    let refused = ZmqError::Network(io::Error::from(io::ErrorKind::BrokenPipe));
+
+    let failure = ZeroMqPushEmitter::publish_error(refused);
+
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Publish {
+            connector: ZEROMQ.keyword()
+        }
+    );
+    assert_driver_cause_beneath(&failure, &ZeroMqPushEmitterError::Send);
+    let Some(ZmqError::Network(cause)) = failure.downcast_ref::<ZmqError>() else {
+        panic!("the driver's network failure stays beneath the send: {failure:?}");
+    };
+    assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
 }
