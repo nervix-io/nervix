@@ -953,8 +953,15 @@ Syslog TLS material reports keep the file, certificate or rustls cause, and stre
 remain beneath the connection failure. Its configured accept capability maps socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
 injector follows the same typed path. WebSocket signaling compilation and execution retain jaq,
-frame encoding and transport causes. The runtime's Syslog ingestor-plan and signaling compilation
-errors keep those reports as typed fields while preserving their startup messages.
+frame encoding and transport causes beneath a context that names only which program failed, by
+its clause and number or by the text the protocol declares it with, and the format, so a rendered
+chain names each cause once. A `FAIL JAQ` rejection carries what the matcher produced from the
+peer's message as a typed `SignalingRejectionReason`: external data, kept to its first 512 bytes. A
+`CAPTURE` program that produces no object has a failure of its own. A handshake that outlasts its
+`TIMEOUT` names the matchers it still waited for and keeps the timer's expiry attached, so the
+timeout remains the innermost context `DESCRIBE INGESTOR` shows. The runtime's Syslog ingestor-plan
+and signaling compilation errors keep those reports as typed fields while preserving their startup
+messages.
 
 A Syslog listener that cannot decode the subject of a verified TLS client certificate keeps the
 X.509 parser's typed cause beneath `SyslogConnectionError::TlsPeerCertificate`. It ends that
@@ -1005,7 +1012,9 @@ sent, a response whose announced length or body exceeds the ingestor's `MAX BODY
 could not be read, a payload that does not decode, a query the API refuses, a status with nothing of
 the API's in its body, or a result a query ingestor does not read.
 The oversized response is `ResponseTooLarge`, which names the bound and never the body, such as
-`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A refused query is a `PrometheusRejection`,
+`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A payload that does not decode is
+`DecodeResponse`. The decoder's `serde_json::Error` can quote the payload, so it is an opaque typed
+attachment of that failure, which no rendering shows. A refused query is a `PrometheusRejection`,
 whose HTTP status, `errorType` and `error` are typed fields read from the answer: the `errorType` is
 the vocabulary's `PrometheusErrorType` or another word as the server wrote it, and the `error` is as
 long as the API wrote it within that bound. A status whose body holds neither, such as a proxy's page
@@ -1131,11 +1140,32 @@ Syslog emission and WebSocket-client ingestion retain DNS failures from the node
 their existing infrastructure contexts: `EmitterOpenError::Initialize` while a Syslog sender opens
 and `IngestorError::Resume` while a WebSocket ingestor connects or reconnects. The resolver's typed
 missing-name, no-address, timeout, invalid-name or transport cause stays in the error report.
-Address, TLS and WebSocket-upgrade failures remain connection outcomes. A WebSocket peer whose
+Address and TLS failures of a Syslog sender remain connection outcomes. A WebSocket peer whose
 upgrade answer contradicts the request's subprotocol offer fails resume with the connector's typed
 refusal, which keeps the transport's refusal attached for typed inspection and prints no
 subprotocol, since an offer can carry a credential. None is a record rejection, and a DNS result
 by itself never marks a Syslog record delivered.
+
+Opening a WebSocket connection tries each address the endpoint resolves to, and the connector keeps
+why each attempt failed as a typed `AttemptFailure` that names its address: an upgrade the server
+answered with a status other than `101 Switching Protocols`, which carries that status; a failure of
+TLS, which keeps the rustls error; a connection that could not be made or broke, which keeps the
+driver's error; or an attempt that ran out of its share of `connect_timeout_ms`. Every failure the
+server answered is classified by the [outcomes](connector-contract.md#failure-and-observation) the
+entity declares: a `401`, a `403` and a failure of TLS end the resume beneath
+`IngestorError::Misconfigured`, and everything else ends it beneath `IngestorError::Resume`. A
+misconfiguration decides the opening even where another address failed for another reason.
+Otherwise, an opening that ran out of its deadline keeps `DeadlineElapsed`, and any other keeps its
+last attempt. The other attempts stay attached, and the deciding failure is the innermost cause,
+which `DESCRIBE INGESTOR` shows, such as `the WebSocket endpoint at 203.0.113.7:443 refused the
+upgrade with HTTP status 403 Forbidden`. A failure prints the address of the attempt, and neither the
+endpoint's path nor its query.
+
+A Close from the peer keeps its status code and reason as the typed cause, and the declared outcome
+of the code decides what it is beneath: `IngestorError::Misconfigured` for `1008`, and otherwise the
+failure of the operation, which is `Read` after readiness and `Resume` while the peer's signaling
+handshake runs. A frame the protocol's `FAIL JAQ` guard rejects is no answer of the transport and
+stays a `Resume` failure.
 
 A Redis subscription and a command connection of one client open through one owner, so each failure
 has one typed form in both directions. `RedisClientError` says why the client or the connection could
@@ -1148,17 +1178,25 @@ refuses an address that asks for TLS without verification when a connection is o
 ingestor keeps these beneath `RedisPubSubIngestorError::Client` and `IngestorError::Open` while it
 opens, and beneath `RedisPubSubIngestorError::Connect` and `IngestorError::Resume` while it connects.
 The command pool takes its resolver from the node when its host opens it, and a node that runs without
-one fails the open with `RedisClientError::MissingNodeResolver` above the host handle's
-`HostServiceError::DnsNotInstalled`. A failure of the pool's open sits beneath the client the node
-could not open (`SharedClientError::Open`) and attaches its deepest cause, so `DESCRIBE EMITTER` shows
-the reason `DESCRIBE INGESTOR` shows for the same client. `bb8` hands a waiting checkout no failure of
-a connection it opens later, so a publish that ends without one keeps the checkout's `DeadlineElapsed`
-beneath `EmitterWriteError::Publish` for the emitter host to retry. No caller waits on the connections
-a pool opens to restore its `POOL SIZE MIN`, so the pool itself is the only witness of a restoration
-that fails: it reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
+one fails the open with `RedisCommandPoolError::MissingNodeResolver` above the host handle's
+`HostServiceError::DnsNotInstalled`. The same pool error type owns `CommandSetup` and `CommandCheck`,
+which retain Redis's typed reply when it refuses the login or the database selection, or does not
+answer a `PING` with `PONG`, while the connection opens or when a checkout tests it.
+The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::Client` when it
+opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
+`RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
+failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
+so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
+within its own deadline while `bb8` opens connections in the background. A timeout reports the
+authentication or permission refusal Redis last gave if the pool has no established connection. Other
+timeouts keep
+the checkout's `DeadlineElapsed` beneath `EmitterWriteError::Publish` for the emitter host to retry.
+The pool replenishes `POOL SIZE MIN` in the background. When restoration fails, the pool
+reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
 `DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
-name check or failed Redis protocol setup is a connection failure: none rejects an input message or
-changes Redis Pub/Sub's server-acceptance boundary for `PUBLISH`.
+name check or failed Redis protocol setup is a connection failure, or a misconfiguration where Redis
+refused the login, the database selection or the `PING`: none rejects an input message or changes Redis Pub/Sub's server-acceptance
+boundary for `PUBLISH`.
 
 A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
 A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
@@ -1169,9 +1207,14 @@ failures beneath `IngestorError::Open`, before a subscription is established, no
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
 them from the client's effective entries and checks them again: an invalid value fails opening the
-pool with `RedisClientError::InvalidPoolLifetime`, naming the key above the schema's
+pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
 not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection.
+
+When a `PUBLISH` reply leaves a record unresolved, the emitter keeps the typed `RedisError` beneath
+`EmitterWriteError::Publish` or `Misconfigured`. The report carries any code Redis gave the reply,
+such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. Ingestor and emitter diagnostic
+labels use the declared connector name `REDIS`.
 
 A Postgres client's pool keys are refused at `CREATE CLIENT` unless `pool_acquire_timeout_ms`,
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` are positive, schedulable whole milliseconds and
@@ -1195,6 +1238,19 @@ idle pool. A server `57014` becomes `PostgresWriteError::StatementCanceled` when
 configured deadline: it reports that safe SQLSTATE and configured bound without treating every
 operator cancellation as a proven timeout. Both remain transient publish failures, with no record
 rejection or exposed server response text.
+
+Redis refuses a command with an error reply, which stays the driver's typed `RedisError` beneath the
+crate's own context. The crate classifies it by its prefix or by a declared text of a reply whose
+prefix is `ERR`. The ingestor and emitter each use their own
+[outcome declaration](connector-contract.md#failure-and-observation). The command pool uses the
+emitter's declaration. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
+resumes or reads, `EmitterWriteError::Misconfigured` for a publish or the checkout before it, and
+`EmitterOpenError::DestinationMisconfigured` on the pool's failure if Redis refuses the open.
+Emitter failures carry Redis's prefix as their `ExternalErrorCode`, which the host keeps while the
+emitter is unavailable. A size refusal is a record rejection of the `publish` operation with the
+class `destination_limit`. Other replies keep the failed operation's own context and are transient.
+`DESCRIBE` shows the reply as the driver prints it, such as `NoPerm: No permissions to access a
+channel`.
 
 Redis subscription protocol and read failures retain their driver causes beneath
 `RedisPubSubIngestorError::SubscriptionSetup` or `SubscriptionRead`. An unanswered idle probe keeps
@@ -1563,16 +1619,31 @@ beneath `IngestorError::Read`. The rendered chain therefore names both the addre
 cause, and the ingestor host shows the deepest cause as the ingestor's transient error, such as the
 operating system refusing a bind because another socket holds the address.
 
+A ZeroMQ emitter keeps the driver's `ZmqError` as a typed frame beneath its
+`ZeroMqPushEmitterError`, so a caller finds both by type. `Bind` and `Connect` name the configured
+address and sit beneath `EmitterOpenError::Initialize`, which a resume places beneath
+`EmitterLifecycleError::Resume`, and a send the driver refuses is `Send` beneath
+`EmitterWriteError::Publish`. A PUSH socket without a peer hands the message back inside the
+driver's error, which then holds the record's payload, so that failure is `NoPeer` with no driver
+error beneath it and the report holds no payload. Each of these failures attaches the rendered
+chain of its `ZeroMqPushEmitterError` as the emitter's transient error: the step, the address and
+then the driver's cause, such as the operating system refusing a bind because another socket holds
+the address. A connect or a send that runs out of `connect_timeout_ms` or `timeout_ms` keeps its
+`DeadlineElapsed` beneath the same contract contexts and shows the elapsed deadline.
+
 ### Connector Status Observation
 
-An outbound WebSocket peer's Close preserves its status code and reason as a typed resume failure
-during signaling, or a read failure after readiness. A Close without a status has its own typed
+An outbound WebSocket peer's Close preserves its status code and reason as the typed cause of a
+resume failure during signaling or a read failure after readiness, and of a misconfiguration where
+the entity declares its code one. A Close without a status has its own typed
 state, distinct from an ended stream. The signaling engine reports that distinction to its caller;
 the outbound connection flushes the queued reply within the one-second control-frame budget before
 returning the resume failure. Transport failures keep the WebSocket driver's
 error beneath `IngestorError::Read`. A locally initiated close whose handshake exceeds its one-second
-budget keeps a typed timeout beneath the suspend or close context. The broker host retains a read
-failure and its growing retry delay across successful reconnects until a batch is accepted. A
+budget keeps a typed timeout beneath the suspend or close context, and one whose transport fails
+keeps the driver's error beneath `WebsocketsConnectionIngestorFailure::CloseTransport`. The broker
+host retains a read failure and its growing retry delay across successful reconnects until a batch
+is accepted. A
 broker ingestor's acknowledgement that its transport fails to confirm, and a rejection it fails to
 take back, become the ingestor's transient status with the innermost context of the ingestor's
 report as the reason, and only a later confirmed acknowledgement clears it.
@@ -1593,8 +1664,12 @@ shows, for the task that currently runs the unit.
 A WebSockets connection's idle expiry keeps `DeadlineElapsed` with the explicit
 `idle_timeout_ms` key, or `WebsocketsConnectionIngestorFailure::IdleTimeout` with its derived effective budget,
 beneath `IngestorError::Read`. The fieldless timer expiry is retained as a typed attachment, so the
-innermost context projected into `DESCRIBE` still names the actionable key or bound. Oversized
-frames or messages retain the driver's typed capacity failure and end that connection's read.
+innermost context projected into `DESCRIBE` still names the actionable key or bound. A ping the
+transport does not take within the one-second control-frame budget, and a close handshake that does
+not finish within it, keep their expiry the same way beneath
+`WebsocketsConnectionIngestorFailure::PingTimeout` or `CloseTimeout`, which name that budget.
+Oversized frames or messages retain the driver's typed capacity failure and end that connection's
+read.
 
 Each ingestor or emitter publishes its safe transient error and optional retry together. An emitter
 retains task-owned and connector-owned failures independently in one atomic publication. A publish
@@ -2270,7 +2345,7 @@ What each failure gets:
 
 | Failure | Class |
 | --- | --- |
-| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `INVOKE`, `VALUES`, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
@@ -2441,7 +2516,7 @@ the host in `IngestorPoll::undecodable` as its typed cause under an `IngestorErr
 context, and the rest of the poll's messages go on through intake. The source would answer the
 same message the same way on the next poll, so the host consumes it as a decode rejection whose
 refuser is the connector, with no transport position and no field, and the connector's whole chain
-rendered once as its message, such as `connector PROMETHEUS refused the payload: prometheus
+rendered once as its message, such as `connector PROMETHEUS refused the payload: PROMETHEUS
 ingestor could not decode one message it read: invalid Prometheus sample value: …`. It follows the
 same `ON GENERAL ERROR` policy, the same counters and the same last decode rejection as a codec's
 refusal. Such a message has no row, so no route's error arms can receive it.
@@ -2528,6 +2603,18 @@ retries, whatever code tonic reports for it. An answered status other than `INVA
 `RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
 failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
 `misconfigured:` line.
+
+The Sentry emitter classifies an answer that did not take its envelope once, where its status still
+has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity
+declares. A `400`, `413` or `422` rejects its event with the status as its code, a
+`destination_limit` one for `413` and a `refused` one for the others. A `401`, `403` or `404` ends
+the write as a misconfiguration and every other status as a transient failure, a status the entity
+does not name included. Both keep the status as their typed cause and as the code a given-up event
+reports, such as `Sentry envelope request returned HTTP status 401 Unauthorized` with the code `401`,
+which `DESCRIBE EMITTER` shows on its `misconfigured:` or `transient error:` line. Only a transient
+failure keeps the back-off hint its answer stated. A request that got no answer is a transient
+failure without a code. Nervix keeps the HTTP client's error for diagnosis. The displayed error
+leaves out the request URL and authentication details.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,
@@ -2642,9 +2729,13 @@ Each failure reports its owner's typed context above the cause it kept:
   report.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
   cannot be inspected or concatenated, an unprepared `FROM WHERE` or `FILTER WHERE` program, an
-  execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key whose input cannot
-  be built or whose expressions fail, an input batch that does not decode into messages, and output
-  buffers that do not match the routes.
+  execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key program whose input
+  cannot be built or that fails for its whole batch, rows whose key failed that cannot be addressed,
+  a deduplicated batch or a batch of the rows a reorderer holds that cannot be built, an input
+  batch that does not decode into messages, and output buffers that do not match the routes. A key
+  part that cannot be computed for one row is no such failure: it is that row's `evaluation` error,
+  of operation `deduplicate` or `reorder`, as [Message Errors](./processors.md#message-errors)
+  states.
 - `CorrelatorError`, `WindowProcessorError` and `InferencerAdmissionError` for the steps of a
   correlator, a window processor and an inferencer, and `WasmInstanceError` and `WasmOutputError`
   for a WASM processor's instance and the output its guest emitted. The VM, Arrow, ONNX or relay
@@ -2840,9 +2931,19 @@ reports `DomainAlterError::EntityQuiesceTimeout` and releases the held scope. In
 units remain available to continue, and a subsequent attempt can retry the stalled unit. A gate
 that expires during engagement reports `EntityGateOperationError::EngagementExpired` and releases
 its partial intake and relay holds. The preparation deadline bounds engagement, drain and capture
-independently of the activation lease. A typed reply timeout, or a transport failure that broke the request's
-stream, can retry the same engagement identity and scope within that budget; rejection and other
-request failures keep their classification.
+independently of how long the hold lasts. A drain query that finds a drained hold ended, because its
+deadline passed before the hold was taken up, reports `EntityGateOperationError::LeaseEnded`. A
+participant that does not see the coordinator leading refuses both the engagement and the drain
+query, naming the coordination identity. A typed reply timeout, or a transport failure that broke the
+request's stream, can retry the same engagement identity and scope within that budget; rejection and
+other request failures keep their classification.
+
+A planned move's schedule write that applies under another leadership than the one that took the
+move's hold is a typed conflict naming that leadership's term; for a transaction step it is
+`TransactionMutationError::StepConflict`. What a coordinator does with the hold follows the write's
+typed cause. A conflict, a refusal before the log held the write and a lapsed lease release it at
+once. Every other failure leaves the outcome of the write unknown, and the hold stays until that is
+settled.
 
 A destination whose own process incarnation advertised that it is terminating refuses a
 planned-handoff preparation with `OwnershipHandoffError::DestinationTerminating`, which names the
@@ -4409,11 +4510,14 @@ queue activation and retains the prior generation unchanged.
 
 Nervix emits licensing Warning notices for `transition_started`, `transition_acknowledged` and
 `transition_extended`. The typed notice is rendered for native clients and the console with the
-transition identity, changed condition, previous and target quota, affected usage and effective
-deadline. It explains that growth follows the target and that remediation means reducing usage,
-restoring the plan or contacting the organization administrator. Licensing does not remove
-existing work at the deadline. The current catalog declares no cluster quota, so no transition
-starts until a capability's own limit brings one.
+transition identity, the changed condition and its effective deadline. A quota's notice also names
+the previous and target quota and the affected usage, and explains that growth follows the target
+and that remediation means reducing usage, restoring the plan or contacting the organization
+administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
+its existing uses stay permitted until the deadline, that the capability is disabled from then on,
+and that remediation means restoring the plan or contacting the organization administrator.
+Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the
 activation's offline allowance. Only a signed acknowledgement or administrator extension can move

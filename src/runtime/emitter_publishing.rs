@@ -26,8 +26,8 @@ use nervix_connector::{
 use nervix_models::{ConnectorOutcome, ExternalErrorCode};
 
 use super::{
-    emitter_buffer::GiveUpClock, emitter_retry::EmitterGiveUp,
-    emitter_supervision::EmitterConfirmationWaitGuard, *,
+    emitter_retry::EmitterGiveUp, emitter_supervision::EmitterConfirmationWaitGuard,
+    internal_batch::GiveUpClock, *,
 };
 
 pub(super) struct EmitterPublishControl<'a> {
@@ -332,6 +332,8 @@ pub(super) enum EmitterConnectorState {
     /// backoff, and until then a publish attempt fails as one without a client.
     Unavailable {
         reason: String,
+        /// The outside system's own code, when the failure to open carried one.
+        external_code: Option<ExternalErrorCode>,
         retry_open: Option<EmitterRetryKind>,
     },
 }
@@ -499,6 +501,7 @@ impl EmitterConnectorState {
             biased;
             _ = wait_for_emitter_work_cancel(work_cancel_rx) => Self::Unavailable {
                 reason: "emitter connector initialization canceled while stopping".to_string(),
+                external_code: None,
                 retry_open: None,
             },
             connector = Self::open(plan, context, input_schema, output_schema, codec) => connector,
@@ -553,7 +556,11 @@ impl EmitterConnectorState {
                 };
                 attempt.finish(outcome);
                 let retry_open = (!refuses_configuration).then_some(kind);
-                Self::Unavailable { reason, retry_open }
+                Self::Unavailable {
+                    reason,
+                    external_code: super::emitter_retry::emitter_external_code(&error),
+                    retry_open,
+                }
             }
         }
     }
@@ -644,7 +651,7 @@ impl EmitterConnectorState {
                 .resume_failure
                 .as_ref()
                 .and_then(|failure| failure.external_code.clone()),
-            Self::Unavailable { .. } => None,
+            Self::Unavailable { external_code, .. } => external_code.clone(),
         }
     }
 
@@ -964,7 +971,7 @@ impl EmitterConnectorState {
                                 control.shutdown_rx,
                                 &acks,
                             ) => waited,
-                            () = EmitterGiveUp::until_run_out(give_up_at) => true,
+                            () = GiveUpClock::until_run_out(give_up_at) => true,
                         }
                     };
                     let waited = await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
@@ -1277,7 +1284,7 @@ impl EmitterConnectorState {
                     control.shutdown_rx,
                     acks,
                 ) => waited,
-                () = EmitterGiveUp::until_run_out(give_up_at) => true,
+                () = GiveUpClock::until_run_out(give_up_at) => true,
             }
         };
         await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
@@ -1370,7 +1377,7 @@ impl OpenEmitterConnector {
         give_up: &mut EmitterGiveUp,
         buffer: &mut EmitterBatchBuffer,
     ) -> bool {
-        if !EmitterGiveUp::has_run_out(self.staged_give_up) {
+        if !self.staged_give_up.has_run_out() {
             return false;
         }
         let acks = self.connector.lifecycle_mut().abandon_staged().await;
@@ -1725,8 +1732,9 @@ mod tests {
         }];
         let mapping = crate::emitter_start_plan::MappedValuesPlan::decide(
             &emitter,
-            "ClickHouse",
-            "clickhouse",
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
             &values,
         )
         .assured("the fixture maps its integer input unchanged");
@@ -2217,6 +2225,7 @@ mod tests {
         let mut connector = EmitterConnectorState::Unavailable {
             retry_open: None,
             reason: "test emitter intentionally has no client".to_string(),
+            external_code: None,
         };
         let mut buffer = EmitterBatchBuffer::default();
         buffer.set_flush_policy(RuntimeFlushPolicy::Each {

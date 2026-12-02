@@ -1181,10 +1181,12 @@ failure, and its retry carries every message but the rejected one and those alre
 Headers do not count, so a `MAX SIZE` no larger than `max_message_size` keeps every batch message
 within it.
 
-Redis rejects a value above its `proto-max-bulk-len` itself, and that rejection follows
-the error arms like the ones above, as `destination_limit` with the reply's error prefix as
-`error.external_code`. ZeroMQ fixes no limit; a receiving socket configured with a
-maximum message size drops a larger message after the sending socket has accepted it.
+Redis tells a client no limit either. It refuses a message above its `proto-max-bulk-len` with an
+`ERR` reply, which only its text tells from any other `ERR`, and every member follows the error arms
+like the ones above, as `destination_limit` with `ERR` as `error.external_code`; see
+[Redis answers and outcomes](#redis-answers-and-outcomes). ZeroMQ fixes no limit; a receiving socket
+configured with a maximum message size drops a larger message after the sending socket has accepted
+it.
 
 ### Database writes
 
@@ -2334,7 +2336,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Redis error prefix: the upper-case word the server's error reply begins with; for example `ERR` |
-| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
 | Buffers | connections the command pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | checking out a connection, the PING that tests it and a new one's name resolution, connection, TLS and Redis setup included: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
 | Driver limits | A payload above the server's proto-max-bulk-len is rejected, and Redis then closes the connection that sent it.<br>The pool tries again to open a connection that failed, after 400 ms and then twice as long each time, at most half of connect_timeout_ms, and stops at the first failure after connect_timeout_ms has passed since its first try. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
@@ -2346,8 +2348,9 @@ See the [REDIS PUBSUB capability and mirror reference](connector-capabilities.md
 `CHANNEL` uses the same rule as [Redis ingestion](ingestors.md#redis-pubsub): a nonempty literal
 of at most 1,024 UTF-8 bytes, preserved exactly. A star in `CHANNEL 'Orders:EU/*'` is part of the
 channel name. Pub/Sub has no transport headers or per-message envelope, so payload fields must
-carry application attributes. `BATCH` is optional; the emitter learns no additional size limit
-from Redis, whose `proto-max-bulk-len` refusal follows the error arms.
+carry application attributes. `BATCH` is optional; the emitter learns no size limit from Redis,
+which refuses a payload above its `proto-max-bulk-len` as
+[Redis answers and outcomes](#redis-answers-and-outcomes) describes.
 
 Redis Pub/Sub has no subscriber delivery acknowledgment. The awaited `PUBLISH` response confirms
 server acceptance only.
@@ -2358,18 +2361,6 @@ rates under `destination:`; `/metrics` exports it as
 `nervix_emitter_connector_events_total{event="published_without_subscribers",…}`. A response naming
 one or more receivers leaves the counter unchanged. This observation changes no acknowledgement,
 retry or subscriber-delivery guarantee. See [Connector-declared events](metrics-and-observability.md#connector-declared-events).
-
-Redis reports a refused login or missing permission as `NOAUTH`, `WRONGPASS` or `NOPERM`.
-`DESCRIBE EMITTER` shows the refusal under `misconfigured`, and the emitter waits the
-`RETRY POLICY` maximum before its next attempt. This covers both opening command connections
-and publishing. A checkout that reaches its deadline can show a refusal Redis sent during the
-wait if the pool has no established connection. Other pool and network failures and replies such
-as `OOM` or `READONLY` use the ordinary retry schedule.
-
-When Redis sends a generic error containing `Protocol error: invalid bulk length` or
-`string exceeds maximum allowed size`, the error arms receive the affected record as
-`destination_limit`. Redis sends the first reply when a payload exceeds `proto-max-bulk-len` and
-closes that connection. The pool replaces it when publishing another record.
 
 A `REDIS CLIENT` declares its connection-pool bounds; see
 [Database Client Connection Pools](database-client-pools.md). Every publish checks a command
@@ -2397,10 +2388,48 @@ For `rediss://`, TLS still verifies the configured hostname. A command connectio
 Pub/Sub subscription of the same client is: what it trusts, which client certificate it presents,
 which algorithms it negotiates, what an unreadable part of the host's trust store leaves trusted, and
 the refusal of an address with the driver's `#insecure` fragment are described once, in
-[Redis Pub/Sub](ingestors.md#redis-pubsub) ingestion. While the pool cannot open its `POOL SIZE MIN`
-connections, `DESCRIBE EMITTER` shows the same reason `DESCRIBE INGESTOR` does, such as a certificate
-that names another host; a publish that later waits for a connection that cannot be opened shows the
-`connect_timeout_ms` its checkout ran out of.
+[Redis Pub/Sub](ingestors.md#redis-pubsub) ingestion. While the pool cannot reach Redis for its
+`POOL SIZE MIN` connections, or cannot secure one, `DESCRIBE EMITTER` shows the same reason
+`DESCRIBE INGESTOR` does, such as a certificate that names another host; a publish that later waits
+for such a connection shows the `connect_timeout_ms` its checkout ran out of.
+
+#### Redis answers and outcomes
+
+Redis refuses a command with an error reply: a prefix, such as `NOPERM`, then a text. The
+`External outcomes` declared above say what a reply means. The prefix decides. Redis gives the
+refusal of a payload that is too large, and a server without a password the refusal of one, no prefix
+of their own, so a reply whose prefix is `ERR`, and no other, also has its text searched for the
+declared fragments, in any letter case. A reply that matches neither way is transient.
+
+| What the emitter met | Outcome | What the emitter does |
+| --- | --- | --- |
+| A reply with the prefix `NOAUTH`, `WRONGPASS` or `NOPERM` | Misconfigured | Keeps its records, shows the reply on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as `NoPerm: No permissions to access a channel`, and tries again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A reply with the prefix `ERR` to a password sent to a server that has none: `called without any password configured for the default user`, or `Client sent AUTH, but no password is set` before Redis 6 | Misconfigured | The same |
+| A reply to a `PUBLISH` with the prefix `ERR` and `Protocol error: invalid bulk length` or `string exceeds maximum allowed size` in its text | Record rejection | Rejects the record through the error arms, as `destination_limit` of the `publish` operation with `ERR` as `error.external_code` and a message such as `ResponseError: Protocol error: invalid bulk length`, and publishes the write's other records. The refusal of a batch message rejects every member |
+| Any other reply, such as `BUSY` while Redis runs a script; no answer within the driver's 500 ms; a connection that is lost or cannot be opened | Transient | Keeps its records and tries again on its `RETRY POLICY`'s backoff |
+
+Redis sends the first of these two texts for a payload above its `proto-max-bulk-len`, 512 MiB unless
+its configuration sets another, then closes the connection the payload arrived on. The pool opens
+another for the next record.
+
+A refused `PUBLISH` reaches the emitter at once. Redis can also refuse the connection a publish was to
+use: its login, the `SELECT` it sends when `addr` names a database other than 0, or the `PING` that
+tests it. The reply means what it means for a `PUBLISH`, over RESP2 and RESP3:
+
+- While the pool opens its `POOL SIZE MIN` connections, a refusal keeps the emitter from opening, and
+  the emitter tries again after `MAX` where it is a misconfiguration.
+- Otherwise a checkout reports a misconfiguration once its `connect_timeout_ms` has passed without a
+  connection, if that is what Redis last answered and the pool has no connection established. A
+  connection becomes established only once Redis has answered its first `PING`, so the pool opens the
+  next one after the pause it makes after any failed open. Any other refusal is transient, and the
+  checkout reports the elapsed deadline.
+
+The prefix of the reply is the `error.external_code` of the rows the emitter [gives up](#giving-up)
+on, whichever of these Redis refused. `ERR` is the prefix of a server that has no password and is
+sent one.
+
+The user an emitter logs in as needs permission for `PING`, for `PUBLISH` to its channel, and for
+`SELECT` when `addr` names a database other than 0.
 
 ### MQTT
 
@@ -2769,16 +2798,24 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: The PUSH socket sends one payload frame. Multipart envelopes and additional per-record envelope clauses are not offered. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | bytes queued for a peer: unbounded |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat. |
+| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
 <!-- connector-matrix:emit-zeromq-push:end -->
 
-ZeroMQ has no delivery acknowledgment; success is socket acceptance. Transient socket failures are
-paced by the declared retry policy.
+ZeroMQ has no delivery acknowledgment; success is socket acceptance. A ZeroMQ peer answers nothing,
+and the emitter declares that as its **External outcomes** in the table above. No answer refuses a
+record or reports a misconfiguration, so every failure to bind, connect or send is transient: the
+records the emitter has not sent stay pending, its next attempt follows the declared retry policy,
+and `DESCRIBE EMITTER` shows the failure as its transient error, never as misconfigured. No record
+reaches an error route as rejected by the peer, and none carries an `error.external_code`. The
+address locates a peer socket rather than a queue or topic, so the emitter looks nothing up before
+it sends; see [Verification of provisioned
+entities](connector-contract.md#verification-of-provisioned-entities).
 
 The emitter is a PUSH socket on the client's `addr`, a `tcp://<host>:<port>` or `ipc://<path>`
 endpoint. With `'bind' = 'true'` the socket binds that address and peers connect to it; otherwise
@@ -2798,7 +2835,8 @@ encoded message. The PUSH socket offers no transport headers, multipart envelope
 receipt from a PULL peer.
 
 A client that connects rather than binds connects when the emitter starts. The driver retries a
-refused connection on its own and waits for the peer's ZMTP handshake, so the client's
+refused connection on its own, about 1.4 s after the first refusal and then at most about 5.4 s
+apart, as its driver limits declare, and waits for the peer's ZMTP handshake, so the client's
 `connect_timeout_ms`, 30 seconds when it is left out, is what ends the attempt of a peer that never
 accepts: the start fails naming the key and its bound, and the emitter opens the socket again on its
 retry policy. The driver has no high-water mark, so a send to a peer that stops reading waits until
@@ -2812,11 +2850,17 @@ socket. A send that finds its connection broken fails the publish, and the emitt
 socket on its retry policy, which connects again in connect mode. A record whose send completed is
 not sent again, even when its connection broke before the peer read it. A bound socket sends only
 to peers that have connected to it and finished their handshake, and with none a send fails at
-once. The emitter then retries through a new socket, which must bind the address again. That bind
+once, which `DESCRIBE EMITTER` shows as `no peer is connected to the ZEROMQ PUSH socket`. The
+emitter then retries through a new socket, which must bind the address again. That bind
 fails while the failed socket still holds the address; once a bind succeeds, the retried publish
 goes out at once, usually before any peer has reconnected, and fails the same way. A bound emitter
 can therefore keep failing after a single failed publish, such as one for a record that arrived
 before its first peer connected. Where you can, let the emitter connect to a bound peer instead.
+
+A bind or a connect the driver refuses, and a send it fails, shows the step, the address where the
+step has one, and then the driver's cause, such as a bind of `tcp://127.0.0.1:5555` that the
+operating system refused because another socket holds the address. [Errors And
+Diagnostics](errors-and-diagnostics.md#connectors) describes the typed report beneath it.
 
 ### Syslog
 
@@ -3045,6 +3089,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `400` |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`422`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | a request: name resolution, connection, TLS and the response headers: `timeout_ms`; required |
 | Driver limits | An event above 1,000,000 bytes is rejected. |
@@ -3101,10 +3146,9 @@ inherits its transport contract:
 - No proxy is used. A `SENTRY CLIENT` declares no `proxy`, and the proxy environment variables
   `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms are never read,
   as [Connection Identity](name-resolution.md#connection-identity) describes.
-- No redirect is followed, so the envelope and its `X-Sentry-Auth` header go only to the DSN's
-  host. A `3xx` answer is the answer to its envelope and is retried, as the table below retries
-  every status it does not list, so a `dsn` whose host redirects holds the emitter in retry until
-  it names the host that accepts envelopes.
+- The envelope and its `X-Sentry-Auth` header go only to the DSN's host. The emitter treats a
+  redirect (`3xx`) as a transient failure and retries the original request under the
+  [Sentry retry rules](#sentry-outcomes-and-retries).
 
 #### Sentry events
 
@@ -3149,12 +3193,14 @@ require explicit leakage for sensitive event fields.
 
 #### Sentry outcomes and retries
 
-Preparation refuses an event before anything is sent when the payload is not a JSON object, when
-a field is one the Sentry event protocol cannot read, such as a numeric `level`, an `event_id`
-that is not a UUID or a `timestamp` that is neither Unix seconds nor an RFC 3339 string, and when
-the event exceeds the 1,000,000-byte limit. Every record the payload carries then follows
-the error arms with one `refused` message error of the `publish` operation, which names the
-cause; the envelope is neither sent nor retained for a retry.
+If preparing an envelope fails, all records in its payload follow the error arms with the same
+message error for the `publish` operation. The error class identifies the cause.
+
+- `validation` covers invalid event JSON, including a payload that is not an object or a field
+  Sentry cannot read. Examples include a numeric `level`, an `event_id` that is not a UUID, and a
+  `timestamp` that is neither Unix seconds nor an RFC 3339 string.
+- `destination_limit` means the prepared event exceeds 1,000,000 bytes.
+- `codec` means Nervix could not write the event or its envelope framing.
 
 A write sends its envelopes one at a time, in order, and the answer to each decides its event:
 
@@ -3162,17 +3208,27 @@ A write sends its envelopes one at a time, in order, and the answer to each deci
 | --- | --- |
 | A `2xx` status | The event is delivered and its records are acknowledged. |
 | `400`, `413` or `422` | Sentry rejected the event. Its records follow the error arms with a message error of the `publish` operation naming the status, `destination_limit` for `413`, which refuses an event larger than Sentry takes, and `refused` for the others, and the write continues with the next envelope. |
-| Any other status, such as `401`, `403`, `404`, `408`, `429` or a `5xx` | The write stops. This event and every later one stay retained and are sent again on the mode's `RETRY POLICY`, while the events delivered before it stay delivered. |
-| No answer within `timeout_ms`, or a failed lookup, connection or TLS handshake | As for a retried status. |
+| `401`, `403` or `404` | Sentry refuses the project's key or cannot find the project. The write stops with this event and every later one held for retry. `DESCRIBE EMITTER` reports `misconfigured:`, and each retry uses the policy's `MAX` delay, starting with the first. |
+| Any other non-success status, including `429`, `5xx` and redirects | The write stops with this event and every later one held for retry. `DESCRIBE EMITTER` reports `transient error:`. The retry policy and any valid back-off hint set the delay. |
+| No answer within `timeout_ms`, or a failed lookup, connection or TLS handshake | The write stops with this event and every later one held for retry. `DESCRIBE EMITTER` reports `transient error:`. The retry policy sets the delay. |
 
-Such an event is sent again until Sentry delivers or rejects it, so a revoked key or a deleted
-project holds the emitter in retry until an operator repairs its client. On every retried status,
-Nervix reads `Retry-After` the one way every connector reads it, as whole seconds or an HTTP date
-taken against actual UTC, and `X-Sentry-Rate-Limits`, taking the longest delay any of its quotas
-names, whatever their categories. When the longer of the two exceeds the policy's next backoff
-delay, the next attempt waits for it instead, up to `MAX` and no further; a value Nervix cannot
-read, such as fractional `Retry-After` seconds or a date in a zone other than `GMT`, extends
-nothing.
+Only held events are sent again. When Sentry replies, the error includes its status, for example
+`misconfigured: Sentry envelope request returned HTTP status 401 Unauthorized`. A rejected or
+given-up event carries the failing answer's three-digit status in `error.external_code`. A request
+that fails without an HTTP answer leaves that field empty.
+
+Nervix retries each held event byte for byte until Sentry accepts or rejects it, or the emitter
+reaches its configured [`GIVE UP AFTER`](#giving-up) limit. If the project accepts a revoked key
+again before that limit, the next retry can deliver the held event. To send future events to another
+project, use `SET CLIENT` or replace the client the emitter names. Either change first tries to
+drain held events through the current client. If Sentry is still refusing an event when the drain
+deadline passes, the change fails and the emitter retains the event.
+
+Nervix reads `Retry-After` and `X-Sentry-Rate-Limits` only on transient HTTP answers. `Retry-After`
+can give whole seconds or an HTTP date in `GMT`, measured against actual UTC when the answer
+arrives. `X-Sentry-Rate-Limits` can give several waits. Nervix uses the longest one across all quota
+categories. The next retry waits for the longest valid delay from either header or the policy's
+ordinary backoff, capped at `MAX`. See the [shared back-off hint rules](connector-contract.md#back-off-hints).
 
 ### OTEL
 

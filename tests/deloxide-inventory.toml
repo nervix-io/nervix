@@ -1789,11 +1789,11 @@ scenario = "The broker refuses an MQTT client without credentials, and its sourc
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A connect-mode ZeroMQ emitter on one and three nodes whose sink open runs out of connect_timeout_ms against a port that refuses every connection, the emitter task's reopen on its retry policy, and the reopen that connects once a peer listens, beside the tracked locks of the Plexus commands, the HTTP endpoint intake and the cluster's teardown. The ZeroMQ driver's connection attempts, the connect deadline and the emitter's retry wait are untracked."
+coverage = "A connect-mode ZeroMQ emitter on one and three nodes whose resume runs out of connect_timeout_ms against a port that refuses every connection, and whose retained connector resumes once a peer listens, beside the tracked locks of the Plexus commands, the HTTP endpoint intake and the cluster's teardown. Socket creation, the driver's connection attempts, the connect deadline and the emitter's retry wait are untracked."
 examples = 2
 feature = "tests/features/runtime/zeromq_emission.feature"
 id = "scenario.zeromq-emitter-open-deadline"
-invariant = "A connect-mode ZeroMQ emitter whose peer never accepts fails each open within connect_timeout_ms and reports it, and a reopen on its retry policy delivers the record it buffered once a peer listens."
+invariant = "A connect-mode ZeroMQ emitter whose peer never accepts fails each resume within connect_timeout_ms and reports it. A resume on its retry policy delivers the buffered record once a peer listens."
 invocation = "scenarios"
 scenario = "A connect-mode ZeroMQ emitter whose peer never accepts is reported within connect_timeout_ms and delivers once the peer appears"
 selections = ["deloxide", "deloxide-order"]
@@ -1839,13 +1839,23 @@ scenario = "Interleaved branches complete attached deliveries and commit their s
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running: the schedule rebinds the offsets under the tracked assignment barrier and hands the kept ingestor the new originator. Kafka and interconnect waits are outside the detector."
+coverage = "A forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running: the schedule rebinds the offsets under the tracked assignment barrier, and the rebind hands the kept ingestor the new originator before it releases the barrier. Kafka and interconnect waits are outside the detector."
 examples = 1
 feature = "tests/features/cluster/narrow_schedule_activation.feature"
 id = "scenario.kept-ingestor-offsets"
 invariant = "An ingestor that keeps running while its domain offsets lose their replica commits every record delivered afterwards and leaves no diagnostic lock finding."
 invocation = "scenarios"
 scenario = "A Kafka ingestor keeps committing its domain offsets after their replica is lost"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "A Kafka ingestor commits a record while the change that replaces its domain-offset replica is held right after it bound the offsets: the commit meets the rebound assignment, and the rebind handed the kept ingestor its originator under the tracked assignment barrier. Kafka, interconnect and fault-pause waits are outside the detector."
+examples = 1
+feature = "tests/features/cluster/narrow_schedule_activation.feature"
+id = "scenario.kept-ingestor-offsets-rebind"
+invariant = "A record delivered while the replica of an ingestor's domain offsets is replaced is committed once, without a redelivery, and leaves no diagnostic lock finding."
+invocation = "scenarios"
+scenario = "A Kafka ingestor commits each record once while the replica of its domain offsets is replaced"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2705,13 +2715,23 @@ scenario = "Interleaved branches complete attached deliveries and commit their s
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running, the rebind of the offsets under the tracked assignment barrier and the re-issued originator."
+coverage = "Under scheduling stress: a forced reassignment that moves a Kafka ingestor's domain-offset replica while the ingestor keeps running, the rebind of the offsets under the tracked assignment barrier and the originator it hands the kept ingestor there."
 examples = 1
 feature = "tests/features/cluster/narrow_schedule_activation.feature"
 id = "stress.kept-ingestor-offsets"
 invariant = "An ingestor that keeps running while its domain offsets lose their replica commits every record delivered afterwards and leaves no diagnostic lock finding."
 invocation = "stress-scenarios"
 scenario = "A Kafka ingestor keeps committing its domain offsets after their replica is lost"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Under scheduling stress: a Kafka ingestor's commit while the change that replaces its domain-offset replica is held right after it bound the offsets, and the originator the rebind handed the kept ingestor under the tracked assignment barrier."
+examples = 1
+feature = "tests/features/cluster/narrow_schedule_activation.feature"
+id = "stress.kept-ingestor-offsets-rebind"
+invariant = "A record delivered while the replica of an ingestor's domain offsets is replaced is committed once, without a redelivery, and leaves no diagnostic lock finding."
+invocation = "stress-scenarios"
+scenario = "A Kafka ingestor commits each record once while the replica of its domain offsets is replaced"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -3535,11 +3555,11 @@ scenario = "A NATS STREAM emitter retries a lost PubAck with the same message ID
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: a connect-mode ZeroMQ emitter on one and three nodes whose sink open runs out of connect_timeout_ms against a port that refuses every connection, the emitter task's reopen on its retry policy, and the reopen that connects once a peer listens, beside the tracked locks of the Plexus commands, the HTTP endpoint intake and the cluster's teardown. The ZeroMQ driver's connection attempts, the connect deadline and the emitter's retry wait are untracked."
+coverage = "Under scheduling stress: a connect-mode ZeroMQ emitter on one and three nodes runs out of connect_timeout_ms while resuming against a port that refuses every connection. The retained connector resumes once a peer listens, beside the tracked locks of the Plexus commands, the HTTP endpoint intake and the cluster's teardown. Socket creation, the driver's connection attempts, the connect deadline and the emitter's retry wait are untracked."
 examples = 2
 feature = "tests/features/runtime/zeromq_emission.feature"
 id = "stress.zeromq-emitter-open-deadline"
-invariant = "A connect-mode ZeroMQ emitter whose peer never accepts fails each open within connect_timeout_ms and reports it, and a reopen on its retry policy delivers the record it buffered once a peer listens."
+invariant = "A connect-mode ZeroMQ emitter whose peer never accepts fails each resume within connect_timeout_ms and reports it. A resume on its retry policy delivers the buffered record once a peer listens."
 invocation = "stress-scenarios"
 scenario = "A connect-mode ZeroMQ emitter whose peer never accepts is reported within connect_timeout_ms and delivers once the peer appears"
 selections = ["deloxide-stress"]

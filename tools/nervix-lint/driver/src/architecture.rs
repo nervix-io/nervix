@@ -20,6 +20,7 @@ use crate::contracts::{Flow, INVALID_CONTRACT, contract_attribute, meta_items, t
 
 declare_tool_lint! { pub nervix::MODEL_IN_DATA_PLANE, Deny, "execution consumes plans rather than configuration models", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::PARSER_DEPENDENCY, Deny, "language definitions belong only to language and edge consumers", @report_in_external_macro = true }
+declare_tool_lint! { pub nervix::CONNECTOR_DEPENDENCY, Deny, "decisions use vocabulary and the shared connector contract", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::CLUSTER_AWAIT, Deny, "recurring execution retains published cluster observations", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::NODE_IDENTITY, Deny, "declared node identities use the shared typed vocabulary", @report_in_external_macro = true }
 declare_tool_lint! { pub nervix::INSTALLED_STATE, Deny, "installation-only fields cannot use replaceable read-write locks", @report_in_external_macro = true }
@@ -84,6 +85,20 @@ fn kind(attribute: &AttrItem) -> Option<Symbol> {
 
 fn declared(tcx: TyCtxt<'_>, definition: DefId, name: &str) -> Option<Symbol> {
     kind(contract_attribute(tcx, definition, name)?)
+}
+
+fn connector_implementation(tcx: TyCtxt<'_>, definition: DefId) -> bool {
+    declared(tcx, definition.krate.as_def_id(), "connector")
+        .is_some_and(|kind| kind.as_str() == "implementation")
+}
+
+/// A concrete connector is an engine whose crate receives typed plans from its host.
+fn connector_contract(tcx: TyCtxt<'_>, node: HirId, kind: Option<Symbol>) -> bool {
+    let definition = node.owner.def_id.to_def_id();
+    node == rustc_hir::CRATE_HIR_ID
+        && kind.is_some_and(|kind| kind.as_str() == "implementation")
+        && layer(tcx, definition) == Some(Layer::Engine)
+        && declared(tcx, definition, "input").is_some_and(|kind| kind.as_str() == "plans")
 }
 
 /// The services a `host_services` contract lists: known, distinct and at least one, followed by a
@@ -370,6 +385,7 @@ pub fn validate(cx: &LateContext<'_>, node: HirId, attribute: &AttrItem) {
                 || placement.trait_definition)
                 && contract.is_some_and(|kind| kind.as_str() == "plans")
         }
+        "connector" => connector_contract(cx.tcx, node, contract),
         "state" => {
             matches!(owner, Node::Field(_))
                 && contract.is_some_and(|kind| matches!(kind.as_str(), "installed" | "mutable"))
@@ -455,6 +471,26 @@ impl ArchitectureRules {
         })
     }
 
+    fn type_references<'tcx>(
+        &self,
+        cx: &LateContext<'tcx>,
+        value: Ty<'tcx>,
+        predicate: impl Fn(DefId) -> bool,
+    ) -> bool {
+        self.normalize(cx, value).walk().any(|argument| {
+            let Some(value) = argument.as_type() else {
+                return false;
+            };
+            let definition = match value.kind() {
+                ty::Adt(adt, _) => Some(adt.did()),
+                ty::Dynamic(predicates, _) => predicates.principal_def_id(),
+                ty::FnDef(definition, _) => Some(*definition),
+                _ => None,
+            };
+            definition.is_some_and(&predicate)
+        })
+    }
+
     fn check_type<'tcx>(
         &mut self,
         cx: &LateContext<'tcx>,
@@ -465,18 +501,8 @@ impl ArchitectureRules {
     ) {
         let consumer = layer(cx.tcx, node.owner.def_id.to_def_id());
         if !consumer.is_some_and(Layer::permits_parser)
-            && self.normalize(cx, value).walk().any(|argument| {
-                let Some(value) = argument.as_type() else {
-                    return false;
-                };
-                let definition = match value.kind() {
-                    ty::Adt(adt, _) => Some(adt.did()),
-                    ty::Dynamic(predicates, _) => predicates.principal_def_id(),
-                    ty::FnDef(definition, _) => Some(*definition),
-                    _ => None,
-                };
-                definition
-                    .is_some_and(|definition| layer(cx.tcx, definition) == Some(Layer::Language))
+            && self.type_references(cx, value, |definition| {
+                layer(cx.tcx, definition) == Some(Layer::Language)
             })
         {
             self.diagnostic(
@@ -487,6 +513,23 @@ impl ArchitectureRules {
                 format!(
                     "resolved interface or body type {value} carries a language definition; \
                      consume vocabulary at this owner"
+                ),
+                flow,
+            );
+        }
+        if consumer == Some(Layer::Decisions)
+            && self.type_references(cx, value, |definition| {
+                connector_implementation(cx.tcx, definition)
+            })
+        {
+            self.diagnostic(
+                cx,
+                node,
+                span,
+                CONNECTOR_DEPENDENCY,
+                format!(
+                    "resolved decision type {value} carries a connector implementation. Convert \
+                     vocabulary plans at the composition root"
                 ),
                 flow,
             );
@@ -529,6 +572,20 @@ impl ArchitectureRules {
     ) {
         let owner = node.owner.def_id;
         let consumer = layer(cx.tcx, owner.to_def_id());
+        if consumer == Some(Layer::Decisions) && connector_implementation(cx.tcx, definition) {
+            self.diagnostic(
+                cx,
+                node,
+                span,
+                CONNECTOR_DEPENDENCY,
+                format!(
+                    "decision references a connector implementation, {}. Convert vocabulary plans \
+                     at the composition root",
+                    cx.tcx.def_path_str(definition)
+                ),
+                flow,
+            );
+        }
         if layer(cx.tcx, definition) == Some(Layer::Language) {
             match consumer {
                 Some(value) if value.permits_parser() => {}

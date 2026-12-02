@@ -281,14 +281,39 @@ impl PublishedKeyspace {
     }
 }
 
-/// The share of its restore conversion each archived key takes whatever its values: its entry in
-/// the resident keyspace and its resolver in the streamed checkpoint's serializer scratch. The
-/// archive description admits this share for every key its deduplicator descriptors count.
-pub(crate) fn restored_key_fixed_bytes() -> u64 {
+/// What each archived key takes of its restore conversion whatever its values: its entry in the
+/// resident keyspace and its resolver in the streamed checkpoint's serializer scratch.
+fn restored_key_fixed_bytes() -> u64 {
     let bytes = ExpiryMap::<DeduplicatorKey, Timestamp>::ENTRY_BYTES
         .checked_add(super::deduplicator::STREAMED_KEY_RESOLVER_BYTES)
         .assured("an entry and a resolver are a few hundred bytes");
     u64::try_from(bytes).assured("a few hundred bytes fit 64 bits")
+}
+
+/// The most restore metadata converting an archived keyspace takes: `keys` keys of `parts` parts
+/// each, whose Arrow groups hold the bytes `groups` yields. Absent when it exceeds 64 bits.
+///
+/// A key's entry and parts have one size whatever its values. Its text and byte values are copied
+/// out of the Arrow groups that hold them, so all of them together never exceed the groups, and one
+/// key's never exceed the largest of them.
+pub(crate) fn restored_keyspace_bytes(
+    keys: u64,
+    parts: usize,
+    groups: impl IntoIterator<Item = u64>,
+) -> Option<u64> {
+    let part_bytes = parts.checked_mul(std::mem::size_of::<ReorderKeyPart>())?;
+    let part_bytes = u64::try_from(part_bytes).ok()?;
+    let key_bytes = restored_key_fixed_bytes().checked_add(part_bytes)?;
+    let mut bytes = keys.checked_mul(key_bytes)?;
+    let mut largest = 0_u64;
+    for group in groups {
+        bytes = bytes.checked_add(group)?;
+        largest = largest.max(group);
+    }
+    let resolvers = super::deduplicator::streamed_snapshot_scratch_bytes(0, parts)?;
+    let resolvers = u64::try_from(resolvers).ok()?;
+    let encoded_entry = part_bytes.checked_add(largest)?.checked_add(resolvers)?;
+    bytes.checked_add(encoded_entry)
 }
 
 /// How far the keyspace's restore metadata charge grows at a time, so that admitting keys asks the
@@ -305,9 +330,8 @@ const RESIDENT_GROWTH_BYTES: u64 = 1024 * 1024;
 /// A keyspace rebuilt from archived key groups, oldest key first.
 ///
 /// Every key is held as the runtime holds a restored keyspace, normalized in an expiry map, so a
-/// key the archive holds twice is refused. Each key's parts and values, which follow the archived
-/// Arrow columns rather than the descriptor, are charged to the restore metadata budget as its
-/// group is admitted; the fixed share of every key was admitted with the archive description.
+/// key the archive holds twice is refused. Each key's entry, parts and values are charged to
+/// restore metadata as its group is admitted.
 #[derive(Debug)]
 pub(crate) struct ArchivedDeduplicatorKeys {
     recent_keys: ExpiryMap<DeduplicatorKey, Timestamp>,
@@ -324,30 +348,17 @@ pub(crate) struct ArchivedDeduplicatorKeys {
 }
 
 impl ArchivedDeduplicatorKeys {
-    /// The restore metadata a keyspace charges before its first key: one resident growth increment.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::constant(
-            fixed,
-            reason = "a keyspace's first restore metadata charge is one resident growth increment"
-        )
-    )]
-    pub(crate) const FIRST_CHARGE_BYTES: u64 = RESIDENT_GROWTH_BYTES;
-
-    /// An empty keyspace whose charges are drawn through `executor`, which draws from its
-    /// conversion's share of restore metadata.
-    pub(crate) fn new(executor: &Executor) -> error_stack::Result<Self, DeduplicatorArchiveError> {
-        let charge = executor
-            .try_reserve(MemoryClass::RestoreMetadata, RESIDENT_GROWTH_BYTES)
-            .change_context(DeduplicatorArchiveError::Admission)?;
-        Ok(Self {
+    /// An empty keyspace whose charges are drawn through `executor`, at once: from the class, or
+    /// from the room its restore waited for.
+    pub(crate) fn new(executor: &Executor) -> Self {
+        Self {
             recent_keys: ExpiryMap::new(),
-            charge,
+            charge: executor.charge_nothing(MemoryClass::RestoreMetadata),
             charged_bytes: 0,
             largest_parts: 0,
             largest_key_bytes: 0,
             encoded_bound: super::deduplicator::ENCODED_SNAPSHOT_BYTES,
-        })
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -359,21 +370,25 @@ impl ArchivedDeduplicatorKeys {
         self.encoded_bound
     }
 
-    /// Charge `bytes` more to the restore metadata budget before they are allocated. Growth its
-    /// conversion's share cannot back fails with the share the conversion needs, which gives back
-    /// everything, keys included, and runs again within it: the keys already held cannot free it.
+    /// Charge `bytes` more to the restore metadata budget before they are allocated. Growth the
+    /// budget has no room for now fails rather than waits: the keys already held cannot free it, so
+    /// the restore gives back everything it holds, keys included, before it waits for room.
     fn charge_more(&mut self, bytes: u64) -> error_stack::Result<(), DeduplicatorArchiveError> {
         let target = self
             .charged_bytes
             .checked_add(bytes)
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
         if target > self.charge.bytes() {
-            let grown = target
+            let ahead = target
                 .checked_add(RESIDENT_GROWTH_BYTES)
                 .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
-            self.charge
-                .grow_to(grown)
-                .change_context(DeduplicatorArchiveError::Admission)?;
+            // Growing ahead only spares the next keys a growth of their own, so a budget without
+            // room for it grows to what these keys need.
+            if self.charge.try_grow_to(ahead).is_err() {
+                self.charge
+                    .grow_to(target)
+                    .change_context(DeduplicatorArchiveError::Admission)?;
+            }
         }
         self.charged_bytes = target;
         Ok(())
@@ -398,6 +413,7 @@ impl ArchivedDeduplicatorKeys {
                 .change_context(DeduplicatorArchiveError::KeyColumn { column })?;
             typed.push(array);
         }
+        let fixed_bytes = restored_key_fixed_bytes();
         for row in 0..batch.num_rows() {
             cancellation
                 .check()
@@ -411,7 +427,10 @@ impl ArchivedDeduplicatorKeys {
             }
             let key = DeduplicatorKey::new(parts);
             let key_bytes = key.resident_bytes();
-            self.charge_more(key_bytes)?;
+            let entry_bytes = key_bytes
+                .checked_add(fixed_bytes)
+                .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
+            self.charge_more(entry_bytes)?;
             self.largest_parts = self.largest_parts.max(key.parts().len());
             self.largest_key_bytes = self.largest_key_bytes.max(key_bytes);
             self.encoded_bound = self
@@ -735,8 +754,15 @@ mod tests {
             .assured("the admission job runs")
     }
 
-    /// The checkpoint `keys` streams in one bulk job.
-    async fn streamed(executor: &Executor, mut keys: ArchivedDeduplicatorKeys) -> Vec<u8> {
+    /// The native checkpoint a restored keyspace converts into, and the restore metadata the
+    /// conversion took.
+    struct Converted {
+        checkpoint: Vec<u8>,
+        charged_bytes: u64,
+    }
+
+    /// `keys` converted into their checkpoint in one bulk job.
+    async fn converted(executor: &Executor, mut keys: ArchivedDeduplicatorKeys) -> Converted {
         keys.admit_encoding()
             .assured("a bounded keyspace's conversion is admitted");
         let charge = executor
@@ -756,26 +782,31 @@ mod tests {
                             <= keys.encoded_bound(),
                         "the checkpoint stays within the disk bound reserved for it"
                     );
-                    checkpoint
+                    Converted {
+                        checkpoint,
+                        charged_bytes: keys.charged_bytes,
+                    }
                 },
             )
             .await
             .assured("the encoding job runs")
     }
 
+    /// The keys `keyspace` archives, restored, with the lengths of the groups they were archived in.
     async fn archived_and_restored(
         executor: &Executor,
         keyspace: &CapturedDeduplicatorKeyspace,
         schema: &StdArc<ArrowSchema>,
         limit: u64,
-    ) -> ArchivedDeduplicatorKeys {
-        let mut restored =
-            ArchivedDeduplicatorKeys::new(executor).assured("the restore metadata budget has room");
+    ) -> (ArchivedDeduplicatorKeys, Vec<u64>) {
+        let mut restored = ArchivedDeduplicatorKeys::new(executor);
+        let mut lengths = Vec::new();
         for group in keyspace.groups(limit) {
             let bytes = keyspace
                 .encode_group(executor, schema, group)
                 .await
                 .assured("a bounded key group encodes");
+            lengths.push(u64::try_from(bytes.len()).assured("a test group's length fits 64 bits"));
             let decoded = RuntimeRecordBatch::decode_arrow_snapshot_section(
                 executor,
                 StdArc::clone(schema),
@@ -787,7 +818,7 @@ mod tests {
             admitted.assured("archived keys of the keyspace's own shape are admitted");
             restored = keys;
         }
-        restored
+        (restored, lengths)
     }
 
     /// The native checkpoint behind an admitted immutable view, through the production staging
@@ -880,7 +911,7 @@ mod tests {
                 assert_eq!(next, keys.len(), "groups cover every key");
 
                 let schema = key_schema(&key_types);
-                let checkpoint = runtime.block_on(async {
+                let (conversion, group_lengths) = runtime.block_on(async {
                     let stored = mapped_keyspace(&executor, revision, &generation.value).await;
                     assert_eq!(stored.revision(), keyspace.revision());
                     assert_eq!(stored.key_count(), keyspace.key_count());
@@ -901,11 +932,26 @@ mod tests {
                         );
                     }
                     drop(stored);
-                    let restored =
+                    let (restored, lengths) =
                         archived_and_restored(&executor, &keyspace, &schema, limit).await;
                     assert_eq!(restored.len(), keys.len());
-                    streamed(&executor, restored).await
+                    (converted(&executor, restored).await, lengths)
                 });
+                let Converted {
+                    checkpoint,
+                    charged_bytes,
+                } = conversion;
+                let most = restored_keyspace_bytes(
+                    u64::try_from(keys.len()).assured("a few keys fit 64 bits"),
+                    key_types.len(),
+                    group_lengths,
+                )
+                .assured("a bounded keyspace's conversion fits 64 bits");
+                assert!(
+                    charged_bytes <= most,
+                    "a conversion takes at most what the archive says of its keyspace: \
+                     {charged_bytes} of {most} bytes"
+                );
                 assert_eq!(
                     executor.snapshot().restore_metadata_memory.reserved_bytes,
                     0,
@@ -1014,7 +1060,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn restoring_keys_refuses_repeated_keys_and_missing_seen_at_times() {
         let executor = executor();
-        let fresh = || ArchivedDeduplicatorKeys::new(&executor).assured("the budget has room");
+        let fresh = || ArchivedDeduplicatorKeys::new(&executor);
         let seen_at: ArrayRef = StdArc::new(
             TimestampNanosecondArray::from(vec![Some(1), Some(2)]).with_timezone("+00:00"),
         );
@@ -1059,7 +1105,8 @@ mod tests {
         let (restored, admitted) =
             admit_into(&executor, fresh(), archived_batch(keys, seen_at)).await;
         admitted.assured("distinct keys with their times are admitted");
-        let decoded = decode_deduplicator_snapshot(&streamed(&executor, restored).await)
+        let converted = converted(&executor, restored).await;
+        let decoded = decode_deduplicator_snapshot(&converted.checkpoint)
             .assured("a restored checkpoint decodes");
         let published = ReplicatedDeduplicatorState::published_keys(&decoded);
         assert_eq!(
@@ -1078,8 +1125,9 @@ mod tests {
         );
     }
 
-    /// The resident keyspace is charged to the restore metadata budget as its keys arrive, and a
-    /// keyspace that budget cannot hold is refused instead of growing uncharged.
+    /// The resident keyspace is charged to the restore metadata budget as its keys arrive. Keys the
+    /// budget has no room for now are refused at once with what the conversion needs, rather than
+    /// waited for beside the keys already held or grown uncharged.
     #[nervix_primitives::test]
     async fn the_resident_keyspace_is_charged_to_restore_metadata_and_refused_when_full() {
         let config = ExecutionConfig::default();
@@ -1093,13 +1141,23 @@ mod tests {
             TimestampNanosecondArray::from(vec![Some(1), Some(2)]).with_timezone("+00:00"),
         );
         let batch = archived_batch(keys, seen_at);
-        let restored = ArchivedDeduplicatorKeys::new(&executor).assured("the budget has room");
+        let restored = ArchivedDeduplicatorKeys::new(&executor);
+        assert_eq!(
+            executor.snapshot().restore_metadata_memory.reserved_bytes,
+            0,
+            "a keyspace without keys holds nothing"
+        );
         let (restored, admitted) = admit_into(&executor, restored, batch.clone()).await;
         admitted.assured("two keys fit the restore metadata budget");
+        let needed = restored.charged_bytes;
+        assert!(
+            needed > 3 * 1024 * 1024 + 1024,
+            "the resident keys' entries, parts and values are charged: {needed}"
+        );
         let charged = executor.snapshot().restore_metadata_memory.reserved_bytes;
         assert!(
-            charged > 3 * 1024 * 1024,
-            "the resident key values are charged: {charged}"
+            (needed..=needed + RESIDENT_GROWTH_BYTES).contains(&charged),
+            "the keys are charged, and at most one growth step ahead of them: {charged}"
         );
         drop(restored);
         assert_eq!(
@@ -1107,17 +1165,34 @@ mod tests {
             0
         );
 
+        // Room for exactly the keys holds them: growing ahead of them is optional.
         let occupied = executor
-            .try_reserve(MemoryClass::RestoreMetadata, budget - 2 * 1024 * 1024)
-            .assured("the test occupies most of the restore metadata budget");
-        let restored = ArchivedDeduplicatorKeys::new(&executor).assured("one growth step fits");
-        let (_, admitted) = admit_into(&executor, restored, batch).await;
-        let error = admitted.expect_err("a keyspace the budget cannot hold is refused");
+            .try_reserve(MemoryClass::RestoreMetadata, budget - needed)
+            .assured("the test occupies the restore metadata budget but for the keys");
+        let fits = ArchivedDeduplicatorKeys::new(&executor);
+        let (fits, admitted) = admit_into(&executor, fits, batch.clone()).await;
+        admitted.assured("the room holds exactly the keys");
+        drop((occupied, fits));
+
+        let occupied = executor
+            .try_reserve(MemoryClass::RestoreMetadata, budget - needed + 1)
+            .assured("the test occupies one byte of the keys' room");
+        let restored = ArchivedDeduplicatorKeys::new(&executor);
+        let (restored, admitted) = admit_into(&executor, restored, batch).await;
+        let error = admitted.expect_err("a keyspace the budget cannot hold now is refused");
         assert_eq!(
             error.current_context(),
             &DeduplicatorArchiveError::Admission
         );
-        drop(occupied);
+        assert_eq!(
+            nervix_execution::Shortfall::beneath(&error),
+            Some(nervix_execution::Shortfall {
+                class: MemoryClass::RestoreMetadata,
+                needed,
+            }),
+            "the refusal names what the keys need"
+        );
+        drop((occupied, restored));
         assert_eq!(
             executor.snapshot().restore_metadata_memory.reserved_bytes,
             0

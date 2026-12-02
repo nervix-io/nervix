@@ -129,7 +129,7 @@ use super::{
     dependencies::{
         DependencyEndpoints, KAFKA_ADDR, MQTT_ADDR, NATS_ADDR, NATS_TLS_ADDR, PULSAR_ADDR,
         PULSAR_ADMIN_ADDR, PULSAR_AUTH_ADDR, PULSAR_AUTH_TOKEN, PULSAR_TLS_ADDR, RABBITMQ_ADDR,
-        REDIS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
+        REDIS_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     },
     kafka_group_member::ExternalKafkaGroupMember,
     nats_observer::NatsObserver,
@@ -1354,8 +1354,7 @@ impl Cluster {
             spec.set_interconnect_address(address);
             spec.http_intake_ip = config.http_intake_ip;
             spec.dns = dns.as_ref().map(ClusterDns::configuration);
-            fault_injection
-                .set_syslog_ingestor_bind_ip(node_name(&node_id), spec.syslog_ingestor_host);
+            fault_injection.set_listener_bind_ip(node_name(&node_id), spec.syslog_ingestor_host);
             nodes.insert(
                 node_id.clone(),
                 NodeHandle::new(spec, fault_injection.clone(), config.clone(), roots.clone()),
@@ -1870,7 +1869,7 @@ impl Cluster {
         spec.dns = self.dns.as_ref().map(ClusterDns::configuration);
         spec.bootstrap_host = Some(bootstrap_host);
         self.fault_injection
-            .set_syslog_ingestor_bind_ip(node_name(node_id), spec.syslog_ingestor_host);
+            .set_listener_bind_ip(node_name(node_id), spec.syslog_ingestor_host);
         self.nodes.insert(
             node_id.to_string(),
             NodeHandle::new(
@@ -1894,7 +1893,7 @@ impl Cluster {
         })?;
         handle.spec.syslog_ingestor_host = host;
         self.fault_injection
-            .set_syslog_ingestor_bind_ip(node_name(node_id), host);
+            .set_listener_bind_ip(node_name(node_id), host);
         Ok(())
     }
 
@@ -3982,7 +3981,16 @@ impl Cluster {
     }
 
     pub(crate) async fn observe_redis(&self, channel: &str) -> io::Result<BrokerObserver> {
-        observe_redis(&self.dependencies, channel).await
+        observe_redis(&self.dependencies, REDIS_ADDR, channel).await
+    }
+
+    /// Observes `channel` on the separate Redis instance that refuses a bulk string longer than one
+    /// MiB.
+    pub(crate) async fn observe_redis_with_small_bulk_limit(
+        &self,
+        channel: &str,
+    ) -> io::Result<BrokerObserver> {
+        observe_redis(&self.dependencies, REDIS_SMALL_BULK_LIMIT_ADDR, channel).await
     }
 
     pub(crate) async fn observe_kafka(&self, topic: &str) -> io::Result<BrokerObserver> {
@@ -6890,21 +6898,36 @@ async fn rabbitmq_queue_state(
 
 /// Creates the Redis user `user`, who signs in with `password` and may run every command on every
 /// key but publish or subscribe to no channel, and returns the address that connects as that user.
-pub(crate) async fn create_redis_user_without_channels(
+/// What a scenario's own Redis user may not do; everything else it may.
+pub(crate) enum RedisDenial {
+    /// Publish or subscribe to any channel.
+    EveryChannel,
+    /// Run this one command.
+    Command(String),
+}
+
+pub(crate) async fn create_redis_user(
     dependencies: &DependencyEndpoints,
     user: &str,
     password: &str,
+    denial: RedisDenial,
 ) -> io::Result<String> {
     let address = dependencies.get(REDIS_ADDR)?;
     let client = TestRedisClient::open(address)?;
     let mut connection = client.connect().await?;
-    let rules = [
+    let mut rules = vec![
         AclRule::On,
         AclRule::AddPass(password.to_string()),
         AclRule::AllKeys,
         AclRule::AllCommands,
-        AclRule::ResetChannels,
     ];
+    match denial {
+        RedisDenial::EveryChannel => rules.push(AclRule::ResetChannels),
+        RedisDenial::Command(command) => {
+            rules.push(AclRule::Channel("*".to_string()));
+            rules.push(AclRule::RemoveCommand(command));
+        }
+    }
     let created: redis::RedisResult<()> = connection.acl_setuser_rules(user, &rules).await;
     created.map_err(io::Error::other)?;
     let mut url = url::Url::parse(address).map_err(io::Error::other)?;
@@ -8286,11 +8309,13 @@ fn rabbitmq_delivery_headers(properties: &BasicProperties) -> Vec<(String, Strin
     headers
 }
 
+/// Observes `channel` on the Redis instance published under `endpoint`.
 async fn observe_redis(
     dependencies: &DependencyEndpoints,
+    endpoint: &str,
     channel: &str,
 ) -> io::Result<BrokerObserver> {
-    let client = redis::Client::open(dependencies.get(REDIS_ADDR)?).map_err(io::Error::other)?;
+    let client = redis::Client::open(dependencies.get(endpoint)?).map_err(io::Error::other)?;
     let mut pubsub = client.get_async_pubsub().await.map_err(io::Error::other)?;
     pubsub.subscribe(channel).await.map_err(io::Error::other)?;
     let (payload_tx, payload_rx) = mpsc::channel(16);

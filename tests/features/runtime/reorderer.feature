@@ -267,3 +267,91 @@ Feature: Reorderer
       | cluster_size | replica_count |
       | 1            | 0             |
       | 3            | 0             |
+
+  # A BY key that cannot be computed is an error of that row alone: the row is reported, counted
+  # and not acknowledged, and never held, while the rows around it keep their order. Before, every
+  # failed key sorted as the same empty key and its row was released as if it had one.
+  @key_failures
+  Scenario Outline: A row whose BY key cannot be computed fails alone and the rows around it keep their order
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA ordered_event (
+        tenant STRING,
+        sequence I64,
+        step I64,
+        note STRING
+      );
+      CREATE JAQ JSON CODEC ordered_event_codec
+        TO SCHEMA ordered_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE RELAY incoming_events SCHEMA ordered_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered_events SCHEMA ordered_event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge key-order-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ordered_event_codec
+        TO incoming_events
+        INHERIT ALL
+        PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE REORDERER order_events
+        FROM incoming_events
+        BY input.sequence / input.step
+        MAX TIME 10s
+        PARAMETRIZED BY by_tenant
+        TO ordered_events
+        INHERIT ALL
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION ordered_alpha_subscription TO ordered_events WHERE tenant = 'alpha';
+      START;
+      """
+    # One payload holds both branches' rows, interleaved and out of order, so each branch's rows
+    # reach the reorderer in one batch. A zero step fails a row's order key.
+    When http payload is posted to node "node-1" with host "key-order-{{test_id}}.example.com" path "/events"
+      """
+      [
+        {"tenant":"alpha","sequence":3,"step":1,"note":"alpha-third"},
+        {"tenant":"beta","sequence":2,"step":1,"note":"beta-second"},
+        {"tenant":"alpha","sequence":9,"step":0,"note":"alpha-failing"},
+        {"tenant":"beta","sequence":9,"step":0,"note":"beta-failing"},
+        {"tenant":"alpha","sequence":1,"step":1,"note":"alpha-first"},
+        {"tenant":"beta","sequence":1,"step":1,"note":"beta-first"},
+        {"tenant":"alpha","sequence":2,"step":1,"note":"alpha-second"},
+        {"tenant":"beta","sequence":3,"step":1,"note":"beta-third"}
+      ]
+      """
+    Then within "10s" the relay subscription receives payloads in order
+      """
+      "note":"alpha-first"
+      "note":"alpha-second"
+      "note":"alpha-third"
+      """
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 2 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="reorderer"
+      node="order_events"
+      class="evaluation"
+      operation="reorder"
+      """
+    And within "10s" the active session observes a server error containing
+      """
+      reorderer 'order_events' message error in domain '{{domain}}': reorderer 'order_events' BY side error division_by_zero
+      """
+    And the relay subscription does not receive a payload within "3s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

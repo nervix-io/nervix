@@ -66,8 +66,9 @@ that order, each at most once, and every head shares one grammar for them, so co
 composed phrases `ALL BRANCHES` and `BRANCH KEY` after `FOR` for every kind. A statement reads the
 session's active domain and fails without one. Any node serves it: the node a session is attached
 to coordinates the read and asks the owners, so a state read is never forwarded to the leader.
-`DESCRIBE LICENSE` returns the same envelope for the cluster's licensing state, with no domain and
-no clauses.
+`DESCRIBE LICENSE` returns the same envelope for the cluster's licensing state, and `SHOW OPERATIONS`
+for its waiting operations, both with no domain and no clauses. `SHOW OPERATIONS` is served by the
+leader.
 
 | Statement | State it reads | Sections |
 | --- | --- | --- |
@@ -79,11 +80,13 @@ no clauses.
 | `SHOW INFERENCER ... STATE` | The `STATE` tensors each branch carries | `header`, then `tensor_1` onwards in `STATE` declaration order |
 | `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts instead |
 | `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` |
+| `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` |
 
 [Runtime Nodes](./processors.md#inspect-remembered-keys) and
 [Relay](./relay.md#inspect-materialized-state) define each section's fields, order and meaning, and
 [Cluster Licensing](./node-settings.md#cluster-licensing) those of `DESCRIBE LICENSE`, one typed
-column per fact.
+column per fact. [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of `SHOW OPERATIONS`.
 
 ### Selecting branches
 
@@ -182,8 +185,8 @@ as unavailable for the same reason.
 `StateInspection` names the inspected entity and carries exactly one result, a page or a typed
 refusal.
 
-- **Entity.** A domain node, its domain and node reference, or the cluster license, which has
-  neither a domain nor a Model name.
+- **Entity.** A domain node, its domain and node reference, or the cluster license or the cluster's
+  waiting operations, which have neither a domain nor a Model name.
 - **Page.** The complete counts of the whole selection, the number of units, the returned units in
   order and an optional continuation. A WASM page also names the processor's pinned module.
 - **Unit.** The execution unit, its owner and its state replicas, the read origin, the unit's

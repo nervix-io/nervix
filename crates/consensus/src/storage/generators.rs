@@ -163,6 +163,15 @@ fn leader_tenure(arbitrary: &mut Arbitrary<'_>) -> LeaderTenure {
     LeaderTenure { leader_id, term }
 }
 
+/// The leadership a planned move's hold was taken under, when the command commits such a move.
+fn optional_tenure(arbitrary: &mut Arbitrary<'_>) -> Option<LeaderTenure> {
+    if arbitrary.entropy().flag() {
+        Some(leader_tenure(arbitrary))
+    } else {
+        None
+    }
+}
+
 /// A user and the password hash it signs in with.
 fn user_credentials(arbitrary: &mut Arbitrary<'_>) -> UserRecord {
     let name = arbitrary.rule_name::<UserName>();
@@ -1148,7 +1157,8 @@ fn command_execution_effect(
     arbitrary: &mut Arbitrary<'_>,
     reference: &CommandExecutionReference,
 ) -> CommandExecutionEffect {
-    match arbitrary.entropy().byte() % 14 {
+    match arbitrary.entropy().byte() % 15 {
+        14 => resolve_operation_effect(arbitrary),
         13 => CommandExecutionEffect::StartDomain {
             start: nervix_models::StartDomain {
                 start: arbitrary.start_point(),
@@ -1162,6 +1172,7 @@ fn command_execution_effect(
                 wait_limit: arbitrary.wait_limit(),
             },
             start_version: arbitrary.entropy().any_u64(),
+            withdrawn: optional(arbitrary, stop_request_withdrawal),
         },
         7 => CommandExecutionEffect::AlterCluster {
             changes: arbitrary.cluster_parameter_values().assignments(),
@@ -1380,7 +1391,8 @@ fn command_execution_result(
                 optional(arbitrary, Arbitrary::transaction_operation_admission);
             result.drop_report = optional(arbitrary, Arbitrary::drop_report);
         }
-        CommandExecutionEffect::StopDomain { .. } => {
+        CommandExecutionEffect::StopDomain { .. }
+        | CommandExecutionEffect::ResolveOperation { .. } => {
             result.stop_report = optional(arbitrary, Arbitrary::stop_report);
         }
         CommandExecutionEffect::Statement { statement, .. } => {
@@ -1873,6 +1885,7 @@ fn advance_commit_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusCommand {
         result: Box::new(step.result),
         effect: step.effect.map(Box::new),
         completion: step.completion,
+        tenure: optional_tenure(arbitrary),
     }
 }
 
@@ -1926,6 +1939,7 @@ enum CommandVariant {
     PutDomain,
     RequestDomainStop,
     WithdrawDomainStopRequest,
+    ResolveOperation,
     EndDomainStop,
     RecordDomainStopReport,
     PauseDomain,
@@ -2005,6 +2019,7 @@ impl CommandVariant {
             ConsensusCommand::PutDomain { .. } => Self::PutDomain,
             ConsensusCommand::RequestDomainStop { .. } => Self::RequestDomainStop,
             ConsensusCommand::WithdrawDomainStopRequest { .. } => Self::WithdrawDomainStopRequest,
+            ConsensusCommand::ResolveOperation { .. } => Self::ResolveOperation,
             ConsensusCommand::EndDomainStop { .. } => Self::EndDomainStop,
             ConsensusCommand::RecordDomainStopReport { .. } => Self::RecordDomainStopReport,
             ConsensusCommand::PauseDomain { .. } => Self::PauseDomain,
@@ -2173,6 +2188,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             ConsensusCommand::ChangeDomainSchedule {
                 change: Box::new(domain_change(arbitrary, domain)),
                 mutation: optional_lease(arbitrary),
+                tenure: optional_tenure(arbitrary),
             }
         }
         CommandVariant::UpdatePartitionTopology => {
@@ -2288,6 +2304,9 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             domain: arbitrary.rule_name(),
             identifier: arbitrary.rule_name(),
             labels: arbitrary.entity_labels(),
+        },
+        CommandVariant::ResolveOperation => ConsensusCommand::ResolveOperation {
+            reference: arbitrary.execution_reference(),
         },
         CommandVariant::EditAdministrativeLabels => ConsensusCommand::EditAdministrativeLabels {
             reference: arbitrary.execution_reference(),
@@ -2418,7 +2437,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 56] = [
+const EXPECTED_RECORDS: [&str; 59] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -2453,6 +2472,9 @@ const EXPECTED_RECORDS: [&str; 56] = [
     "CommandExecutionEffect::TransactionRequest",
     "CommandExecutionEffect::Statement",
     "CommandExecutionEffect::StopDomain",
+    "CommandExecutionEffect::StopDomain::withdrawn",
+    "CommandExecutionEffect::ResolveOperation",
+    "CommandExecutionEffect::ResolveOperation::outcome",
     "CommandExecutionEffect::StartDomain",
     "CommandExecutionEffect::StartDomain::started_at",
     "CommandExecutionEffect::CreateUser",
@@ -2642,8 +2664,17 @@ impl RecordWalk {
             CommandExecutionEffect::Statement { .. } => {
                 self.see("CommandExecutionEffect::Statement");
             }
-            CommandExecutionEffect::StopDomain { .. } => {
+            CommandExecutionEffect::StopDomain { withdrawn, .. } => {
                 self.see("CommandExecutionEffect::StopDomain");
+                if withdrawn.is_some() {
+                    self.see("CommandExecutionEffect::StopDomain::withdrawn");
+                }
+            }
+            CommandExecutionEffect::ResolveOperation { outcome, .. } => {
+                self.see("CommandExecutionEffect::ResolveOperation");
+                if outcome.is_some() {
+                    self.see("CommandExecutionEffect::ResolveOperation::outcome");
+                }
             }
             CommandExecutionEffect::StartDomain { started_at, .. } => {
                 self.see("CommandExecutionEffect::StartDomain");
@@ -2775,6 +2806,37 @@ fn administrative_label_effect(arbitrary: &mut Arbitrary<'_>) -> CommandExecutio
     CommandExecutionEffect::EditAdministrativeLabels {
         target,
         mutation: arbitrary.entity_label_mutation(),
+        outcome,
+    }
+}
+
+fn stop_request_withdrawal(arbitrary: &mut Arbitrary<'_>) -> crate::StopRequestWithdrawal {
+    if arbitrary.entropy().flag() {
+        crate::StopRequestWithdrawal::Clause
+    } else {
+        crate::StopRequestWithdrawal::Command(arbitrary.execution_reference())
+    }
+}
+
+fn resolve_operation_effect(arbitrary: &mut Arbitrary<'_>) -> CommandExecutionEffect {
+    let outcome = match arbitrary.entropy().byte() % 4 {
+        0 => None,
+        1 => Some(crate::OperationResolutionOutcome::NotWaiting),
+        2 => Some(crate::OperationResolutionOutcome::StopCancelled {
+            domain: arbitrary.rule_name(),
+            remaining: arbitrary.records(Arbitrary::stop_request_id),
+        }),
+        _ => Some(crate::OperationResolutionOutcome::StopEnforced {
+            domain: arbitrary.rule_name(),
+            start_version: arbitrary.entropy().any_u64(),
+        }),
+    };
+    CommandExecutionEffect::ResolveOperation {
+        operation: arbitrary.execution_reference(),
+        resolution: arbitrary.entropy().pick([
+            nervix_models::OperationResolution::Cancel,
+            nervix_models::OperationResolution::Enforce,
+        ]),
         outcome,
     }
 }

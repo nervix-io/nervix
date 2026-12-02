@@ -718,7 +718,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-host/src/tests/__fuzz__/tests__inspection__bolero_inspection_views_preserve_complete_envelopes/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "client-host-inspection-views"
 invariant = "The typed host inspection preserves the complete current envelope, JSON, unit kind/index, all section/schema metadata, exact shared verified frame bytes and lifetime, and every distinct refusal without a page."
@@ -763,7 +763,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 97
+domain_version = 98
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms included, reparses through the client and server grammars to the complete statement."
@@ -823,7 +823,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 96
+domain_version = 97
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -838,7 +838,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 95
+domain_version = 96
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -853,7 +853,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 94
+domain_version = 95
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -2098,7 +2098,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 43
+domain_version = 44
 features = []
 id = "client-replies"
 invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
@@ -2113,7 +2113,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__events__bolero_events_keep_complete_values_and_owned_views/corpus"
-domain_version = 33
+domain_version = 34
 features = ["grpc"]
 id = "client-events"
 invariant = "Every unsolicited event preserves complete values, including every notice's typed error class and node, all five checked opening bounds and the complete pacing, with and without a retry validity, through fixed frames, gRPC metadata and pre-admission offer refusals; borrowed graph views retain exact bytes after their original frame is dropped."
@@ -2686,13 +2686,28 @@ corpus = "src/runtime/__fuzz__/runtime__deduplicator_archive__tests__bolero_dedu
 domain_version = 2
 features = ["testing"]
 id = "backup-deduplicator-keys"
-invariant = "A deduplicator keyspace captured from its publication or an admitted immutable current checkpoint view produces byte-identical complete bounded Arrow groups, preserving revision, key count, boundaries, exact normalized parts, float bits and seen_at; restore streams the exact native checkpoint and all conversion charges end with their readers."
+invariant = "A deduplicator keyspace captured from its publication or an admitted immutable current checkpoint view produces byte-identical complete bounded Arrow groups, preserving revision, key count, boundaries, exact normalized parts, float bits and seen_at; restore streams the exact native checkpoint, its conversion takes at most the room counted from the archive, and all conversion charges end with their readers."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
 random_iterations = 128
 source = "src/runtime/deduplicator_archive.rs"
 test = "runtime::deduplicator_archive::tests::bolero_deduplicator_archive_keys_preserve_every_key_and_seen_at"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__deduplicator__tests__bolero_keyspace_admits_rows_whose_key_fails_as_if_they_were_absent/corpus"
+domain_version = 1
+features = ["testing"]
+id = "deduplicator-keyspace-admission"
+invariant = "A deduplicator keyspace admits every row of a batch as the deduplication contract decides, null key parts included: a row whose key is held within MAX TIME is a repeat and one whose key is not reserves it; a row whose key part cannot be computed reserves nothing and is compared with nothing, so a keyspace that never saw it admits every other row the same and stores the same keys; a failed dispatch gives back exactly the keys its batch reserved."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/deduplicator.rs"
+test = "runtime::deduplicator::tests::bolero_keyspace_admits_rows_whose_key_fails_as_if_they_were_absent"
 test_target = "lib"
 
 [[target]]
@@ -2878,10 +2893,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/licensing/__fuzz__/licensing__tests__bolero_licensing_record_preserves_time_mode_and_complete_trust_documents/corpus"
-domain_version = 17
+domain_version = 18
 features = []
 id = "licensing-record-rkyv"
-invariant = "Current licensing records preserve complete time, Free, Activated and Released modes, bindings, pending and acknowledged keyed transitions with original offline bounds, signed decisions and referenced transition revisions, pending release signing material, exact requests, confirmation, grants and complete trust documents through production rkyv and JSON round trips; the bounded transition encoder decodes to the complete semantic values."
+invariant = "Current licensing records preserve complete time, Free, Activated and Released modes, bindings, pending and acknowledged keyed quota and capability transitions with original offline bounds, signed decisions and referenced transition revisions, pending release signing material, exact requests, confirmation, grants and complete trust documents through production rkyv and JSON round trips; the bounded transition encoder decodes to the complete semantic values."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-consensus"
@@ -2893,7 +2908,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 115
+domain_version = 116
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their branch partition epochs and the record of each of its units, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -2908,7 +2923,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 115
+domain_version = 116
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -2923,7 +2938,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 115
+domain_version = 117
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -2938,7 +2953,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 97
+domain_version = 99
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -4077,6 +4092,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__kafka__properties__bolero_the_plan_a_kafka_ingestors_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "kafka-ingestor-plan"
+invariant = "The plan a Kafka ingestor's connector opens with, read back, is what its statement declares over the partitions the cluster committed for it: the client's entries in their order, the topic, and either the consumer group with its START AT, who commits its positions and those partitions, or the group of the ingestor whose domain keeps its offsets, under which it opens with nothing of their placement."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/ingestors/kafka_properties.rs"
+test = "runtime::ingestors::kafka::properties::bolero_the_plan_a_kafka_ingestors_connector_opens_with_reads_back_as_its_declaration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__pulsar__properties__bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 1
 features = []
@@ -4088,6 +4118,156 @@ package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/emitter_connectors/pulsar_properties.rs"
 test = "runtime::emitter_connectors::pulsar::properties::bolero_the_plan_a_pulsar_connector_opens_with_reads_back_as_its_declaration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_rabbitmq_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-emitter-plan"
+invariant = "Queue and exchange names, ordered client entries, and all publishing windows and acknowledgement timeouts read back exactly. A one-record parallel window and a sequential window both read back as sequential."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_rabbitmq_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mqtt_publication_plan/corpus"
+domain_version = 1
+features = []
+id = "mqtt-emitter-publication-plan"
+invariant = "QoS 0 carries no confirmation. QoS 1 and QoS 2 keep their kind and the exact confirmation window and timeout."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_mqtt_publication_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_nats_stream_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "nats-stream-emitter-plan"
+invariant = "The plan keeps the stream and subject names, the ordered client entries, host retry pacing and the exact PubAck window and timeout."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_nats_stream_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_iceberg_commit_plan/corpus"
+domain_version = 1
+features = []
+id = "iceberg-emitter-commit-plan"
+invariant = "The connector commit policy preserves the cadence and full positive count of staged bytes, including the largest count."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_iceberg_commit_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_postgres_conflict_plan/corpus"
+domain_version = 1
+features = []
+id = "postgres-emitter-conflict-plan"
+invariant = "The Postgres connector conflict action preserves each write policy and every conflict target in written order."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_postgres_conflict_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mongodb_conflict_plan/corpus"
+domain_version = 1
+features = []
+id = "mongodb-emitter-conflict-plan"
+invariant = "The MongoDB connector conflict action preserves each write policy and every conflict target in written order."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_mongodb_conflict_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_mysql_conflict_plan/corpus"
+domain_version = 1
+features = []
+id = "mysql-emitter-conflict-plan"
+invariant = "The MySQL connector conflict action round-trips each of the three write policies."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_mysql_conflict_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_otel_emitter_plan/corpus"
+domain_version = 1
+features = []
+id = "otel-emitter-plan"
+invariant = "The OpenTelemetry plan preserves scope name and version, resource attribute keys and recursive typed literal values, floating-point bits, and the complete metric kind, temporality and metadata."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_otel_emitter_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__rabbitmq__properties__bolero_rabbitmq_ingestor_plan/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-ingestor-plan"
+invariant = "A RabbitMQ queue ingestor keeps every part of the host acknowledgement policy and delivers the exact AMQP prefetch. NO ACK, sequential, and parallel delivery retain their behavior through planning and composition."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/ingestors/rabbitmq_properties.rs"
+test = "runtime::ingestors::rabbitmq::properties::bolero_rabbitmq_ingestor_plan"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__zeromq__properties__bolero_zeromq_push_plan_keeps_socket_settings_in_order/corpus"
+domain_version = 1
+features = []
+id = "zeromq-emitter-plan"
+invariant = "The PUSH connector receives every resolved client entry, including the exact endpoint, bind value and deadlines, in its original order, and the host's start plan carries the declared batching policy."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/zeromq_properties.rs"
+test = "runtime::emitter_connectors::zeromq::properties::bolero_zeromq_push_plan_keeps_socket_settings_in_order"
 test_target = "lib"
 
 [[target]]
@@ -4138,10 +4318,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/redis/src/pubsub/__fuzz__/pubsub__outcomes__tests__bolero_redis_replies_follow_their_declared_outcomes/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "redis-declared-outcomes"
-invariant = "Every declared Redis error reply decodes through the Redis driver's parser and reaches its declared outcome with surrounding diagnostic text. Named Redis codes take precedence over generic size-error text, and an unrelated code remains transient."
+invariant = "Each Redis reply decodes through the driver's parser and reaches the outcome declared by the ingestor or emitter, with mixed case and surrounding text. Named prefixes take precedence, only ERR matches text, and a publish-size reply is transient on the ingestor."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-connector-redis"
@@ -4167,7 +4347,7 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__emitter_batch_packing__tests__bolero_subdivision_follows_the_documented_rule_for_any_encoding_size/corpus"
+corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_subdivision_follows_the_documented_rule_for_any_encoding_size/corpus"
 domain_version = 3
 features = []
 id = "emitter-batch-subdivision"
@@ -4176,13 +4356,13 @@ manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/emitter_batch_packing.rs"
-test = "runtime::emitter_batch_packing::tests::bolero_subdivision_follows_the_documented_rule_for_any_encoding_size"
+source = "src/runtime/internal_batch_packing.rs"
+test = "runtime::internal_batch_packing::tests::bolero_subdivision_follows_the_documented_rule_for_any_encoding_size"
 test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__emitter_batch_packing__tests__bolero_packed_payloads_hold_their_members_exactly_within_both_limits/corpus"
+corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_packed_payloads_hold_their_members_exactly_within_both_limits/corpus"
 domain_version = 30
 features = []
 id = "emitter-batch-packing"
@@ -4191,8 +4371,8 @@ manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/emitter_batch_packing.rs"
-test = "runtime::emitter_batch_packing::tests::bolero_packed_payloads_hold_their_members_exactly_within_both_limits"
+source = "src/runtime/internal_batch_packing.rs"
+test = "runtime::internal_batch_packing::tests::bolero_packed_payloads_hold_their_members_exactly_within_both_limits"
 test_target = "lib"
 
 [[target]]
@@ -4328,6 +4508,21 @@ package = "nervix-connector-iceberg"
 random_iterations = 256
 source = "crates/connectors/iceberg/src/table/table_projection/tests.rs"
 test = "table::table_projection::tests::bolero_staged_columns_land_in_the_table_columns_of_their_names"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/mqtt/src/topic/ingestor/__fuzz__/topic__ingestor__plan_properties__bolero_rendered_mqtt_ingestor_plan_preserves_every_setting/corpus"
+domain_version = 1
+features = []
+id = "mqtt-ingestor-plan"
+invariant = "A rendered MQTT ingestor plan preserves every configured client entry and instance identity, derives its shared subscription and domain-qualified fallback identities, keeps the declared session and QoS, and bounds the advertised acknowledgement window by the MQTT Receive Maximum."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-connector-mqtt"
+random_iterations = 256
+source = "crates/connectors/mqtt/src/topic/ingestor/plan_properties.rs"
+test = "topic::ingestor::plan_properties::bolero_rendered_mqtt_ingestor_plan_preserves_every_setting"
 test_target = "lib"
 
 [[target]]
@@ -4628,6 +4823,21 @@ package = "nervix-connector-sentry"
 random_iterations = 128
 source = "crates/connectors/sentry/src/event/envelope_properties.rs"
 test = "event::envelope_properties::bolero_prepared_envelopes_preserve_complete_events_across_attempts"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/sentry/src/event/answer/__fuzz__/event__answer__tests__bolero_answers_settle_their_event_as_their_status_is_declared/corpus"
+domain_version = 1
+features = []
+id = "sentry-refused-envelopes"
+invariant = "Every answer that did not take its envelope settles its event as an oracle without the declaration says of its status: 400, 413 and 422 reject the record, with the destination's limit as the class of a 413 alone, 401, 403 and 404 are misconfigurations and every other status is transient; whatever it ends in keeps the status as its typed cause or text and as its external code, and the failure keeps the longer of the waits its headers state if and only if it is transient."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-sentry"
+random_iterations = 256
+source = "crates/connectors/sentry/src/event/answer/tests.rs"
+test = "event::answer::tests::bolero_answers_settle_their_event_as_their_status_is_declared"
 test_target = "lib"
 
 [[target]]
@@ -5023,10 +5233,10 @@ test_target = "test:connectors"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_intake_unit_requests_preserve_their_selection/corpus"
-domain_version = 27
+domain_version = 28
 features = []
 id = "interconnect-intake-units"
-invariant = "The production bounded codec preserves whole-entity versus exact-unit intake gate selection, every drain-status field and the global unit of an ingestor describe request, and releases every admission charge."
+invariant = "The production bounded codec preserves whole-entity versus exact-unit intake gate selection, every drain-status field, whether a gate release follows a settled revision and which, and the global unit of an ingestor describe request, and releases every admission charge."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-interconnect"
@@ -5370,7 +5580,7 @@ test_target = "test:fields"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/state_inspection/__fuzz__/state_inspection__tests__bolero_state_inspection_envelope_round_trips/corpus"
-domain_version = 25
+domain_version = 26
 features = []
 id = "client-state-inspection"
 invariant = "Every field of the current bounded inspection envelope, including exact typed Row cells, owner origins, source fingerprints, counts, omitted rows, continuation and typed refusal, survives the production session codec unchanged."
@@ -5535,10 +5745,10 @@ test_target = "test:metrics_report_properties"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/representation_properties__bolero_protocol_json_roundtrip/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "licensing-protocol-json-roundtrip"
-invariant = "Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values."
+invariant = "Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, quota and capability transition, key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"
@@ -5595,10 +5805,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/policy_properties__bolero_impact_assessment/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "licensing-impact-assessment"
-invariant = "Decision changes and same-revision Tick/Release reductions grant exactly the newly affected amount with a deterministic identity and deadline, preserves complete transition records, and removes the allowance exactly at that deadline."
+invariant = "Decision changes and same-revision Tick/Release reductions grant exactly the newly affected amount with a deterministic identity and deadline, preserves complete transition records, and removes the allowance exactly at that deadline; under the same triggers a capability whose removal affects existing use gets its own transition with the capability removal grace exactly when the conditions in force enable it and the target disables it."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"

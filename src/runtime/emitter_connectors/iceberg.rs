@@ -12,7 +12,9 @@
 )]
 
 use nervix_connector::EmitterStartResult;
-use nervix_connector_iceberg::{IcebergTableEmitter, IcebergTableEmitterConfig};
+use nervix_connector_iceberg::{
+    IcebergCommitPolicy, IcebergTableEmitter, IcebergTableEmitterConfig,
+};
 
 use super::{
     super::*,
@@ -49,8 +51,17 @@ impl EmitterComposition for IcebergTableEmitterPlan {
             location: self.location.clone(),
             mapped_schema: input.projection.value_schema(),
             batch: self.batch,
-            commit: self.commit,
+            commit: self.commit.connector_policy(),
             writer: unit.context.emitter.as_str().to_string(),
         })
+    }
+}
+
+impl IcebergCommitPlan {
+    pub(super) fn connector_policy(self) -> IcebergCommitPolicy {
+        IcebergCommitPolicy {
+            interval: self.interval,
+            max_size: self.max_size.get(),
+        }
     }
 }

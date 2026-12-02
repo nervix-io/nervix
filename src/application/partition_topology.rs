@@ -36,7 +36,9 @@ use thiserror::Error;
 use super::{
     background_task::BackgroundTask,
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
-    ownership_handoff::{mark_complete_ownership_transitions, planned_move_change},
+    ownership_handoff::{
+        PlannedMoveCommit, mark_complete_ownership_transitions, planned_move_change,
+    },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
@@ -328,7 +330,11 @@ impl SessionServiceImpl {
             Ok(true) => {}
             result => {
                 if let Some(handoff) = handoff.take() {
-                    self.abort_planned_ownership_handoff(&domain, handoff, None)
+                    let commit = match &result {
+                        Ok(_) => PlannedMoveCommit::NotRecorded,
+                        Err(error) => PlannedMoveCommit::of_failed_commit(error),
+                    };
+                    self.abort_planned_ownership_handoff(handoff, None, commit)
                         .await;
                 }
                 return result;

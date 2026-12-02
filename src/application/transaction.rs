@@ -21,7 +21,7 @@ use error_stack::{Report, ResultExt};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
     CommandExecutionTransactionOperation, ConsensusError, ConsensusTransactionError, DomainChange,
-    DomainPlanningInputs, DomainReads, ReplicatedTransaction, TransactionActivity,
+    DomainPlanningInputs, DomainReads, LeaderTenure, ReplicatedTransaction, TransactionActivity,
     TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionCommitAdmissionPlan,
     TransactionCommitAdvance, TransactionDiagnostic, TransactionMutationError, TransactionOutcome,
     TransactionReportArchive, TransactionScheduleEligibility, TransactionState,
@@ -718,6 +718,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::UncordonNode(_) => "UNCORDON",
         Statement::DrainNode(_) => "DRAIN",
         Statement::Relocate(_) => "RELOCATE",
+        Statement::ResolveOperation(resolve) => resolve.resolution.keyword(),
         Statement::LookupQuery(_) => "LOOKUP",
         Statement::ShowLabels(_)
         | Statement::ShowCreate(_)
@@ -730,6 +731,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         | Statement::ShowWasmProcessorState(_)
         | Statement::ShowClusterStatus(_)
         | Statement::ShowNodes(_)
+        | Statement::ShowOperations(_)
         | Statement::ShowTransactions(_) => "SHOW",
         Statement::DescribeRelay(_)
         | Statement::DescribeDomain(_)
@@ -2169,6 +2171,28 @@ impl SessionServiceImpl {
             result,
             effect,
             TransactionStepFailure::Operation,
+            None,
+        )
+        .await
+    }
+
+    /// Records a step that publishes `effect`. A step that commits a planned move is recorded only
+    /// under `tenure`, the leadership that holds the move.
+    pub(in crate::application) async fn record_published_transaction_step(
+        &self,
+        transaction: &ReplicatedTransaction,
+        impact: ExecutionStepImpactReport,
+        result: CommandResult,
+        effect: TransactionStepEffect,
+        tenure: Option<LeaderTenure>,
+    ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
+        self.record_transaction_step_with_failure(
+            transaction,
+            impact,
+            result,
+            Some(effect),
+            TransactionStepFailure::Operation,
+            tenure,
         )
         .await
     }
@@ -2180,6 +2204,7 @@ impl SessionServiceImpl {
         result: CommandResult,
         effect: Option<TransactionStepEffect>,
         failure: TransactionStepFailure,
+        tenure: Option<LeaderTenure>,
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
         let operations = impact.operations();
         let first_statement = operations.first_index();
@@ -2215,6 +2240,7 @@ impl SessionServiceImpl {
                 result: TransactionStepResult::new(impact, replicated_result),
                 effect,
                 completion,
+                tenure,
             })
             .await
             .change_context(TransactionCommitError::Proposal)
@@ -2234,6 +2260,7 @@ impl SessionServiceImpl {
                 result,
                 None,
                 TransactionStepFailure::PlanningInputsChanged,
+                None,
             )
             .await?;
         self.record_transaction_application_completion(&applying, None, None)

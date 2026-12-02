@@ -401,6 +401,7 @@ impl AppliedLog {
                 .domain_planning_inputs(&entity().domain);
             let scheduled = plan(&inputs);
             let outcome = self.apply(&ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
                 change: Box::new(inputs.model_change(Some(&scheduled))),
                 mutation: None,
             });
@@ -659,6 +660,7 @@ fn shuttle_a_model_label_edit_planned_before_a_drop_never_reaches_the_recreated_
                     return ModelEditOutcome::Absent;
                 };
                 let outcome = log.apply(&ConsensusCommand::ChangeDomainSchedule {
+                    tenure: None,
                     change: Box::new(inputs.model_change(Some(&scheduled))),
                     mutation: None,
                 });

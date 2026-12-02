@@ -2,10 +2,11 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** One installed domain whose ingestor's routes end at a channel, the start plans that
-//!   open a scripted connector of a declared entity, and the production host a composed unit runs
-//!   under.
-//! - **Depends on.** The production composition path, host and quiesce control, the entrypoint
-//!   fixture that plans and binds an ingestor's routes, and the scripted connectors.
+//!   open a scripted connector of a declared entity, the domain offsets such a plan keeps its unit's
+//!   positions in, and the production host a composed unit runs under.
+//! - **Depends on.** The production composition path, host and quiesce control, the replicated
+//!   offset state, the entrypoint fixture that plans and binds an ingestor's routes, and the
+//!   scripted connectors.
 //! - **Must not know.** Broker drivers, relays, or a cluster.
 
 #![cfg_attr(
@@ -15,13 +16,13 @@
 
 use std::marker::PhantomData;
 
-use nervix_connector::{IngestorConnector, IngestorHost};
+use nervix_connector::{IngestorAckPolicy, IngestorConnector, IngestorHost, ParsedRetryPolicy};
 use nervix_connector_fake::{
     FakeEntityIngestor, FakeIngestor, FakeIngestorEntity, FakeIngestorPlan, FakeMessage,
 };
 use nervix_models::{
-    CreateClientZeroMq, DomainClockPeriod, IngestAcknowledgement, IngestQuiesceMode,
-    ProcessorOutputs, RetryPolicy, ZeroMqIngestMode, ZeroMqIngestor, ZeroMqPullIngestor,
+    CreateClientZeroMq, DomainClockPeriod, IngestQuiesceMode, ProcessorOutputs, ZeroMqIngestMode,
+    ZeroMqIngestor, ZeroMqPullIngestor,
 };
 
 use super::{
@@ -29,14 +30,22 @@ use super::{
     IngestorStartError,
     composition::{
         BrokerLoop, ComposedUnit, IngestorComposition, NoClient, PacedLoop, PolledIngestor,
+        UnitServices,
     },
     connector::{
         IngestorStart, RuntimeIngestorHost, RuntimeIngestorHostSpec, cadence::IngestorRetryCadence,
     },
+    domain_offsets::{KeptOffsets, UnitDomainOffsets},
 };
 
 /// The one field of the relay the fixture's ingestor feeds.
 const FIELDS: &[(&str, ParseAsType)] = &[("value", ParseAsType::I64)];
+
+/// The topic a scripted unit that keeps its positions in its domain reads.
+pub(super) const OFFSET_TOPIC: &str = "events";
+
+/// The node every fixture runs as, where a check binds domain offsets.
+pub(super) const LOCAL_NODE: &str = "node-1";
 
 /// The delivery mode a scripted start plan declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,12 +54,23 @@ pub(super) enum FakeMode {
     AckSequential,
 }
 
+/// Where a scripted start plan keeps its unit's positions.
+#[derive(Debug)]
+enum FakeOffsets {
+    /// On the transport alone.
+    Transport,
+    /// In its domain, whose offsets the schedule has this node originate.
+    Placed(Option<ClusterNodeName>),
+    /// In its domain, whose offsets the check bound, so the unit needs no cluster to start on them.
+    Bound(KafkaOffsetStateOriginator),
+}
+
 /// A start plan that opens the scripted ingestor of the entity `E` under the host loop `L`.
 pub(super) struct FakeStartPlan<E, L> {
     connector: FakeIngestorPlan,
     instances: NonZeroU64,
     mode: FakeMode,
-    retry: RetryPolicy,
+    offsets: FakeOffsets,
     every: DomainClockPeriod,
     composed: PhantomData<(E, fn() -> L)>,
 }
@@ -71,10 +91,7 @@ impl<E, L> FakeStartPlan<E, L> {
             connector: FakeIngestorPlan::new(BTreeMap::from([(index, Ok(ingestor))])),
             instances,
             mode: FakeMode::NoAck,
-            retry: RetryPolicy {
-                backoff: "10ms".to_string(),
-                max_backoff: "100ms".to_string(),
-            },
+            offsets: FakeOffsets::Transport,
             every: "1s"
                 .parse()
                 .assured("the fixture cadence is a positive duration"),
@@ -84,6 +101,18 @@ impl<E, L> FakeStartPlan<E, L> {
 
     pub(super) fn in_mode(mut self, mode: FakeMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Keeps the unit's positions in its domain, whose offsets the schedule has `node` originate.
+    pub(super) fn keeping_offsets_on(mut self, node: Option<ClusterNodeName>) -> Self {
+        self.offsets = FakeOffsets::Placed(node);
+        self
+    }
+
+    /// Keeps the unit's positions in its domain, which the unit commits through `originator`.
+    pub(super) fn committing_through(mut self, originator: KafkaOffsetStateOriginator) -> Self {
+        self.offsets = FakeOffsets::Bound(originator);
         self
     }
 
@@ -105,14 +134,44 @@ where
         self.instances
     }
 
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
+    fn acknowledgement(&self) -> IngestorAckPolicy {
         match self.mode {
-            FakeMode::NoAck => IngestAcknowledgement::Unacknowledged,
-            FakeMode::AckSequential => IngestAcknowledgement::Sequential {
-                timeout: "30s",
-                retry: &self.retry,
+            FakeMode::NoAck => IngestorAckPolicy::None,
+            FakeMode::AckSequential => IngestorAckPolicy::Sequential {
+                timeout: Duration::from_secs(30),
+                retry: ParsedRetryPolicy {
+                    backoff: Duration::from_millis(10),
+                    max_backoff: Duration::from_millis(100),
+                },
             },
         }
+    }
+
+    async fn services(
+        &self,
+        unit: &ComposedUnit<'_>,
+    ) -> error_stack::Result<UnitServices, IngestorStartError> {
+        let kept = KeptOffsets {
+            topic: OFFSET_TOPIC,
+            instances: self.instances,
+            originating_node: match &self.offsets {
+                FakeOffsets::Placed(node) => node.as_ref(),
+                FakeOffsets::Transport | FakeOffsets::Bound(_) => None,
+            },
+        };
+        let domain_offsets = match &self.offsets {
+            FakeOffsets::Transport => None,
+            FakeOffsets::Placed(_) => Some(UnitDomainOffsets::prepare(unit, kept)?),
+            FakeOffsets::Bound(originator) => Some(UnitDomainOffsets::originated(
+                unit,
+                kept,
+                originator.clone(),
+            )?),
+        };
+        Ok(UnitServices {
+            domain_offsets,
+            signaling_protocol: None,
+        })
     }
 
     async fn connector_plan(
@@ -281,6 +340,42 @@ impl ComposingNode {
         &self.plan.ingestor
     }
 
+    /// The domain offsets of the fixture's unit.
+    pub(super) fn offsets(&self) -> UnitOffsets {
+        UnitOffsets {
+            runtime: self.runtime.clone(),
+            placement: self.ingestor().domain_offset_placement(),
+        }
+    }
+
+    /// Registers the unit composed as `start` as running here, as hosting it does, so a rebind of
+    /// its domain offsets finds it.
+    pub(super) fn run(&self, start: &IngestorStart) {
+        let (shutdown, _) = watch::channel(false);
+        self.runtime.inner.ingestors.insert(
+            self.ingestor().runtime_key(),
+            IngestorRuntime {
+                shutdown,
+                parametrized: Vec::new(),
+                tasks: Vec::new(),
+                domain_offsets: start.domain_offsets.clone(),
+            },
+        );
+    }
+
+    /// Withdraws the running unit, as stopping it does before it ends its tasks.
+    pub(super) fn stop(&self) {
+        let stopped = self
+            .runtime
+            .inner
+            .ingestors
+            .remove(&self.ingestor().runtime_key());
+        assert!(
+            stopped.is_some(),
+            "the check registered the unit as running"
+        );
+    }
+
     /// A quiesce control of the fixture's ingestor whose declared mode is `mode`.
     pub(super) fn quiesce(&self, mode: IngestQuiesceMode) -> Arc<IngestorQuiesceControl> {
         test_ingestor_quiesce_control(&self.runtime, &self.domain, &self.ingestor().name, mode)
@@ -386,6 +481,41 @@ impl ComposingNode {
             take_values(batch, &mut values);
         }
         values
+    }
+}
+
+/// The domain offsets of a fixture's unit on [`LOCAL_NODE`].
+#[derive(Clone)]
+pub(super) struct UnitOffsets {
+    runtime: Runtime,
+    placement: RuntimeStatePlacement,
+}
+
+impl UnitOffsets {
+    /// Binds the offsets to the node `owner` that originates them and the node `replica` that
+    /// replicates them, as an applied schedule does, and returns the originator the binding issues
+    /// [`LOCAL_NODE`]. A commit waits for no replica.
+    pub(super) fn bind(&self, owner: &str, replica: &str) -> Option<KafkaOffsetStateOriginator> {
+        self.runtime
+            .replicated_kafka_offset_state(
+                self.placement.clone(),
+                Some(named(owner)),
+                vec![named(replica)],
+                0,
+                Some(&named(LOCAL_NODE)),
+            )
+            .assured("a node without persistence starts from no offsets")
+            .originator
+    }
+
+    /// The next offset the domain records of partition 0 of [`OFFSET_TOPIC`].
+    pub(super) fn recorded(&self) -> Option<i64> {
+        let state = self
+            .runtime
+            .inner
+            .replicated_kafka_offset_states
+            .get(&self.placement)?;
+        ReplicatedKafkaOffsetState::read(state.value()).next_offset(OFFSET_TOPIC, 0)
     }
 }
 

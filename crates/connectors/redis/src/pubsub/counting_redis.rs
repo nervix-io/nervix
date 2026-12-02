@@ -39,7 +39,11 @@ pub(crate) struct ConnectionCounts {
 struct Answers {
     ping: &'static [u8],
     publish: &'static [u8],
+    publish_sequence: &'static [&'static [u8]],
 }
+
+/// A `PING` refused for a missing login.
+pub(crate) const NO_LOGIN: &[u8] = b"-NOAUTH Authentication required.\r\n";
 
 /// What Redis answers a `PING`.
 const PONG: &[u8] = b"+PONG\r\n";
@@ -64,6 +68,17 @@ impl CountingRedis {
         Self::start_with(Answers {
             ping: PONG,
             publish: response,
+            publish_sequence: &[],
+        })
+        .await
+    }
+
+    /// Answer each connection's first publishes in order, then accept any further publishes.
+    pub(crate) async fn start_with_publish_sequence(responses: &'static [&'static [u8]]) -> Self {
+        Self::start_with(Answers {
+            ping: PONG,
+            publish: NO_RECEIVERS,
+            publish_sequence: responses,
         })
         .await
     }
@@ -72,6 +87,7 @@ impl CountingRedis {
         Self::start_with(Answers {
             ping: response,
             publish: NO_RECEIVERS,
+            publish_sequence: &[],
         })
         .await
     }
@@ -148,7 +164,7 @@ impl CountingRedis {
     }
 
     /// Answer every command `connection` sends until the client closes it.
-    async fn answer(connection: TcpStream, answers: Answers) {
+    async fn answer(connection: TcpStream, mut answers: Answers) {
         let (mut input, mut output) = tokio::io::split(connection);
         let mut decoder: Decoder<AnySendSyncPartialState, PointerOffset<[u8]>> = Decoder::new();
         loop {
@@ -156,7 +172,7 @@ impl CountingRedis {
             let Ok(request) = redis::parse_redis_value_async(&mut decoder, &mut input).await else {
                 return;
             };
-            let answer = Self::answer_to(&request, answers);
+            let answer = Self::answer_to(&request, &mut answers);
             if output.write_all(answer).await.is_err() {
                 return;
             }
@@ -165,7 +181,7 @@ impl CountingRedis {
 
     /// The answer to one command, by its name: the setup's `CLIENT SETINFO`, the checkout's
     /// `PING` and a publisher's `PUBLISH`.
-    fn answer_to(request: &Value, answers: Answers) -> &'static [u8] {
+    fn answer_to(request: &Value, answers: &mut Answers) -> &'static [u8] {
         let Value::Array(arguments) = request else {
             return b"-ERR the request is not a command\r\n";
         };
@@ -175,7 +191,12 @@ impl CountingRedis {
         if name.eq_ignore_ascii_case(b"PING") {
             answers.ping
         } else if name.eq_ignore_ascii_case(b"PUBLISH") {
-            answers.publish
+            if let Some((reply, remaining)) = answers.publish_sequence.split_first() {
+                answers.publish_sequence = remaining;
+                reply
+            } else {
+                answers.publish
+            }
         } else if name.eq_ignore_ascii_case(b"CLIENT") {
             b"+OK\r\n"
         } else {

@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** Staging a restore stream's archive in this node's staging area, reading and
 //!   verifying every section of it off the async workers, parsing each domain's models, planning
-//!   the restore against the users and domains the cluster has, and planning each domain's model
-//!   run with the transaction planner.
+//!   the restore against the users and domains the cluster has, planning each domain's model run
+//!   with the transaction planner, and the restore metadata all of it holds: the archive's
+//!   description, and the room its keyspaces convert in when the restore has to wait for that.
 //! - **Depends on.** The staging area, the archive format's reader, the language layer, and the
 //!   decision layer's restore and transaction planners.
 //! - **Must not know.** How a plan is applied, or which transport carried the stream.
@@ -38,8 +39,7 @@ use nervix_backup::{
     read_archive_contents,
 };
 use nervix_execution::{
-    AdmissionError, Cancellation, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
-    StorageClass,
+    Cancellation, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation, StorageClass,
 };
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
@@ -58,6 +58,7 @@ use super::{
         RestoreStaging, RestoreStagingWriter, RestoreStreamPart, StagingFailure, StagingOutcome,
         StagingRefusal, stage_restore_archive,
     },
+    branch_state::{BranchStateRestoreError, ConversionRoom},
     steps::restored_upload_key,
 };
 use crate::{
@@ -65,7 +66,10 @@ use crate::{
         session_service::SessionServiceImpl, transaction::restored::RestoredDomainInputs,
     },
     registry::{ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan},
-    runtime::{Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter},
+    runtime::{
+        Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
+        restored_keyspace_bytes,
+    },
 };
 
 /// Why a restore was refused before it changed anything. No variant carries archive contents.
@@ -154,10 +158,74 @@ pub(in crate::application) struct VerifiedArchive {
 struct VerifiedArchiveData {
     contents: ArchiveContents,
     models: BTreeMap<DomainName, Vec<Model<RequestedResourceVersion>>>,
-    _reservation: Reservation,
+    /// What the archive's description, and everything planned from it, holds of restore metadata.
+    description: Reservation,
+}
+
+/// A restore's archive, open again after the restore gave it back to wait for memory.
+pub(super) struct ReopenedArchive {
+    pub(super) archive: VerifiedArchive,
+    /// Draws restore metadata from the room the restore waited for together with the archive's
+    /// description.
+    pub(super) conversions: Executor,
+}
+
+/// A restore planned from its archive, before anything changes.
+pub(super) struct PlannedRestore {
+    pub(super) archive: VerifiedArchive,
+    pub(super) plan: RestorePlan,
+    /// Each domain's model run, in plan order.
+    pub(super) model_runs: Vec<Option<TransactionImpactReport>>,
 }
 
 impl VerifiedArchive {
+    /// The room the deduplicator keyspaces of `domains` convert in: their restore metadata is drawn
+    /// through `conversions`, and the largest of them can take as much as the archive says of it,
+    /// up to everything the class holds beside the archive's description.
+    pub(super) fn conversion_room<'plan>(
+        &self,
+        conversions: Executor,
+        domains: impl IntoIterator<Item = &'plan PlannedDomain>,
+    ) -> ConversionRoom {
+        let class = conversions.memory(MemoryClass::RestoreMetadata);
+        let beside = class
+            .capacity_bytes
+            .checked_sub(self.data.description.bytes())
+            .verified("the class granted the description's charge");
+        let mut room = 0_u64;
+        for domain in domains {
+            for state in self.states_for(&domain.source) {
+                let DescribedRuntimeState::Deduplicator {
+                    descriptor, groups, ..
+                } = state
+                else {
+                    continue;
+                };
+                let Some(schema) = domain.branch_state_schemas.deduplicator(&descriptor.entity)
+                else {
+                    continue;
+                };
+                // The key columns are followed by the time each key was seen.
+                let parts = schema
+                    .fields()
+                    .len()
+                    .checked_sub(1)
+                    .verified("every key schema ends with its seen-at column");
+                let keyspace = restored_keyspace_bytes(
+                    descriptor.keys,
+                    parts,
+                    groups.iter().map(|group| group.length),
+                );
+                let keyspace = match keyspace {
+                    Some(bytes) => bytes.min(beside),
+                    None => beside,
+                };
+                room = room.max(keyspace);
+            }
+        }
+        ConversionRoom::new(conversions, room)
+    }
+
     pub(in crate::application) fn states_for(
         &self,
         domain: &DomainName,
@@ -192,10 +260,9 @@ impl VerifiedArchive {
         }
     }
 
-    /// Reads `section` whole into memory charged to the bulk budget, refusing a section longer
-    /// than `limit` before reading a byte of it. Each read is one bounded window of the file.
-    /// Read one archived section of at most `limit` bytes, charging it through `executor`, which
-    /// draws from its conversion's share.
+    /// Read one archived section of at most `limit` bytes whole, charging it to the bulk budget
+    /// through `executor`, which draws from its conversion's share. A longer section is refused
+    /// before a byte of it is read.
     pub(in crate::application) async fn read_bounded_section(
         &self,
         executor: &Executor,
@@ -205,37 +272,19 @@ impl VerifiedArchive {
         if section.length > limit {
             return Err(Report::new(ArchiveSectionReadError::TooLong { limit }));
         }
-        let charge = executor
-            .reserve(MemoryClass::Bulk, section.length.max(1))
-            .await
-            .change_context(ArchiveSectionReadError::Admission)?;
-        let capacity = usize::try_from(section.length)
-            .map_err(|_| Report::new(ArchiveSectionReadError::TooLong { limit }))?;
-        let chunk_bytes = u64::try_from(crate::runtime::RESTORE_STATE_CHUNK_BYTES)
-            .verified("one bounded chunk fits 64 bits");
-        let mut bytes = Vec::with_capacity(capacity);
-        let mut offset = 0_u64;
-        while offset < section.length {
-            nervix_primitives::task::consume_budget().await;
-            let position = section
-                .offset
-                .checked_add(offset)
-                .ok_or_else(|| Report::new(ArchiveSectionReadError::Read))?;
-            let remaining = section
-                .length
-                .checked_sub(offset)
-                .verified("the loop reads only while the offset is below the section length");
-            let length = remaining.min(chunk_bytes);
-            let chunk = StagedArtifact::read_window(self.artifact(), position, length)
-                .await
-                .change_context(ArchiveSectionReadError::Read)?;
-            bytes.extend_from_slice(&chunk);
-            let read = u64::try_from(chunk.len()).verified("one bounded chunk fits 64 bits");
-            offset = offset
-                .checked_add(read)
-                .ok_or_else(|| Report::new(ArchiveSectionReadError::Read))?;
+        let read =
+            StagedArtifact::read_section(self.artifact(), executor, section.offset, section.length)
+                .await;
+        match read {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                let context = match error.current_context() {
+                    SnapshotStagingError::Admission => ArchiveSectionReadError::Admission,
+                    _ => ArchiveSectionReadError::Read,
+                };
+                Err(error.change_context(context))
+            }
         }
-        Ok(ChargedBytes::from_owned(bytes, charge))
     }
 
     /// When the backup that wrote the archive read its contents.
@@ -363,68 +412,75 @@ impl SessionServiceImpl {
     /// workers, and parses each domain's models. An archive that does not verify is released.
     pub(super) async fn verify_restore_archive(
         &self,
-        artifact: StagedArtifact,
+        artifact: Arc<StagedArtifact>,
     ) -> Result<VerifiedArchive, Report<RestoreRefusal>> {
-        let executor = self.inner.runtime.executor().clone();
-        let artifact = Arc::new(artifact);
+        let executor = self.inner.runtime.executor();
+        let description = metadata::reserve_metadata(executor, artifact.clone()).await?;
+        self.open_restore_archive(artifact, description).await
+    }
+
+    /// Opens `archive` again together with `room` more restore metadata for its conversions.
+    ///
+    /// Everything the restore holds of the class goes back first, its archive's description and
+    /// what was planned from it included, and the description and the room are then one charge the
+    /// restore waits for while it holds nothing. So a full class holds the restore back, and never
+    /// behind what the restore itself holds.
+    pub(super) async fn reopen_with_conversion_room(
+        &self,
+        archive: VerifiedArchive,
+        room: u64,
+    ) -> Result<ReopenedArchive, Report<RestoreRefusal>> {
+        let VerifiedArchive { artifact, data } = archive;
+        let description = data.description.bytes();
+        drop(data);
+        let admitted = description
+            .checked_add(room)
+            .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
+        let executor = self.inner.runtime.executor();
+        let held = executor
+            .reserve(MemoryClass::RestoreMetadata, admitted)
+            .await
+            .change_context(RestoreRefusal::MetadataAdmission)?;
+        let (description, room) = held
+            .split(description)
+            .verified("the charge holds the description beside the room");
+        let conversions = executor.allowance_of(room);
+        let archive = self.open_restore_archive(artifact, description).await?;
+        Ok(ReopenedArchive {
+            archive,
+            conversions,
+        })
+    }
+
+    /// Reads and verifies `artifact`, whose contents and parsed models `description` admits for as
+    /// long as they live.
+    async fn open_restore_archive(
+        &self,
+        artifact: Arc<StagedArtifact>,
+        description: Reservation,
+    ) -> Result<VerifiedArchive, Report<RestoreRefusal>> {
+        let executor = self.inner.runtime.executor();
         let reader_artifact = artifact.clone();
-        let mut reservation = metadata::reserve_metadata(&executor, artifact.clone()).await?;
-        let measured = reservation.bytes();
-        // The description also admits the fixed share of every archived key, which only its
-        // contents count. A class with no room to grow the charge while the contents hold it gives
-        // both back, and the archive is read again under the whole charge, waited for while the
-        // restore holds nothing of the class.
-        let (contents, reservation) = loop {
-            nervix_primitives::task::consume_budget().await;
-            let reader_artifact = reader_artifact.clone();
-            let read = executor
-                .run_storage(
-                    StorageClass::Filesystem,
-                    reservation,
-                    move |charge, cancellation| {
-                        let file = std::fs::File::open(reader_artifact.path())
-                            .map_err(Report::new)
-                            .change_context(ArchiveReadError::Read)?;
-                        let contents = read_archive_contents(CancellableRead {
-                            inner: BufReader::new(file),
-                            cancellation,
-                        })?;
-                        Ok::<_, Report<ArchiveReadError>>((contents, charge))
-                    },
-                )
-                .await
-                .change_context(RestoreRefusal::Unreadable)?;
-            let (contents, mut held) = read.change_context(RestoreRefusal::InvalidArchive)?;
-            let branch_state = metadata::branch_state_working_bytes(&contents)
-                .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
-            let admitted = measured
-                .checked_add(branch_state)
-                .ok_or_else(|| Report::new(RestoreRefusal::MetadataAdmission))?;
-            if held.bytes() >= admitted {
-                break (contents, held);
-            }
-            match held.grow_to(admitted) {
-                Ok(()) => break (contents, held),
-                Err(refusal)
-                    if matches!(
-                        refusal.current_context(),
-                        AdmissionError::BudgetExhausted { .. }
-                    ) =>
-                {
-                    drop(contents);
-                    drop(held);
-                    reservation = executor
-                        .reserve(MemoryClass::RestoreMetadata, admitted)
-                        .await
-                        .change_context(RestoreRefusal::MetadataAdmission)?;
-                }
-                Err(refusal) => {
-                    return Err(refusal.change_context(RestoreRefusal::MetadataAdmission));
-                }
-            }
-        };
+        let read = executor
+            .run_storage(
+                StorageClass::Filesystem,
+                description,
+                move |charge, cancellation| {
+                    let file = std::fs::File::open(reader_artifact.path())
+                        .map_err(Report::new)
+                        .change_context(ArchiveReadError::Read)?;
+                    let contents = read_archive_contents(CancellableRead {
+                        inner: BufReader::new(file),
+                        cancellation,
+                    })?;
+                    Ok::<_, Report<ArchiveReadError>>((contents, charge))
+                },
+            )
+            .await
+            .change_context(RestoreRefusal::Unreadable)?;
+        let (contents, description) = read.change_context(RestoreRefusal::InvalidArchive)?;
         let data = executor
-            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
+            .run_cpu(CpuClass::Bulk, description, move |charge, cancellation| {
                 let mut models = BTreeMap::new();
                 let policies = contents
                     .description
@@ -455,7 +511,7 @@ impl SessionServiceImpl {
                 Ok::<_, Report<RestoreRefusal>>(VerifiedArchiveData {
                     contents,
                     models,
-                    _reservation: charge,
+                    description: charge,
                 })
             })
             .await
@@ -516,16 +572,62 @@ impl SessionServiceImpl {
             .change_context(RestoreRefusal::Plan)?
     }
 
+    /// Plans `restore` of `archive`, not admitted yet, with each domain's model run and the state
+    /// conversions its installation runs, so every refusal happens before the restore changes
+    /// anything.
+    ///
+    /// A conversion that finds no room for its keys ends the attempt: the restore gives back
+    /// everything it holds of restore metadata, waits for all of it together with the room its
+    /// conversions take, and is planned again from its archive within that room.
+    pub(super) async fn plan_whole_restore(
+        &self,
+        owner: &UserName,
+        restore: &Restore,
+        archive: VerifiedArchive,
+    ) -> Result<PlannedRestore, Report<RestoreRefusal>> {
+        let mut archive = archive;
+        let mut conversions = self.inner.runtime.executor().clone();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let plan = self
+                .plan_restore(restore, &archive, &BTreeSet::new())
+                .await?;
+            let planned = self
+                .plan_model_runs(&plan, owner, &archive, restore.state, conversions)
+                .await;
+            let refusal = match planned {
+                Ok(model_runs) => {
+                    return Ok(PlannedRestore {
+                        archive,
+                        plan,
+                        model_runs,
+                    });
+                }
+                Err(refusal) => refusal,
+            };
+            let Some(room) = BranchStateRestoreError::missing_room(&refusal) else {
+                return Err(refusal);
+            };
+            drop(plan);
+            let reopened = self.reopen_with_conversion_room(archive, room).await?;
+            archive = reopened.archive;
+            conversions = reopened.conversions;
+        }
+    }
+
     /// Plans every domain's model run with the transaction planner, against the domain as the
     /// restore creates it, and returns each run's report, in plan order. A domain without models
-    /// has no run to report.
-    pub(super) async fn plan_model_runs(
+    /// has no run to report. The keyspaces its state installation converts are converted here too,
+    /// taking their restore metadata through `conversions`.
+    async fn plan_model_runs(
         &self,
         plan: &RestorePlan,
         owner: &UserName,
         archive: &VerifiedArchive,
         state: nervix_models::RestoreState,
+        conversions: Executor,
     ) -> Result<Vec<Option<TransactionImpactReport>>, Report<RestoreRefusal>> {
+        let room = archive.conversion_room(conversions, plan.domains.values());
         let mut reports = Vec::with_capacity(plan.domains.len());
         for domain in plan.domains.values() {
             nervix_primitives::task::consume_budget().await;
@@ -572,7 +674,7 @@ impl SessionServiceImpl {
                         .validate_branch_keys(&self.inner.runtime, &domain.source, scheduled)
                         .await?;
                 }
-                self.validate_branch_states(domain, archive, scheduled)
+                self.validate_branch_states(domain, archive, &room, scheduled)
                     .await?;
                 if let Some(scheduled) = scheduled {
                     self.validate_regrouped_materialized(domain, archive, scheduled)
@@ -693,6 +795,7 @@ impl SessionServiceImpl {
         &self,
         domain: &PlannedDomain,
         archive: &VerifiedArchive,
+        room: &ConversionRoom,
         scheduled: Option<&ScheduledDomain>,
     ) -> Result<(), Report<RestoreRefusal>> {
         let mut lifecycles = Vec::new();
@@ -749,6 +852,7 @@ impl SessionServiceImpl {
                     super::branch_state::prepare_deduplicator_checkpoint(
                         &self.inner.runtime,
                         archive,
+                        room,
                         descriptor,
                         groups,
                         key_schema,

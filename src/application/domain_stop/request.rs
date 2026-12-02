@@ -6,13 +6,13 @@
 //! - **Depends on.** The committed domain record and the stop's owner.
 //! - **Must not know.** How the stop drains or what its teardown cuts.
 
-use nervix_consensus::CommandExecution;
+use nervix_consensus::{CommandExecution, StopRequestWithdrawal};
 use nervix_models::{
     CommandExecutionReference, DomainName, DomainStatus, OperatorStopRequest, StopDomain,
     StopReport, StopRequest, StopRequestId, WaitLimit,
 };
 
-use super::answer::{cancelled_answer, stopped_answer};
+use super::answer::{cancelled_answer, enforce_answer, stopped_answer};
 use crate::application::{
     command_result::CommandResult,
     domain_clock::current_timestamp,
@@ -57,6 +57,11 @@ impl SessionServiceImpl {
                 "stopped domain '{}'; it has been started again since",
                 domain.as_str()
             ));
+        }
+        // A request withdrawn before a leader change is never requested again: the resumed statement
+        // answers that it was cancelled, whatever happened to the domain since.
+        if let Some(withdrawal) = self.stop_withdrawal(&reference).await {
+            return self.cancelled_stop(&domain, &reference, &withdrawal, stop.wait_limit);
         }
         let own = StopRequestId::Operator(reference.clone());
         let resolved_already = current
@@ -134,21 +139,94 @@ impl SessionServiceImpl {
                     ));
                 }
                 StopResolution::Withdrawn => {
-                    let cancelled = self.inner.domain_stops.take_cancelled(reference);
-                    let after = match limit {
-                        Some(limit) => limit.after(),
-                        None => std::time::Duration::ZERO,
-                    };
-                    return command_error(cancelled_answer(
-                        domain,
-                        after,
-                        cancelled.as_ref().map(|cancelled| &cancelled.waits),
-                    ));
+                    let withdrawal = self
+                        .stop_withdrawal(reference)
+                        .await
+                        .unwrap_or(StopRequestWithdrawal::Clause);
+                    return self.cancelled_stop(domain, reference, &withdrawal, limit);
                 }
             }
             if applied.changed().await.is_err() {
                 return command_error(format!(
                     "the stop of domain '{}' lost its node before it ended",
+                    domain.as_str()
+                ));
+            }
+        }
+    }
+
+    /// How the request of the `STOP` executing under `reference` was withdrawn, if it was.
+    async fn stop_withdrawal(
+        &self,
+        reference: &CommandExecutionReference,
+    ) -> Option<StopRequestWithdrawal> {
+        let execution = self
+            .inner
+            .consensus
+            .current_command_execution(reference)
+            .await?;
+        execution.stop_withdrawal().cloned()
+    }
+
+    /// The answer of the `STOP` whose request `reference` was withdrawn.
+    fn cancelled_stop(
+        &self,
+        domain: &DomainName,
+        reference: &CommandExecutionReference,
+        withdrawal: &StopRequestWithdrawal,
+        limit: Option<WaitLimit>,
+    ) -> CommandResult {
+        let cancelled = self.inner.domain_stops.take_cancelled(reference);
+        command_error(cancelled_answer(
+            domain,
+            withdrawal,
+            limit,
+            cancelled.as_ref().map(|cancelled| &cancelled.waits),
+        ))
+    }
+
+    /// Waits until every node reported what the stop of `domain` that the `ENFORCE` of `request`
+    /// ended at `start_version` cut, and answers with the report.
+    pub(in crate::application) async fn wait_for_enforced_stop(
+        &self,
+        domain: &DomainName,
+        request: &CommandExecutionReference,
+        start_version: u64,
+    ) -> CommandResult {
+        let observer = self.inner.consensus.observer();
+        let mut applied = observer.subscribe_applied();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(state) = self.inner.consensus.current_domain(domain).await else {
+                return command_ok(format!(
+                    "enforced STOP '{request}': domain '{}' was dropped since",
+                    domain.as_str()
+                ));
+            };
+            let Some(ending) = state
+                .stop_ending()
+                .filter(|_| state.start_version == start_version)
+            else {
+                return command_ok(format!(
+                    "enforced STOP '{request}': domain '{}' has been started again since",
+                    domain.as_str()
+                ));
+            };
+            if let Some(teardown) = &ending.report {
+                let report = StopReport {
+                    domain: domain.clone(),
+                    ending: ending.ending.clone(),
+                    teardown: teardown.clone(),
+                };
+                let message = enforce_answer(&report, request);
+                return CommandResult {
+                    stop_report: Some(Box::new(report)),
+                    ..command_ok(message)
+                };
+            }
+            if applied.changed().await.is_err() {
+                return command_error(format!(
+                    "the enforced stop of domain '{}' lost its node before it was reported",
                     domain.as_str()
                 ));
             }
@@ -161,6 +239,12 @@ impl SessionServiceImpl {
         own: &StopRequestId,
         start_version: u64,
     ) -> StopResolution {
+        // A recorded withdrawal decides the request's answer whatever became of the domain after it.
+        if let StopRequestId::Operator(reference) = own
+            && self.stop_withdrawal(reference).await.is_some()
+        {
+            return StopResolution::Withdrawn;
+        }
         let Some(state) = self.inner.consensus.current_domain(domain).await else {
             return StopResolution::Missing;
         };
@@ -188,7 +272,7 @@ impl SessionServiceImpl {
                 ending: ending.ending.clone(),
                 teardown: teardown.clone(),
             };
-            let message = stopped_answer(&report, own);
+            let message = stopped_answer(&report, Some(own));
             return StopResolution::Ended(Box::new(CommandResult {
                 stop_report: Some(Box::new(report)),
                 ..command_ok(message)

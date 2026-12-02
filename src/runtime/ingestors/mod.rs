@@ -32,6 +32,7 @@ mod composition_shuttle_tests;
 mod composition_tests;
 mod connector;
 mod connector_host;
+mod domain_offsets;
 pub(in crate::runtime) mod endpoint;
 pub(in crate::runtime) mod http;
 pub(in crate::runtime) mod kafka;
@@ -97,28 +98,10 @@ pub(crate) enum IngestorConnectorStartError {
     EndpointAcknowledgementProtocolMissing { endpoint: EndpointName },
     #[error("endpoint '{endpoint}' cannot encode its acknowledgement in the signaling wire format")]
     EndpointAcknowledgementEncoding { endpoint: EndpointName },
-    #[error("Kafka DOMAIN offsets are not authoritative on this node")]
-    KafkaDomainOffsetsNotAuthoritative,
-    #[error("invalid {setting} '{value}'")]
-    InvalidDuration {
-        setting: DeliverySetting,
-        value: String,
-        #[source]
-        source: nervix_models::DurationTextError,
+    #[error("{connector} DOMAIN offsets are not authoritative on this node")]
+    DomainOffsetsNotAuthoritative {
+        connector: nervix_models::ConnectorKind,
     },
-}
-
-/// A duration an ingestor's delivery mode declares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-pub(crate) enum DeliverySetting {
-    #[strum(serialize = "ack timeout")]
-    AckTimeout,
-    #[strum(serialize = "batch timeout")]
-    BatchTimeout,
-    #[strum(serialize = "retry backoff")]
-    RetryBackoff,
-    #[strum(serialize = "retry max backoff")]
-    RetryMaxBackoff,
 }
 
 impl RetiringIngestorInput {
@@ -1279,9 +1262,11 @@ mod tests {
                  'events_endpoint' is not instantiated",
             ),
             (
-                Report::new(IngestorConnectorStartError::KafkaDomainOffsetsNotAuthoritative)
-                    .change_context(initialize()),
-                "failed to initialize ingestor 'orders_ingestor' in domain 'sales': Kafka DOMAIN \
+                Report::new(IngestorConnectorStartError::DomainOffsetsNotAuthoritative {
+                    connector: nervix_models::ConnectorKind::Kafka,
+                })
+                .change_context(initialize()),
+                "failed to initialize ingestor 'orders_ingestor' in domain 'sales': KAFKA DOMAIN \
                  offsets are not authoritative on this node",
             ),
         ];

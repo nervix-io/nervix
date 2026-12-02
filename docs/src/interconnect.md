@@ -379,6 +379,11 @@ A participant's restart or the end of the hold does not remove it, and the coord
 preparations of a move it does not commit. Every other preparation is discarded durably. A second
 pass after the gate deadline reclaims work whose move could still commit during the first pass.
 
+The same reconciliation ends the handoff holds that another process than the leader's own
+coordinated, as if their coordinator had released them at the barrier's position. Only the leader
+coordinates planned moves, and nothing its predecessors proposed applies after the barrier, so such a
+hold has no move left to commit.
+
 An ownership handoff sends engagement, drain status and release only to the hold's participants:
 the live nodes that run part of the moved unit's boundary, as
 [Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines them. A slow or
@@ -397,19 +402,27 @@ whose force flush waits for a full relay does, costs the engagement latency and 
 transport failure, such as a stream that broke, leaves delivery uncertain, so it retries the same
 identity and complete scope within the original preparation deadline, after a 100-millisecond pause
 that gives the connection time to be replaced. A retry observes
-the existing receiver-owned operation and lease. An engagement of the same identity and scope whose
-deadline is later than the lease's end renews the lease to it: a coordinator keeps a committed
-handoff's hold that way while a participant has not applied the move. A lease that already ended
-is never renewed, so such an engagement fails, and a renewal racing the lease's end either keeps
-the hold or is refused. Other request failures keep their existing classification.
+the existing receiver-owned operation and lease, and fails once that lease ended. Other request
+failures keep their existing classification.
+
+A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
+leading. The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
+follows up, or one that never drains, ends by itself. The drain-status query that finds the receiver
+drained publishes its capture freeze and takes the hold up, after which no deadline ends it: such a
+query racing that deadline either keeps the hold or is refused, never both. A release names the revision at which what became of the move is settled, or none when
+nothing was proposed under the hold. Without one the hold ends at once. With one it ends once the
+receiver has applied that revision and runs every held unit where the committed schedule places it: at
+once when it already does, and otherwise in the background of the receiver, which answers the release
+when it takes it. [The Hold Of A Planned
+Move](./control-plane.md#the-hold-of-a-planned-move) defines when a coordinator releases it.
 
 After a receiver admits a new gate engagement or release, a receiver-owned task finishes that state
 transition even if the requesting connection disappears. Coordinator loss therefore cannot strand
 an operation in a partially engaged state or cancel cleanup after the receiver accepted it. Those
-tasks and each lease's deadline task belong to the receiver's runtime. A receiver that stops ends
-every lease it holds once its domains have stopped and waits for those tasks, so a lease its
-coordinator never released ends with the receiver rather than at a deadline past its stop, and an
-engagement that reaches a receiver whose runtime has stopped fails.
+tasks and the task that waits for each lease's end belong to the receiver's runtime. A receiver that
+stops ends every lease it holds once its domains have stopped and waits for those tasks, so a lease
+its coordinator never released ends with the receiver rather than past its stop, and an engagement
+that reaches a receiver whose runtime has stopped fails.
 
 Each receiver lease is a distinct in-memory instance even when an identical request is re-engaged
 after release. Its deadline task may remove only that exact instance. An earlier deadline can
@@ -559,7 +572,7 @@ The fingerprint also covers the `DURATION` type: the Models that declare it or w
 literal, and the duration values branch keys, relay payloads, materialized records and other
 runtime values carry between nodes as signed nanoseconds.
 
-The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition, node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
+The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition (a quota reduction or a removed capability), node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
 
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
 supported operations and their encoded shapes. It is one of the prerequisites every hello carries,
@@ -609,7 +622,8 @@ covers processor state pages whose sections name every one of their bounded bodi
 report request's revision bounds and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
-node's teardown cut.
+node's teardown cut, and the replicated command that calls off or forces through a waiting
+operation with the outcome its own record keeps.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current

@@ -26,8 +26,14 @@ use crate::licensing::policy::evaluate_policy;
 /// A cluster that holds a verified persistent activation of the shared fixture decision, at the
 /// decision's issue time.
 fn activated() -> (ClusterLicensingState, Decision) {
+    activated_with(|_| {})
+}
+
+/// [`activated`] with the fixture decision changed by `edit` before it is signed.
+fn activated_with(edit: impl FnOnce(&mut Decision)) -> (ClusterLicensingState, Decision) {
     let fixture = Fixture::new();
-    let decision = fixture.decision();
+    let mut decision = fixture.decision();
+    edit(&mut decision);
     let now = Timestamp::try_from(decision.issued_at).assured("fixture timestamp fits");
     let received = ReceivedLicenseDecision::from_response(
         DecisionResponse {
@@ -203,7 +209,7 @@ fn columns(batch: &RecordBatch) -> Vec<Column<'_>> {
     for field in batch.schema_ref().fields() {
         columns.push(Column {
             name: field.name(),
-            ty: parse_as_type_from_arrow(field.data_type())
+            ty: crate::runtime_schema::parse_as_type_from_arrow(field.data_type())
                 .assured("licensing columns use the shared scalar types"),
             optional: field.is_nullable(),
         });
@@ -311,7 +317,7 @@ const TRANSITIONS: [Column<'static>; 11] = [
     Column::optional("previous_value", ParseAsType::U64),
     Column::required("target_kind", ParseAsType::String),
     Column::optional("target_value", ParseAsType::U64),
-    Column::required("usage_at_start", ParseAsType::U64),
+    Column::optional("usage_at_start", ParseAsType::U64),
     Column::required("acknowledged", ParseAsType::Bool),
 ];
 
@@ -669,5 +675,145 @@ fn the_free_policy_reports_only_the_shared_facts() {
         columns(&transitions),
         TRANSITIONS,
         "an empty transitions section keeps its typed schema"
+    );
+}
+
+/// `state` at committed licensing time `at`.
+fn at_licensing_time(state: &ClusterLicensingState, at: Timestamp) -> ClusterLicensingState {
+    let mut moved = state.clone();
+    moved.record = Arc::new(LicensingRecord {
+        licensing_time: at,
+        trust: state.record.trust.clone(),
+        mode: state.record.mode.clone(),
+    });
+    moved
+}
+
+/// The `state` and `permitted_until` cells the `capabilities` section reports for `name`.
+fn capability_row(batch: &RecordBatch, name: CapabilityName) -> (String, Option<Timestamp>) {
+    let conditions = cells::<StringArray>(batch, "condition");
+    let row = (0..batch.num_rows())
+        .find(|row| conditions.value(*row) == name.as_str())
+        .assured("the capabilities section lists every catalog capability");
+    let deadlines = cells::<TimestampNanosecondArray>(batch, "permitted_until");
+    let deadline = if deadlines.is_null(row) {
+        None
+    } else {
+        Some(Timestamp::from_unix_nanos(deadlines.value(row)))
+    };
+    (
+        cells::<StringArray>(batch, "state").value(row).to_owned(),
+        deadline,
+    )
+}
+
+#[test]
+fn a_decision_that_enables_storage_encryption_permits_it_until_the_stop_gate_closes() {
+    let (state, _) = activated_with(|decision| {
+        decision.conditions.usage.capabilities.insert(
+            nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION.to_owned(),
+            nervix_licensing_protocol::conditions::ConditionValue::Known(
+                nervix_licensing_protocol::conditions::Capability::Enabled,
+            ),
+        );
+    });
+    let policy = policy_of(&state);
+    assert_eq!(
+        policy.capability(CapabilityName::StorageEncryption),
+        CapabilityVerdict::Enabled
+    );
+    assert_eq!(
+        policy.capability(CapabilityName::Dummy),
+        CapabilityVerdict::Disabled,
+        "a capability the decision leaves disabled is disabled"
+    );
+    let capabilities = capabilities_batch(&policy);
+    assert_eq!(capabilities.num_rows(), CapabilityName::ALL.len());
+    assert_eq!(
+        capability_row(&capabilities, CapabilityName::StorageEncryption),
+        ("enabled".to_owned(), None)
+    );
+    let expired_at = state.record.licensing_time;
+    let expired = with_binding(&state, |binding| {
+        binding.kind = nervix_models::ActivationKind::Ephemeral;
+        binding.ephemeral_expires_at = Some(expired_at);
+    });
+    let stopped = policy_of(&expired);
+    assert!(stopped.processing_stop().is_some());
+    assert_eq!(
+        stopped.capability(CapabilityName::StorageEncryption),
+        CapabilityVerdict::Disabled,
+        "an ephemeral activation that ended ends every capability it enabled"
+    );
+}
+
+#[test]
+fn a_released_storage_encryption_stays_permitted_until_its_grace_ends_and_is_disabled_from_then_on()
+{
+    let (state, _) = activated();
+    let transition = test_fixture::capability_transition(TransitionTrigger::Release {
+        request_id: test_fixture::id(9),
+    });
+    let deadline = signed(transition.deadline);
+    let released = released(&state, std::slice::from_ref(&transition));
+    let policy = policy_of(&released);
+    assert_eq!(
+        policy.capability(CapabilityName::StorageEncryption),
+        CapabilityVerdict::PermittedUntil { deadline }
+    );
+    assert_eq!(
+        policy.capability(CapabilityName::Dummy),
+        CapabilityVerdict::Disabled,
+        "a transition keeps only the capabilities it names"
+    );
+    assert_eq!(policy.active_transition_count(), 1);
+    let capabilities = capabilities_batch(&policy);
+    assert_eq!(
+        capability_row(&capabilities, CapabilityName::StorageEncryption),
+        ("permitted".to_owned(), Some(deadline))
+    );
+    assert_eq!(
+        capability_row(&capabilities, CapabilityName::Dummy),
+        ("disabled".to_owned(), None)
+    );
+
+    let transitions = transitions_batch(&policy);
+    assert_eq!(columns(&transitions), TRANSITIONS);
+    assert_eq!(transitions.num_rows(), 1);
+    assert_eq!(
+        text(&transitions, "condition"),
+        nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION
+    );
+    assert_eq!(text(&transitions, "previous_kind"), "enabled");
+    assert_eq!(text(&transitions, "target_kind"), "disabled");
+    for column in ["previous_value", "target_value", "usage_at_start"] {
+        assert!(
+            cells::<UInt64Array>(&transitions, column).is_null(0),
+            "a removed capability has no {column}"
+        );
+    }
+
+    let just_before = deadline
+        .checked_sub(std::time::Duration::from_nanos(1))
+        .assured("the fixture deadline is after the epoch");
+    assert_eq!(
+        policy_of(&at_licensing_time(&released, just_before))
+            .capability(CapabilityName::StorageEncryption),
+        CapabilityVerdict::PermittedUntil { deadline },
+        "the grace holds until its deadline"
+    );
+    let ended = policy_of(&at_licensing_time(&released, deadline));
+    assert_eq!(
+        ended.capability(CapabilityName::StorageEncryption),
+        CapabilityVerdict::Disabled,
+        "the grace ends at its deadline"
+    );
+    assert_eq!(ended.active_transition_count(), 0);
+    assert_eq!(
+        capability_row(
+            &capabilities_batch(&ended),
+            CapabilityName::StorageEncryption
+        ),
+        ("disabled".to_owned(), None)
     );
 }

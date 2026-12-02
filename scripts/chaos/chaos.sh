@@ -32,6 +32,7 @@ Usage:
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
   just chaos replay RUN_DIRECTORY [--artifacts DIR] [--run-id ID] [--timeout SECONDS]
@@ -54,6 +55,7 @@ Run `just chaos run stateful --help` for stateful, endpoints, lifetimes and doma
 Run `just chaos run alteration-handover --help` for the symptoms an expected failure can name.
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
+Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
 Run `just chaos suite --help` for the smoke and soak suites that CI runs.
 
 An image whose io.nervix.diagnostic.selection label declares a Deloxide selection runs every node as
@@ -163,6 +165,11 @@ alteration-handover  An alteration that replaces a deduplicator holding thousand
                      acknowledgement, no error event, an acknowledged alteration and no domain
                      rebuild standing in for the swap
                      topologies: one-node (--nodes 1), three-node (--nodes 3, default)
+key-failures  A deduplicator whose key cannot be computed for every third record of a Kafka source
+              without acknowledgements, beside an acknowledged Kafka source whose records all have
+              a key, judged strictly with expected failures: every other record exactly once, no
+              failing record delivered, each reported once as a message error, and no other negative
+              acknowledgement or error event (three-node)
 EOF
 }
 
@@ -211,7 +218,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover)
+            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal)

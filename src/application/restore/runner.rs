@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The order a restore applies its steps in, skipping every step an earlier attempt
 //!   recorded, stopping at the first failure, and telling a failure that leaves the restore for
-//!   the next leader from one that ends it.
+//!   the next leader, or for a run with more room, from one that ends it.
 //! - **Depends on.** Where a step takes effect, through [`RestoreSteps`].
 //! - **Must not know.** What a step changes, or how it is recorded.
 //!
@@ -33,6 +33,10 @@ pub(in crate::application) enum StepFailure {
     /// lease. The restore stays applying for whichever node leads next, and this is the redirect to
     /// answer with.
     LeadershipLost(Box<CommandResult>),
+    /// The step found no room for the memory it needs beside what the restore holds, and recorded
+    /// nothing. The restore gives back everything it holds, and runs this step again within `room`
+    /// bytes it waited for while holding nothing.
+    MissingRoom { room: u64 },
     /// The step failed definitively, for this reason. The steps before it stay applied.
     Failed(String),
 }
@@ -40,7 +44,8 @@ pub(in crate::application) enum StepFailure {
 /// Where a restore's steps take effect.
 pub(in crate::application) trait RestoreSteps {
     /// Applies `step` and records it; a step already recorded is recorded again without effect.
-    fn apply(&self, step: &RestoreStep) -> impl Future<Output = Result<(), StepFailure>> + Send;
+    fn apply(&mut self, step: &RestoreStep)
+    -> impl Future<Output = Result<(), StepFailure>> + Send;
 }
 
 /// How running a restore's steps ended.
@@ -49,6 +54,9 @@ pub(in crate::application) enum RestoreRunEnd {
     Completed,
     /// This node cannot write as the leader; the restore stays applying.
     LeadershipLost(Box<CommandResult>),
+    /// The first step not applied needs `room` bytes of memory the restore waits for before it runs
+    /// again.
+    MissingRoom { room: u64 },
     /// A step failed definitively, for this reason.
     Failed { step: RestoreStep, reason: String },
 }
@@ -59,11 +67,24 @@ pub(in crate::application) struct RestoreRun {
     pub(in crate::application) end: RestoreRunEnd,
 }
 
+/// The steps a run's `reports` show applied, in that run or an earlier one.
+pub(in crate::application) fn applied_steps(
+    reports: &[RestoreStepReport],
+) -> BTreeSet<RestoreStep> {
+    let mut applied = BTreeSet::new();
+    for report in reports {
+        if report.outcome == RestoreStepOutcome::Applied {
+            applied.insert(report.step.clone());
+        }
+    }
+    applied
+}
+
 /// Applies every step of `steps` not in `recorded`, in order, through `effects`.
 pub(in crate::application) async fn run_restore_steps<S: RestoreSteps>(
     steps: &[RestoreStep],
     recorded: &BTreeSet<RestoreStep>,
-    effects: &S,
+    effects: &mut S,
 ) -> RestoreRun {
     let mut reports = Vec::with_capacity(steps.len());
     for step in steps {
@@ -90,6 +111,12 @@ pub(in crate::application) async fn run_restore_steps<S: RestoreSteps>(
                     end: RestoreRunEnd::LeadershipLost(redirect),
                 };
             }
+            Err(StepFailure::MissingRoom { room }) => {
+                return RestoreRun {
+                    steps: reports,
+                    end: RestoreRunEnd::MissingRoom { room },
+                };
+            }
             Err(StepFailure::Failed(reason)) => {
                 report.outcome = RestoreStepOutcome::Failed;
                 let step = report.step.clone();
@@ -110,10 +137,6 @@ pub(in crate::application) async fn run_restore_steps<S: RestoreSteps>(
 mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::DomainName;
-    use nervix_primitives::sync::{
-        atomic::{AtomicUsize, Ordering},
-        blocking::Mutex,
-    };
 
     use super::*;
     use crate::application::model_mutation::command_error;
@@ -131,36 +154,45 @@ mod tests {
         ]
     }
 
+    /// How the one step a recording is told to fail fails.
+    #[derive(Clone, Copy)]
+    enum Failure {
+        LeadershipLost,
+        MissingRoom,
+        Definitive,
+    }
+
     /// Records every step it applies, and fails the one it is told to.
     struct Recording {
-        applied: Mutex<Vec<RestoreStep>>,
-        failing: Option<(RestoreStep, bool)>,
-        attempts: AtomicUsize,
+        applied: Vec<RestoreStep>,
+        failing: Option<(RestoreStep, Failure)>,
+        attempts: usize,
     }
 
     impl RestoreSteps for Recording {
-        async fn apply(&self, step: &RestoreStep) -> Result<(), StepFailure> {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            if let Some((failing, leadership)) = &self.failing
+        async fn apply(&mut self, step: &RestoreStep) -> Result<(), StepFailure> {
+            self.attempts += 1;
+            if let Some((failing, failure)) = &self.failing
                 && failing == step
             {
-                if *leadership {
-                    return Err(StepFailure::LeadershipLost(Box::new(command_error(
-                        "leadership moved".to_string(),
-                    ))));
-                }
-                return Err(StepFailure::Failed("the step failed".to_string()));
+                return Err(match failure {
+                    Failure::LeadershipLost => StepFailure::LeadershipLost(Box::new(
+                        command_error("leadership moved".to_string()),
+                    )),
+                    Failure::MissingRoom => StepFailure::MissingRoom { room: 4096 },
+                    Failure::Definitive => StepFailure::Failed("the step failed".to_string()),
+                });
             }
-            self.applied.lock().push(step.clone());
+            self.applied.push(step.clone());
             Ok(())
         }
     }
 
-    fn recording(failing: Option<(RestoreStep, bool)>) -> Recording {
+    fn recording(failing: Option<(RestoreStep, Failure)>) -> Recording {
         Recording {
-            applied: Mutex::new(Vec::new()),
+            applied: Vec::new(),
             failing,
-            attempts: AtomicUsize::new(0),
+            attempts: 0,
         }
     }
 
@@ -170,29 +202,21 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_run_applies_only_the_steps_not_recorded_in_order() {
-        let effects = recording(None);
+        let mut effects = recording(None);
         let recorded = BTreeSet::from([RestoreStep::Users]);
-        let run = run_restore_steps(&steps(), &recorded, &effects).await;
+        let run = run_restore_steps(&steps(), &recorded, &mut effects).await;
         assert!(matches!(run.end, RestoreRunEnd::Completed));
-        assert_eq!(*effects.applied.lock(), steps()[1..]);
+        assert_eq!(effects.applied, steps()[1..]);
         assert_eq!(outcomes(&run), [RestoreStepOutcome::Applied; 4]);
     }
 
     #[nervix_primitives::test]
     async fn a_failed_step_ends_the_run_and_leaves_the_rest_unattempted() {
         let failing = RestoreStep::ImportResources(domain("prod"));
-        let effects = recording(Some((failing.clone(), false)));
-        let run = run_restore_steps(&steps(), &BTreeSet::new(), &effects).await;
-        let RestoreRunEnd::Failed { step, reason } = run.end else {
-            panic!("the run fails at the failing step");
-        };
-        assert_eq!(step, failing);
-        assert_eq!(reason, "the step failed");
+        let mut effects = recording(Some((failing.clone(), Failure::Definitive)));
+        let run = run_restore_steps(&steps(), &BTreeSet::new(), &mut effects).await;
         assert_eq!(
-            outcomes(&RestoreRun {
-                steps: run.steps,
-                end: RestoreRunEnd::Completed,
-            }),
+            outcomes(&run),
             [
                 RestoreStepOutcome::Applied,
                 RestoreStepOutcome::Applied,
@@ -200,14 +224,46 @@ mod tests {
                 RestoreStepOutcome::NotAttempted,
             ]
         );
-        assert_eq!(effects.attempts.load(Ordering::SeqCst), 3);
+        let RestoreRunEnd::Failed { step, reason } = run.end else {
+            panic!("the run fails at the failing step");
+        };
+        assert_eq!(step, failing);
+        assert_eq!(reason, "the step failed");
+        assert_eq!(effects.attempts, 3);
     }
 
     #[nervix_primitives::test]
     async fn lost_leadership_leaves_the_restore_for_the_next_leader() {
-        let effects = recording(Some((RestoreStep::CreateDomain(domain("prod")), true)));
-        let run = run_restore_steps(&steps(), &BTreeSet::new(), &effects).await;
+        let failing = RestoreStep::CreateDomain(domain("prod"));
+        let mut effects = recording(Some((failing, Failure::LeadershipLost)));
+        let run = run_restore_steps(&steps(), &BTreeSet::new(), &mut effects).await;
         assert!(matches!(run.end, RestoreRunEnd::LeadershipLost(_)));
-        assert_eq!(*effects.applied.lock(), [RestoreStep::Users]);
+        assert_eq!(effects.applied, [RestoreStep::Users]);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_step_without_room_is_the_first_one_the_next_run_applies() {
+        let failing = RestoreStep::ApplyModels(domain("prod"));
+        let mut effects = recording(Some((failing.clone(), Failure::MissingRoom)));
+        let recorded = BTreeSet::from([RestoreStep::Users]);
+        let run = run_restore_steps(&steps(), &recorded, &mut effects).await;
+        assert!(matches!(run.end, RestoreRunEnd::MissingRoom { room: 4096 }));
+        assert_eq!(
+            outcomes(&run),
+            [
+                RestoreStepOutcome::Applied,
+                RestoreStepOutcome::Applied,
+                RestoreStepOutcome::Applied,
+                RestoreStepOutcome::NotAttempted,
+            ]
+        );
+        let recorded = applied_steps(&run.steps);
+        assert_eq!(recorded, BTreeSet::from_iter(steps()[..3].iter().cloned()));
+
+        let mut effects = recording(None);
+        let run = run_restore_steps(&steps(), &recorded, &mut effects).await;
+        assert!(matches!(run.end, RestoreRunEnd::Completed));
+        assert_eq!(effects.applied, [failing]);
+        assert_eq!(outcomes(&run), [RestoreStepOutcome::Applied; 4]);
     }
 }

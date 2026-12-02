@@ -49,7 +49,7 @@ Feature: Signed license activation
       transitions previous_value u64?
       transitions target_kind string
       transitions target_value u64?
-      transitions usage_at_start u64
+      transitions usage_at_start u64?
       transitions acknowledged bool
       """
 

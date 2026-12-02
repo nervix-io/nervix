@@ -701,7 +701,7 @@ participant has prepared that revision, the destination activates it, the gate o
 counts as moved. A live node that runs none of the unit completes the revision through its own
 installation, and the leader does not wait for it, so a node that prepares slowly cannot spend the
 stopping node's budget. A participant that has not prepared the revision by the unit deadline fails
-the unit; the gate then stays shut until its lease ends at that same deadline, and the leader
+the unit; the hold then stays until every participant has applied the move, and the leader
 attempts other units while time remains. If no unit budget remains, the leader reports the
 unfinished drain. The stopping node's shutdown timeout bounds its wait for a leader even when that
 leader continues cleanup after the node stops waiting.
@@ -786,7 +786,8 @@ and processors finish the admitted work. Returning a drained ownership status pu
 participant's capture freeze under its retained hold. Capture verifies both the held operation and
 its exact freeze identity, so a pending flush cannot make mutable state ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
-deadline, distinct from the activation lease. A pending-drain timeout reports its node and counts,
+deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
+and counts,
 releases every attempted hold, and leaves independent schedule units available for later moves.
 An engagement or drain-status request waits for its participant's answer until the gate's own
 deadline; a participant that is slow while it lives costs the unit latency and creates no
@@ -801,19 +802,19 @@ coordinator process cannot replay it. Engagement binds the identity to one domai
 affected-entity set, and purpose; a retry succeeds only for the same identity and the complete
 scope.
 
-Gate leases are deadline-bound and release themselves if the coordinator disappears. The default
-lease is sixty seconds and a planned handoff budgets two of them, one for preparation and one for
-activation. Both are longer than the default shutdown timeout, so a gate a terminating node engaged
-on its peers can outlive that node's own process; the lease deadline, not the node, is what reopens
-them.
+No deadline ends the hold of a planned move once its participant drained, as [The Hold Of A
+Planned Move](control-plane.md#the-hold-of-a-planned-move) defines. A hold a terminating leader
+engaged on its peers can therefore outlive that leader's process. The leader that follows it, or the
+process that resumes its leadership after a quick restart, ends it: each peer lets its part of the
+move go as soon as it runs what is committed of it.
 
-When activation fails after the schedule is committed, the gate stays shut until its lease expires
-rather than opening before the destination is ready.
+When activation fails after the schedule is committed, the hold stays until every participant has
+applied the move rather than opening before the destination is ready.
 
-The gate a node holds on itself ends with that node instead. Its lease is volatile state of the
+The hold a node keeps on itself ends with that node instead. Its lease is volatile state of the
 node's runtime, and runtime teardown ends every lease the node holds once the node's domain tasks
-have stopped, including a lease left held because a destination did not activate, then waits for
-the tasks that complete engagements and expire leases. A lease therefore keeps neither its relay
+have stopped, including a hold left because a destination did not activate, then waits for
+the tasks that complete engagements and end leases. A lease therefore keeps neither its relay
 gates nor the ingestors it quiesced, nor anything those retain, such as the node's metrics and the
 consensus observations they read, past the node's stop, and terminal teardown releases the node's
 storage as it does after any other drain. An engagement a peer requests after the node's runtime
@@ -1278,11 +1279,11 @@ checkpoint written before it.
 
 Once those writes are done, runtime teardown ends every entity-gate lease the node holds, as
 [Ownership Handoff During Shutdown](#ownership-handoff-during-shutdown) describes, and waits for
-the tasks that finish engagements, releases and lease expiry. Each of them retains what its hold
-fences, which by then nothing dispatches through, so ending them only lifts that hold and lets the
-runtime's own storage and metrics go when the node's services are dropped. The wait has no grace
+the tasks that finish engagements, releases and the end of each lease. Each of them retains what its
+hold fences, which by then nothing dispatches through, so ending them only lifts that hold and lets
+the runtime's own storage and metrics go when the node's services are dropped. The wait has no grace
 of its own: an engagement still waiting for its relays stops waiting, and a lease stops waiting for
-its deadline.
+its end.
 
 Runtime teardown ends each resolved replication route before clearing its state registry. A
 retained route cannot attach to replacement state; a request already admitted through a borrowed

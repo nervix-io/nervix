@@ -157,6 +157,7 @@ mod client_producers;
 mod client_traffic;
 mod cluster_description;
 mod cluster_identity;
+mod cluster_inspection;
 mod cluster_parameters;
 mod cluster_status;
 mod command_execution;
@@ -193,7 +194,9 @@ mod node_records;
 mod node_settings;
 mod observability_http;
 mod observation;
+mod operation;
 mod ownership_handoff;
+mod ownership_hold;
 mod partition_transition;
 mod placement_groups;
 mod preflight;
@@ -2091,24 +2094,17 @@ impl Application {
                     let deadline = nervix_primitives::time::Instant::now()
                         .checked_add(Duration::from_millis(request.deadline_millis));
                     let result = match deadline {
-                        Some(deadline) => service
-                            .inner
-                            .runtime
-                            .engage_entity_gate_operation(
-                                &request.coordination,
-                                &request.domain,
-                                &request.relays,
-                                &request.targets,
-                                request.purpose,
-                                EntityGateLease {
-                                    deadline,
-                                    reason: &request.reason,
-                                },
-                            )
-                            .await
-                            .map_err(|error| {
-                                error.current_context().as_remote_failure(subject.clone())
-                            }),
+                        Some(deadline) => {
+                            service
+                                .engage_requested_entity_gate(
+                                    &request,
+                                    EntityGateLease {
+                                        deadline,
+                                        reason: &request.reason,
+                                    },
+                                )
+                                .await
+                        }
                         None => Err(RemoteOperationFailure::failed(
                             subject,
                             "entity gate deadline exceeds the monotonic clock",
@@ -2166,9 +2162,11 @@ impl Application {
                 async move {
                     RemoteEntityGateReleaseResponse {
                         result: service
-                            .inner
-                            .runtime
-                            .release_entity_gate_operation(&request.coordination, &request.domain)
+                            .release_local_entity_gate(
+                                &request.coordination,
+                                &request.domain,
+                                request.settled_at,
+                            )
                             .await
                             .map_err(|error| {
                                 error.current_context().as_remote_failure(

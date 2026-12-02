@@ -553,6 +553,7 @@ fn host_service_catalog_names_only_the_services_a_handle_hands_over() {
         "domain_offsets",
         "executor",
         "general_errors",
+        "listener",
         "metrics",
         "pool",
         "readiness",

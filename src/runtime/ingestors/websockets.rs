@@ -19,7 +19,6 @@ use nervix_connector::{IngestorConnector as _, IngestorHost, ResolvedClientConfi
 use nervix_connector_websockets::{
     WebsocketsConnectionIngestor, WebsocketsConnectionIngestorPlan, WebsocketsSignalingProtocol,
 };
-use nervix_models::IngestAcknowledgement;
 
 use super::{
     super::*,
@@ -38,10 +37,6 @@ impl IngestorComposition for WebsocketsConnectionIngestorStartPlan {
     type Connector = WebsocketsConnectionIngestor;
     type Loop = BrokerLoop;
     type Client = ResolvedClientConfig;
-
-    fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
-        self.mode.acknowledgement()
-    }
 
     /// The protocol the plan carries reaches its connector through its host handle, as the shared
     /// value it compiled to; the connector's plan says nothing of it.
@@ -69,7 +64,7 @@ impl IngestorComposition for WebsocketsConnectionIngestorStartPlan {
                     .change_context_lazy(|| unit.ingestor.initialize_failure())?
             }
         };
-        services.entity.signaling_protocol = Some(Box::new(protocol));
+        services.signaling_protocol = Some(Box::new(protocol));
         Ok(services)
     }
 

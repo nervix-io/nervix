@@ -135,14 +135,14 @@ use crate::common::{
     cluster::{
         AcknowledgedHttpPublisher, BrokerMessage, BrokerObserver, BrokerRecordTime, Cluster,
         CommandHold, DOMAIN_CLOCK_AUTHORITY_OBSERVATION_TIMEOUT, HttpsPublishLoopOutcome,
-        InterconnectCredentialFault, JoinAttempt, PulsarMessageTimes, RejoinAttempt,
+        InterconnectCredentialFault, JoinAttempt, PulsarMessageTimes, RedisDenial, RejoinAttempt,
         TEST_AUTH_PASSWORD, TEST_AUTH_USERNAME, TestClusterConfig, TestSession, TypedBrokerHeader,
         WebsocketExchangeAction, assert_kafka_consumer_group_next_offset_through,
         bind_rabbitmq_queue, client_connect_options, client_domain, command_connect_options,
-        create_redis_user_without_channels, delete_rabbitmq_queue, delete_sqs_queue,
-        dev_tls_ca_path, ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue,
-        observe_kafka_through, observe_sqs, observe_sqs_fifo_without_content_deduplication,
-        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
+        create_redis_user, delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path,
+        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
+        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through,
+        publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -154,8 +154,8 @@ use crate::common::{
         ICEBERG_REST_ADDR, KAFKA_ADDR, KAFKA_DOCKER_ADDR, KAFKA_DOCKER_NETWORK, MOCK_HTTP_ADDR,
         MOCK_WS_ADDR, MOCK_WSS_ADDR, MONGODB_ADDR, MONGODB_MTLS_ADDR, MONGODB_REPLICA_SET_ADDR,
         MONGODB_TLS_ADDR, MQTT_ADDR, MQTT_TLS_ADDR, MYSQL_ADDR, MYSQL_TLS_ADDR, NATS_ADDR,
-        PULSAR_ADDR, RABBITMQ_ADDR, RABBITMQ_TLS_ADDR, REDIS_ADDR, REDIS_TLS_ADDR, RUSTFS_ADDR,
-        SQS_ENDPOINT, SQS_TLS_ENDPOINT, TestDependencies,
+        PULSAR_ADDR, RABBITMQ_ADDR, RABBITMQ_TLS_ADDR, REDIS_ADDR, REDIS_REQUIRED_PASSWORD_ADDR,
+        REDIS_TLS_ADDR, RUSTFS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT, TestDependencies,
     },
     grpc_receiver::{CapturedCall, GrpcAnswer, GrpcReceiver},
     http_proxy::{HttpProxy, PROXY_STOP_BUDGET},
@@ -298,6 +298,7 @@ mod session_tls;
 mod standalone_transaction;
 mod start_placement;
 mod subscription_restoration;
+mod waiting_operations;
 mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
@@ -542,6 +543,7 @@ struct ScenarioWorld {
     /// The worker classes the scenario holds full, with each node's refusals once its class was
     /// full.
     worker_saturation: worker_saturation::SaturatedClasses,
+    whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
     unread_session: Option<session_protocol::UnreadSession>,
     /// A bounded next-row reader installed before the publication whose delay it measures.
@@ -16329,6 +16331,114 @@ async fn when_ownership_handoff_activation_pause_released(
         .release_ownership_handoff_activation_pause(&domain);
 }
 
+#[given(expr = "ownership handoff for domain {string} pauses before releasing its holds")]
+fn given_ownership_handoff_release_pause(world: &mut ScenarioWorld, domain: String) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    world
+        .fault_injection
+        .pause_ownership_handoff_release(domain);
+}
+
+#[then(expr = "the ownership handoff release pause for domain {string} is reached")]
+async fn then_ownership_handoff_release_pause_is_reached(
+    world: &mut ScenarioWorld,
+    domain: String,
+) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_ownership_handoff_release_pause(&domain),
+    )
+    .await
+    .assured("the move activates on its destination before releasing its holds");
+}
+
+#[when(expr = "the ownership handoff release pause for domain {string} is released")]
+fn when_ownership_handoff_release_pause_is_released(world: &mut ScenarioWorld, domain: String) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    world
+        .fault_injection
+        .release_ownership_handoff_release_pause(&domain);
+}
+
+#[given(expr = "ownership handoff releases on node {string} are observed")]
+fn given_ownership_handoff_releases_are_observed(world: &mut ScenarioWorld, node_id: String) {
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is valid");
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    world
+        .fault_injection
+        .observe_ownership_handoff_release(domain, node);
+}
+
+#[then(
+    expr = "within {string} node {string} omits node {string} from its live interconnect targets"
+)]
+async fn then_node_omits_peer_from_live_interconnect_targets(
+    world: &mut ScenarioWorld,
+    duration: String,
+    observer: String,
+    peer: String,
+) {
+    let bound = parse_duration_text(&duration).assured("the step has a valid duration");
+    let observer = expand_placeholders(world, &observer);
+    let peer = expand_placeholders(world, &peer);
+    let observer_node = crate::common::cluster::node_name(&observer);
+    let peer_node = crate::common::cluster::node_name(&peer);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_until_live_targets_omit(&observer_node, &peer_node),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "node '{observer}' still lists '{peer}' as a live interconnect target after {duration}"
+        )
+    });
+}
+
+#[then(expr = "within {string} the ownership handoff release on node {string} shows {string}")]
+async fn then_ownership_handoff_release_is_observed(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    milestone: String,
+) {
+    use nervix_server::OwnershipHandoffReleaseEvent;
+
+    let bound = parse_duration_text(&duration).assured("the step has a valid duration");
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is valid");
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let event = match milestone.as_str() {
+        "an unanswered retry" => OwnershipHandoffReleaseEvent::RetryUnanswered,
+        "the participant left" => OwnershipHandoffReleaseEvent::ParticipantLeft,
+        "the hold ended" => OwnershipHandoffReleaseEvent::HoldEnded,
+        _ => panic!("unknown ownership handoff release observation '{milestone}'"),
+    };
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_ownership_handoff_release(&domain, &node, event),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the move in '{domain}' did not observe {milestone} for '{node_id}' within {duration}"
+        )
+    });
+}
+
 #[given(expr = "the graceful drain of node {string} pauses before it moves its work")]
 async fn given_graceful_drain_pause(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
@@ -30789,12 +30899,61 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
 #[given(expr = "a Redis user that may publish to no channel connects at placeholder {string}")]
 async fn given_redis_user_without_channels(world: &mut ScenarioWorld, placeholder: String) {
     initialize_scenario_identity(world);
-    let user = format!("no-channels-{}", world.test_id);
+    let address = scenario_redis_user(world, "no-channels", RedisDenial::EveryChannel).await;
+    world.placeholders.insert(placeholder, address);
+}
+
+/// The address that logs in as the scenario's own user `label`, created with `denial`.
+async fn scenario_redis_user(world: &ScenarioWorld, label: &str, denial: RedisDenial) -> String {
+    let user = format!("{label}-{}", world.test_id);
     let password = format!("password-{}", world.test_id);
-    let address =
-        create_redis_user_without_channels(world.dependencies.endpoints(), &user, &password)
-            .await
-            .unwrap_or_else(|error| panic!("failed to create Redis user '{user}': {error}"));
+    create_redis_user(world.dependencies.endpoints(), &user, &password, denial)
+        .await
+        .unwrap_or_else(|error| panic!("failed to create Redis user '{user}': {error}"))
+}
+
+/// A server's refusal of a client before the client's first publish or subscription, arranged by
+/// name, and the address that meets it. Every server is one the scenarios share.
+#[given(expr = "a Redis client refused for its {string} connects at placeholder {string}")]
+async fn given_redis_client_refused_for(
+    world: &mut ScenarioWorld,
+    refusal: String,
+    placeholder: String,
+) {
+    initialize_scenario_identity(world);
+    let started = match refusal.as_str() {
+        "missing password" => {
+            world
+                .dependencies
+                .start_redis_that_requires_a_password(&world.test_id)
+                .await
+        }
+        _ => world.dependencies.start_redis(&world.test_id).await,
+    };
+    started.expect("the Redis test container should start");
+    refresh_dependency_configuration(world);
+    let address = match refusal.as_str() {
+        "missing password" => started_dependency(world, REDIS_REQUIRED_PASSWORD_ADDR),
+        "PING permission" => {
+            let denial = RedisDenial::Command("ping".to_string());
+            scenario_redis_user(world, "no-ping", denial).await
+        }
+        "SELECT permission" => {
+            let denial = RedisDenial::Command("select".to_string());
+            let address = scenario_redis_user(world, "no-select", denial).await;
+            let mut url = url::Url::parse(&address).expect("the test user's address is a URL");
+            url.set_path("/1");
+            url.into()
+        }
+        "needless password" => {
+            let plain = started_dependency(world, REDIS_ADDR);
+            let mut url = url::Url::parse(&plain).expect("the Redis address is a URL");
+            url.set_password(Some("needless-password"))
+                .expect("a Redis URL supports a password");
+            url.into()
+        }
+        _ => panic!("no Redis refusal is named '{refusal}'"),
+    };
     world.placeholders.insert(placeholder, address);
 }
 
@@ -30820,6 +30979,21 @@ async fn given_redis_channel_is_observed(world: &mut ScenarioWorld, channel: Str
             .observe_redis(&channel)
             .await
             .expect("failed to observe redis channel"),
+    );
+}
+
+#[given(expr = "Redis channel {string} is observed on Redis with a one-MiB bulk limit")]
+async fn given_redis_channel_is_observed_on_redis_with_small_bulk_limit(
+    world: &mut ScenarioWorld,
+    channel: String,
+) {
+    let channel = expand_placeholders(world, &channel);
+    world.broker_observer = Some(
+        world
+            .cluster()
+            .observe_redis_with_small_bulk_limit(&channel)
+            .await
+            .expect("failed to observe the channel on Redis with a one-MiB bulk limit"),
     );
 }
 

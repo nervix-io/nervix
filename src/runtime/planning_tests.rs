@@ -22,9 +22,9 @@ use nervix_models::{
     DurationTextError, EmitterEntity, InferencerExecutionMode, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, NodeParametrization, ParseAsType,
-    ProcessorOutput, ProcessorOutputs, RelayParametrization, SchemaField, WasmProcessorLimits,
-    WasmRejectedStatePolicy, WindowBound, ZeroMqEmitter, ZeroMqIngestMode, ZeroMqIngestor,
-    ZeroMqPullIngestor, ZeroMqPushEmitter,
+    ProcessorOutput, ProcessorOutputs, RelayParametrization, RetryPolicy, SchemaField,
+    WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound, ZeroMqEmitter, ZeroMqIngestMode,
+    ZeroMqIngestor, ZeroMqPullIngestor, ZeroMqPushEmitter,
 };
 use nervix_primitives::sync::Arc;
 use nonzero_ext::nonzero;

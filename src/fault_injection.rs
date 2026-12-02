@@ -91,6 +91,7 @@ mod node_record_announcement;
 mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
+mod ownership_handoff_release;
 mod pause;
 mod processor_branch_restore;
 mod processor_flush;
@@ -141,7 +142,7 @@ pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
 use entity_drain::ForcedEntityDrainTimeout;
 pub(crate) use entity_drain::ObservedEntityDrain;
-use entity_swap::{EntitySwapFaultKey, EntitySwapReplacementPause};
+use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
 use handoff_gate_link::HandoffGateLink;
 use interest_visibility::InterestVisibilityRefusal;
@@ -152,6 +153,7 @@ use materialized_reads::DelayedMaterializedReads;
 use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
+pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
@@ -301,10 +303,10 @@ struct FaultInjectionState {
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
-    /// One-swap pauses armed for one node and domain, held while a swap replaces the named
-    /// processor.
-    entity_swap_replacement_pauses:
-        DashMap<EntitySwapFaultKey, EntitySwapReplacementPause, RandomState>,
+    /// One-swap pauses armed for one node and domain, held while a swap replaces the named entity.
+    entity_swap_replacement_pauses: EntitySwapPauses,
+    /// One-swap pauses armed for one node and domain, held once a swap rebound the named entity.
+    entity_rebind_pauses: EntitySwapPauses,
     transaction_binding_drops: DashMap<ClusterNodeName, (), RandomState>,
     /// One-shot waits, keyed by a stopping node, that the leader spends before it releases the
     /// cordon that node's own graceful shutdown drain set.
@@ -439,6 +441,7 @@ struct FaultInjectionState {
     ownership_handoff_prepare_response_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// What each observed node's ownership-handoff preparation reconciliations did.
     ownership_handoff_reconciliations: ownership_handoff_commit::ObservedReconciliationsByNode,
+    ownership_handoff_release: watch::Sender<Option<ownership_handoff_release::ObservedRelease>>,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
     /// The largest membership a scenario lowered.
@@ -468,7 +471,7 @@ struct FaultInjectionState {
     state_replica_installation_failing: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
-    syslog_ingestor_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
+    listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
     /// A scenario can fail one stream accept on a selected bound address, and observe that the
     /// source consumed the fault before checking its established connections. The armed request
     /// remains available until acknowledged; another request cannot overwrite it before then.
@@ -642,7 +645,8 @@ impl Default for FaultInjection {
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
-                entity_swap_replacement_pauses: DashMap::default(),
+                entity_swap_replacement_pauses: EntitySwapPauses::default(),
+                entity_rebind_pauses: EntitySwapPauses::default(),
                 transaction_binding_drops: DashMap::default(),
                 delayed_shutdown_cordon_releases: DashMap::default(),
                 delayed_ingestor_confirmations: DashMap::default(),
@@ -691,6 +695,7 @@ impl Default for FaultInjection {
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
                 ownership_handoff_reconciliations: Default::default(),
+                ownership_handoff_release: watch::channel(None).0,
                 held_node_record_announcements: Default::default(),
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
@@ -704,7 +709,7 @@ impl Default for FaultInjection {
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 state_replica_installation_failing: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
-                syslog_ingestor_bind_ips: DashMap::default(),
+                listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,
                 listener_accept_failures,
                 session_backpressure,
@@ -740,9 +745,13 @@ impl FaultInjection {
     }
 
     /// Hold the restore of `domain` after its models are applied and its branch lifecycles are
-    /// staged, before it converts its first archived deduplicator keyspace or window.
-    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName) {
-        self.arm_command_pause(CommandPausePoint::RestoreBranchStateConversion(domain));
+    /// staged, before it converts an archived deduplicator keyspace or window: the one after the
+    /// first `converted`, which it converts and installs.
+    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName, converted: usize) {
+        self.inner.command_pauses.insert(
+            CommandPausePoint::RestoreBranchStateConversion(domain),
+            Arc::new(TestPause::after(converted)),
+        );
     }
 
     pub async fn wait_for_restore_branch_state_conversion_pause(&self, domain: &DomainName) {
@@ -2080,8 +2089,8 @@ impl FaultInjection {
             .store(false, Ordering::Release);
     }
 
-    pub fn set_syslog_ingestor_bind_ip(&self, node_id: ClusterNodeName, host: IpAddr) {
-        self.inner.syslog_ingestor_bind_ips.insert(node_id, host);
+    pub fn set_listener_bind_ip(&self, node_id: ClusterNodeName, host: IpAddr) {
+        self.inner.listener_bind_ips.insert(node_id, host);
     }
 
     pub fn fail_next_syslog_stream_accept(&self, bind_addr: String) -> watch::Receiver<bool> {
@@ -2707,14 +2716,14 @@ impl FaultInjection {
             .remove(&key);
     }
 
-    pub(crate) fn syslog_ingestor_bind_addr(
+    pub(crate) fn listener_bind_addr(
         &self,
         node_id: &ClusterNodeName,
         mut configured: SocketAddr,
     ) -> SocketAddr {
         let Some(host) = self
             .inner
-            .syslog_ingestor_bind_ips
+            .listener_bind_ips
             .get(node_id)
             .map(|host| *host.value())
         else {
@@ -2807,7 +2816,7 @@ impl FaultInjection {
         else {
             return;
         };
-        if pause.claimed.swap(true, Ordering::AcqRel) {
+        if pause.lets_by() || pause.claimed.swap(true, Ordering::AcqRel) {
             return;
         }
         pause.reach();

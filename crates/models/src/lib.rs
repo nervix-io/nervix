@@ -69,6 +69,7 @@ mod node_selector;
 mod parametrizer_partitions;
 pub use node_selector::{NODE_SCOPE, NODE_TAG_FUNCTION, NodeSelectorField};
 mod node_ref;
+mod operation;
 mod partition_epoch;
 mod partition_topology;
 mod password_credential;
@@ -168,15 +169,15 @@ pub use connector::{
     EmitterEntityKind, EmitterEntityMetadata, EmitterEntityModel, EmitterModeChange,
     EmitterPayloadFormat, EmitterPublication, EmitterReference, EmitterReferenceKind,
     EmitterValueMapping, EmitterValueMappings, EndpointIngestMode, EndpointPauseResponse,
-    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, ExternalCodeDeclaration,
-    ExternalName, ExternalNameDeclaration, ExternalNameError, ExternalOutcomeDeclaration,
-    ExternalResponseCode, FirstPoll, GcsConfigEntry, HTTP_CLIENT_SECRET_KEY_PREFIX,
-    HTTP_DEFAULT_MAX_BODY_SIZE, HeaderLayout, HeaderModel, HeaderNames, HeaderPair,
-    HeaderPairsError, HeaderValueType, HeaderValues, HostPort, HostPortError, HttpConfigEntry,
-    HttpEmitter, HttpEmitterChange, HttpEmitterEntity, HttpEndpointIngestor,
-    HttpEndpointIngestorChange, HttpIngestor, HttpIngestorEntity, HttpRequestEmitter,
-    HttpRequestEmitterChange, HttpRequestEmitterMode, HttpRequestHeader, HttpRequestHeaderValue,
-    HttpRequestHeadersError, HttpRequestIngestMode, HttpRequestIngestor,
+    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, ExternalAnswers,
+    ExternalCodeDeclaration, ExternalName, ExternalNameDeclaration, ExternalNameError,
+    ExternalOutcomeDeclaration, ExternalResponseCode, FirstPoll, GcsConfigEntry,
+    HTTP_CLIENT_SECRET_KEY_PREFIX, HTTP_DEFAULT_MAX_BODY_SIZE, HeaderLayout, HeaderModel,
+    HeaderNames, HeaderPair, HeaderPairsError, HeaderValueType, HeaderValues, HostPort,
+    HostPortError, HttpConfigEntry, HttpEmitter, HttpEmitterChange, HttpEmitterEntity,
+    HttpEndpointIngestor, HttpEndpointIngestorChange, HttpIngestor, HttpIngestorEntity,
+    HttpRequestEmitter, HttpRequestEmitterChange, HttpRequestEmitterMode, HttpRequestHeader,
+    HttpRequestHeaderValue, HttpRequestHeadersError, HttpRequestIngestMode, HttpRequestIngestor,
     HttpRequestIngestorAlteration, HttpRequestIngestorChange, HttpRequestPublishingMode,
     IcebergCatalog, IcebergCatalogProperties, IcebergEmitter, IcebergEmitterChange,
     IcebergEmitterEntity, IcebergFileIoEntry, IcebergLocationError, IcebergNamespace,
@@ -256,9 +257,9 @@ pub use connector::{
     RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
     RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
-    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_MAX_EVENT_BYTES, SQS_ATTRIBUTE_VALUES,
-    SQS_DELAY_MAXIMUM, SQS_MESSAGE_SIZE_MAXIMUM, SYSLOG_FRAME_LIMITS, SentryConfigEntry,
-    SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SentryEventEmitter,
+    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
+    SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_MESSAGE_SIZE_MAXIMUM, SYSLOG_FRAME_LIMITS,
+    SentryConfigEntry, SentryEmitter, SentryEmitterChange, SentryEmitterEntity, SentryEventEmitter,
     SentryEventEmitterChange, SentryEventEmitterMode, SentryEventPublishingMode, SqsConfigEntry,
     SqsEmitter, SqsEmitterChange, SqsEmitterEntity, SqsIngestMode, SqsIngestor, SqsIngestorEntity,
     SqsQueueEmitter, SqsQueueEmitterChange, SqsQueueEmitterMode, SqsQueueIngestor,
@@ -270,7 +271,7 @@ pub use connector::{
     SyslogIngestorEntity, SyslogListenerClient, SyslogListenerIngestor,
     SyslogListenerIngestorAlteration, SyslogListenerIngestorChange, SyslogListenerTls,
     SyslogListenerTransport, UnmetDeliveryRequirement, UnmetPublishingRequirement,
-    WEBSOCKETS_CONTROL_FRAME_BUDGET, WaitBound, WebsocketsClientConfig,
+    WEBSOCKETS_CONTROL_FRAME_BUDGET, WEBSOCKETS_TLS_FAILURE, WaitBound, WebsocketsClientConfig,
     WebsocketsClientConfigError, WebsocketsConfigEntry, WebsocketsConnectionIngestor,
     WebsocketsConnectionIngestorChange, WebsocketsEndpointIngestor,
     WebsocketsEndpointIngestorChange, WebsocketsFrameType, WebsocketsIngestMode,
@@ -370,6 +371,9 @@ pub use node_record::{
     OnnxRuntimeDetection, PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
 };
 pub use node_ref::{DomainNodeRef, NodeRef};
+pub use operation::{
+    OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
+};
 pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{

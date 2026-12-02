@@ -30,6 +30,8 @@ mod archives;
 mod branch_state;
 mod inferencer;
 mod materialized;
+#[cfg(all(test, feature = "testing"))]
+mod memory_tests;
 mod partitions;
 mod prepare;
 mod runner;
@@ -51,17 +53,18 @@ use nervix_models::{
     RestoreMode, RestoreReport, RestoreScope, RestoreState, RestoreStep, RestoreStepOutcome,
     RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
 };
+use nervix_primitives::sync::Arc;
 use tracing::info;
 
-use self::{
-    archives::StagingOutcome,
-    prepare::RestoreRefusal,
-    runner::{RestoreRunEnd, run_restore_steps},
-    steps::ServerRestoreSteps,
-};
 pub(in crate::application) use self::{
     archives::{RestoreArchives, RestoreStreamPart, StagingRefusal},
     prepare::VerifiedArchive,
+};
+use self::{
+    archives::{RetainedArchive, StagingOutcome},
+    prepare::{PlannedRestore, RestoreRefusal},
+    runner::{RestoreRunEnd, applied_steps, run_restore_steps},
+    steps::{ServerRestoreSteps, StepResumption},
 };
 use super::{
     command_execution::{CommandAdmission, CommandExecutionOwnerGuard, PersistentCommandRequest},
@@ -80,7 +83,15 @@ use crate::{
 };
 
 /// The archives this node's restores read, as the server stages them.
-pub(in crate::application) type ServerRestoreArchives = RestoreArchives<VerifiedArchive>;
+pub(in crate::application) type ServerRestoreArchives =
+    RestoreArchives<StagedArtifact, VerifiedArchive>;
+
+/// A restore whose every step is applied, with the archive and the plan they were applied from.
+struct AppliedRestore {
+    archive: VerifiedArchive,
+    plan: RestorePlan,
+    steps: Vec<RestoreStepReport>,
+}
 
 /// The restore a stream's start asks for.
 pub(in crate::application) struct RestoreRequest {
@@ -142,15 +153,7 @@ impl SessionServiceImpl {
             StagingOutcome::Refused(refusal) => return Ok(RestoreAnswer::Refused(refusal)),
             StagingOutcome::Transport(error) => return Err(error),
         };
-        let verified = match self.verify_restore_archive(staged).await {
-            Ok(verified) => verified,
-            Err(refusal) => {
-                return Ok(RestoreAnswer::outcome(CommandResponse::executed(
-                    restore_refused(&refusal),
-                )));
-            }
-        };
-        let result = match self.plan_dry_run(&user, &request, &verified).await {
+        let result = match self.plan_dry_run(&user, &request, staged).await {
             Ok(report) => {
                 let message = dry_run_message(&request.restore, &report);
                 CommandResult {
@@ -163,23 +166,24 @@ impl SessionServiceImpl {
         Ok(RestoreAnswer::outcome(CommandResponse::executed(result)))
     }
 
-    /// Plans a dry run: the restore, and the transaction planner's report on each domain's model
-    /// run.
+    /// Plans a dry run: the archive verified, the restore, and the transaction planner's report on
+    /// each domain's model run.
     async fn plan_dry_run(
         &self,
         user: &UserName,
         request: &RestoreRequest,
-        verified: &VerifiedArchive,
+        staged: StagedArtifact,
     ) -> Result<RestoreReport, Report<RestoreRefusal>> {
-        self.refuse_resume_under_licensing_stop(&request.restore)?;
-        let plan = self
-            .plan_restore(&request.restore, verified, &BTreeSet::new())
-            .await?;
-        let impacts = self
-            .plan_model_runs(&plan, user, verified, request.restore.state)
+        let verified = self.verify_restore_archive(Arc::new(staged)).await?;
+        let PlannedRestore {
+            archive,
+            plan,
+            model_runs,
+        } = self
+            .plan_new_restore(user, &request.restore, verified)
             .await?;
         let mut domains = Vec::with_capacity(plan.domains.len());
-        for (domain, planned_models) in plan.domains.values().zip(impacts) {
+        for (domain, planned_models) in plan.domains.values().zip(model_runs) {
             domains.push(RestoredDomain {
                 source: domain.source.clone(),
                 domain: domain.target.clone(),
@@ -202,7 +206,7 @@ impl SessionServiceImpl {
         Ok(RestoreReport {
             mode: RestoreMode::DryRun,
             archive: request.archive,
-            captured_at: verified.captured_at(),
+            captured_at: archive.captured_at(),
             users,
             domains,
             steps,
@@ -285,18 +289,21 @@ impl SessionServiceImpl {
     ) -> CommandResponse {
         let mut verified = None;
         if let Some(artifact) = staged {
-            match self.verify_restore_archive(artifact).await {
+            match self.verify_restore_archive(Arc::new(artifact)).await {
                 Ok(archive) => verified = Some(archive),
                 Err(refusal) => return CommandResponse::executed(restore_refused(&refusal)),
             }
         }
         let mut targets = BTreeSet::new();
-        if new_restore && let Some(archive) = &verified {
+        if new_restore && let Some(archive) = verified.take() {
             match self
                 .plan_new_restore(&user, &request.restore, archive)
                 .await
             {
-                Ok(plan) => targets = plan.target_domains(),
+                Ok(planned) => {
+                    targets = planned.plan.target_domains();
+                    verified = Some(planned.archive);
+                }
                 Err(refusal) => return CommandResponse::executed(restore_refused(&refusal)),
             }
         }
@@ -350,15 +357,10 @@ impl SessionServiceImpl {
         &self,
         user: &UserName,
         restore: &Restore,
-        verified: &VerifiedArchive,
-    ) -> Result<RestorePlan, Report<RestoreRefusal>> {
+        verified: VerifiedArchive,
+    ) -> Result<PlannedRestore, Report<RestoreRefusal>> {
         self.refuse_resume_under_licensing_stop(restore)?;
-        let plan = self
-            .plan_restore(restore, verified, &BTreeSet::new())
-            .await?;
-        self.plan_model_runs(&plan, user, verified, restore.state)
-            .await?;
-        Ok(plan)
+        self.plan_whole_restore(user, restore, verified).await
     }
 
     /// A restore that would run its domains is refused before admission while the licensing stop
@@ -415,12 +417,16 @@ impl SessionServiceImpl {
                     request.reference
                 )));
             };
+            let archive = RetainedArchive {
+                file: verified.artifact(),
+                contents: Some(verified),
+            };
             let retained = self.inner.restore_archives.retain(
                 request.reference.clone(),
                 user.clone(),
                 request.archive,
                 retained_until,
-                verified,
+                archive,
             );
             if let Err(refusal) = retained {
                 return CommandResponse::executed(command_error(refusal.to_string()));
@@ -498,6 +504,11 @@ impl SessionServiceImpl {
 
     /// Applies every step of the admitted restore `execution` records that is not recorded yet, in
     /// order, from the archive this node retains for it.
+    ///
+    /// A step that finds no room for a keyspace it converts ends the run of the steps. The restore
+    /// then gives back everything it holds of restore metadata, its archive's description and its
+    /// plan included, waits for all of it together with the room the step needs, and goes on from
+    /// that keyspace. So a full class holds a restore back, and never behind what the restore holds.
     pub(in crate::application) async fn execute_restore(
         &self,
         execution: &CommandExecution,
@@ -507,46 +518,90 @@ impl SessionServiceImpl {
             .owner()
             .verified("an applying execution retains its owner")
             .clone();
-        let Some(archive) =
+        let Some(retained) =
             self.inner
                 .restore_archives
-                .get(&execution.reference, &owner, &restore.archive)
+                .take(&execution.reference, &owner, &restore.archive)
         else {
             return restore_failed_before_steps(format!(
                 "this leader no longer holds the archive of execution reference '{}'",
                 execution.reference
             ));
         };
-        let plan = match self
-            .plan_restore(&restore.restore, &archive, restore.completed_steps())
-            .await
-        {
-            Ok(plan) => plan,
-            Err(refusal) => return restore_failed_before_steps(format!("{refusal:#}")),
+        let RetainedArchive { file, contents } = retained;
+        let mut archive = match contents {
+            Some(contents) => contents,
+            // An earlier run of the restore ended with what the archive's verification read.
+            None => match self.verify_restore_archive(file.clone()).await {
+                Ok(contents) => contents,
+                Err(refusal) => return restore_failed_before_steps(format!("{refusal:#}")),
+            },
         };
-        let steps = plan.steps();
-        let effects = ServerRestoreSteps {
-            service: self,
-            execution,
-            plan: &plan,
-            archive: &archive,
-            state: restore.restore.state,
-        };
-        let run = run_restore_steps(&steps, restore.completed_steps(), &effects).await;
-        let outcomes = run.steps;
-        match run.end {
-            RestoreRunEnd::Completed => {}
-            RestoreRunEnd::LeadershipLost(redirect) => return *redirect,
-            RestoreRunEnd::Failed { step, reason } => {
-                let restored = self.restored_users(&execution.reference).await;
-                let mut report = restore_report(&restore, &plan, &archive, restored, outcomes);
-                let stopped = self.restored_domains_stopped_by_licensing(&report).await;
-                settle_licensing_stops(&mut report, &stopped);
-                return restore_failed_at(&step, &reason, report);
+        let mut recorded = restore.completed_steps().clone();
+        let mut resumption = StepResumption::default();
+        let applied = loop {
+            nervix_primitives::task::consume_budget().await;
+            let plan = match self
+                .plan_restore(&restore.restore, &archive, &recorded)
+                .await
+            {
+                Ok(plan) => plan,
+                Err(refusal) => return restore_failed_before_steps(format!("{refusal:#}")),
+            };
+            let mut effects = ServerRestoreSteps {
+                service: self,
+                execution,
+                plan: &plan,
+                archive: &archive,
+                state: restore.restore.state,
+                resumption,
+            };
+            let run = run_restore_steps(&plan.steps(), &recorded, &mut effects).await;
+            let steps = run.steps;
+            resumption = effects.resumption;
+            match run.end {
+                RestoreRunEnd::Completed => {
+                    break AppliedRestore {
+                        archive,
+                        plan,
+                        steps,
+                    };
+                }
+                RestoreRunEnd::LeadershipLost(redirect) => {
+                    drop(plan);
+                    self.inner
+                        .restore_archives
+                        .put_back(&execution.reference, &file, archive);
+                    return *redirect;
+                }
+                RestoreRunEnd::MissingRoom { room: needed } => {
+                    recorded = applied_steps(&steps);
+                    drop(plan);
+                    let reopened = match self.reopen_with_conversion_room(archive, needed).await {
+                        Ok(reopened) => reopened,
+                        Err(refusal) => {
+                            return restore_failed_before_steps(format!("{refusal:#}"));
+                        }
+                    };
+                    archive = reopened.archive;
+                    resumption.room = Some(reopened.conversions);
+                }
+                RestoreRunEnd::Failed { step, reason } => {
+                    let restored = self.restored_users(&execution.reference).await;
+                    let mut report = restore_report(&restore, &plan, &archive, restored, steps);
+                    let stopped = self.restored_domains_stopped_by_licensing(&report).await;
+                    settle_licensing_stops(&mut report, &stopped);
+                    return restore_failed_at(&step, &reason, report);
+                }
             }
-        }
+        };
+        let AppliedRestore {
+            archive,
+            plan,
+            steps,
+        } = applied;
         let restored = self.restored_users(&execution.reference).await;
-        let mut report = restore_report(&restore, &plan, &archive, restored, outcomes);
+        let mut report = restore_report(&restore, &plan, &archive, restored, steps);
         let stopped = self.restored_domains_stopped_by_licensing(&report).await;
         settle_licensing_stops(&mut report, &stopped);
         let schedule = self.inner.consensus.current_schedule().await;

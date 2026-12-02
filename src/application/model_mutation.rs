@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{
-    ConsensusError, DomainMutationLease, DomainPlanningInputs, ReplicatedTransaction,
+    ConsensusError, DomainMutationLease, DomainPlanningInputs, LeaderTenure, ReplicatedTransaction,
     TransactionStepEffect,
 };
 use nervix_interconnect::EntityGatePurpose;
@@ -44,7 +44,9 @@ use super::{
     domain_lifecycle::DomainAlterError,
     entity_drop::dropped_entity_text,
     entity_gate::{ClusterEntityGateScope, EntityGateParticipants},
-    ownership_handoff::{mark_complete_ownership_transitions, planned_ownership_moves},
+    ownership_handoff::{
+        PlannedMoveCommit, mark_complete_ownership_transitions, planned_ownership_moves,
+    },
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
     session_service::{SessionServiceImpl, create_registry_error_response, find_identifier_span},
@@ -895,6 +897,7 @@ impl SessionServiceImpl {
         impact: ExecutionStepImpactReport,
         result: CommandResult,
         effect: TransactionStepEffect,
+        tenure: Option<LeaderTenure>,
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
         #[cfg(feature = "testing")]
         if let Some(refusal) = self.inner.runtime.take_model_publication_refusal(_domain) {
@@ -902,7 +905,7 @@ impl SessionServiceImpl {
                 .change_context(nervix_consensus::ConsensusTransactionError::Consensus)
                 .change_context(TransactionCommitError::Proposal));
         }
-        self.record_transaction_step(transaction, impact, result, Some(effect))
+        self.record_published_transaction_step(transaction, impact, result, effect, tenure)
             .await
     }
 
@@ -1635,9 +1638,9 @@ impl SessionServiceImpl {
                         }
                         if let Some(handoff) = ownership_handoff.take() {
                             Box::pin(self.abort_planned_ownership_handoff(
-                                &domain,
                                 handoff,
                                 transaction_step.as_ref().map(|step| step.actual),
+                                PlannedMoveCommit::NotRecorded,
                             ))
                             .await;
                         }
@@ -1721,6 +1724,9 @@ impl SessionServiceImpl {
                                 .apply_to(transaction_step.planned_step.impact.clone()),
                             step_result,
                             effect,
+                            ownership_handoff
+                                .as_ref()
+                                .map(|handoff| handoff.tenure().clone()),
                         ),
                     )
                     .await
@@ -1789,9 +1795,9 @@ impl SessionServiceImpl {
                         Err(error) => {
                             if let Some(handoff) = ownership_handoff.take() {
                                 Box::pin(self.abort_planned_ownership_handoff(
-                                    &domain,
                                     handoff,
                                     Some(transaction_step.actual),
+                                    PlannedMoveCommit::of_failed_transaction_step(&error),
                                 ))
                                 .await;
                             }
@@ -1845,19 +1851,19 @@ impl SessionServiceImpl {
                     let change = change
                         .clone()
                         .verified("a non-noop model plan captures the change it publishes");
-                    if let Err(error) = Box::pin(
-                        self.inner
-                            .consensus
-                            .change_domain_schedule(change, domain_mutation.as_ref()),
-                    )
+                    if let Err(error) = Box::pin(self.change_schedule_of_planned_move(
+                        ownership_handoff.as_ref(),
+                        change,
+                        domain_mutation.as_ref(),
+                    ))
                     .await
                     {
                         let err = ConsensusError::report_message(&error);
                         if let Some(handoff) = ownership_handoff.take() {
                             Box::pin(self.abort_planned_ownership_handoff(
-                                &domain,
                                 handoff,
                                 transaction_step.as_ref().map(|step| step.actual),
+                                PlannedMoveCommit::of_failed_write(&error),
                             ))
                             .await;
                         }
@@ -2377,6 +2383,10 @@ impl SessionServiceImpl {
             Statement::StartDomain(_) => command_error(
                 "START runs only as an admitted command under its execution reference".to_string(),
             ),
+            Statement::ResolveOperation(resolve) => command_error(format!(
+                "{} runs only as an admitted command under its execution reference",
+                resolve.resolution.keyword()
+            )),
             Statement::StopDomain(_) => command_error(
                 "STOP runs only as an admitted command under its execution reference".to_string(),
             ),
@@ -2691,6 +2701,7 @@ impl SessionServiceImpl {
             Statement::ShowNodes(show) => self.show_nodes(show).await,
             Statement::DescribeLicense(_) => self.describe_license().await,
             Statement::ShowTransactions(_) => self.show_transactions().await,
+            Statement::ShowOperations(_) => self.show_operations().await,
             Statement::DescribeTransaction(describe) => {
                 self.describe_transaction(describe, query, session).await
             }

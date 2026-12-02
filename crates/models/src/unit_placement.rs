@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 use strum::AsRefStr;
 
 use crate::{
-    BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, Model, NodeRef, NodeUnitRef,
-    PlacementGroup, ResolvedParametrization, Unit, WasmSavedStateRejection, WasmStateGeneration,
-    WasmStateGenerations, WasmStateRecoveries, WasmStateRecoveryAdmission,
+    BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, EntityGateTargets, Model,
+    NodeRef, NodeUnitRef, PlacementGroup, ResolvedParametrization, Unit, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateGenerations, WasmStateRecoveries, WasmStateRecoveryAdmission,
     WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase, WasmStateResetReason,
     WasmStateResetScope,
 };
@@ -650,6 +650,35 @@ impl DomainPlacement {
     /// The placement of `unit`, when the domain schedules it.
     pub fn unit(&self, unit: &NodeUnitRef) -> Option<&ScheduledUnit> {
         self.of(&unit.node).unit(unit.unit)
+    }
+
+    /// Where each unit `targets` name has its owner, if it has one. A unit the domain does not
+    /// schedule has no entry.
+    pub fn unit_owners(
+        &self,
+        targets: &EntityGateTargets,
+    ) -> BTreeMap<NodeUnitRef, Option<ClusterNodeName>> {
+        let mut owners = BTreeMap::new();
+        match targets {
+            EntityGateTargets::Entities(entities) => {
+                for entity in entities {
+                    for (unit, placed) in &self.of(entity).units {
+                        owners.insert(
+                            NodeUnitRef::new(entity.clone(), *unit),
+                            placed.execution_node().cloned(),
+                        );
+                    }
+                }
+            }
+            EntityGateTargets::Units(units) => {
+                for unit in units {
+                    if let Some(placed) = self.unit(unit) {
+                        owners.insert(unit.clone(), placed.execution_node().cloned());
+                    }
+                }
+            }
+        }
+        owners
     }
 
     /// The placement of `unit`, to change it, when the domain schedules it.

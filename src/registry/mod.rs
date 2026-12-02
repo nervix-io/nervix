@@ -29,8 +29,10 @@ mod execution_revision;
 mod graph;
 mod graph_loop;
 mod inferencer_archive_plan;
+mod ingestor_delivery;
 mod ingestor_plan;
 pub(crate) use inferencer_archive_plan::InferencerArchivePlan;
+pub(crate) use ingestor_delivery::BrokerAcknowledgement;
 mod ingestor_units;
 mod message_error_plan;
 mod mutation;
@@ -94,15 +96,15 @@ pub(crate) use ingestor_plan::{
     ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,
     IngestorConnectorPlan, IngestorInputPlan, IngestorSpec, IngestorStartPlan,
-    KafkaDomainOffsetPlacement, KafkaIngestorStartPlan, KafkaOffsetPlan,
-    KafkaTopicIngestorStartPlan, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
-    NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
-    PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan, PulsarIngestorStartPlan,
-    PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan, RabbitMqQueueIngestorStartPlan,
-    RedisIngestorStartPlan, RedisPubSubIngestorStartPlan, SqsIngestorStartPlan,
-    SqsQueueIngestorStartPlan, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
-    TransportInputPlan, WebsocketsConnectionIngestorStartPlan, WebsocketsEndpointIngestorStartPlan,
-    WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan, ZeroMqPullIngestorStartPlan,
+    KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan, MqttIngestorStartPlan,
+    MqttTopicIngestorStartPlan, NatsIngestorStartPlan, NatsStreamIngestorStartPlan,
+    NatsSubjectIngestorStartPlan, PrometheusIngestorStartPlan, PrometheusQueryIngestorStartPlan,
+    PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
+    RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
+    SqsIngestorStartPlan, SqsQueueIngestorStartPlan, SyslogIngestorStartPlan,
+    SyslogListenerIngestorStartPlan, TransportInputPlan, WebsocketsConnectionIngestorStartPlan,
+    WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
+    ZeroMqPullIngestorStartPlan,
 };
 pub(crate) use message_error_plan::{
     ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec, ErrorArmsSpecs,

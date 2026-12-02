@@ -139,6 +139,9 @@ Domain lifecycle commands apply to the active domain:
 - `STOP;`
 - `STOP ENFORCE AFTER <duration>;`
 - `STOP CANCEL AFTER <duration>;`
+- `CANCEL '<id>';`
+- `ENFORCE '<id>';`
+- `SHOW OPERATIONS;`
 
 `START` and `STOP` switch the domain's processing on and off; they change none of its
 configuration, so they never run inside a transaction. Between `BEGIN` and `COMMIT`, queuing either
@@ -195,8 +198,36 @@ A `STOP` that finds the domain stopping joins its stop as a request of its own. 
 `ENFORCE` of any request ends the stop for all of them, and a `CANCEL` withdraws only its own
 request. The licensing stop is one more request, forced 60 seconds after the expiry in committed
 licensing time, which no `CANCEL` withdraws. While a domain stops, it refuses every other change:
-`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation wait until the stop ends or is
-called off.
+`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation are refused until the stop ends or
+is called off, and the refusal names every waiting request with the two commands that end it.
+
+#### Ending A Waiting Operation By Hand
+
+A `STOP` that waits can be ended at any time, from any session, by the id of its request. The id is
+the execution reference the statement was sent under. It is printed as soon as the statement begins
+to wait, and `SHOW OPERATIONS`, `DESCRIBE DOMAIN`, `SHOW CLUSTER STATUS` and the domain record that
+clients receive list it with since when it waits.
+
+- `CANCEL '<id>';` withdraws that request, as its `CANCEL AFTER` would. Other requests of the same
+  stop keep waiting. Once no request is left the stop is called off: the domain runs on, intake
+  resumes and nothing is cut. The withdrawn `STOP` fails, names the `CANCEL` that withdrew it and
+  what it was still waiting for.
+- `ENFORCE '<id>';` ends the stop at once, as an `ENFORCE AFTER` that came due would. Every request
+  of that stop answers, names the request that was enforced and lists what was cut. The `ENFORCE`
+  itself answers with the same typed stop report.
+
+Each id ends exactly once: a cancel, an enforce and the stop's own completion are decided in one
+order by the cluster, and a command that comes after the decision is refused because the operation
+is not waiting. An unknown id, a command that finished and a command that waits for nothing are
+refused the same way. The licensing stop has no id, so nothing calls it off. `CANCEL` and `ENFORCE`
+run as durable commands under execution references of their own, so a leader change neither loses
+nor repeats them, and they never run inside a transaction.
+
+`SHOW OPERATIONS;` lists every waiting request of the cluster, then what each waiting operation
+still has in motion per node and entity. It is served by the leader, which knows what a stop waits
+for. Its typed result has two sections: `operations` with `id` (absent for the licensing stop),
+`kind` (`stop`), `domain`, `since` and `clause`, and `waits` with `domain`, `node`, `entity_kind`,
+`entity`, `waits_for` and `items`.
 
 Every answer says how the stop ended and what it cut, node by node and entity by entity. A stop
 that cut nothing answers `stopped domain '<domain>': every message in motion finished`; an enforced

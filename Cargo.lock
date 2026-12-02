@@ -7601,6 +7601,7 @@ dependencies = [
  "sentry-types",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "url",
  "uuid",
 ]
@@ -7693,12 +7694,14 @@ dependencies = [
  "prost 0.13.5",
  "prost-reflect",
  "rcgen",
+ "rustls",
  "rustls-pki-types",
  "serde_json",
  "shuttle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.24.0",
  "url",
 ]

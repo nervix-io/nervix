@@ -677,8 +677,17 @@ a second `STOP` joins the first rather than waiting for a lease the stop never r
 stopping domain holds each request: an operator's under the execution reference it was admitted
 with, the instant it was admitted and its `ENFORCE AFTER` or `CANCEL AFTER` clause, and the
 licensing stop gate's under its expiry. A stopping domain refuses every other mutation lease, so
-`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation wait until the stop ends or is called
-off.
+`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation are refused until the stop ends or is
+called off; the refusal names every operator request that waits.
+
+`CANCEL '<id>'` and `ENFORCE '<id>'` take no lease either: they act on a domain its stop already
+owns. Each is a durable command whose one consensus entry finds the stop that holds the named
+request, withdraws the request or ends the stop, and records what it did with the command itself.
+A withdrawal, the command's or a `CANCEL AFTER`'s, is recorded with the withdrawn `STOP` in the same
+entry. A leader that resumes either command answers with the recorded decision, and one that resumes
+a withdrawn `STOP` answers that it was cancelled and never requests the stop again. The log orders
+these entries with the owner's own ending, so a request is cancelled, enforced or completed exactly
+once.
 
 One leader task owns each stopping domain, and the next leader resumes it from the committed
 record. It drains in rounds over every live node and every node the schedule assigns the domain's
@@ -825,10 +834,10 @@ Before publishing the ownership freeze, each participant requests a force flush 
 local affected work with the intake and boundary gates already closed. Routes and processors can
 therefore finish the obligations that make their state ready to capture. A held handoff denotes
 that completed drain and the installed freeze; frozen owners retain their state until capture and
-activation finish. Preparation retains its original deadline, distinct from the gate lease that
-protects activation. An engagement request waits for its participant's answer until the gate's own
-deadline, and a repeated one uses the same coordination identity and scope, creates no other
-flush, and renews the lease to a later deadline it carries.
+activation finish. Preparation retains its original deadline, which bounds neither the hold nor the
+activation. An engagement request waits for its participant's answer until the gate's own deadline,
+and a repeated one uses the same coordination identity and scope, observes the operation, and
+creates no other flush.
 
 The coordinator prepares the moves of one handoff at the same time, not one after another. It
 captures each moved unit's state and prepares it on its destination and replicas. A reader whose
@@ -862,21 +871,23 @@ activate the destination only once every live node has prepared the revision and
 the barrier [Command Completion](command-completion.md#all-live-node-barriers) defines for every
 command. The ownership move of a graceful-shutdown drain waits only for the participants, within
 the stopping node's unit deadline, so a node that runs none of the unit cannot spend that node's
-drain budget. A fence or drain timeout releases the old graph without writing the candidate
-schedule.
+drain budget. Any other planned move waits for its activation one entity gate deadline after the
+commit, whatever its earlier phases took. A fence or drain timeout releases the old graph without
+writing the candidate schedule.
+
+The hold lasts for as long as the move needs it, and no deadline ends it once its participant
+drained. [The Hold Of A Planned Move](#the-hold-of-a-planned-move) defines who ends it and when.
 
 If activation fails after a schedule commit, because a participant cannot apply the committed
 revision or the destination does not confirm activation, the command answers with that failure,
 naming the node and its reason, and the moved unit stays held until every node has applied the
-move. The coordinator keeps the hold in the background: before each participant's lease ends it
-engages the participant again with the same identity and scope and a later deadline, which renews
-that lease, and once every participant has prepared the revision it activates the destination and
-releases the gate. The moved unit's records wait at its gate meanwhile, so none is routed to a node
-that does not run the unit, negatively acknowledged or sent again, and the participant that failed
-keeps its previous execution and retries on its reconciliation cadence. If the coordinator stops,
-a participant no longer holds the gate, or a participant restarted so the handoff can never
-activate, the renewals stop and each remaining hold ends at its lease deadline. A node that stops
-ends the leases it holds with its runtime, as
+move. The coordinator keeps the hold in the background, and once every participant has prepared the
+revision it activates the destination and releases the hold. The moved unit's records wait at its
+gate meanwhile, so none is routed to a node that does not run the unit, negatively acknowledged or
+sent again, and the participant that failed keeps its previous execution and retries on its
+reconciliation cadence. If the coordinator stops or stops leading, or a participant restarted so the
+handoff can never activate, each remaining participant ends its hold as soon as it runs the move. A
+node that stops ends the holds it keeps with its runtime, as
 [Ownership Handoff During Shutdown](shutdown.md#ownership-handoff-during-shutdown) describes.
 
 Pending `REQUIRED WAIT` materialized records cannot finish a planned drain because the dependency is
@@ -893,9 +904,10 @@ placement change, or `DRAIN NODE` of the same domain are mutually exclusive.
 
 The leader refuses the relocation's schedule write when it lost its leadership or cannot confirm
 it. A leader whose lease lapsed cannot confirm it, and refuses a new write before appending it. Such
-a refusal leaves the domain on its previous schedule without failing the relocation. The relocation
-releases its hold and answers `OutcomeUnknown` with cause `LeadershipLost`, and its execution stays
-applying. The leader that resumes it, or a repetition under the same execution reference, plans the
+a refusal does not fail the relocation. The relocation answers `OutcomeUnknown` with cause
+`LeadershipLost`, and its execution stays applying. It releases its hold at once when its lease had
+lapsed, which leaves the domain on its previous schedule, and otherwise once what became of the write
+is settled. The leader that resumes it, or a repetition under the same execution reference, plans the
 unit again from the schedule committed by then. Any other refusal of the write fails the relocation:
 the Models, one of the units it moves, or a node those units leave or take changed since planning, or
 a node its hold holds something on restarted. A cordon, a join, a restart or a new record of any other
@@ -1078,9 +1090,9 @@ the committed owner change, regardless of coordinator or participant restart, so
 application can activate it. It also preserves uncommitted work from the same leader process while
 the domain's committed Models and the unit's record are still the base the move was planned against
 and still assign the moved unit to its source, because that leader can still commit the move. A participant's
-restart, which also ends the gate the participant held, and the end of the hold's lease do not
-remove such a preparation: when the move commits, the destination activates the copy it kept, and
-the coordinator's own cleanup removes the preparations of a move it does not commit. A participant
+restart, which also ends the hold the participant kept, does not remove such a preparation: when the
+move commits, the destination activates the copy it kept, and the coordinator's own cleanup removes
+the preparations of a move it does not commit. A participant
 that restarts is recorded again under its new run, and a commit planned against its earlier record
 is refused once that record is committed. The destination durably removes every other
 preparation. Replacement, discard, activation, and reconciliation compare the complete operation
@@ -1095,9 +1107,10 @@ first build at startup, or in place when the transition commits later. An activa
 rebuilds a destination's running domain; it waits until the node's schedule application has
 activated the move, so the domain's other entities keep running with what they hold.
 
-Entity-gate leases are deadline-bound. They release their relay fences and ingestor holds at the
-configured entity-gate deadline even if the coordinator disappears. A node that joins during a hold
-applies the published schedule through its normal revision path.
+The entity-gate lease of an alteration, a partition-count change or a WASM state reset is
+deadline-bound. It releases its relay fences and ingestor holds at the configured entity-gate
+deadline even if the coordinator disappears. A node that joins during a hold applies the published
+schedule through its normal revision path.
 
 An unchanged candidate contributes no aspect. An all-no-op batch therefore performs no storage
 write or schedule publication and reports `DYNAMIC`, even when the running domain has work that
@@ -1121,6 +1134,44 @@ one Raft operation. The leader rolls back an unpublished local registry candidat
 every node synchronizes its registry cache from the committed schedule across leadership changes.
 
 What it does not do is provide transactional semantics for the actual records flowing through the graph. Message batches and ACK state are data-plane hot-path state and are never persisted by the control plane.
+
+### The Hold Of A Planned Move
+
+A move's source gives its state away when it is captured, and its destination starts from that
+capture once the move is committed. The hold keeps the source from running past the capture and the
+producers from reaching the source, so it lasts for as long as the move needs it and no length of
+time ends it. Each participant's hold begins with the preparation deadline, so an engagement that
+reaches a participant after its coordinator gave the move up, or that never drains, ends by itself.
+The drain reading that finds the participant drained freezes its state for capture and takes the hold
+up, and from then on no deadline ends it. A participant lets only the node it sees leading engage or
+take up such a hold, because only the leader coordinates planned moves.
+
+A hold ends in one of two ways:
+
+- **Its coordinator ends it.** A move whose schedule was not proposed, or was refused, releases its
+  hold at once. A committed move releases it once its participants have prepared the revision, and
+  the release names a revision at which the move is settled.
+- **The coordinator's successor ends it.** Whoever leads reconciles handoffs when it starts to lead
+  and whenever a member's run changes, after a consensus barrier that follows everything its
+  predecessors proposed. Every node then ends the holds that another process than the leader's own
+  coordinated, as if their coordinator had released them at that barrier. This covers a coordinator
+  that lost its leadership and one that stopped, also one whose node restarted quickly enough to
+  resume leading its own term.
+
+A participant ends a hold that is settled at a revision only once it has applied that revision and
+runs every held unit where the committed schedule places it. Until then its source stays frozen and
+its producers stay fenced, whoever ended the hold and however slowly the participant applies the
+move. A participant that is cut off from the cluster's majority learns of no end and keeps the moved
+part held until it reaches the majority again; its records wait meanwhile, and none is lost.
+
+The write that commits a planned move carries the leadership, its node and its term, under which the
+hold was taken, and consensus refuses it under any other. A coordinator that lost its leadership and
+leads again therefore never commits a move it planned before, whose source may have run on since. A
+refusal known to precede the log, or one the applied state decided, releases the hold at once. When
+the outcome of the write is unknown, because the leadership ended or the coordinating task was
+cancelled while the write was in flight, the hold stays until the outcome is settled: the coordinator
+records the same barrier after the write, or waits until it applied what a later leadership wrote,
+and only then releases the hold, naming that revision.
 
 ## Cluster Identity Bootstrap
 
