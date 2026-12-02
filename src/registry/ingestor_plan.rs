@@ -1294,7 +1294,7 @@ mod tests {
         ClientPoolBounds, CreateClientHttp, CreateClientKafka, CreateClientMqtt, CreateClientNats,
         CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
         CreateClientSqs, CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq,
-        CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, KafkaIngestMode,
+        CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, KafkaIngestMode, ModelKind,
         MqttIngestMode, MqttQos, MqttSession, NodeRef, NodeUnitRef, ProcessorOutputs,
         PrometheusQueryIngestor, PulsarIngestMode, PulsarSubscriptionOwnership, RabbitMqIngestMode,
         RouteParametrization, ScheduledDomain, SqsIngestMode,
@@ -1305,6 +1305,7 @@ mod tests {
     use super::*;
     use crate::registry::{
         EntrypointPlans,
+        error::{ConnectorDeclarationIssue, ConnectorDurationSetting, RegistryError},
         test_fixtures::{
             codec, named, planned_entrypoints, relay, schema, signaling_protocol,
             unlowerable_predicate, unplaced_schedule, vhost, wire_schema, with_inherit_all,
@@ -2375,6 +2376,50 @@ mod tests {
                 value: value.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn rejects_an_invalid_mqtt_ack_timeout_while_planning() {
+        let IngestorCase {
+            mut source,
+            source_model,
+            ..
+        } = mqtt_case();
+        let IngestorEntity::Mqtt(MqttIngestor::Topic(topic)) = &mut source else {
+            unreachable!("the fixture declares an MQTT topic");
+        };
+        topic.session = MqttSession::Persistent;
+        topic.qos = MqttQos::Qos1;
+        topic.mode = MqttIngestMode::AckSequential {
+            timeout: "oops".to_string(),
+            retry_policy: nervix_models::RetryPolicy {
+                backoff: "100ms".to_string(),
+                max_backoff: "200ms".to_string(),
+            },
+        };
+
+        let error = planned_entrypoints(domain_models(source, source_model))
+            .expect_err("an unreadable acknowledgement timeout cannot become an execution plan");
+        let ingestor = named::<IngestorName>("source");
+        assert_eq!(
+            error.current_context(),
+            &EntrypointPlanError::InvalidTransportDelivery {
+                ingestor: ingestor.clone(),
+            }
+        );
+        assert!(matches!(
+            error.downcast_ref::<RegistryError>(),
+            Some(RegistryError::InvalidConnectorDeclaration {
+                node,
+                issue: ConnectorDeclarationIssue::InvalidDuration {
+                    setting: ConnectorDurationSetting::AckTimeout,
+                    value,
+                },
+                ..
+            }) if node == &NodeRef::new(ModelKind::Ingestor, ModelName::from(&ingestor))
+                && value == "oops"
+        ));
+        assert!(error.contains::<nervix_models::DurationTextError>());
     }
 
     #[test]
