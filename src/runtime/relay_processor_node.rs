@@ -1367,13 +1367,12 @@ impl RelayProcessorNode {
                             return;
                         }
                     };
+                    // A pair's acknowledgement is the two records' own shares, which its routes
+                    // resolve: nothing else holds them once the pair is made.
                     let mut pair_acks = correlations
-                        .iter()
+                        .into_iter()
                         .map(|(left, right)| {
-                            AckSet::merged([
-                                left.message.acks.attached(),
-                                right.message.acks.attached(),
-                            ])
+                            AckSet::merged([left.message.acks, right.message.acks])
                         })
                         .collect::<Vec<_>>();
                     for (output_index, output_program) in output_programs.into_iter().enumerate() {

@@ -1007,6 +1007,12 @@ with that side's schema. A timeout is no error. A timed-out record that `SEND TO
 its relay, which only Nervix breaking its own contract can cause, fails with an `INTERNAL` error
 and is not acknowledged; it is never dropped silently.
 
+A record's acknowledgement follows the record. A waiting record holds it. A pair carries the
+acknowledgements of both of its records, which resolve once every route has delivered the pair,
+dropped it by its `WHERE` or handled its error. A record that matched beside the one `MATCH
+EARLIEST` or `MATCH LATEST` chose is acknowledged as it leaves the correlation, and a record that
+times out is acknowledged when `DROP` discards it or its `SEND TO` relay accepts it.
+
 A record that arrives is compared, through `CORRELATE WHERE`, with every record waiting on the
 other side of its branch. When that comparison cannot be computed for it, against all of them or
 against any one of them, for example because it divides by zero, the arriving record alone fails,

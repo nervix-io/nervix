@@ -20,8 +20,9 @@
 # branch with the branch's earliest order, and acknowledges every other waiting order of the branch
 # as an extra match. The orders without acknowledgements are then lost, so their payments find no
 # order: their pairs are missing. The source that acknowledges hides its own losses by reading its
-# orders again. An image that fails only the payment whose comparison cannot be computed keeps every
-# waiting order for its own payment. The payments come from a source without acknowledgements, so a
+# orders again, which an image that refuses the acknowledgement of every record it pairs makes it
+# do. An image that fails only the payment whose comparison cannot be computed keeps every waiting
+# order for its own payment. The payments come from a source without acknowledgements, so a
 # payment refused is not read again; each is reported as an EVALUATION error of the operation
 # correlate.
 #

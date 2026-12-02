@@ -3166,12 +3166,13 @@ arrives while the orders it is compared with wait, and every order still has a l
 own. An image whose correlator takes a failed comparison for a match pairs the first such payment of
 a branch with the branch's earliest order, and acknowledges every other waiting order of the branch
 as an extra match. The orders without acknowledgements are lost with that, so their own payments
-find no order. The source that acknowledges reads its orders again once their acknowledgements
-fail, which hides its own losses as Kafka always does, and its orders read again wait without a
-partner, so it never confirms its positions. The red run therefore expects `missing-records`, the
-pairs the lost orders never make, `unexpected-records`, the pair of a payment that could not be
-compared, and `unreported-failures`. The failing payments come from a source without
-acknowledgements, so a payment the correlator refuses is not read again.
+find no order. That image also refuses the acknowledgement of every record it pairs, so the source
+that acknowledges reads its orders again, which hides its own losses as Kafka always does, and its
+orders read again wait without a partner, so it never confirms its positions. The red run therefore
+expects `missing-records`, the pairs the lost orders never make, `unexpected-records`, the pair of
+a payment that could not be compared, and `unreported-failures`; it also shows
+`negative-acknowledgements` and `error-events` from the refused pairs. The failing payments come
+from a source without acknowledgements, so a payment the correlator refuses is not read again.
 
 **The sequence.**
 
