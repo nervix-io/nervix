@@ -116,9 +116,21 @@ impl SessionServiceImpl {
             }
             return Ok(());
         }
-        runtime
+        #[cfg(feature = "testing")]
+        let had_settled_hold =
+            settled_at.is_some() && runtime.ownership_hold(coordination).is_some();
+        let result = runtime
             .release_entity_gate_operation(coordination, domain)
-            .await
+            .await;
+        #[cfg(feature = "testing")]
+        if had_settled_hold && result.is_ok() {
+            runtime.fault_injection().record_ownership_handoff_release(
+                domain,
+                self.inner.consensus.local_node_id(),
+                crate::OwnershipHandoffReleaseEvent::HoldEnded,
+            );
+        }
+        result
     }
 
     /// Ends the holds of planned moves that another process than `authority`'s coordinated.
@@ -205,12 +217,23 @@ impl SessionServiceImpl {
                 _ = sleep(poll) => {}
             }
         }
-        if let Err(error) = self
+        let result = self
             .inner
             .runtime
             .release_entity_gate_operation(&hold.coordination, &hold.domain)
-            .await
-        {
+            .await;
+        #[cfg(feature = "testing")]
+        if result.is_ok() {
+            self.inner
+                .runtime
+                .fault_injection()
+                .record_ownership_handoff_release(
+                    &hold.domain,
+                    self.inner.consensus.local_node_id(),
+                    crate::OwnershipHandoffReleaseEvent::HoldEnded,
+                );
+        }
+        if let Err(error) = result {
             warn!(
                 domain = hold.domain.as_str(),
                 coordination = %hold.coordination,

@@ -761,9 +761,25 @@ impl SessionServiceImpl {
             nervix_primitives::task::consume_budget().await;
             // A node that left the cluster holds nothing a release could end.
             let topology = self.inner.consensus.schedule_topology();
+            #[cfg(feature = "testing")]
+            let pending_before_membership_check =
+                release.settled_at().map(|_| pending.nodes.clone());
             pending
                 .nodes
                 .retain(|node| topology.members().contains(node));
+            #[cfg(feature = "testing")]
+            if let Some(before) = pending_before_membership_check {
+                for departed in before.difference(&pending.nodes) {
+                    self.inner
+                        .runtime
+                        .fault_injection()
+                        .record_ownership_handoff_release(
+                            &pending.domain,
+                            departed,
+                            crate::OwnershipHandoffReleaseEvent::ParticipantLeft,
+                        );
+                }
+            }
             let nodes = pending.nodes.clone();
             for node in nodes {
                 nervix_primitives::task::consume_budget().await;
@@ -781,6 +797,19 @@ impl SessionServiceImpl {
                         pending.nodes.remove(&node);
                     }
                     Err(error) => {
+                        #[cfg(feature = "testing")]
+                        if release.settled_at().is_some()
+                            && error.contains::<nervix_interconnect::RequestError>()
+                        {
+                            self.inner
+                                .runtime
+                                .fault_injection()
+                                .record_ownership_handoff_release(
+                                    &pending.domain,
+                                    &node,
+                                    crate::OwnershipHandoffReleaseEvent::RetryUnanswered,
+                                );
+                        }
                         debug!(
                             domain = pending.domain.as_str(),
                             coordination = %pending.coordination,
