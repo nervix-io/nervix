@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     conditions::{ActivationKind, Catalog, ConditionShape, Scope},
     document::DocumentLimits,
-    documents::{Activation, Decision, DecisionStatus, Transition},
+    documents::{Activation, AffectedConditions, Decision, DecisionStatus, Transition},
     keys::KeyId,
     trust::{DecisionVerification, TrustState, VerifiedDecision},
 };
@@ -309,21 +309,34 @@ impl Transition {
             }
         }
         let mut conditions = BTreeSet::new();
-        for affected in &self.affected {
-            let Some(definition) = Catalog::definition(&affected.condition) else {
-                return Err(Report::new(DecisionRejection::Content));
-            };
-            if !matches!(
-                definition.shape,
-                ConditionShape::Quota {
-                    scope: Scope::Cluster,
-                    affects_existing: true
+        match &self.affected {
+            AffectedConditions::Quotas(quotas) => {
+                for affected in quotas {
+                    let Some(definition) = Catalog::definition(&affected.condition) else {
+                        return Err(Report::new(DecisionRejection::Content));
+                    };
+                    if !matches!(
+                        definition.shape,
+                        ConditionShape::Quota {
+                            scope: Scope::Cluster,
+                            affects_existing: true
+                        }
+                    ) || !conditions.insert(&affected.condition)
+                        || !affected.target.is_reduction_from(affected.previous)
+                        || affected.target.admits(affected.usage)
+                    {
+                        return Err(Report::new(DecisionRejection::Content));
+                    }
                 }
-            ) || !conditions.insert(&affected.condition)
-                || !affected.target.is_reduction_from(affected.previous)
-                || affected.target.admits(affected.usage)
-            {
-                return Err(Report::new(DecisionRejection::Content));
+            }
+            AffectedConditions::Capabilities(capabilities) => {
+                for affected in capabilities {
+                    if !affected.is_kept_by_its_catalog_entry()
+                        || !conditions.insert(&affected.condition)
+                    {
+                        return Err(Report::new(DecisionRejection::Content));
+                    }
+                }
             }
         }
         Ok(())

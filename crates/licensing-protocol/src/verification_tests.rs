@@ -644,7 +644,10 @@ fn an_acknowledged_transition_names_a_cluster_quota_the_catalog_declares() {
             .current_context(),
         DecisionRejection::Content
     ));
-    PERSISTENT_ACTIVATIONS.clone_into(&mut transition.affected[0].condition);
+    let AffectedConditions::Quotas(quotas) = &mut transition.affected else {
+        panic!("the fixture transition reduces a quota");
+    };
+    PERSISTENT_ACTIVATIONS.clone_into(&mut quotas[0].condition);
     decision.transitions = vec![transition];
     assert!(matches!(
         validate(&fixture, &decision, &decision.activation, None)
@@ -1273,5 +1276,55 @@ fn a_root_a_succession_installs_proves_life_for_the_epoch_that_holds_it() {
             .verify_proof_of_life(&signed, limits())
             .assured("each epoch holding the root accepts its proof");
         assert_eq!(verified, carried);
+    }
+}
+
+#[test]
+fn an_acknowledged_capability_transition_names_capabilities_whose_removal_affects_existing_use() {
+    let fixture = Fixture::new();
+    let mut decision = fixture.decision();
+    let transition = capability_transition(TransitionTrigger::Decision {
+        decision_id: decision.decision_id,
+    });
+    decision.transitions = vec![transition.clone()];
+    assert!(
+        validate(&fixture, &decision, &decision.activation, None).is_ok(),
+        "storage.encryption's removal affects existing use"
+    );
+    for (names, why) in [
+        (
+            vec![LICENSING_DUMMY],
+            "licensing.dummy's removal affects no existing use",
+        ),
+        (
+            vec!["storage.unreleased"],
+            "an acknowledged transition names catalog conditions",
+        ),
+        (
+            vec![STORAGE_ENCRYPTION, STORAGE_ENCRYPTION],
+            "an acknowledged transition names a capability once",
+        ),
+        (Vec::new(), "an acknowledged transition keeps a condition"),
+    ] {
+        let mut refused = transition.clone();
+        refused.affected = AffectedConditions::Capabilities(
+            names
+                .iter()
+                .map(|name| AffectedCapability {
+                    condition: (*name).to_owned(),
+                })
+                .collect(),
+        );
+        decision.transitions = vec![refused];
+        assert!(
+            matches!(
+                validate(&fixture, &decision, &decision.activation, None)
+                    .err()
+                    .assured(why)
+                    .current_context(),
+                DecisionRejection::Content
+            ),
+            "{why}"
+        );
     }
 }

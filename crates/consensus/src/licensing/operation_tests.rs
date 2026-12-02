@@ -969,3 +969,295 @@ fn new_activation_supersedes_release_and_late_confirmation_cannot_replace_it() {
     ));
     assert_eq!(state.licensing, current);
 }
+
+/// A signed fixture whose decision enables `storage.encryption`.
+fn enabling_storage_encryption() -> SignedFixture {
+    use nervix_licensing_protocol::conditions::{Capability, ConditionValue, STORAGE_ENCRYPTION};
+    let mut fixture = SignedFixture::new();
+    fixture.decision.conditions.usage.capabilities.insert(
+        STORAGE_ENCRYPTION.to_owned(),
+        ConditionValue::Known(Capability::Enabled),
+    );
+    fixture
+}
+
+/// The entries that keep `storage.encryption` after its removal.
+fn storage_encryption_removed() -> nervix_licensing_protocol::documents::AffectedConditions {
+    nervix_licensing_protocol::documents::AffectedConditions::Capabilities(vec![
+        nervix_licensing_protocol::documents::AffectedCapability {
+            condition: nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION.to_owned(),
+        },
+    ])
+}
+
+/// The capability removal grace the fixture decision signs.
+fn capability_grace(fixture: &SignedFixture) -> std::time::Duration {
+    let policy = nervix_licensing_protocol::impact::TransitionPolicy::from_operating(
+        &fixture.decision.conditions.operating,
+    )
+    .assured("the fixture plan bounds both graces");
+    std::time::Duration::from_secs(policy.capability_removal_grace_seconds)
+}
+
+/// The transitions an activated cluster has committed.
+fn committed(state: &StateMachineData) -> Vec<CommittedTransition> {
+    let LicensingMode::Activated(activation) = &record(state).mode else {
+        panic!("the cluster holds its activation");
+    };
+    activation.transitions.values().cloned().collect()
+}
+
+#[test]
+fn a_decision_that_removes_storage_encryption_commits_a_grace_from_its_receipt_until_enabled_again()
+{
+    use nervix_licensing_protocol::conditions::{Capability, ConditionValue, STORAGE_ENCRYPTION};
+    let fixture = enabling_storage_encryption();
+    let mut state = activated(&fixture);
+    assert!(committed(&state).is_empty());
+
+    let mut removal = fixture.decision.clone();
+    removal
+        .conditions
+        .usage
+        .capabilities
+        .remove(STORAGE_ENCRYPTION);
+    removal.conditions.conditions_revision += 1;
+    removal.decision_revision += 1;
+    removal.decision_id = test_fixture::id(101);
+    removal.in_reply_to = test_fixture::id(11);
+    let received = fixture.received(&removal, &record(&state).trust);
+    let received_at = received.received_at;
+    applied(
+        &mut state,
+        ConsensusCommand::ApplyLicenseDecision {
+            decision: Box::new(received.clone()),
+            expected_revision: fixture.decision.decision_revision,
+        },
+    );
+    let entries = committed(&state);
+    let [entry] = entries.as_slice() else {
+        panic!("one transition keeps the removed capability: {entries:?}");
+    };
+    assert_eq!(entry.transition.affected, storage_encryption_removed());
+    assert_eq!(
+        entry.transition.reason,
+        nervix_licensing_protocol::documents::TransitionReason::PlanChanged
+    );
+    assert_eq!(
+        entry.transition.started_at,
+        received_at.into_datetime(),
+        "the grace starts when the cluster receives the removal"
+    );
+    let deadline = received_at
+        .checked_add(capability_grace(&fixture))
+        .assured("the fixture grace fits the timestamp coordinate");
+    assert_eq!(entry.transition.deadline, deadline.into_datetime());
+    assert_eq!(
+        entry.until(),
+        deadline,
+        "an unbounded allowance bounds nothing"
+    );
+    assert!(
+        !entry.acknowledged(),
+        "the service has not acknowledged it yet"
+    );
+
+    let saved = record(&state).clone();
+    applied(
+        &mut state,
+        ConsensusCommand::ApplyLicenseDecision {
+            decision: Box::new(received),
+            expected_revision: u64::MAX,
+        },
+    );
+    assert_eq!(
+        record(&state),
+        &saved,
+        "a replayed decision starts no second grace and moves no deadline"
+    );
+
+    let mut restored = removal.clone();
+    restored.conditions.usage.capabilities.insert(
+        STORAGE_ENCRYPTION.to_owned(),
+        ConditionValue::Known(Capability::Enabled),
+    );
+    restored.conditions.conditions_revision += 1;
+    restored.decision_revision += 1;
+    restored.decision_id = test_fixture::id(102);
+    restored.in_reply_to = test_fixture::id(12);
+    let received = fixture.received(&restored, &record(&state).trust);
+    applied(
+        &mut state,
+        ConsensusCommand::ApplyLicenseDecision {
+            decision: Box::new(received),
+            expected_revision: removal.decision_revision,
+        },
+    );
+    assert!(
+        committed(&state).is_empty(),
+        "a decision that enables the capability again ends its grace"
+    );
+}
+
+#[test]
+fn a_suspension_a_revocation_and_a_transfer_keep_an_enabled_storage_encryption_for_its_grace() {
+    use nervix_licensing_protocol::{conditions::FREE_POLICY, documents::DecisionStatus};
+    for (offset, status) in [
+        DecisionStatus::Suspended,
+        DecisionStatus::Revoked,
+        DecisionStatus::Transferred,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fixture = enabling_storage_encryption();
+        let mut state = activated(&fixture);
+        let offset = u128::try_from(offset).assured("three statuses fit u128");
+        let mut ended = fixture.decision.clone();
+        ended.status = status;
+        // A status other than active resolves to the free policy, a new conditions revision.
+        ended.conditions.usage = FREE_POLICY.usage();
+        ended.conditions.conditions_revision += 1;
+        ended.decision_revision += 1;
+        ended.decision_id = test_fixture::id(301 + offset);
+        ended.in_reply_to = test_fixture::id(311 + offset);
+        let received = fixture.received(&ended, &record(&state).trust);
+        let received_at = received.received_at;
+        applied(
+            &mut state,
+            ConsensusCommand::ApplyLicenseDecision {
+                decision: Box::new(received),
+                expected_revision: fixture.decision.decision_revision,
+            },
+        );
+        let entries = committed(&state);
+        let [entry] = entries.as_slice() else {
+            panic!("a {status:?} decision keeps the capability under one transition: {entries:?}");
+        };
+        assert_eq!(entry.transition.affected, storage_encryption_removed());
+        assert_eq!(
+            entry.transition.started_at,
+            received_at.into_datetime(),
+            "a {status:?} decision's grace starts at its receipt"
+        );
+        let deadline = received_at
+            .checked_add(capability_grace(&fixture))
+            .assured("the fixture grace fits the timestamp coordinate");
+        assert_eq!(entry.transition.deadline, deadline.into_datetime());
+    }
+}
+
+#[test]
+fn the_end_of_the_term_and_a_release_keep_an_enabled_storage_encryption_for_its_grace() {
+    let fixture = enabling_storage_encryption();
+    let mut state = activated(&fixture);
+    let term_ended = nervix_models::Timestamp::try_from(fixture.decision.timing.term_ends_at)
+        .assured("the fixture term end fits the timestamp coordinate");
+    applied(
+        &mut state,
+        ConsensusCommand::AdvanceLicensingTime {
+            observed_at: term_ended,
+        },
+    );
+    let entries = committed(&state);
+    let [entry] = entries.as_slice() else {
+        panic!("the term's end keeps the capability under one transition: {entries:?}");
+    };
+    assert_eq!(entry.transition.affected, storage_encryption_removed());
+    assert_eq!(
+        entry.transition.reason,
+        nervix_licensing_protocol::documents::TransitionReason::TermEnded
+    );
+    assert_eq!(entry.transition.started_at, term_ended.into_datetime());
+
+    let fixture = enabling_storage_encryption();
+    let mut state = activated(&fixture);
+    let released_at = record(&state).licensing_time;
+    let released = binding(&state);
+    applied(
+        &mut state,
+        ConsensusCommand::ReleaseLicense {
+            reference: crate::cluster_identity::tests::reference(test_fixture::id(1)),
+            binding: Box::new(released),
+            request_id: test_fixture::id(201),
+            released_at,
+        },
+    );
+    let LicensingMode::Released(release) = &record(&state).mode else {
+        panic!("release committed");
+    };
+    let [transition] = release.transitions.values() else {
+        panic!("the release keeps the capability under one transition");
+    };
+    assert_eq!(transition.affected, storage_encryption_removed());
+    assert_eq!(
+        transition.reason,
+        nervix_licensing_protocol::documents::TransitionReason::Released
+    );
+    assert_eq!(transition.started_at, released_at.into_datetime());
+    let deadline = released_at
+        .checked_add(capability_grace(&fixture))
+        .assured("the fixture grace fits the timestamp coordinate");
+    assert_eq!(
+        release.grants_until,
+        Some(deadline),
+        "the release keeps its mode until the grace ends"
+    );
+    record(&state)
+        .validate(
+            &state
+                .cluster_identity
+                .as_ref()
+                .verified("identity")
+                .public(),
+        )
+        .assured("a release that keeps a removed capability validates as a stored record");
+}
+
+#[test]
+fn a_new_activation_after_a_release_starts_from_the_free_policy_and_keeps_no_earlier_grant() {
+    let fixture = enabling_storage_encryption();
+    let mut state = activated(&fixture);
+    let binding = binding(&state);
+    let released_at = record(&state).licensing_time;
+    let reference = crate::cluster_identity::tests::reference(test_fixture::id(1));
+    admit_licensing_effect(
+        &mut state,
+        reference.clone(),
+        crate::CommandExecutionEffect::ReleaseLicense {
+            binding: Box::new(binding.clone()),
+            outcome: None,
+        },
+    );
+    applied(
+        &mut state,
+        ConsensusCommand::ReleaseLicense {
+            reference,
+            binding: Box::new(binding),
+            request_id: test_fixture::id(601),
+            released_at,
+        },
+    );
+    let mut decision = fixture.decision.clone();
+    decision
+        .conditions
+        .usage
+        .capabilities
+        .remove(nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION);
+    decision.activation.activation_id = test_fixture::id(602);
+    decision.decision_revision = 1;
+    // A new activation numbers its own conditions revisions.
+    decision.conditions.conditions_revision = 1;
+    decision.decision_id = test_fixture::id(603);
+    decision.in_reply_to = test_fixture::id(604);
+    let received = fixture.received(&decision, &record(&state).trust);
+    let binding = ActivationBinding::from_verified(&decision, "TESTABCD".to_owned())
+        .assured("new independent binding");
+    let activate = admit_activation(&mut state, binding, received);
+    applied(&mut state, activate);
+    assert!(
+        committed(&state).is_empty(),
+        "a license that does not enable storage.encryption removes nothing another activation \
+         granted"
+    );
+}

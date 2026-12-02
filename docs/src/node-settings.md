@@ -676,8 +676,8 @@ restored from an archive keeps its own UUID and key.
 
 ## Cluster Licensing
 
-A cluster starts with the embedded free policy, which disables every capability; the catalog's one
-capability, `licensing.dummy`, is disabled. Licensing never limits base features: it refuses no
+A cluster starts with the embedded free policy, which disables every capability: the catalog's
+`licensing.dummy` and `storage.encryption` are disabled. Licensing never limits base features: it refuses no
 node join, domain creation or restore, so a cluster has only the limits it has without a license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
 describes what a license adds and how to obtain one.
@@ -905,43 +905,60 @@ renders as `none`.
 | `connectivity_reported_by` | string | On a follower: the leader whose observation it shows |
 
 A capability is a feature a license switches on. The typed `capabilities` section lists every
-catalog capability with its `state`, `enabled` or `disabled`, and the text form prints one line
-per capability, such as `capability licensing.dummy: enabled`. The section's `permitted` state and
-its `permitted_until` deadline belong to a capability whose removal has a grace period; no current
-capability has one. A capability the license's decision does not list is disabled, so a cluster
-keeps working with a licensing service that does not know the capability yet. A capability the
-cluster does not know is left out of the section and counts under `conditions not understood`. The
-catalog's only capability, `licensing.dummy`, changes nothing in Nervix:
-the free policy disables it, and a license whose plan enables it shows that a verified decision
-reached the cluster. A follower marks the leader's
-incarnation- and tenure-bound connectivity observation as reported. Connectivity distinguishes
-reachable service, transport outage and non-retryable service refusal, retaining each outage or
-refusal's start and typed cause. Connectivity grants nothing; a failed request renews no deadline.
+catalog capability with its `state`, `enabled`, `disabled` or `permitted`, and the text form prints
+one line per capability, such as `capability licensing.dummy: enabled`. A capability is `permitted`
+while a committed transition keeps it after its removal. Its `permitted_until` is when that grace
+ends, null in the other states, and the text form prints
+`capability storage.encryption: permitted until <deadline>`. This state is the verdict
+`LicensingPolicy::capability` publishes on every node, the one a capability's owner reads without
+parsing a signed document or asking the service. A capability the license's decision does not list
+is disabled, so a cluster keeps working with a licensing service that does not know the capability
+yet. A capability the cluster does not know is left out of the section and counts under
+`conditions not understood`. `licensing.dummy` changes nothing in Nervix: the free policy disables
+it, and a license whose plan enables it shows that a verified decision reached the cluster.
+`storage.encryption` permits Nervix to protect the state it stores, though no storage feature
+reads it yet; the free policy disables it. A follower marks the leader's incarnation- and
+tenure-bound connectivity observation as reported. Connectivity distinguishes reachable service,
+transport outage and non-retryable service refusal, retaining each outage or refusal's start and
+typed cause. Connectivity grants nothing; a failed request renews no deadline.
 A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
-A signed reduction of a cluster quota below existing usage starts a committed grace period at
-receipt. The current catalog declares no cluster quota, so no grace period starts until a
-capability's own limit brings one; licensing never limits nodes or domains. The target quota governs
-new usage immediately. During grace, a replacement may restore usage up to the
-allowance held when the reduction arrived; it cannot expand that allowance. Refresh, restart and
-leader transfer preserve the transition's identity, start and deadline. The next refresh reports
-the committed transition, and a service-signed acknowledgement replaces its copy. Only that
-acknowledgement or a signed administrator extension can move a deadline later. Before acknowledgement,
-the signed offline deadline also bounds the temporary permission.
+A signed decision that removes `storage.encryption` while the conditions in force enable it starts
+a committed grace period at receipt: the capability stays `permitted` until the start plus the
+signed `transition.capability_removal_grace`, and is disabled from that deadline on; a grace of zero
+disables it at once. A decision that takes it away again while it is still under grace starts no
+second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
+reduction of a cluster quota below existing usage starts a committed grace period at receipt the
+same way, with `transition.quota_reduction_grace`. The current catalog declares no cluster quota, so
+no quota grace starts until a capability's own limit brings one; licensing never limits nodes or
+domains. The target quota governs new usage immediately. During grace, a replacement may restore
+usage up to the allowance held when the reduction arrived; it cannot expand that allowance. Refresh,
+restart and leader transfer preserve the transition's identity, start and deadline. The next refresh
+reports the committed transition, and a service-signed acknowledgement replaces its copy. Only that
+acknowledgement or a signed administrator extension can move a deadline later. Before
+acknowledgement, the signed offline deadline also bounds the temporary permission. A lost or late
+notification and an unreachable service take no permission away: a removal applies when its
+decision commits, and its grace starts then.
 The typed `transitions` section has one row per condition a committed transition affects: its
 `transition_id` and `condition`, its `started_at`, signed `deadline` and `effective_until`, the
-quota before and after as `previous_kind` and `target_kind` (`bounded` or `unlimited`) with
-`previous_value` and `target_value` (null for an unlimited quota), its `usage_at_start`, and
-`acknowledged`, a boolean. `issued_at`
-and `received_at` are independent typed decision timestamps; `transitions_active` counts committed
+condition before and after as `previous_kind` and `target_kind`, and `acknowledged`, a boolean. For a
+quota they are `bounded` or `unlimited`, with `previous_value` and `target_value` (null for an
+unlimited quota) and its `usage_at_start`. For a removed capability they are `enabled` and
+`disabled`, and `previous_value`, `target_value` and `usage_at_start` are null. `issued_at` and
+`received_at` are independent typed decision timestamps; `transitions_active` counts committed
 grants that remain active.
 
-An improvement applies immediately and ends grants it makes unnecessary. At a term-end tick or
-release, Nervix targets the embedded free policy and assesses any reduction using the signed grace
-in force. Expired ephemeral activations retain their firm stop and receive no grace. Licensing
-itself drops no domain, removes no member and tears down no existing work.
+An improvement applies immediately and ends grants it makes unnecessary, and a decision that enables
+a capability again ends its grace. At a term-end tick or release, Nervix targets the embedded free
+policy and assesses any reduction or removal using the signed grace in force. A new activation,
+after a release or in place of an expired ephemeral one, starts from the free policy: its first
+decision removes nothing an earlier activation granted, and the earlier activation's grants end with
+it. Expired ephemeral
+activations retain their firm stop and receive no grace: once the stop gate closes, every capability
+is disabled, a grace included. Licensing itself drops no domain, removes no member and tears down no
+existing work.
 [Licensing Metrics](metrics-and-observability.md#licensing-metrics) owns the licensing series and
 [notices](client-session-protocol.md#what-a-session-is-told) describe asynchronous warnings.
 

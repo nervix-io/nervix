@@ -985,10 +985,10 @@ module Probe
     raise 'typed cluster node preview' unless nodes.is_a?(NX::NodeInspection) && nodes.names == ['node-1'] && nodes.json.include?('"architecture":')
     report('INSPECTION nodes names=node-1')
     license = session.native.execute(session.native.prepare('DESCRIBE LICENSE;')).state_inspection
-    unless license.domain.nil? && license.entity_name.nil? && license.entity_kind == 'LICENSE' && license.counts.rows == 2 && license.counts.branches.zero?
+    unless license.domain.nil? && license.entity_name.nil? && license.entity_kind == 'LICENSE' && license.counts.rows == 3 && license.counts.branches.zero?
       raise 'typed cluster licensing observation'
     end
-    report('INSPECTION license rows=2')
+    report('INSPECTION license rows=3')
     license.units.fetch(0).sections.each do |section|
       fields(section.schema, PART_ROWS).each { |field| report(field.line("INSPECTION license #{section.name}")) }
     end
