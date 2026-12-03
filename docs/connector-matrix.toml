@@ -157,7 +157,6 @@ properties = "This entity declares no typed PROPERTIES block; any encoded record
 [entity."ICEBERG TABLE"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
-external_code = "The emitter writes rows into data files it encodes itself, and the catalog answers a commit rather than a record; its failures reach the emitter as the Iceberg library's error kinds, not as the catalog's own codes."
 mirror = "The Iceberg connector stages data files and commits through an object store and catalog; it declares no table-scanning ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 

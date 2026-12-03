@@ -1,8 +1,8 @@
 //! Read-only verification of an entity the operator provisions in an external system.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The typed distinction between an absent entity, an entity the external system refuses
-//!   access to and an interrupted lookup, and how each reads to an operator.
+//! - **Owns.** How an absent entity, refused access, incompatible setup or interrupted lookup reads
+//!   to an operator and maps to a connector outcome.
 //! - **Depends on.** The connector outcome vocabulary.
 //! - **Must not know.** Drivers, retry policy or graph state.
 
@@ -36,6 +36,10 @@ pub enum EntityVerificationError {
     /// whether it exists. Keep the refusal beneath it.
     #[error("access to {kind} '{name}' was refused")]
     Refused { kind: &'static str, name: String },
+    /// The lookup found the entity, but its current setup cannot accept this connector's work.
+    /// Keep the incompatible detail beneath it.
+    #[error("{kind} '{name}' cannot be used as configured")]
+    Incompatible { kind: &'static str, name: String },
     /// The lookup could not decide whether the entity exists. Keep the transport cause beneath it.
     #[error("could not verify {kind} '{name}'")]
     Unavailable { kind: &'static str, name: String },
@@ -44,15 +48,16 @@ pub enum EntityVerificationError {
 impl EntityVerificationError {
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::Missing(_) | Self::Refused { .. } => ConnectorOutcome::Misconfiguration,
+            Self::Missing(_) | Self::Refused { .. } | Self::Incompatible { .. } => {
+                ConnectorOutcome::Misconfiguration
+            }
             Self::Unavailable { .. } => ConnectorOutcome::Transient,
         }
     }
 
     /// How the verification `report` keeps reads to an operator, and nothing for a report that keeps
     /// none. A missing entity is named alone, because its name is what the operator provisions. A
-    /// refused or undecided lookup is followed by the causes beneath it, which say what refused or
-    /// interrupted it.
+    /// refused, incompatible or undecided lookup is followed by its causes.
     pub fn description<C>(report: &Report<C>) -> Option<String> {
         let mut description: Option<String> = None;
         for frame in report.frames() {
@@ -64,7 +69,9 @@ impl EntityVerificationError {
                     let text = verification.to_string();
                     match verification {
                         Self::Missing(_) => return Some(text),
-                        Self::Refused { .. } | Self::Unavailable { .. } => {
+                        Self::Refused { .. }
+                        | Self::Incompatible { .. }
+                        | Self::Unavailable { .. } => {
                             description = Some(text);
                         }
                     }
@@ -129,11 +136,19 @@ mod tests {
         }
     }
 
+    fn incompatible() -> EntityVerificationError {
+        EntityVerificationError::Incompatible {
+            kind: "table",
+            name: "orders".to_string(),
+        }
+    }
+
     #[test]
     fn only_an_interrupted_lookup_is_retried_on_the_ordinary_schedule() {
         for (verification, outcome) in [
             (missing(), ConnectorOutcome::Misconfiguration),
             (refused(), ConnectorOutcome::Misconfiguration),
+            (incompatible(), ConnectorOutcome::Misconfiguration),
             (unavailable(), ConnectorOutcome::Transient),
         ] {
             assert_eq!(verification.outcome(), outcome, "{verification}");
@@ -163,6 +178,11 @@ mod tests {
                 unavailable(),
                 "could not verify queue 'orders': the lookup failed: user 'guest' may not read it",
             ),
+            (
+                incompatible(),
+                "table 'orders' cannot be used as configured: the lookup failed: user 'guest' may \
+                 not read it",
+            ),
         ] {
             let report = beneath(verification);
             assert_eq!(
@@ -174,6 +194,10 @@ mod tests {
         for (verification, described) in [
             (missing(), "queue 'orders' does not exist"),
             (refused(), "access to queue 'orders' was refused"),
+            (
+                incompatible(),
+                "table 'orders' cannot be used as configured",
+            ),
             (unavailable(), "could not verify queue 'orders'"),
         ] {
             let report = Report::new(verification);

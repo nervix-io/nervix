@@ -4497,6 +4497,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/iceberg/src/table/__fuzz__/table__outcomes__tests__bolero_iceberg_commit_causes_keep_their_declared_outcomes/corpus"
+domain_version = 1
+features = []
+id = "iceberg-declared-outcomes"
+invariant = "Each typed Iceberg catalog or OpenDAL storage commit failure keeps its original cause and external code, and reports its declared misconfiguration or transient outcome regardless of diagnostic text."
+manifest = "Cargo.toml"
+max_input_bytes = 96
+package = "nervix-connector-iceberg"
+random_iterations = 256
+source = "crates/connectors/iceberg/src/table/outcomes.rs"
+test = "table::outcomes::tests::bolero_iceberg_commit_causes_keep_their_declared_outcomes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/iceberg/src/table/__fuzz__/table__tests__bolero_nested_iceberg_datetimes_are_narrowed_at_every_depth/corpus"
 domain_version = 1
 features = []

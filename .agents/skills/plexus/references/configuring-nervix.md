@@ -421,15 +421,17 @@ current connection, retry and deadline limits.
   transient error while the emitter retries.
 - Provision Iceberg table columns with names and types matching the emitter's `VALUES`. A
   required `NAMESPACE` names the catalog namespace independently of the Nervix domain; provision
-  each of its case-preserving dot-separated levels before starting the emitter. Until the catalog
-  holds the namespace and the table, the emitter retries its open and `DESCRIBE EMITTER` names the
-  namespace or the table it lacks. Move an emitter to another namespace with
+  each of its case-preserving dot-separated levels before starting the emitter. The emitter
+  verifies the table before writing. `DESCRIBE EMITTER` reports a missing namespace or table,
+  incompatible location or schema, and refused catalog or storage credentials as
+  `misconfigured`. Read `Emitters` → `Iceberg retries` for how it reports outages and commit
+  conflicts. Move an emitter to another namespace with
   `SET NAMESPACE '...', SET LOCATION '...'` in one `ALTER`, naming that table's `LOCATION`, or with
   `SET TO` restating its complete destination. A
   `DATETIME`, at the top level or inside a `VEC` or `ARRAY`, is written at the containing
   microsecond and needs a `timestamptz` column, not `timestamptz_ns`. A commit writes each mapped
   column into the table column of its name, in any `VALUES` order, and a null into each optional
-  column `VALUES` leaves out. Opening the emitter refuses, before staging records, a mapped column
+  column `VALUES` leaves out. Verification refuses, before staging records, a mapped column
   the table lacks or types differently, a required table column `VALUES` leaves out, and a required
   column, or a column whose nested values are required, mapped from an expression that can produce
   a null, such as an `OPTIONAL` field; wrap it in `coalesce(...)` with a never-null argument. A

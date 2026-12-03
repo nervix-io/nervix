@@ -695,6 +695,7 @@ async fn installing_catalog_metadata_retains_the_initialized_storage() {
         table,
         file_name_prefix: "fixture".to_string(),
         data_file_sequence: 0,
+        needs_verification: false,
     };
     client
         .install_table(refreshed)
@@ -929,10 +930,10 @@ fn iceberg_open_checks_mapped_column_names_and_types() {
     let wrong_type = arrow_schema::Schema::new(vec![Field::new("user_id", DataType::Utf8, true)]);
     let error = IcebergTableEmitter::validate_table_schema(&wrong_type, &table)
         .expect_err("a mapped type the table cannot write fails at open");
-    assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-    );
+    assert!(matches!(
+        error.current_context(),
+        IcebergColumnError::TypeMismatch { .. }
+    ));
     assert!(
         format!("{error:?}").contains(
             "mapped column 'user_id' has Iceberg type string, but the table requires long"
@@ -943,8 +944,10 @@ fn iceberg_open_checks_mapped_column_names_and_types() {
     let error = IcebergTableEmitter::validate_table_schema(&missing, &table)
         .expect_err("a column absent from the table fails at open");
     assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
+        error.current_context(),
+        &IcebergColumnError::Missing {
+            column: "unknown".to_string()
+        }
     );
 }
 
@@ -1023,10 +1026,10 @@ fn iceberg_open_checks_nested_column_names_and_types() {
         let mapped = arrow_schema::Schema::new(vec![field]);
         let error = IcebergTableEmitter::validate_table_schema(&mapped, &table)
             .expect_err("an incompatible nested column must fail before staging");
-        assert_eq!(
-            *error.current_context(),
-            EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-        );
+        assert!(matches!(
+            error.current_context(),
+            IcebergColumnError::TypeMismatch { .. } | IcebergColumnError::UnwritableLayout { .. }
+        ));
         assert!(format!("{error:?}").contains(&format!("mapped column '{name}'")));
     }
 }
@@ -1045,10 +1048,7 @@ fn iceberg_open_retains_the_schema_conversion_cause() {
     let error = IcebergTableEmitter::validate_table_schema(&unsupported, &table)
         .expect_err("an unsupported mapped type fails at open");
 
-    assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
-    );
+    assert_eq!(error.current_context(), &IcebergColumnError::MappedSchema);
     assert!(error.contains::<::iceberg::Error>());
 }
 

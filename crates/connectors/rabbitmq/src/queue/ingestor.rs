@@ -46,10 +46,10 @@ use lapin::{
     types::{AMQPValue, FieldTable, ShortString},
 };
 use nervix_connector::{
-    BrokerIngestorConnector, EntityVerificationError, IngestMessageHeaders, IngestMessageMetadata,
-    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
-    IngestorResult, IngestorResume, MissingExternalEntity,
+    BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
+    IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
+    IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
+    IngestorResume, MissingExternalEntity,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
@@ -238,11 +238,10 @@ impl RabbitMqQueueIngestorPlan {
         };
         let declared = RabbitMqQueueIngestor::KIND.external_outcomes();
         let verification = answer.verification(entity, declared);
-        match verification {
-            EntityVerificationError::Missing(_) | EntityVerificationError::Refused { .. } => {
-                failure.beneath(verification).change_context(consume)
-            }
-            EntityVerificationError::Unavailable { .. } => failure.beneath(consume),
+        if verification.outcome() == ConnectorOutcome::Misconfiguration {
+            failure.beneath(verification).change_context(consume)
+        } else {
+            failure.beneath(consume)
         }
     }
 }
@@ -606,7 +605,9 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
 mod tests {
     use lapin::{BasicProperties, ChannelState, ErrorKind, protocol::AMQPError};
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_connector::{RetainedIngestMetadata, RetainedIngestMetadataValue as Value};
+    use nervix_connector::{
+        EntityVerificationError, RetainedIngestMetadata, RetainedIngestMetadataValue as Value,
+    };
 
     use super::*;
     use crate::stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step};
