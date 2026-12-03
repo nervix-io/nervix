@@ -2223,7 +2223,7 @@ The broker's reply tells Nervix what can be retried and what can be settled.
 - **Misconfigured.** `403 ACCESS_REFUSED` means the broker refused the login, lookup or write.
   `404 NOT_FOUND` during verification means the destination is missing. A publish that finds its
   named exchange has disappeared also gets `404`. `DESCRIBE EMITTER` shows the refusal or
-  `RabbitMQ queue '<name>' does not exist` or `RabbitMQ exchange '<name>' does not exist` on its
+  `RABBITMQ QUEUE '<name>' does not exist` or `RABBITMQ EXCHANGE '<name>' does not exist` on its
   `misconfigured:` line. The emitter keeps the unresolved records unacknowledged and waits its
   `RETRY POLICY`'s `MAX` from the first failure. `GIVE UP AFTER` still applies. When the emitter
   gives up after a broker reply, the error carries its decimal code, such as `403`, as
@@ -2240,7 +2240,7 @@ a queue deleted under a `RABBITMQ QUEUE` emitter, is the broker's to drop unless
 `MANDATORY`. Without it the broker drops the message and answers it as taken, so the emitter reports
 its record delivered and the record is lost. With `MANDATORY`, on either entity, the broker returns
 the message, and the emitter rejects its record through the error arms as a `refused` error of
-the `publish` operation naming the broker's reply, such as `rabbitmq returned the message unrouted
+the `publish` operation naming the broker's reply, such as `RABBITMQ returned the message unrouted
 with reply code 312: NO_ROUTE`, in every mode, and keeps publishing the write's other records.
 Under `ACK` the broker returns the message ahead of its confirmation, but the driver can attach
 that return to another message's confirm. Nervix publishes up to `MAX` messages concurrently,
