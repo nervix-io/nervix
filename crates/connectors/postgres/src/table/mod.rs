@@ -1388,10 +1388,8 @@ impl TableLookup {
                 },
             )));
         }
-        let types = match self.types {
-            Some(types) => types,
-            None => Vec::new(),
-        };
+        // `array_agg` answers NULL only when it aggregates no row, which is no mapped column.
+        let types = self.types.unwrap_or_default();
         if types.len() != columns.len() {
             return Err(Report::new(PostgresLookupError::Shape {
                 mapped: columns.len(),
