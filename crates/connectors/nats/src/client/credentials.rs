@@ -1,8 +1,14 @@
 //! Resource-mounted NATS credentials preparation.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Filesystem admission, the credentials-byte charge and clearing the temporary file.
-//! - **Depends on.** The node executor and the NATS authentication decoder.
+//!
+//! - **Owns.** Reading a mounted credentials file through the node's bounded executor, charging its
+//!   exact length to the credentials memory class before allocating or reading it, checking
+//!   cancellation before and after the read, keeping the filesystem's typed cause without the path,
+//!   and clearing the temporary bytes once they are decoded.
+//! - **Depends on.** The node's bounded executor and its credentials memory class, the
+//!   authentication decoder beside it, `error-stack`, `zeroize`, and the driver's connection
+//!   options.
 //! - **Must not know.** Graph routing, placement, source records or retry policy.
 
 #![cfg_attr(

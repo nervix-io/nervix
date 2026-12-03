@@ -1581,7 +1581,7 @@ to JetStream. The scripted owner tests and one- and three-node JetStream scenari
 redelivery, suspension, the release deadline, missing entities and failover.
 
 A `NATS STREAM` emitter names an operator-provisioned stream and one literal publication subject.
-Opening looks up the stream and reports the missing external entity if it is absent. Every record
+Resuming looks up the stream and reports the missing external entity if it is absent. Every record
 carries the expected-stream header; a subject the stream does not capture is rejected per record.
 `MESSAGE ID` writes `Nats-Msg-Id` from the host's once-evaluated envelope, so an uncertain retry
 keeps the same ID and JetStream can deduplicate it. The emitter bounds in-flight publishes by the
@@ -4089,17 +4089,87 @@ scheduled, so a capped hint reads shorter there.
   The one retry left in the driver is a partitioned topic's: a consumer of one partition whose
   single reconnect fails ends, and the multi-topic consumer resubscribes it at its 30-second topic
   refresh while the other partitions keep flowing.
-- **NATS ingestors.** Each ingestor instance owns one client and its queue subscription or its pull
-  of a durable consumer. The client reports a lost connection through its event callback, and the
-  instance ends the subscription or pull with a read failure once it has handed over every message
-  the client received before the loss, so the host shows the loss as a transient error and resumes
-  the instance on its [retry cadence](#retry-cadence): a `NATS SUBJECT` instance connects and
-  subscribes again, and a `NATS STREAM` instance connects, looks its consumer up and pulls again.
-  The client never reconnects in the background: the driver cannot be told to
-  make no attempt of its own, so it makes one, which only lets its connection task end. Core NATS
-  retains nothing for a subscription that is not connected, so messages published while a
-  `NATS SUBJECT` instance reconnects never reach it, while a stream keeps them for its consumer as
-  long as its retention and limits allow.
+- **NATS.** `NATS SUBJECT` is an ingestor and an emitter of Core NATS, and `NATS STREAM` an
+  ingestor and an emitter of JetStream, in one crate. The four share no connection. They share the
+  builder of a client's connection options, which checks the client's rendered entries against its
+  declared schema, parses `addr` with the driver's own parser, selects the one authentication the
+  entries name (`token`, `nkey_seed` or a mounted `credentials_file`), requires TLS for a `tls://`
+  address, hands the driver the client's CA and identity files, and keeps every header pair in wire
+  order. Each plan carries configuration only. An ingestor's is its client's resolved entries with
+  its subject and queue group, or with its stream and durable consumer. An emitter's is its client's
+  resolved entries with its subject, or with its stream, its subject and the ACK window and
+  `ACK TIMEOUT` of its mode, and the pacing of its `RETRY POLICY`. Each declares the one service it
+  reaches, its node's bounded executor, which reads a mounted credentials file: an ingestor takes it
+  when it opens and reads its credentials in every `resume` that connects, and an emitter reads them
+  once, in `open`. None takes the node's resolver. The driver resolves each server name itself, as
+  [Residual Resolution](./name-resolution.md#residual-resolution) records, and both ingestors' host
+  policy declares the resolver unused.
+
+  The two ingestors connect their clients one way, and the two emitters another. An ingestor's
+  client reports the loss of its connection instead of reconnecting in the background: the driver
+  cannot be told to make no attempt of its own, so it makes one, which only lets its connection task
+  end. The instance ends its subscription or its pull once it has handed over every message the
+  client received before the loss, so the host shows the loss as a transient error and resumes the
+  instance on its [retry cadence](#retry-cadence). An emitter's client keeps its connection and
+  reconnects in the background, for the `NATS SUBJECT` and the `NATS STREAM` emitter alike: it waits
+  its emitter's `BACKOFF` before the first attempt after a lost connection and doubles the wait for
+  each further attempt up to `MAX`. Every TLS connection the driver opens builds its TLS
+  configuration again. It reads the CA and identity files the client names on Tokio's blocking pool,
+  and when the client names no `tls_ca_file` it loads the platform's trust store with blocking file
+  I/O on the asynchronous task that connects, where [Blocking work and the node's
+  executor](#blocking-work-and-the-nodes-executor) gives such work to the node's bounded executor.
+  That configuration is the driver's own rather than the node's outward TLS policy, a known gap that
+  [Outward TLS Policy](./cryptography.md#outward-tls-policy) lists.
+
+  Both ingestors implement `BrokerIngestorConnector`, and neither connects in `open`. The
+  `NATS SUBJECT` ingestor reads nothing there either, so a client it cannot read fails its resumes,
+  not its start. Its `resume` connects the client, joins the queue group on the subject and flushes
+  the subscription to the connection, and is ready once that local flush completes; `suspend` and
+  `close` drop the subscription with its client. A read takes one message at a time, and a cancelled
+  read takes nothing. `acknowledge` and `reject` do nothing: the entity declares `NO ACK` alone,
+  `none` as its position class and its acknowledgement confirmation, and `BUFFER` and `DROP` as its
+  quiesce modes, because Core NATS keeps no backlog, position or acknowledgement for a subscriber,
+  so a message published while an instance reconnects never reaches it. The `NATS STREAM` ingestor
+  reads the client's `timeout_ms` in `open`, and a value it cannot read is a misconfiguration. Its
+  `resume` connects the client, looks the stream and the durable consumer up through the JetStream
+  API, never creating either, refuses a push consumer and one whose acknowledgement policy is not
+  explicit, and subscribes the inbox its pull requests deliver to. That lookup is the entity's
+  check, so the ingestor implements no `verify_entity`: a stream or a consumer that does not exist
+  fails the resume with its name beneath, which the host shows as the instance's transient error and
+  retries on the retry cadence. The ingestor settles each delivery on its own, declares
+  `broker_redelivered` as its position class and `answered` as its acknowledgement confirmation,
+  and declares `SUSPEND`, `BUFFER` and `DROP`. A stream keeps what it holds for its consumer while
+  an instance reconnects, as long as the stream's retention and limits allow. [Entity
+  declarations](#entity-declarations) describes its pull requests, its settlement and the release
+  that `suspend` and `close` make. Both ingestors' host policy declares that a unit runs on the node
+  it is scheduled on and that an intake leaves with its ingest group.
+
+  Both emitters implement `RecordEmitter`. `open` prepares the client's connection options and
+  connects nothing: an entry it cannot read, a mounted credentials file included, is a configuration
+  failure, and credential work the executor does not take an initialization failure. `resume`
+  connects the client when the emitter has none, and the default `suspend` keeps it, so the
+  background reconnection repairs a lost connection. The `NATS SUBJECT` emitter also reads
+  `timeout_ms` in `open` and implements no `verify_entity`, since a subject is nothing an operator
+  provisions. A write completes once the connection's local flush has drained the records it handed
+  over, within `timeout_ms` when the client sets it, and `finish` flushes on their connection the
+  records a cut-short write left with the client, as [Finishing an emitter](#finishing-an-emitter)
+  describes. The client's refusal of a payload above the server's `max_payload` rejects its record
+  as `destination_limit`, and a reply subject the publication rule refuses rejects its record. The
+  `NATS STREAM` emitter's `resume` also builds the JetStream context, whose requests and
+  acknowledgements each wait at most `ACK TIMEOUT` and which keeps at most the ACK window's
+  publishes in flight, and looks the stream up within `ACK TIMEOUT`. That lookup is the entity's
+  check, so the emitter implements no `verify_entity`: a stream the server does not have fails the
+  resume, named as a missing external entity, and the host retries it on the transient schedule. A
+  write awaits each record's `PubAck` through the shared `ConfirmationWindow`, so `finish` answers
+  that nothing is held. A JetStream answer that refuses a publish carries the server's `err_code` as
+  `error.external_code`, and a message above `max_payload` or outside the named stream is rejected
+  for good.
+
+  The NATS vocabulary declares no table of the server's answers, so none of them is a
+  misconfiguration: every failure of a connection, a lookup, a read, a settlement or a write is
+  transient, an authorization violation and a missing stream or consumer included. Only what an
+  entity cannot read when it opens is a misconfiguration: an emitter's configuration and a
+  `NATS STREAM` ingestor's `timeout_ms`.
 - **Syslog stream listener.** Each accepted TCP or TLS connection has one task that owns its frame
   buffer and reads into it directly, at most the node's `syslog-read-chunk-bytes` per read and never
   beyond the connection's frame bound of `max_message_size` plus the eleven bytes of the longest octet count and its
@@ -4720,9 +4790,11 @@ lookup leaves the entity's existence unknown and uses the transient retry schedu
 shows a refused or undecided lookup with the cause beneath it. The same instance retries until the
 lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.
 
-An ingestor whose `resume` is itself the lookup performs no separate one, and keeps the same typed
-cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer there, which
-the broker answers with the missing queue or the refused access.
+An ingestor or an emitter whose `resume` is itself the lookup performs no separate one, and keeps
+the same typed cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer
+there, which the broker answers with the missing queue or the refused access. A `NATS STREAM`
+ingestor looks its stream and consumer up there, and a `NATS STREAM` emitter its stream. Neither
+reports a missing one as a misconfiguration, so the host retries it on the transient schedule.
 
 If a write reports that an entity disappeared, the connector retains a typed
 `MissingExternalEntity` cause in the failure report. The next attempt runs through readiness

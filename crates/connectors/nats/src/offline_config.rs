@@ -1,8 +1,11 @@
 //! Network-free validation of the configuration the host is preparing to commit.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The driver's offline configuration refusal, with its complete typed cause.
-//! - **Depends on.** The connector contract, configuration entries and this connector's driver.
+//!
+//! - **Owns.** Parsing a client's `addr` with the driver's own parser, without resolving or
+//!   connecting, and the refusal of an address it cannot parse, with its complete typed cause.
+//! - **Depends on.** The connector contract's reader of client entries and its offline refusal,
+//!   vocabulary values, `error-stack`, and the driver's server address.
 //! - **Must not know.** Models, transaction admission, resource resolution or runtime execution.
 
 #![cfg_attr(

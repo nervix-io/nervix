@@ -1,14 +1,17 @@
-//! NATS JetStream ingestor transport.
+//! The `NATS STREAM` ingestor: the durable pull consumers of JetStream.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The durable pull consumer each NATS STREAM ingestor instance reads, the check that
-//!   an operator provisioned it as a pull consumer that acknowledges each message explicitly,
-//!   borrowed message headers and demand-driven typed delivery metadata, and the acknowledgement and
-//!   negative acknowledgement of each delivery.
-//! - **Depends on.** The connector contract and the host handle through which an instance takes
-//!   the bounded executor, typed client configuration entries, the crate's NATS client connection,
-//!   `error-stack` and `async-nats`.
+//! - **Owns.** The plan each instance opens from and the client's `timeout_ms` it reads when it
+//!   opens. Looking the stream and the durable consumer up on every resume without ever creating
+//!   either, the check that an operator provisioned a pull consumer that acknowledges each message
+//!   explicitly, and the request limits the consumer sets. Letting the pull go when the instance
+//!   suspends or closes, borrowed message headers and demand-driven typed delivery metadata, and
+//!   settling each delivery on its own through its pull.
+//! - **Depends on.** The connector contract's broker ingestor, deadlines and host handle, through
+//!   which an instance takes the node's bounded executor; the `subject` module's ingestor
+//!   connection and message headers; its `pull`; typed client configuration entries and vocabulary
+//!   names; `error-stack`; the primitives boundary's channels; and `async-nats`' JetStream API.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
