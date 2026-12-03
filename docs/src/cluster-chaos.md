@@ -3274,6 +3274,20 @@ so it never shows as missing. The pieces below give a reproduction what it needs
 belong to the one harness under `scripts/chaos`: the first reproduction to need a piece adds it,
 and every later one reuses and extends it. [Graceful Stop](#graceful-stop) is the first.
 
+### Window Result Failures
+
+`just chaos run window-result --nodes 3 --image IMAGE` sends two pairs of readings from
+each of two Kafka sources. One source waits for acknowledgements and the other does not.
+The window builds two outputs from each pair. The first acknowledged pair sums to zero,
+so its ratio cannot be computed. The expected total for that pair is still zero.
+
+The verifier calculates the expected totals and ratios from the accepted Kafka records, using
+each result's first and last record IDs to check which readings contributed. It expects one
+evaluation error in the error topic for the failed ratio. It also checks that the acknowledged
+source read each payload once and that no negative-outcome counter increased.
+`window-result/` holds the accepted inputs, observed results, and counter evidence.
+The verdict in `results/symptoms.json` names the failed checks.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat

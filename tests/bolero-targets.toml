@@ -3177,6 +3177,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__window_processor__tests__bolero_window_results_match_a_sliding_pair_with_failed_calculations/corpus"
+domain_version = 1
+features = []
+id = "runtime-window-result-failures"
+invariant = "A width-two, step-one window retains the last admitted reading after each emission and matches independent pair sums and integer division across failed and successful results. A zero divisor fails even for optional output, and a sum of only missing readings yields a null."
+manifest = "Cargo.toml"
+max_input_bytes = 32
+package = "nervix-server"
+random_iterations = 128
+source = "src/runtime/window_processor.rs"
+test = "runtime::window_processor::tests::bolero_window_results_match_a_sliding_pair_with_failed_calculations"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/window_accumulator/__fuzz__/runtime__window_accumulator__collection_properties__bolero_collected_windows_match_admit_step_restore_sequences/corpus"
 domain_version = 2
 features = ["testing"]

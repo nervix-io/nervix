@@ -421,6 +421,7 @@ class InventoryTests(unittest.TestCase):
             "runtime-state-snapshots-malformed",
             "runtime-state-store-checkpoints",
             "runtime-window-snapshots",
+            "runtime-window-result-failures",
             "runtime-window-collection",
             "runtime-window-snapshots-malformed",
             "runtime-window-sealed-checkpoints",
