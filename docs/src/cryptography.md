@@ -235,9 +235,9 @@ work. An authentication captures that count and its optional user from one immut
 Known, unknown and invalid names perform two native calls with the same total iteration work:
 verification followed by padding, including one padding iteration. Padding protects users created
 at a smaller cost. Command replay compares the exact credential admitted with its CREATE USER,
-without replacing its salt or digest. Credential work keeps its isolated CPU class and reserves
-the 64-byte allocation of the maintained verifier; native HMAC scratch lives on the worker's
-bounded stack. Cancellation is checked before work and between the two authentication operations.
+without replacing its salt or digest. Credential work runs behind its own password semaphore and
+reserves the 64-byte allocation of the maintained verifier; native HMAC scratch lives on the
+blocking thread's bounded stack. Cancellation is checked before work and between the two authentication operations.
 
 The Credentials memory class has 19 MiB shared by password work and mounted NATS credentials
 files. Each password operation charges its 64-byte verifier buffer; a file charges its complete

@@ -4312,6 +4312,18 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The tracked hand-off lock is taken once by a job's blocking thread and once by a caller that withdraws the job, whichever comes first. A caller withdrawing its job as a permit frees for it, or as a blocking thread starts it, is not forced by these public scenarios; the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back covers that race. The semaphores, the outcome channel and the dispatch onto blocking threads are async primitives these workloads make no lock-order claim about."
+path = "crates/execution/src/cpu_semaphore.rs"
+workloads = [
+  "scenario.password-credentials",
+  "stress.password-credentials",
+  "scenario.udf-column-builder",
+  "stress.udf-column-builder",
+  "scenario.inferencer-branch-batches",
+  "stress.inferencer-branch-batches",
+]
+
+[[owner]]
 gap = "CPU-worker interruption between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios, nor is a carrying job withdrawn as a worker frees to take it, whose race the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back covers. Native workloads reach normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
 path = "crates/execution/src/workers.rs"
 workloads = [
@@ -7248,7 +7260,7 @@ scenario = "Records a promoted inference replica emits are acknowledged to their
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "One- and three-node public authentication reaches the credentials worker admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
+coverage = "One- and three-node public authentication reaches the password semaphore's admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
 examples = 2
 feature = "tests/features/cluster/password_credentials.feature"
 id = "scenario.password-credentials"
@@ -7258,7 +7270,7 @@ scenario = "A committed password policy creates credentials that survive restart
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: One- and three-node public authentication reaches the credentials worker admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
+coverage = "Under scheduling stress: One- and three-node public authentication reaches the password semaphore's admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
 examples = 2
 feature = "tests/features/cluster/password_credentials.feature"
 id = "stress.password-credentials"

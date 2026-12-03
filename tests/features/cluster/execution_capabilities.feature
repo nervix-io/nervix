@@ -1,6 +1,7 @@
 Feature: Capability-derived execution capacity
-  A node sizes its independent execution classes and transient memory from its resolved CPU and
-  memory capabilities. Explicit capacities pass the same validation as derived defaults.
+  A node sizes its independent execution classes, its CPU semaphores and its transient memory from
+  its resolved CPU and memory capabilities. Explicit capacities pass the same validation as derived
+  defaults.
 
   Scenario Outline: A one-GiB node starts with execution capacity derived from its claim on a cluster of <cluster_size>
     Given node-1 starts with cpu-count = 8
@@ -8,7 +9,7 @@ Feature: Capability-derived execution capacity
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" eventually observes a stable leader
     And node "node-<cluster_size>" eventually describes node "node-1" with CPU count 8 and memory "1GiB"
-    And node "node-1" observability metric "nervix_execution_workers" with labels eventually equals 2
+    And node "node-1" observability metric "nervix_execution_workers" with labels eventually equals 4
       """
       nervix_execution_workers{class="data_cpu"}
       """

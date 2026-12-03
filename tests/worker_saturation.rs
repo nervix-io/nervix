@@ -1,9 +1,9 @@
-//! Steps that hold every worker of one class on the cluster's nodes, and the public witness that
-//! the work it could not take waited for a worker.
+//! Steps that hold every worker of one class, or every permit of one CPU semaphore, on the
+//! cluster's nodes, and the public witness that the work it could not take waited for a place.
 //!
 //! Outside the layer order: a harness module.
-//! - **Owns.** Saturating CPU worker classes, observing their waiting jobs and reading the
-//!   connector semaphore during public scenarios.
+//! - **Owns.** Saturating CPU worker classes and CPU semaphores, observing their waiting and running
+//!   jobs and reading the connector semaphore during public scenarios.
 //! - **Depends on.** The fault injector's execution controls, executor snapshots and node metrics.
 //! - **Must not know.** Which product work runs on a class, or how a node sizes its capacity.
 
@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use cucumber::{then, when};
-use nervix_execution::{ConnectorBlockingSnapshot, CpuClass, Executor};
+use nervix_execution::{ConnectorBlockingSnapshot, CpuClass, CpuSemaphore, Executor};
 use nervix_primitives::time::Instant;
 
 use crate::{ScenarioWorld, expand_placeholders};
@@ -26,8 +26,11 @@ use crate::{ScenarioWorld, expand_placeholders};
 /// The public count of jobs waiting for a worker of a class whose workers are all busy.
 const WAITING: &str = "nervix_execution_jobs_waiting";
 
-/// The public count of jobs a class or semaphore holds a place for while they run.
-const RUNNING: &str = "nervix_execution_jobs_running";
+/// The public count of jobs waiting for a permit of a CPU semaphore whose permits are all held.
+const PERMIT_WAITING: &str = "nervix_execution_permit_jobs_waiting";
+
+/// The public count of jobs holding a permit of a CPU semaphore while they run.
+const PERMIT_RUNNING: &str = "nervix_execution_permit_jobs_running";
 
 /// How often a wait for a waiting job reads the nodes' counts again.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -36,7 +39,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// class to leave its workers.
 const SATURATION_BUDGET: Duration = Duration::from_secs(60);
 
-/// The waiting jobs a step last saw on each class a scenario holds full on a node.
+/// The waiting jobs a step last saw on each class or semaphore a scenario holds full on a node.
 #[derive(Debug, Default)]
 pub(crate) struct SaturatedClasses {
     waiting: BTreeMap<SaturatedClass, f64>,
@@ -45,18 +48,46 @@ pub(crate) struct SaturatedClasses {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SaturatedClass {
     node_id: String,
-    class: &'static str,
+    place: &'static str,
 }
 
-/// The worker class a step spells. The step's own pattern admits only these names.
-fn worker_class(name: &str) -> CpuClass {
+/// Where the jobs a step names run: a worker class, or behind a CPU semaphore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpuPlace {
+    Class(CpuClass),
+    Semaphore(CpuSemaphore),
+}
+
+impl CpuPlace {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Class(class) => class.as_str(),
+            Self::Semaphore(semaphore) => semaphore.as_str(),
+        }
+    }
+
+    /// The public count of the place's waiting jobs, and the label that selects the place.
+    fn waiting_series(self) -> (&'static str, String) {
+        match self {
+            Self::Class(class) => (WAITING, format!("class=\"{}\"", class.as_str())),
+            Self::Semaphore(semaphore) => (
+                PERMIT_WAITING,
+                format!("semaphore=\"{}\"", semaphore.as_str()),
+            ),
+        }
+    }
+}
+
+/// The worker class or CPU semaphore a step spells. The step's own pattern admits only these
+/// names.
+fn cpu_place(name: &str) -> CpuPlace {
     match name {
-        "control" => CpuClass::Control,
-        "credentials" => CpuClass::Credentials,
-        "data" => CpuClass::Data,
-        "extension" => CpuClass::Extension,
-        "bulk" => CpuClass::Bulk,
-        other => panic!("no worker class is spelled '{other}'"),
+        "control" => CpuPlace::Class(CpuClass::Control),
+        "data" => CpuPlace::Class(CpuClass::Data),
+        "bulk" => CpuPlace::Class(CpuClass::Bulk),
+        "data-path" => CpuPlace::Semaphore(CpuSemaphore::DataPath),
+        "password" => CpuPlace::Semaphore(CpuSemaphore::Password),
+        other => panic!("no worker class or CPU semaphore is spelled '{other}'"),
     }
 }
 
@@ -135,105 +166,109 @@ fn then_connector_call_count_is_unchanged(
     );
 }
 
-/// Hold every worker of the class on every node, so the next job a node is handed for that class
-/// waits for a worker.
-#[when(regex = r"^(control|credentials|data|extension|bulk) execution is saturated on every node$")]
-async fn when_execution_is_saturated_on_every_node(world: &mut ScenarioWorld, class: String) {
-    let class = worker_class(&class);
+/// Hold every worker of the class, or every permit of the semaphore, on every node, so the next
+/// job a node is handed for that place waits for it.
+#[when(regex = r"^(control|data|bulk|data-path|password) execution is saturated on every node$")]
+async fn when_execution_is_saturated_on_every_node(world: &mut ScenarioWorld, place: String) {
+    let place = cpu_place(&place);
     for node_id in world.cluster().node_ids() {
         nervix_primitives::task::consume_budget().await;
-        saturate(world, node_id, class).await;
+        saturate(world, node_id, place).await;
     }
 }
 
-/// Hold every worker of the class on one node.
+/// Hold every worker of the class, or every permit of the semaphore, on one node.
 #[when(
-    regex = r#"^(control|credentials|data|extension|bulk) execution on node "([^"]+)" is saturated$"#
+    regex = r#"^(control|data|bulk|data-path|password) execution on node "([^"]+)" is saturated$"#
 )]
 async fn when_execution_on_node_is_saturated(
     world: &mut ScenarioWorld,
-    class: String,
+    place: String,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    saturate(world, node_id, worker_class(&class)).await;
+    saturate(world, node_id, cpu_place(&place)).await;
 }
 
-/// Give back the class's workers on every node. The work that waited for them takes the freed
-/// workers in the order it asked.
-#[when(regex = r"^(control|credentials|data|extension|bulk) execution is released on every node$")]
-async fn when_execution_is_released_on_every_node(world: &mut ScenarioWorld, class: String) {
-    let class = worker_class(&class);
+/// Give back the class's workers, or the semaphore's permits, on every node. The work that waited
+/// for them takes the freed places in the order it asked.
+#[when(regex = r"^(control|data|bulk|data-path|password) execution is released on every node$")]
+async fn when_execution_is_released_on_every_node(world: &mut ScenarioWorld, place: String) {
+    let place = cpu_place(&place);
     for node_id in world.cluster().node_ids() {
-        world
-            .fault_injection
-            .release_execution_class(&crate::common::cluster::node_name(&node_id), class);
+        let node = crate::common::cluster::node_name(&node_id);
+        match place {
+            CpuPlace::Class(class) => world.fault_injection.release_execution_class(&node, class),
+            CpuPlace::Semaphore(semaphore) => {
+                world.fault_injection.release_semaphore(&node, semaphore)
+            }
+        }
     }
 }
 
-/// A job of the class waits for a place on the node's workers: its caller found every worker of the
-/// class busy and keeps the work instead of having it refused.
+/// A job of the class or semaphore waits for a place on the node: its caller found every worker
+/// busy, or every permit held, and keeps the work instead of having it refused.
 #[then(
-    regex = r#"^within "([^"]+)" a (control|credentials|data|extension|bulk) job waits for a place on node "([^"]+)"$"#
+    regex = r#"^within "([^"]+)" a (control|data|bulk|data-path|password) job waits for a place on node "([^"]+)"$"#
 )]
 async fn then_a_job_waits_for_a_place_on_node(
     world: &mut ScenarioWorld,
     duration: String,
-    class: String,
+    place: String,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    let class = worker_class(&class);
-    let seen = wait_for_waiting_jobs(world, &duration, class, vec![node_id.clone()], 1.0).await;
+    let place = cpu_place(&place);
+    let seen = wait_for_waiting_jobs(world, &duration, place, vec![node_id.clone()], 1.0).await;
     world.worker_saturation.waiting.insert(
         SaturatedClass {
             node_id,
-            class: class.as_str(),
+            place: place.as_str(),
         },
         seen,
     );
 }
 
-/// One more job of the class waits for a place on the node than the last waiting step saw there.
-/// Work the node runs on its own cadence may already wait in the class, so only the growth tells
-/// that the work the scenario just let go of waits as well.
+/// One more job of the class or semaphore waits for a place on the node than the last waiting step
+/// saw there. Work the node runs on its own cadence may already wait there, so only the growth
+/// tells that the work the scenario just let go of waits as well.
 #[then(
-    regex = r#"^within "([^"]+)" another (control|credentials|data|extension|bulk) job waits for a place on node "([^"]+)"$"#
+    regex = r#"^within "([^"]+)" another (control|data|bulk|data-path|password) job waits for a place on node "([^"]+)"$"#
 )]
 async fn then_another_job_waits_for_a_place_on_node(
     world: &mut ScenarioWorld,
     duration: String,
-    class: String,
+    place: String,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    let class = worker_class(&class);
+    let place = cpu_place(&place);
     let key = SaturatedClass {
         node_id: node_id.clone(),
-        class: class.as_str(),
+        place: place.as_str(),
     };
     let Some(before) = world.worker_saturation.waiting.get(&key).copied() else {
         panic!(
             "no earlier step saw a {} job waiting on node '{node_id}'",
-            class.as_str()
+            place.as_str()
         );
     };
-    let seen = wait_for_waiting_jobs(world, &duration, class, vec![node_id], before + 1.0).await;
+    let seen = wait_for_waiting_jobs(world, &duration, place, vec![node_id], before + 1.0).await;
     world.worker_saturation.waiting.insert(key, seen);
 }
 
-/// A job of the class waits for a place on one of the cluster's nodes, where the scenario does not
-/// fix which node runs the work.
+/// A job of the class or semaphore waits for a place on one of the cluster's nodes, where the
+/// scenario does not fix which node runs the work.
 #[then(
-    regex = r#"^within "([^"]+)" a (control|credentials|data|extension|bulk) job waits for a place on some node$"#
+    regex = r#"^within "([^"]+)" a (control|data|bulk|data-path|password) job waits for a place on some node$"#
 )]
 async fn then_a_job_waits_for_a_place_on_some_node(
     world: &mut ScenarioWorld,
     duration: String,
-    class: String,
+    place: String,
 ) {
     let nodes = world.cluster().node_ids();
-    wait_for_waiting_jobs(world, &duration, worker_class(&class), nodes, 1.0).await;
+    wait_for_waiting_jobs(world, &duration, cpu_place(&place), nodes, 1.0).await;
 }
 
 /// The node runs `expected` jobs of operator code the node cannot bound, such as UDF calls, at the
@@ -252,9 +287,10 @@ async fn then_node_runs_operator_code_jobs_at_once(
     let deadline = Instant::now() + budget;
     let expected = f64::from(expected);
     let mut most = 0.0_f64;
+    let label = format!("semaphore=\"{}\"", CpuSemaphore::DataPath.as_str());
     loop {
         nervix_primitives::task::consume_budget().await;
-        let running = class_count(world, &node_id, RUNNING, CpuClass::Extension).await;
+        let running = public_count(world, &node_id, PERMIT_RUNNING, &label).await;
         most = most.max(running);
         if running >= expected {
             return;
@@ -268,64 +304,68 @@ async fn then_node_runs_operator_code_jobs_at_once(
     }
 }
 
-async fn saturate(world: &ScenarioWorld, node_id: String, class: CpuClass) {
+async fn saturate(world: &ScenarioWorld, node_id: String, place: CpuPlace) {
     let fault_injection = world.fault_injection.clone();
     let node_name = crate::common::cluster::node_name(&node_id);
-    nervix_primitives::time::timeout(
-        SATURATION_BUDGET,
-        fault_injection.occupy_execution(&node_name, class),
-    )
-    .await
-    .unwrap_or_else(|error| {
-        panic!(
-            "{} execution on '{node_id}' never held all its workers: {error}",
-            class.as_str()
-        )
-    });
+    let occupied = async {
+        match place {
+            CpuPlace::Class(class) => fault_injection.occupy_execution(&node_name, class).await,
+            CpuPlace::Semaphore(semaphore) => {
+                fault_injection
+                    .occupy_semaphore(&node_name, semaphore)
+                    .await
+            }
+        }
+    };
+    nervix_primitives::time::timeout(SATURATION_BUDGET, occupied)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "{} execution on '{node_id}' never held all its places: {error}",
+                place.as_str()
+            )
+        });
 }
 
-/// Waits until one of `nodes` reports at least `at_least` jobs of the class waiting for a worker,
-/// and returns the count it saw there.
+/// Waits until one of `nodes` reports at least `at_least` jobs of the place waiting for it, and
+/// returns the count it saw there.
 async fn wait_for_waiting_jobs(
     world: &ScenarioWorld,
     duration: &str,
-    class: CpuClass,
+    place: CpuPlace,
     nodes: Vec<String>,
     at_least: f64,
 ) -> f64 {
     let budget =
         crate::parse_duration_text(duration).expect("step duration must be a valid duration");
     let deadline = Instant::now() + budget;
+    let (metric, label) = place.waiting_series();
     loop {
         nervix_primitives::task::consume_budget().await;
         for node_id in &nodes {
             nervix_primitives::task::consume_budget().await;
-            let waiting = class_count(world, node_id, WAITING, class).await;
+            let waiting = public_count(world, node_id, metric, &label).await;
             if waiting >= at_least {
                 return waiting;
             }
         }
         assert!(
             Instant::now() < deadline,
-            "fewer than {at_least} {} jobs waited for a worker on {nodes:?} within {budget:?}",
-            class.as_str()
+            "fewer than {at_least} {} jobs waited for a place on {nodes:?} within {budget:?}",
+            place.as_str()
         );
         nervix_primitives::time::sleep(POLL_INTERVAL).await;
     }
 }
 
-/// One of the class's public counts on a node.
-async fn class_count(world: &ScenarioWorld, node_id: &str, metric: &str, class: CpuClass) -> f64 {
-    let label = format!("class=\"{}\"", class.as_str());
+/// One public count of a node, selected by `label`.
+async fn public_count(world: &ScenarioWorld, node_id: &str, metric: &str, label: &str) -> f64 {
     match world
         .cluster()
-        .read_observability_metric(node_id, metric, &[label])
+        .read_observability_metric(node_id, metric, &[label.to_string()])
         .await
     {
         Ok(count) => count,
-        Err(error) => panic!(
-            "node '{node_id}' did not expose '{metric}' for its {} class: {error}",
-            class.as_str()
-        ),
+        Err(error) => panic!("node '{node_id}' did not expose '{metric}{{{label}}}': {error}"),
     }
 }

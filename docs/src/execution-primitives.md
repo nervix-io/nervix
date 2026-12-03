@@ -399,20 +399,26 @@ execution and synchronous filesystem or database work through the bounded execut
 each job's memory and gives it the cancellation it checks
 between its bounded units. Operator-supplied code the node cannot bound, a Roto UDF call, a JAQ
 transformation, an inferencer's model run or the scratch WASM guest a state inspection renders a
-committed checkpoint on, takes the extension class, so a program that never returns holds only that
-class's workers. Password hashing takes the credentials class and its own budget, so anyone who can
-reach a listener spends only those, and saturated data, extension or bulk work never delays a login.
-A PBKDF2-HMAC-SHA-512 password operation charges its 64-byte verifier buffer; the Credentials memory
-class also carries mounted NATS credentials files and has a separate 19 MiB capacity. The executor's
-dispatch is the built-in owner of the runtime's blocking pool. No file owns
+committed checkpoint on, runs behind the data-path semaphore (`Executor::run_behind` with
+`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such work can use
+the whole machine, and a program that never returns holds only the permit it took. Password hashing
+and verification run behind the password semaphore, which has one permit by default and its own
+memory budget, so anyone who can reach a listener spends only those, and neither data-path work
+holding every one of its permits nor saturated data or bulk work delays a login. A job behind a
+semaphore waits for a permit holding no thread, in the order the jobs asked, and once granted one it
+runs on the node's protected blocking threads and gives the permit back before its caller hears the
+outcome. A PBKDF2-HMAC-SHA-512 password operation charges its 64-byte verifier buffer; the
+Credentials memory class also carries mounted NATS credentials files and has a separate 19 MiB
+capacity. The executor's dispatch is the built-in owner of the runtime's blocking pool. No file owns
 `task::block_in_place`, which blocks the runtime worker thread that calls it.
 
 One node-wide FIFO semaphore admits blocking connector calls before they use a blocking thread.
 Kafka metadata, watermarks, timestamp queries, seeks, assignments, consumer-group commits and
 destruction of native clients take permits. A call can outlive the caller's wait and keeps its
 permit until the native work returns. Ordinary filesystem and database calls use the same I/O
-threads directly, with space left when the connector permits are full. CPU jobs and ordered
-consensus I/O have protected blocking threads within the node's derived total.
+threads directly, with space left when the connector permits are full. The CPU worker classes, every
+permit of both CPU semaphores and ordered consensus I/O have protected blocking threads within the
+node's derived total.
 
 NATS authentication reads its immutable mounted credentials file through ordinary blocking I/O.
 Ingestor composition and the emitter host supply the actual node executor. The file's length is
@@ -522,6 +528,25 @@ callbacks on protected threads while preserving the submitting runtime's service
 its blocking pool to observe both, and Turmoil yields on the simulated host between admitted CPU
 callbacks. Connector and ordinary I/O use `task::spawn_blocking` through the executor.
 
+A CPU semaphore admits its jobs the same way with no worker of its own. A job that finds a free
+permit takes it at once; one that finds every permit held waits for one holding no thread, and the
+permits go to the waiting jobs in the order they asked. A job granted a permit is dispatched once onto
+the protected blocking threads, which hold a thread for every permit, and gives the permit back
+before its caller hears the outcome, so an observer of the outcome sees the permit returned. Held
+permits are backpressure and never a refusal, nothing bounds how many jobs wait, and the caller's own
+limit bounds the wait; dropping the future gives up the job's place and returns its charge, and a
+permit granted to a job its caller withdrew goes back to the semaphore. Unlike a freed worker,
+which takes the job waiting for it itself, a freed permit is granted to the job that asked first, and
+that job's task dispatches it when it next runs, so a job whose task is held up keeps its granted
+permit until the task runs or withdraws it. Once a blocking thread starts the job, the job owns its
+charge and its permit until it exits and observes the caller's cancellation between its bounded
+units. Shuttle checks each semaphore over this owner: a job that
+finds every permit held waits until one frees, however many already wait, and never misses a
+release that races its first poll; a waiting job takes the freed permit ahead of a job that asks
+after it; a withdrawn waiting job gives its place and its charge to the job after it, holding no
+permit; a running job keeps its charge and permit until it exits; and every held permit of one
+semaphore leaves the other running.
+
 A worker class is a fixed number of workers, like the permits of a semaphore, and nothing else: it
 has no queue of its own with places to fill. A job that finds a free worker takes it at once; one
 that finds every worker busy waits for one, and workers take waiting jobs in the order they asked.
@@ -550,25 +575,27 @@ interconnect protocol, which charges its frames take and what ends their waits.
 An owner that must keep serving others while its own work waits submits that work through
 `Executor::reporting_waits_to`, a handle on the same classes, budgets and allowances that admits
 exactly as the node's handle does and also tells the owner's `CapacityWaits` while a submission
-waits for capacity: a job that finds every worker of its class busy, which the class also counts
-among its waiting jobs, or a memory charge its class cannot grant yet. The wait ends when a worker
-takes the job or the charge takes its room, or when its future is dropped. A job a free worker
+waits for capacity: a job that finds every worker of its class busy, or every permit of its
+semaphore held, which the class or semaphore also counts among its waiting jobs, or a memory charge
+its class cannot grant yet. The wait ends when a worker takes the job, a permit is granted to it or
+the charge takes its room, or when its future is dropped. A job a free worker
 takes at once never counts, although that worker still has to start it, because every job passes
 through that however idle the node is. A processor task restores its branches this way: it runs
 the restore alone while the restore makes progress, and answers its commands as unrestored beside
 it only while `CapacityWaits` reports a wait, so a command never overtakes an ordinary restore. The
 count is a watch value: an owner subscribes before it reads, so a wait that begins or ends in
 between still wakes it, and Shuttle checks that the owner sees its job begin and end waiting for a
-worker whichever of its watch and the job's wait comes first.
+worker or a permit whichever of its watch and the job's wait comes first.
 
-A job can carry state its owner must keep (`Executor::run_cpu_carrying`). The job hands the state
-back with its outcome, and a job its caller withdraws before a worker takes it hands the state back
-from its entry among the waiting jobs, so the owner keeps it however long the job waits, and no
-worker is held for the job meanwhile. Every inferencer moves its branch's native session into the
-job that runs its model on the extension workers this way; dropping the wait leaves the session
-installed and returns the charge. Shuttle checks a withdrawal racing the worker that frees to take
-the job: either the job runs, taking its state with it, or its state is the owner's again. Only a
-job that panicked, or one a stopping runtime abandoned, takes its state with it.
+A job can carry state its owner must keep (`Executor::run_cpu_carrying` on a worker class, and
+`Executor::run_behind_carrying` behind a semaphore). The job hands the state back with its outcome,
+and a job its caller withdraws before a worker or a blocking thread takes it hands the state back,
+so the owner keeps it however long the job waits, and no worker or thread is held for the job
+meanwhile. Every inferencer moves its branch's native session into the job that runs its model
+behind the data-path semaphore this way; dropping the wait leaves the session installed and returns
+the charge. Shuttle checks a withdrawal racing the worker or the permit that frees to take the job:
+either the job runs, taking its state with it, or its state is the owner's again. Only a job that
+panicked, or one a stopping runtime abandoned, takes its state with it.
 
 The storage submission adapter and each job's invocation carry explicit dispatch contracts for
 the caller-owned synchronous callback. Its effects remain the caller's responsibility; the

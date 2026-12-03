@@ -21,7 +21,7 @@
 
 use async_trait::async_trait;
 use nervix_connector::{EmitterLifecycle, EmitterRecordPosition, RecordEmitter};
-use nervix_execution::{Cancellation, Cancelled, CpuClass, ExecutionError, MemoryClass};
+use nervix_execution::{Cancellation, Cancelled, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::EmitterBatchPolicy;
 
 use super::{
@@ -207,13 +207,15 @@ impl EmitterConnector for EncodedRecordEmitter {
 }
 
 impl EmitterConnectorContext {
-    /// Run one encoding on the node's extension workers, under a relay charge of `bytes` of input.
+    /// Run one encoding behind the node's data-path semaphore, under a relay charge of `bytes` of
+    /// input.
     ///
     /// A codec whose transformations run a JAQ program can take any time per row, so its encoding
     /// never runs on the emitter's own task, and runs beside other operator-supplied code rather
-    /// than on the data workers. The charge is bounded by what one relay body may encode into. A
-    /// node that cannot take the encoding now refuses it with a retryable failure, so the emitter
-    /// keeps its rows and retries them; a panic is the batch's own defect and is not retried.
+    /// than on the data workers. The charge is bounded by what one relay body may encode into. An
+    /// encoding that finds every data-path permit held waits for one; only a node that admits no
+    /// more work as it stops refuses it with a retryable failure, so the emitter keeps its rows and
+    /// retries them. A panic is the batch's own defect and is not retried.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -221,7 +223,7 @@ impl EmitterConnectorContext {
                       bodies remain checked"
         )
     )]
-    async fn encode_on_extension_workers<T>(
+    async fn encode_behind_data_path<T>(
         &self,
         bytes: u64,
         encode: impl FnOnce(&Cancellation) -> EmitterRuntimeResult<T> + Send + 'static,
@@ -245,8 +247,8 @@ impl EmitterConnectorContext {
         // The emitter already accepted the rows it encodes, so a full queue holds the encoding
         // back rather than refusing it for a retry.
         let encoded = executor
-            .run_cpu(
-                CpuClass::Extension,
+            .run_behind(
+                CpuSemaphore::DataPath,
                 reservation,
                 move |_charge, cancellation| encode(cancellation),
             )
@@ -259,14 +261,14 @@ impl EmitterConnectorContext {
                 ExecutionError::PoolClosed { .. } => Err(error
                     .change_context(EmitterRuntimeError::EncodingRefused)
                     .attach_printable(format!(
-                        "emitter '{}' could not start its encoding: the node's extension workers \
-                         admit no more work as the node stops",
+                        "emitter '{}' could not start its encoding: the node's data-path \
+                         semaphore admits no more work as the node stops",
                         self.emitter.as_str()
                     ))),
                 ExecutionError::JobPanicked { .. } => Err(error
                     .change_context(EmitterRuntimeError::EncodeBatch)
                     .attach_printable(format!(
-                        "emitter '{}' encoding panicked on an extension worker",
+                        "emitter '{}' encoding panicked behind the data-path semaphore",
                         self.emitter.as_str()
                     ))),
             },
@@ -294,7 +296,7 @@ pub(super) async fn encode_pending_broker_payloads(
         let arrow_batch = batch.relay_batch().batch.clone();
         let emitter = context.emitter.clone();
         return context
-            .encode_on_extension_workers(arrow_batch.estimated_bytes(), move |cancellation| {
+            .encode_behind_data_path(arrow_batch.estimated_bytes(), move |cancellation| {
                 let encoder = codec
                     .batch_encoder(&arrow_batch)
                     .map_err(|error| encoding_initialization_failure(&emitter, error))?;
@@ -639,7 +641,7 @@ fn batch_envelope(
     }))
 }
 
-/// Packs selected rows of all released carriers, on the node's extension workers when
+/// Packs selected rows of all released carriers, behind the node's data-path semaphore when
 /// transformations require it.
 ///
 /// An admitted packing is one bounded unit: it checks for cancellation once before it starts,
@@ -677,7 +679,7 @@ async fn pack_pending_rows(
         };
     }
     context
-        .encode_on_extension_workers(input_bytes, move |cancellation| {
+        .encode_behind_data_path(input_bytes, move |cancellation| {
             cancellation
                 .check()
                 .map_err(EmitterRuntimeError::encoding_cancelled)?;
@@ -706,7 +708,7 @@ mod tests {
     use super::*;
     use crate::{
         runtime::test_fixtures::{
-            FilledCpuClass, emitter_context, input_batch_with, input_schema, named,
+            FilledCpuPlace, emitter_context, input_batch_with, input_schema, named,
             single_worker_executor,
         },
         runtime_schema::{RuntimeSchemaError, compile_codec, test_runtime_row},
@@ -1173,13 +1175,13 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_transformed_encoding_runs_on_the_extension_workers() {
+    async fn a_transformed_encoding_runs_behind_the_data_path_semaphore() {
         let executor = Executor::default();
         let context = context_with(executor.clone());
 
         let payloads = encode_pending_broker_payloads(jaq_codec(), &context, &one_row(3), vec![0])
             .await
-            .expect("the extension workers take the encoding");
+            .expect("the data-path semaphore admits the encoding");
 
         let [
             PendingRowPayload {
@@ -1195,19 +1197,20 @@ mod tests {
             .expect("the identity program encodes the row");
         assert_eq!(payload.as_slice(), br#"{"value": 3}"#);
         let snapshot = executor.snapshot();
-        assert_eq!(snapshot.extension_cpu.admitted, 1);
-        assert_eq!(snapshot.extension_cpu.completed, 1);
+        let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
+        assert_eq!(data_path.admitted, 1);
+        assert_eq!(data_path.completed, 1);
         assert_eq!(snapshot.data_cpu.admitted, 0);
         assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
     }
 
-    /// The emitter already accepted the rows it encodes, so a transformed encoding the extension
-    /// workers cannot take now waits for a place rather than being refused for a retry, and encodes
-    /// the row once one frees.
+    /// The emitter already accepted the rows it encodes, so a transformed encoding that finds every
+    /// data-path permit held waits for one rather than being refused for a retry, and encodes the
+    /// row once one frees.
     #[nervix_primitives::test]
-    async fn a_transformed_encoding_the_extension_workers_cannot_take_now_waits_for_a_place() {
+    async fn a_transformed_encoding_that_finds_every_data_path_permit_held_waits_for_one() {
         let executor = single_worker_executor();
-        let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+        let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
         let context = context_with(executor.clone());
         let batch = one_row(3);
 
@@ -1223,7 +1226,7 @@ mod tests {
         .await;
         assert!(
             first_poll.is_pending(),
-            "a full extension class holds the encoding back"
+            "a held data-path permit holds the encoding back"
         );
         filled.release().await;
         let payloads = encoding
@@ -1246,7 +1249,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn transformed_batch_packing_runs_on_the_extension_workers() {
+    async fn transformed_batch_packing_runs_behind_the_data_path_semaphore() {
         let executor = Executor::default();
         let context = context_with(executor.clone());
         let publisher = FakeEmitter::<Records>::new([Answer::ConfirmAll]);
@@ -1279,11 +1282,9 @@ mod tests {
 
         assert_eq!(writes.lock().writes.len(), 1);
         let snapshot = executor.snapshot();
-        assert!(snapshot.extension_cpu.admitted >= 1);
-        assert_eq!(
-            snapshot.extension_cpu.admitted,
-            snapshot.extension_cpu.completed
-        );
+        let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
+        assert!(data_path.admitted >= 1);
+        assert_eq!(data_path.admitted, data_path.completed);
         assert_eq!(snapshot.data_cpu.admitted, 0);
         assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
     }

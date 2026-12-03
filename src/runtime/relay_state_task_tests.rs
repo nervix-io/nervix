@@ -28,7 +28,7 @@ use nervix_primitives::{
 
 use super::{materialized_read::MaterializedStateWait, *};
 use crate::{
-    runtime::{FilledCpuClass, single_worker_executor},
+    runtime::{FilledCpuPlace, single_worker_executor},
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -326,7 +326,7 @@ async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_comman
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
     let holder = start_holder(&runtime, Some(7), None).await;
 
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
     let release = request_beta_release(&runtime, &holder.task.commands, &holder.subject);
     timeout(budget, waits.began())
         .await

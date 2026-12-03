@@ -27,10 +27,10 @@ use crate::common::{
 /// How long a scenario waits for a call it makes to a node's listener to be answered.
 const CALL_WAIT: Duration = Duration::from_secs(30);
 
-/// The credentials work a node's executor reports: the jobs its credentials worker completed and
-/// the reservations its credentials memory granted.
-const CREDENTIALS_JOBS: &str = "nervix_execution_jobs_completed_total";
-const CREDENTIALS_JOBS_CLASS: &str = "class=\"credentials_cpu\"";
+/// The credentials work a node's executor reports: the jobs that gave back a permit of its password
+/// semaphore and the reservations its credentials memory granted.
+const CREDENTIALS_JOBS: &str = "nervix_execution_permit_jobs_completed_total";
+const CREDENTIALS_JOBS_CLASS: &str = "semaphore=\"password\"";
 const CREDENTIALS_RESERVATIONS: &str = "nervix_execution_memory_reservations_total";
 const CREDENTIALS_RESERVATIONS_CLASS: &str = "class=\"credentials\"";
 
@@ -275,7 +275,7 @@ async fn credentials_figure(world: &ScenarioWorld, node: &str, metric: &str, cla
 }
 
 /// Opens a native session on `node` with `credentials`, asserts it was refused, and asserts the
-/// refusal cost the node exactly one credentials job and one credentials memory reservation.
+/// refusal cost the node exactly one password job and one credentials memory reservation.
 async fn assert_refused_after_one_verification(
     world: &ScenarioWorld,
     node: &str,
@@ -309,8 +309,7 @@ async fn assert_refused_after_one_verification(
         .await
         .unwrap_or_else(|error| {
             panic!(
-                "a session with {credentials:?} must cost node '{node}' one credentials job: \
-                 {error}"
+                "a session with {credentials:?} must cost node '{node}' one password job: {error}"
             )
         });
     world

@@ -438,10 +438,10 @@ whose acknowledgement is still unresolved as of unknown outcome with cause `inte
 A raw quiesce buffer is not part of the save. Payloads that a `BUFFER` mode retained during an
 earlier hold are outside runtime graph work: a shutdown does not replay them, the save reports them
 as cut, and they are discarded and counted as dropped when the ingestor stops. A retained payload whose unfolding was still waiting
-for the extension workers stays in the buffer, so the stop ends that wait at once and discards it
+for a data-path permit stays in the buffer, so the stop ends that wait at once and discards it
 with the rest. A live payload an ingestor handed over, such as a batch it read, a paced poll or a
-WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for the extension
-workers is work its ingestor admitted, so the save waits for it like work already admitted into the
+WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for a data-path permit
+is work its ingestor admitted, so the save waits for it like work already admitted into the
 graph. A payload the stop of its ingestor still finds waiting is not delivered and its positions
 stay unconfirmed: a transport that keeps positions presents it again, and one that keeps none loses
 it with the rest of its ingestor's in-flight input.

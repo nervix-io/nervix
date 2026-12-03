@@ -700,8 +700,9 @@ In both modes, a message whose `INPUTS` evaluation fails, or whose mapped values
 declared tensors, fails alone. A message that fails alone is offered to each route's error arms
 with a value-free diagnostic, and the messages around it are delivered.
 
-Model calls run on the node's bounded extension workers. A full extension class holds the admitted
-batch until a place frees, without failing it, and the branch keeps its session while it waits. One
+Model calls run behind the node's data-path semaphore, each run holding one permit on a blocking
+thread. When every permit is held, the admitted batch waits until one frees, without failing, and the
+branch keeps its session while it waits. One
 message at a time, a message's working set is its mapped input, the native copy the model reads, its
 public outputs and any carried state; a message whose working set exceeds the configured relay
 operation limit fails alone through the general error policy, and the other messages of the batch

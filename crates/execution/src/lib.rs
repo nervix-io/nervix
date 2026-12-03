@@ -3,16 +3,17 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** CPU admission, native blocking dispatch, the connector semaphore, the mechanism for
-//!   the consensus store's ordered lane, the byte budgets that back the
-//!   allocations that job performs, the cancellation boundary it checks between bounded units, and
-//!   the incremental writer that fails at its budget boundary instead of growing past it. It is
-//!   the only entry point for variable-size encoding, decoding, validation, hashing, compilation,
-//!   program execution, snapshot construction, synchronous filesystem or database work and admitted
-//!   connector control I/O. It also declares the caller-driven native runtime profile, validating
-//!   its threads and stacks against the same CPU and connector capacities before constructing a
-//!   runtime. Operator code, password hashing and connector driver calls have isolated admission
-//!   because they can retain a worker beyond other work's latency or cancellation budget.
+//! - **Owns.** CPU admission, the data-path and password semaphores, native blocking dispatch, the
+//!   connector semaphore, the mechanism for the consensus store's ordered lane, the byte budgets
+//!   that back the allocations that job performs, the cancellation boundary it checks between
+//!   bounded units, and the incremental writer that fails at its budget boundary instead of
+//!   growing past it. It is the only entry point for variable-size encoding, decoding, validation,
+//!   hashing, compilation, program execution, snapshot construction, synchronous filesystem or
+//!   database work and admitted connector control I/O. It also declares the caller-driven native
+//!   runtime profile, validating its threads and stacks against the same CPU, semaphore and
+//!   connector capacities before constructing a runtime. Operator code, password hashing and
+//!   connector driver calls run behind semaphores of their own because they can retain a thread
+//!   beyond other work's latency or cancellation budget.
 //! - **Depends on.** The primitive boundary for its atomics, semaphores and clock and for the
 //!   mechanisms that run a job on the runtime's blocking threads or on the selected modeled
 //!   scheduler. Also the byte
@@ -26,11 +27,12 @@
 //! exits, because the memory is still allocated until then.
 //!
 //! A full class is backpressure, never a refusal. A memory charge waits for room in its class, and
-//! a job that finds every worker of its class busy waits for one, ahead of any job asking
-//! afterwards. A worker class is a semaphore over its workers, not a queue with places of its own:
-//! nothing bounds how many jobs wait. The caller bounds either wait by dropping the future, which
-//! gives up its place in line and returns what it holds. Admission fails only for an operation
-//! larger than its whole class, which could never fit, and once the executor admits no more work.
+//! a job that finds every worker of its class busy, or every permit of its semaphore held, waits
+//! for one, ahead of any job asking afterwards. A worker class is a semaphore over its workers, not
+//! a queue with places of its own: nothing bounds how many jobs wait. The caller bounds either wait
+//! by dropping the future, which gives up its place in line and returns what it holds. Admission
+//! fails only for an operation larger than its whole class, which could never fit, and once the
+//! executor admits no more work.
 //!
 //! Nothing waits for room while it holds part of the same class: a queued charge takes every byte
 //! its class frees until it is satisfied, so it could stall behind the very bytes it holds. An
@@ -42,8 +44,13 @@
 //! An owner that must keep serving others while its own work waits submits through a handle that
 //! tells it, with [`CapacityWaits`], while that work waits for a worker or for memory room.
 //!
-//! The admitted CPU jobs and one consensus job use a protected native blocking pool sized to
-//! their combined capacity. Ordinary file and database jobs and admitted connector calls use
+//! Operator code the node cannot bound, such as user-defined functions, JAQ transformations and
+//! inferencer model runs, runs behind the data-path semaphore, one permit for each CPU by default,
+//! and password hashing behind the password semaphore, one permit by default. A job waits for a
+//! permit holding no thread and runs on a blocking thread once granted one.
+//!
+//! The admitted CPU jobs, the jobs the CPU semaphores admit and one consensus job use a protected
+//! native blocking pool sized to their combined capacity. Ordinary file and database jobs and admitted connector calls use
 //! the shared blocking pool. An embedded node supplies this pool itself. This pool is also available to the limited owners in
 //! `crates/primitives/blocking-permissions.toml`. At node startup the derived total sizes both
 //! pools, leaving room for a file read and a state write even when every connector permit is held.
@@ -72,6 +79,7 @@ mod blocking;
 mod blocking_capacity;
 mod cancellation;
 mod capacity_waits;
+mod cpu_semaphore;
 mod executor;
 mod growing;
 mod limits;
@@ -86,8 +94,8 @@ pub use runtime_capacity::{
 };
 pub use settings::{
     BulkChunkBytes, BulkCpuWorkers, BulkMemory, BulkWindowMemory, CommandsMemory,
-    ControlCpuWorkers, CredentialsCpuWorkers, CredentialsMemory, DataCpuWorkers,
-    ExecutionOverrides, ExecutionSettings, ExtensionCpuWorkers, IntakeMemory, ManagementMemory,
+    ControlCpuWorkers, CredentialsMemory, DataCpuWorkers, DataPathPermits, ExecutionOverrides,
+    ExecutionSettings, IntakeMemory, ManagementMemory, PasswordPermits, PermitSettings,
     RelayDecodedBytes, RelayEncodedBytes, RelayMemory, RelayScratchBytes,
     ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
     WorkerSettings,
@@ -100,11 +108,12 @@ pub use crate::{
     blocking_capacity::{BlockingCapacity, ConnectorBlockingPermits},
     cancellation::{Cancellation, Cancelled},
     capacity_waits::CapacityWaits,
+    cpu_semaphore::{CpuSemaphore, CpuSemaphoreSnapshot},
     executor::{ADMISSION_TOKEN_BYTES, ExecutionFailure, Executor, ExecutorSnapshot},
     growing::Attempt,
     limits::{
-        CpuClass, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,
-        OperationLimits, WorkerCounts,
+        CpuClass, CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets,
+        MemoryClass, OperationLimits, WorkerCounts,
     },
     memory::{
         AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, ChargedBytes,

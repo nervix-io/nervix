@@ -140,7 +140,7 @@ mod tests {
     use nervix_primitives::sync::blocking::mpsc;
 
     use super::*;
-    use crate::runtime::{FilledCpuClass, single_worker_executor};
+    use crate::runtime::{FilledCpuPlace, single_worker_executor};
 
     fn supplied() -> NodeProperties {
         NodeProperties {
@@ -228,7 +228,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn probes_the_bulk_workers_cannot_take_now_wait_for_a_place_and_run() {
         let executor = single_worker_executor();
-        let filled = FilledCpuClass::fill(&executor, CpuClass::Bulk).await;
+        let filled = FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
         let mut detection =
             Box::pin(NodeDetection::Host.detect(&executor, Duration::from_secs(60)));
         let first_poll = poll_fn(|context| Poll::Ready(detection.as_mut().poll(context))).await;

@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 use nervix_consensus::{ClusterIdentity, GossipNode, Observer};
+use nervix_execution::CpuSemaphore;
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, CudaProviderRegistration, Detected, GpuInventory,
     NodeCapabilityRecord, NodeLoss, NodePrerequisites, NodeProperties, NodeTags,
@@ -78,12 +79,15 @@ impl LocalExecutionDescription<'_> {
         lines.push("local execution capacity:".to_string());
         let executor = runtime.executor();
         let blocking = executor.blocking_capacity();
+        let snapshot = executor.snapshot();
         lines.push(format!(
-            "  blocking execution: threads={} connector_permits={}",
+            "  blocking execution: threads={} connector_permits={} data_path_permits={} \
+             password_permits={}",
             blocking.threads(),
             blocking.connector_permits().value(),
+            snapshot.semaphore(CpuSemaphore::DataPath).permits,
+            snapshot.semaphore(CpuSemaphore::Password).permits,
         ));
-        let snapshot = executor.snapshot();
         for (class, workers) in snapshot.worker_classes() {
             lines.push(format!(
                 "  execution workers: class={} workers={}",

@@ -35,7 +35,7 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuClass, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
     InferencerExecutionMode, InferencerTensorDeclaration, InferencerTensorMapping,
     InferencerWorkingMemory,
@@ -351,9 +351,9 @@ impl InferenceSession {
     }
 
     /// Run the model over every row of `mapped`, the admitted batch's `INPUTS` in arrival order,
-    /// on the node's extension workers. Rows run one at a time unless the tensors declare `BATCH`,
-    /// and a batch too large for one charge runs as several admitted jobs, each starting from the
-    /// state the previous jobs' accepted messages left. The carried state takes that state only
+    /// behind the node's data-path semaphore. Rows run one at a time unless the tensors declare
+    /// `BATCH`, and a batch too large for one charge runs as several admitted jobs, each starting
+    /// from the state the previous jobs' accepted messages left. The carried state takes that state only
     /// once every job's outputs are joined, so a message that fails, alone or because the outputs
     /// cannot be joined, leaves it where the preceding accepted message left it.
     pub(in crate::runtime) async fn run(
@@ -531,9 +531,9 @@ impl InferenceSession {
     }
 
     /// One admitted job over `chunk`, starting from the carried state `carried`. The session moves
-    /// into the job and returns with its outcome; a job withdrawn before an extension worker takes
-    /// it hands the session straight back, so the branch keeps it however long the job waits. A job
-    /// that panicked loses the session, and the next batch loads it again.
+    /// into the job and returns with its outcome; a job withdrawn before it runs hands the session
+    /// straight back, so the branch keeps it however long the job waits for a data-path permit. A
+    /// job that panicked loses the session, and the next batch loads it again.
     async fn run_chunk(
         &mut self,
         executor: &Executor,
@@ -555,8 +555,8 @@ impl InferenceSession {
         let mapped = mapped.clone();
         let rows = chunk.rows.clone();
         executor
-            .run_cpu_carrying(
-                CpuClass::Extension,
+            .run_behind_carrying(
+                CpuSemaphore::DataPath,
                 charge,
                 bound,
                 &mut self.bound,

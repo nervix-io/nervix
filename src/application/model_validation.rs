@@ -1794,7 +1794,7 @@ mod tests {
         let processor = inferencer();
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");
-        let filled = crate::runtime::FilledCpuClass::fill(&executor, CpuClass::Bulk).await;
+        let filled = crate::runtime::FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
 
         let mut validating =
             std::pin::pin!(service.validate_inferencer_model_metadata(&processor, &model));

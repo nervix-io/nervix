@@ -657,9 +657,9 @@ pub(crate) enum CodecContractError {
         found: String,
         expected: String,
     },
-    /// The job that unfolded a payload on an extension worker panicked; the executor's report of it
-    /// is the cause beneath.
-    #[error("the payload's unfolding panicked on an extension worker")]
+    /// The job that unfolded a payload behind the data-path semaphore panicked; the executor's
+    /// report of it is the cause beneath.
+    #[error("the payload's unfolding panicked behind the data-path semaphore")]
     UnfoldingPanicked,
     #[error("SYSLOG codecs do not support ENCODE field rules")]
     SyslogEncodingRules,
@@ -1013,7 +1013,7 @@ impl CompiledCodec {
         Report::new(issue).change_context(self.parse_field(field))
     }
 
-    /// The job that unfolded a payload through this codec on the node's extension workers
+    /// The job that unfolded a payload through this codec behind the node's data-path semaphore
     /// panicking, with the executor's report of it beneath.
     pub(crate) fn unfolding_panicked<C: error_stack::Context>(
         &self,
@@ -7083,8 +7083,8 @@ mod tests {
         ));
         assert_eq!(
             format!("{report:#}"),
-            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked on an \
-             extension worker: the worker stopped"
+            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked behind the \
+             data-path semaphore: the worker stopped"
         );
     }
 
