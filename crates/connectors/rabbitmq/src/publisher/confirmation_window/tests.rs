@@ -14,12 +14,25 @@ use futures_util::{
 use lapin::{ChannelState, Confirmation, ErrorKind};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    AckConfirmation, ConfirmationWindow, ConfirmationWindowError, EmitterRecordId, PerRecordOutcome,
+    AckConfirmation, ConfirmationWindow, ConfirmationWindowError, EmitterRecordId,
+    EmitterWriteError, PerRecordOutcome,
 };
+use nervix_models::ExternalErrorCode;
 use nervix_primitives::sync::oneshot;
 
-use super::{AnsweredMessage, ConfirmedStop, RabbitMqChannel, RabbitMqMessage};
-use crate::publisher::tests::{keyed, no_route, returned, settled};
+use super::{AnsweredMessage, ConfirmedStop, RabbitMqChannel, RabbitMqMessage, RabbitMqWriteError};
+use crate::{
+    RABBITMQ,
+    publisher::tests::{emitter_description, keyed, no_route, returned, settled},
+};
+
+/// The publish failure `stop` ended a group with, which a test expects there.
+fn failed(stop: Result<(), ConfirmedStop>) -> error_stack::Report<EmitterWriteError> {
+    let Err(ConfirmedStop::Failed(error)) = stop else {
+        panic!("the group ends with a publish failure");
+    };
+    error
+}
 
 type Answer = Pin<Box<dyn Future<Output = lapin::Result<Confirmation>> + Send>>;
 type Window = ConfirmationWindow<Answer, RabbitMqMessage, ()>;
@@ -129,10 +142,21 @@ async fn an_incomplete_window_keeps_a_mandatory_ack_unresolved() {
         panic!("a missing reply must end the group at its deadline");
     };
     assert_eq!(
+        error.current_context(),
+        &EmitterWriteError::Publish {
+            connector: RABBITMQ
+        }
+    );
+    assert_eq!(
         error.downcast_ref::<ConfirmationWindowError>(),
         Some(&ConfirmationWindowError::AnswerTimedOut {
             timeout: settings().timeout,
         })
+    );
+    // The window's own account of its deadline leads the report, as for every brokered emitter.
+    assert_eq!(
+        emitter_description(&error).as_deref(),
+        Some("the broker did not answer within ACK TIMEOUT 1s")
     );
     assert_eq!(settled(outcome), (Vec::new(), Vec::new()));
 }
@@ -247,7 +271,13 @@ fn a_publish_failure_collects_ready_returns_without_losing_unanswered_records() 
     let mut outcome = PerRecordOutcome::empty();
     let attribution = RabbitMqChannel::settle_answered("events", &answered, &mut outcome)
         .assured("the return belongs to the unanswered message");
-    assert!(attribution.require_decided().is_err());
+    let Err(incomplete) = attribution.require_decided() else {
+        panic!("a mandatory answer whose return may still come is undecided");
+    };
+    assert!(matches!(
+        incomplete.downcast_ref::<RabbitMqWriteError>(),
+        Some(RabbitMqWriteError::IncompleteAttribution)
+    ));
     assert_eq!(settled(outcome), (Vec::new(), vec![(1, no_route())]));
 }
 
@@ -268,10 +298,17 @@ async fn disabled_confirms_fail_without_hiding_another_messages_return() {
         ready(Ok(Confirmation::Ack(Some(returned)))).boxed(),
     );
     let mut outcome = PerRecordOutcome::empty();
-    assert!(matches!(
+    let error = failed(
         RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await,
-        Err(ConfirmedStop::Failed(_))
+    );
+    assert!(matches!(
+        error.downcast_ref::<RabbitMqWriteError>(),
+        Some(RabbitMqWriteError::NotRequested)
     ));
+    assert_eq!(
+        emitter_description(&error).as_deref(),
+        Some("RABBITMQ publisher confirms were not enabled")
+    );
     assert_eq!(settled(outcome), (Vec::new(), vec![(1, no_route())]));
 }
 
@@ -292,27 +329,78 @@ async fn a_nack_fails_its_record_while_an_attached_return_rejects_its_actual_mes
         ready(Ok(Confirmation::Ack(None))).boxed(),
     );
     let mut outcome = PerRecordOutcome::empty();
-    assert!(matches!(
+    let error = failed(
         RabbitMqChannel::settle_confirmation_group(&mut window, "events", &mut outcome).await,
-        Err(ConfirmedStop::Failed(_))
+    );
+    assert_eq!(
+        error.current_context(),
+        &EmitterWriteError::Publish {
+            connector: RABBITMQ
+        }
+    );
+    assert!(matches!(
+        error.downcast_ref::<RabbitMqWriteError>(),
+        Some(RabbitMqWriteError::Nack)
     ));
+    assert_eq!(
+        emitter_description(&error).as_deref(),
+        Some("RABBITMQ publisher confirm returned nack")
+    );
     assert_eq!(settled(outcome), (Vec::new(), vec![(1, no_route())]));
 }
 
 #[test]
 fn an_unattributed_return_fails_without_settling_any_record() {
-    let message = keyed(0, "order.created", b"first");
-    let stray = keyed(9, "elsewhere", b"other");
-    let answered = [AnsweredMessage {
-        record: message,
-        answer: Some(Confirmation::Ack(Some(returned("events", &stray)))),
-    }];
-    let mut outcome = PerRecordOutcome::empty();
-    let Err(error) = RabbitMqChannel::settle_answered("events", &answered, &mut outcome) else {
-        panic!("a return outside the window cannot be attributed");
-    };
-    assert!(error.contains::<super::RabbitMqConfirmationError>());
-    assert_eq!(settled(outcome), (Vec::new(), Vec::new()));
+    let message = || keyed(0, "order.created", b"first");
+    let mut written_otherwise = keyed(9, "order.created", b"first");
+    written_otherwise.record.headers = vec![("event".to_string(), "other".to_string())];
+    written_otherwise.properties =
+        RabbitMqMessage::properties(&written_otherwise.record).assured("the headers are valid");
+    for stray in [
+        // Another routing key and body.
+        returned("events", &keyed(9, "elsewhere", b"other")),
+        // The window's own message, from another exchange.
+        returned("audit", &message()),
+        // The window's routing key and body, under other properties.
+        returned("events", &written_otherwise),
+    ] {
+        let answered = [AnsweredMessage {
+            record: message(),
+            answer: Some(Confirmation::Ack(Some(stray))),
+        }];
+        let mut outcome = PerRecordOutcome::empty();
+        let Err(error) = RabbitMqChannel::settle_answered("events", &answered, &mut outcome) else {
+            panic!("a return outside the window cannot be attributed");
+        };
+        // The return's reply code and text stay typed beneath the failed publish, the code is the
+        // write's external code, and the text leads the report.
+        assert_eq!(
+            error.current_context(),
+            &EmitterWriteError::Publish {
+                connector: RABBITMQ
+            }
+        );
+        let Some(RabbitMqWriteError::UnattributedReturn {
+            reply_code,
+            reply_text,
+        }) = error.downcast_ref::<RabbitMqWriteError>()
+        else {
+            panic!("the return no message of the window carries is the typed cause");
+        };
+        assert_eq!((*reply_code, reply_text.as_str()), (312, "NO_ROUTE"));
+        assert_eq!(
+            error.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("312").as_ref()
+        );
+        assert_eq!(
+            emitter_description(&error).as_deref(),
+            Some(
+                "RABBITMQ returned a message the write did not publish, with reply code 312: \
+                 NO_ROUTE"
+            )
+        );
+        assert_eq!(settled(outcome), (Vec::new(), Vec::new()));
+    }
 }
 
 #[nervix_primitives::test]

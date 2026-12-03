@@ -17,18 +17,17 @@ use nervix_models::{ClusterNodeName, DiscardedWorkKind, ModelKind, ModelName};
 
 use super::*;
 use crate::{
-    RemoteOperationSubject,
+    RelayMessagePosition, RemoteOperationSubject,
     backup::capture_properties::{assert_round_trip, property_runtime},
 };
 
-const DISCARDED_KINDS: [DiscardedWorkKind; 8] = [
+const DISCARDED_KINDS: [DiscardedWorkKind; 7] = [
     DiscardedWorkKind::UndeliveredRecords,
     DiscardedWorkKind::HeldRows,
     DiscardedWorkKind::WindowRows,
     DiscardedWorkKind::WaitingRecords,
     DiscardedWorkKind::WaitingMessages,
     DiscardedWorkKind::RetainedPayloads,
-    DiscardedWorkKind::RelayMessages,
     DiscardedWorkKind::UnprocessedMessages,
 ];
 
@@ -63,8 +62,8 @@ impl DropReportWireCase {
             .assured("a generated decimal suffix makes a valid domain name")
     }
 
-    /// One discarded count of every kind, each for an entity of a kind the case rotates through.
-    fn discarded(&self) -> Vec<DiscardedWork> {
+    /// Scalar counts and a relay range whose first and last positions survive the wire.
+    fn discarded(&self) -> NodeDropReport {
         let mut discarded = Vec::new();
         for (index, kind) in DISCARDED_KINDS.into_iter().enumerate() {
             let position = usize::from(self.entity)
@@ -80,7 +79,22 @@ impl DropReportWireCase {
                 items: self.items[index],
             });
         }
-        discarded
+        let rows = self.items[7] % 1024;
+        let index = self.fence.min(
+            u64::MAX
+                .checked_sub(rows)
+                .assured("a bounded span fits u64"),
+        );
+        let span = RelayMessagePosition::new([self.entity; 16], index)
+            .span(rows)
+            .assured("the property leaves room for the range");
+        NodeDropReport {
+            counts: discarded,
+            relay_messages: vec![DroppedRelayMessages {
+                relay: ModelName::parse("held_relay").assured("a literal relay name"),
+                spans: vec![span],
+            }],
+        }
     }
 
     fn failures(&self) -> [RemoteOperationFailure; 4] {
@@ -121,13 +135,13 @@ fn bolero_entity_drop_report_round_trip() {
                     }
                 }
                 let mut full_width = case.discarded();
-                for discarded in &mut full_width {
+                for discarded in &mut full_width.counts {
                     discarded.items = u64::MAX;
                 }
                 for answer in [
                     DropReportAnswer::Pending,
                     DropReportAnswer::Unknown,
-                    DropReportAnswer::Reported(Vec::new()),
+                    DropReportAnswer::Reported(NodeDropReport::default()),
                     DropReportAnswer::Reported(case.discarded()),
                     DropReportAnswer::Reported(full_width.clone()),
                 ] {

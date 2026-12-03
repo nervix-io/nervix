@@ -13,7 +13,6 @@
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
 
 use super::*;
-use crate::RelayPayloadKind;
 
 struct PeerFixture {
     owner: StdArc<RelayPeerOwner>,
@@ -231,7 +230,7 @@ impl PeerFixture {
         let metadata = wire::RelayMetadata {
             ack_timing: timing,
             decoded_bytes: 0,
-            kind: RelayPayloadKind::Routed,
+            route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
             domain: nervix_models::DomainName::parse("test").assured("the fixture domain is valid"),
             relay: nervix_models::RelayName::parse("records").assured("the fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,

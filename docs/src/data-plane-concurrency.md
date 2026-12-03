@@ -393,6 +393,14 @@ schedule application that fences it) and replaces no routing generation, so no c
 destination that stays is interrupted, and a fan-out that already holds a withdrawn destination's
 channel delivers there and is answered as above.
 
+Each relay fan-out on a node owns one atomic publication of the message ranges it holds. The
+live table has one entry per admitted physical batch, bounded by the existing relay buffers and
+admitted deliveries. Copies in local consumer queues share that entry, which the last holder
+releases. The receiver publishes its range before it makes admission visible to the sender, so
+the sender can release its copy. During a `DROP` that removes the relay, departing consumers
+publish the returned ranges before releasing their holds. Relay destruction closes the live
+table and takes the returned ranges, so the report includes every batch captured by either step.
+
 Channel gates serialize encode, sequence assignment and dispatch for that channel only. Gate waits
 select cancellation, and transport admission retains its existing physical deadline. They do not
 serialize unrelated branches or peers. A subscription snapshot selects only live advertised peers,
@@ -923,6 +931,16 @@ work a command needs runs on the owner's data side, and the command is answered 
 completes, while the owner keeps answering its other commands. The owner never refuses that work to
 stay responsive either: the work still waits for capacity, and only the other commands stop waiting
 behind it.
+
+The schedule applies an emitter's flush reconfiguration through a watch channel that holds one
+policy per instance. The command completes when it publishes the policy, even during a long
+publish or force flush. An idle emitter wakes on a change and re-arms its cadence for buffered
+records. An emitter that was processing input reads the latest policy before buffering that input.
+The publish already underway keeps its records, prepared payloads and retry state.
+
+A materialized relay unit captures a row for release in its state task. The task serving the
+release request encodes that row on the bulk workers and asks the state task to confirm it before
+answering. The state task keeps applying input and handling requests while the encoding waits.
 
 New owners serve the two planes from separate tasks. A processor unit still serves both from one
 supervisor loop, which dispatches the unit's input to its branches and handles every
@@ -1623,23 +1641,23 @@ tests and the public relocated-generator contention scenario exercise this progr
 these async admission waits remain outside Deloxide's tracked locks.
 
 A generator task retains at most one decoded remote source generation, including its metadata and
-column admission charges. Optional retention first reserves the complete charge from the
-independent `state_read_cache` pool, whose capacity equals the relay pool's, then returns the
-snapshot's `state_read` charges. Both read pools have independent relay-sized capacity and are
-counted in the executor memory total. Decoded snapshots use `state_read` through installation or
-evaluation and dispatch, leaving relay admission available for the work that completes the read. A full
-cache pool returns the current complete read without caching or waiting for retention space;
-its transient state-read admission ends with that read. Each occurrence describes the currently selected owner again. Reuse
-requires the same owner, placement and complete sealed envelope: length, digest, revision, fence
-and branch generation. A revision alone cannot identify contents after restart or restore. A
-changed envelope drops the retained generation before replacement admission. Local routing,
-failed reads, paused domain time, a closed source gate and ending intake release that view. The
-cache is task-local and volatile; it adds no shared map, lock, waiter or publication protocol.
-An outstanding read shares the immutable snapshot and keeps its admission until that read ends;
-clearing the cache releases the cache's reference without revoking an admitted read.
-The public remote-generator regression and full-value authenticated transport test cover reuse
-and replacement. Deloxide reaches the existing sealing locks, but does not observe the task-local
-cache or async transport waits.
+column admission charges. Optional retention first reserves the complete charge from the independent
+`state_read_cache` pool, whose capacity equals the relay pool's, then returns the snapshot's
+`state_read` charges. Both read pools have independent relay-sized capacity and are counted in the
+executor memory total. Decoded snapshots use `state_read` until a state is built from them, or
+through evaluation and dispatch, leaving relay admission available for the work that completes the
+read. A full cache pool returns the current complete read without caching or waiting for retention
+space; its transient state-read admission ends with that read. Each occurrence describes the
+currently selected owner again. Reuse requires the same owner, placement and complete sealed
+envelope: length, digest, revision, fence and branch generation. A revision alone cannot identify
+contents after restart or restore. A changed envelope drops the retained generation before
+replacement admission. Local routing, failed reads, paused domain time, a closed source gate and
+ending intake release that view. The cache is task-local and volatile; it adds no shared map, lock,
+waiter or publication protocol. An outstanding read shares the immutable snapshot and keeps its
+admission until that read ends; clearing the cache releases the cache's reference without revoking
+an admitted read. The public remote-generator regression and full-value authenticated transport test
+cover reuse and replacement. Deloxide reaches the existing sealing locks, but does not observe the
+task-local cache or async transport waits.
 
 Kafka offset catch-up checks the revision before retaining or encoding a checkpoint. Its table
 retains the optional explicit-start generation. First initialization publishes its
@@ -2031,6 +2049,11 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    lifecycle as a released slot, and answers with the key's lifetime and the descriptor of each
    checkpoint. Batches the branch held for `REQUIRED WAIT` are refused, since their
    acknowledgements cannot move between nodes. A materialized holder answers with the key's row.
+   The request encodes a captured row outside the holder's state loop. Before sending the encoded
+   row, the state task checks the current row. If the partition expired, evicted or forgot the row, the
+   request finds it absent. If the row or its origin has changed, the request encodes the current
+   capture. The holder refreshes the row's retention when it confirms the release. Stopping the
+   state task or retiring its transition ends its outstanding encoding waits.
 3. A processor claimant fetches each checkpoint through `FetchStateCheckpoint` on the bulk pool,
    writes it under its own placement as the placement's newest revision, and builds the branch as
    a restored lifetime with the holder's incarnation. The build reopens the branch's retained state
@@ -3072,8 +3095,10 @@ build records one diagnostic selection in its evidence whichever selection runs 
 runs in every selection unless the inventory names the selections that run it. Each selection runs
 the Postgres and MongoDB pool wait scenarios in a dedicated invocation. Two emitters share one
 connection. The queued emitter's status shows the wait, and its metrics record how long it lasted.
-The MongoDB scenarios reach the filesystem executor's tracked admission and drain fences. The pool
-registry, driver checkouts and database locks are outside the detector's tracked surface.
+The MongoDB scenarios reach the blocking dispatch's tracked queued-work lock in
+`crates/execution/src/blocking.rs` when the node constructs the shared client's native driver as an
+ordinary blocking call. The pool registry, driver checkouts and database locks are outside the
+detector's tracked surface.
 
 The stress selection runs every probe, conformance check and owner test of the active-only
 selection, its `stress-scenarios` invocation of the one- and three-node lifecycle scenarios tagged
@@ -3353,12 +3378,14 @@ observations and transport waits remain outside Deloxide; the public outcomes an
 state-machine regressions cover the retention decision. No synchronization protocol or memory
 ordering changes at this boundary.
 
-The MongoDB client-identity workloads reach the filesystem executor's tracked class-queue fences
-while preparing a private combined PEM and constructing native TLS on one- and three-node
-clusters. Active, order-analysis and lifecycle-stress selections use the real mutual-TLS server,
-require an identity-equipped client to write, and require its CA-only control to fail. Both
-callbacks run outside the queue fence; driver-internal locks, certificate I/O and network waits
-remain outside Deloxide's observation. All four diagnostic lanes apply to these lifecycle jobs;
+The MongoDB client-identity workloads prepare a private combined PEM and construct native TLS as
+two ordinary blocking calls on one- and three-node clusters. Each call reaches the blocking
+dispatch's tracked queued-work lock in `crates/execution/src/blocking.rs`, under which the queued
+job is taken exactly once: by a blocking thread, or back by a caller that stops waiting. Active,
+order-analysis and lifecycle-stress selections use the real mutual-TLS server, require an
+identity-equipped client to write, and require its CA-only control to fail. Both callbacks run
+after that lock is released; driver-internal locks, certificate I/O and network waits remain
+outside Deloxide's observation. All four diagnostic lanes apply to these lifecycle jobs;
 restore stress retains its existing selection. The jobs add no synchronization or memory-ordering
 protocol of their own, so they add no Shuttle or Loom model.
 
@@ -3930,6 +3957,7 @@ A family of names means each member runs independently through the recipe.
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
 | Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
+| Restores beside each other (`src/runtime/window_state/restore_tests.rs` and `src/runtime/state_replication/unit_restore_tests.rs`) | `shuttle_windows_restored_beside_each_other_all_end` restores three windows, and `shuttle_relays_prepared_beside_each_other_all_end` prepares two relays of two units each, in a state-read class that holds one window or one unit. Whichever takes room first, every window and every unit restores whole and every charge is returned: no restore waits for room of the class while it holds part of it. The first check fails under a window that takes each section's share as it opens the section, and the second under a prepared unit that keeps the room it was opened in. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
 | Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
 | Client emitter budget (`src/runtime/client_emitter_shuttle_tests.rs`) | `shuttle_competing_consumer_grants_never_exceed_the_node_budget`, `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` and `shuttle_publish_cancellation_and_ack_race_release_one_reservation` keep grants within the node budget and release each retained delivery and reservation once. `shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns` races a release against a reservation that finds the budget full: the reservation registers for the change before it reads the budget, so the release wakes it and it takes the bytes. |

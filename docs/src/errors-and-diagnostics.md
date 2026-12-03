@@ -109,9 +109,10 @@ input.
 MongoDB TLS preparation retains `MongoDbTlsError` beneath the client-initialization context
 and preserves filesystem, executor and native driver causes. Its contexts name the operation and
 certificate/key role without copying PEM contents or configured paths into diagnostic text.
-Native client construction uses filesystem-worker admission before the driver reads or parses
-TLS files. Admission/cancellation stays an initialization failure; a native TLS refusal retains
-the driver's typed cause beneath its configuration context.
+Native client construction is an ordinary blocking call through the node's executor, charged
+before the driver reads or parses TLS files. A refused charge, a failed dispatch or a cancellation
+stays an initialization failure; a native TLS refusal retains the driver's typed cause beneath its
+configuration context.
 Explicit files combined with `tls=false` fail offline under the value-free `addr` key context.
 The registry's `ConnectorDeclarationIssue::MongoDbFieldName` refuses a NUL byte in a mapped BSON
 key at CREATE and ALTER; its debug-formatted key escapes control characters in the diagnostic.
@@ -320,11 +321,16 @@ holds nothing of that class; an open that outgrows its share gives everything ba
 container again within the share it needed. A container another node transferred, whole in memory,
 declares exactly that share, which its open takes first; it then takes the container and its
 decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
-memory. Memory pressure therefore delays a snapshot's read and never fails it or becomes absent or
-corrupt state. The admission failure left is a share larger than its whole class,
-`AdmissionError::ExceedsBudget` beneath `MaterializedSnapshotError::Admission`. A decoder that draws
-from the share of an operation such as a backup's capture or a restore's conversion reports a
-shortfall, which that operation gives everything back for and waits on.
+memory. A stored window's input and argument sections declare their shares the same way, and the
+window takes both as one charge before it opens either section. Memory pressure therefore delays a
+snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
+a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath
+`MaterializedSnapshotError::Admission`, or beneath `WindowSnapshotError::Admission` for a window's
+whole share. A processor whose window the node's state-read memory could never hold logs that
+refusal beneath `WindowProcessorError::RestoreSnapshotEntry` at every restore attempt, and takes no
+input until the pool is large enough; a state inspection of the window answers `reply_too_large`. A
+decoder that draws from the share of an operation such as a backup's capture or a restore's
+conversion reports a shortfall, which that operation gives everything back for and waits on.
 
 Interconnect rkyv decoders take the room their decoding needs together with the encoded input,
 as one charge waited for while the decoder holds nothing else of the class. Their local reports
@@ -1077,12 +1083,20 @@ is `FeatureUnsupported`. Building the storage HTTP client or an OpenDAL operatio
 `Unexpected`, with the underlying error retained as its source. Those failures enter the existing
 emitter failure and retry path; they do not release a staged record's acknowledgement before commit.
 
+The RabbitMQ connector names itself in every failure by the keyword `ConnectorKind` declares for it,
+`RABBITMQ`, and a queue or an exchange by its entity's phrase, as in `RABBITMQ QUEUE 'orders' does
+not exist`. The text of an elapsed deadline names its step without the connector, which the context
+above it names, as in `the AMQP handshake with the broker did not finish within connect_timeout_ms
+1s`.
+
 A RabbitMQ connection that fails is a `RabbitMqConnectError`, owned by the connector's connection
 module: an invalid address, with the address owner's typed reason beneath it, such as an address
 that names no host or port 0; an invalid CA file; an incomplete client identity; a client
 certificate or private key file that cannot be read, keeping the connector contract's file failure
 beneath it, or that holds no PEM certificate or key, naming which; a lookup failure that keeps the
-resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection; a socket the
+resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection, keeping why each
+address it tried took none as a typed attachment, the error the system returned or the share of the
+budget it did not answer within; a socket the
 node could not hold the second handle on that ends an unopened connection; a failed or overdue TLS
 handshake; a broker that refused the TLS session, carrying the TLS alert it sent as a typed field
 whether that alert ended the handshake or, under TLS 1.3, the first read of the AMQP handshake; a
@@ -1093,7 +1107,9 @@ CREATE-time check of the same address keeps the same typed reason beneath the cl
 reported beneath the ingestor's or emitter's own context for that step, with the elapsed deadline as its
 typed cause and its text leading the report. A handshake or a channel step the broker ended with an
 answer, by closing the connection or the channel, keeps that answer, a `BrokerAnswer` with its reply
-code and text, as the typed cause beneath the step. The ingestor keeps these beneath its connect and
+code and text, as the typed cause beneath the step. A step no broker answered, such as one its
+connection was lost under, keeps Lapin's error, typed, as the attachment that leads its report, so
+the step's own context stays the deepest cause. The ingestor keeps these beneath its connect and
 resume contexts, so `DESCRIBE INGESTOR` shows the deepest cause, such as the resolver's own lookup
 error, the deadline that ran out or the broker's answer. The emitter changes them into a
 configuration failure for an invalid address, CA file, client identity or deadline key and an
@@ -1115,8 +1131,10 @@ and an answer that decides nothing stays its `RabbitMqQueueIngestorError::Consum
 answered with 404 keeps `MissingExternalEntity` beneath its misconfigured write, naming the exchange.
 A resume or a write the broker answered carries the reply code as its external code.
 
-RabbitMQ consumption keeps a failed Lapin receive, ACK or NACK as the typed cause beneath
-`RabbitMqQueueIngestorError`; the host reports that chain through its ordinary ingestor-failure boundary.
+RabbitMQ consumption keeps the typed cause of a failed receive, ACK or NACK beneath
+`RabbitMqQueueIngestorError`: the broker's answer, a `BrokerAnswer`, where the broker closed the
+channel or the connection, as every other step of the crate keeps it, and Lapin's error where no
+broker answered. The host reports that chain through its ordinary ingestor-failure boundary.
 A requested batch deadline that cannot be represented is `RabbitMqQueueIngestorError::BatchDeadline`.
 If a stream failure or invalid deadline follows gathered deliveries, the reader hands those
 deliveries to the host before reporting the deferred failure on its next read. A parallel
@@ -1134,25 +1152,34 @@ close with 403 or 404 fails the attempt as a misconfiguration, which the emitter
 policy's `MAX`. Any other close, a
 lost connection, and a close whose reason never arrives fail the attempt as an infrastructure
 failure, which the emitter retries on its backoff. A write the broker answered keeps that
-`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RabbitMQ answered 403:
-ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`.
+`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RABBITMQ answered 403:
+ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`. A write no
+broker answered, such as one whose connection was lost, keeps Lapin's error, typed, as the
+attachment `DESCRIBE EMITTER` shows.
 
 A message the broker returns unrouted under `MANDATORY`, carried by a publisher confirm under `ACK` or
 before the round trip that ends a `NO ACK` write, is a record rejection with class `refused` and
-operation `publish` whose message names the broker's reply code and text, such as `rabbitmq
-returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer than an AMQP
+operation `publish` whose message is a `RabbitMqRecordError` naming the broker's reply code and text,
+such as `RABBITMQ returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer
+than an AMQP
 short string carries is a `RabbitMqRecordError` keeping the driver's `ShortStringError` as its
 source and the key's length as a typed field, and becomes the same kind of rejection before the
 message is written. A return the emitter cannot attribute to a message of its write fails the
 attempt instead, because no record can be named as unrouted. Under `ACK`, returns are attributed
-across the bounded confirmation window rather than to the confirm carrying them. An unmatched
-return keeps its reply code and text in `RabbitMqConfirmationError`; a nack or disabled confirms
-uses that same typed owning context. No payload is included. An incomplete mandatory attribution
-is an infrastructure failure, including during size-refusal recovery, so an unresolved positive
-answer cannot disappear when the publisher replaces its channel. An emitter whose passive check
+across the bounded confirmation window rather than to the confirm carrying them. The RabbitMQ
+emitter's own write failures are `RabbitMqWriteError`: an unmatched return in either mode, keeping
+its reply code and text and attaching the code as the write's external code; a nack; disabled
+confirms; an incomplete mandatory attribution; a channel the broker closed for a size refusal before
+it confirmed a message written ahead of the refused one; and an exchange record without the routing
+key its `ROUTING KEY` computes, which is a misconfigured write. Each leads its report with its own text, and none includes a payload. An
+incomplete mandatory attribution is an infrastructure failure, including during size-refusal
+recovery, so an unresolved positive answer cannot disappear when the publisher replaces its channel.
+A confirmation window that stopped waiting keeps the window's `ConfirmationWindowError` as its typed
+cause and leads with the window's own text, such as `the broker did not answer within ACK TIMEOUT
+30s`, as every brokered emitter does. An emitter whose passive check
 finds no queue or exchange fails its verification with `EntityVerificationError::Missing`, naming it
 and keeping the broker's `NOT_FOUND` answer, a `BrokerAnswer`, as its typed cause; `DESCRIBE EMITTER`
-shows it as `RabbitMQ queue '<name>' does not exist` or `RabbitMQ exchange '<name>' does not exist`
+shows it as `RABBITMQ QUEUE '<name>' does not exist` or `RABBITMQ EXCHANGE '<name>' does not exist`
 on its `misconfigured:` line. A check that runs out of `connect_timeout_ms`, or that the connection
 fails, decides nothing and is retried on the emitter's backoff, and `DESCRIBE EMITTER` shows it with
 its cause.
@@ -2359,6 +2386,11 @@ report. The route may inspect the eligible original input, its captured material
 snapshot, and an all-optional `partial_output` of construction completed before failure. An error
 handler whose own construction fails does not recursively invoke itself.
 
+A failed window result counts as one error with operation `window`. The output route's own rules
+see it first. They receive no original input row because the calculation used several readings.
+A reading refused before it enters the window produces its own error. An oversized reading is
+a `limit` error and a failed aggregate argument is an `evaluation` error.
+
 Every error has one of eleven classes, a fixed tree that users cannot extend. `MessageErrorClass`
 in the vocabulary is that tree, `MessageErrorClass::group` names the half a class belongs to,
 beneath the root `ANY`, and `MessageErrorClass::refines` names the class a class beneath another
@@ -2384,6 +2416,8 @@ What each failure gets:
 | Failure | Class |
 | --- | --- |
 | An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| A window result's calculation fails, for example by dividing by zero | `evaluation` |
+| Nervix cannot build the output row or batch of a window result | `internal` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
@@ -2637,10 +2671,15 @@ undoes the documents the server applied, so the retry carries only the rest. An 
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
-retries, whatever code tonic reports for it. An answered status other than `INVALID_ARGUMENT`,
-`RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
-failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
-`misconfigured:` line.
+retries, whatever code tonic reports for it. An answered status, over either OTLP transport, takes
+the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
+nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
+the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
+EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
+record with the status as its code, a `destination_limit` one for `413`. A refusal of a request of
+several records names none of them, so the emitter divides the request into one request for each
+record, and only a record the receiver refuses alone is rejected; a `413` for several records is
+instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
 
 The Sentry emitter classifies an answer that did not take its envelope once, where its status still
 has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity

@@ -1,7 +1,15 @@
+//! Checks of the TLS options a MongoDB client's driver receives and of the private identity file
+//! it reads, through the production configuration and client owners.
+//!
 //! Layer: test harness.
-//! - **Owns.** TLS option preservation, private identity preparation and shared client lifetime evidence.
-//! - **Depends on.** The production MongoDB configuration and client owners.
-//! - **Must not know.** Cluster state, resources or graph execution.
+//! - **Owns.** The driver's TLS options a client's files leave in place or replace, the refusals of
+//!   files beside `tls=false` and of an incomplete identity, the identity file's lifetime across
+//!   the shared client's handles, the causes a failed preparation or a refused CA file keep, and
+//!   the executor the client's construction runs on.
+//! - **Depends on.** The production MongoDB configuration and client owners, the connector
+//!   contract's pooled-client host, the node's executor, vocabulary values, the `mongodb` driver's
+//!   TLS options, `meticulous`, `rcgen` for a self-signed identity and `tempfile`'s directories.
+//! - **Must not know.** Cluster state, resources, a reachable server or graph execution.
 
 #![cfg_attr(
     nervix_lint,
@@ -161,7 +169,7 @@ async fn combined_identity_lives_until_the_last_shared_client_is_dropped() {
     assert_eq!(
         executor.ordinary_blocking().submitted,
         before + 1,
-        "the native constructor reads and parses TLS files on the filesystem executor"
+        "the native constructor reads and parses TLS files in one ordinary blocking call"
     );
     let retained = client.clone();
     drop(client);
@@ -220,7 +228,7 @@ async fn an_explicit_ca_enables_tls_when_the_url_does_not_select_a_mode() {
 }
 
 #[nervix_primitives::test]
-async fn native_tls_file_refusal_retains_its_driver_cause_after_worker_admission() {
+async fn native_tls_file_refusal_retains_its_driver_cause_from_its_blocking_call() {
     let executor = executor();
     let directory = tempfile::tempdir().assured("test directory is available");
     let missing = directory.path().join("missing-ca.pem");
@@ -243,7 +251,7 @@ async fn native_tls_file_refusal_retains_its_driver_cause_after_worker_admission
     assert_eq!(
         executor.ordinary_blocking().submitted,
         1,
-        "CA-only native construction also runs on the filesystem executor"
+        "CA-only native construction also runs as one ordinary blocking call"
     );
 }
 

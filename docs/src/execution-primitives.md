@@ -449,7 +449,8 @@ class frees until it is satisfied, so a charge waiting behind room its own opera
 wait forever. Three tools keep every wait to a moment when the operation holds nothing of the class:
 
 - An operation that knows its working set takes it as one charge and splits it
-  (`Reservation::split`).
+  (`Reservation::split`). A stored window's restore reads in place what the rows of its input and
+  argument sections keep, and takes both as one state-read charge before it opens either section.
 - An operation of several steps, each charging on its own, runs within an allowance
   (`Executor::within_allowance`): it waits once, while it holds nothing, for a share of the class,
   and draws every charge of that class from the share through the executor the allowance returns.
@@ -473,6 +474,12 @@ such as a compilation whose library keeps the code it generates or a storage job
 its caller already holds, takes the admission token instead (`Executor::reserve_admission`, one byte,
 `ADMISSION_TOKEN_BYTES`): the least charge that still waits in its class's order, which a charge of
 no bytes never does.
+
+Work whose parts may together need more than a class holds finishes one part, and gives back the
+room that part took, before the next part waits. A node that starts a materialized relay with
+several units opens each unit's stored rows, builds the unit's state from them, which returns the
+state-read memory they were opened in, and only then opens the next unit's. The relay still starts
+whole: its units' states are published together once every one of them is built.
 
 An operation that holds several classes takes them in one order: state-read and restore metadata
 before bulk, and before a bulk stream's receive window (`BulkWindow`) and stream slot, which an open

@@ -87,7 +87,7 @@ that fills one cannot take what another class needs.
 | `management` | `--execution-management-memory-bytes` | 1/128 | 272 KiB | 8 MiB | Management messages, licensing exchanges and small storage jobs |
 | `commands` | `--execution-commands-memory-bytes` | 1/32 | 24 MiB | 24 MiB | Consensus commands and replication batches |
 | `relay` | `--execution-relay-memory-bytes` | 1/16 | | 192 MiB | Relay batches being encoded, decoded and delivered |
-| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, and what a state read keeps between pages |
+| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, windows that reopen, and what a state read keeps between pages |
 | `state_read_cache` | `--execution-state-read-cache-memory-bytes` | The relay pool | | The relay pool | Retained materialized source views |
 | `bulk` | `--execution-bulk-memory-bytes` | 1/32 | 32 MiB | 32 MiB | Whole transfers and large reads, such as resource archives and snapshots |
 | `bulk_window` | `--execution-bulk-window-memory-bytes` | 1/64 | 16 MiB | 16 MiB | The receive window of every open bulk stream |
@@ -96,6 +96,12 @@ that fills one cannot take what another class needs.
 
 A pool holds at most 4,294,967,295 bytes. A derived pool stops there, and a larger explicit value
 refuses the start.
+
+The `state_read` pool holds at least the largest window one branch keeps and the largest partition
+of a materialized relay, as each reopens them after a restart or a move: about twice the bytes of
+the rows' columns, and up to about a kilobyte for each row. A window's columns include the values
+its aggregates read. Windows and partitions that reopen together take turns, so it need not hold
+more than one of them at a time.
 [Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
 explains what each class admits.
 

@@ -1134,6 +1134,12 @@ For fan-out, the source encodes an Arrow batch once and shares those immutable e
 destinations and transport retries. Delivery metadata, admission state, and attached record
 acknowledgements remain specific to each destination channel.
 
+Each admitted relay batch occupies a range of message positions under its originating relay
+instance's ID. Runtime fan-out sends the ID and first position to each destination. When a delivery
+splits to fit a peer's receive bounds, each piece keeps its position in that range. The receiver uses
+the number of rows to recover the piece's span. The DROP report collects these spans and counts their
+union, so different copies and different splits of a message contribute once.
+
 A destination receives one consumer delivery for a relay batch even when it runs both consumers of
 that batch's partition and consumers shared by all partitions. Its local fan-out selects both from
 one registration snapshot, so attached acknowledgement shares match those deliveries. A processor

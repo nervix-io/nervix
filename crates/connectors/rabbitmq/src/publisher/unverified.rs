@@ -40,7 +40,7 @@ use nervix_connector::{
 };
 use nervix_models::RABBITMQ_REPLY_CODES;
 
-use super::{RABBITMQ, RabbitMqChannel, RabbitMqDestination};
+use super::{RabbitMqChannel, RabbitMqDestination};
 use crate::{
     answer::BrokerAnswer,
     channel_closure::ChannelClosures,
@@ -75,13 +75,13 @@ impl UnverifiedChannel {
         let closures = ChannelClosures::listen(opening.connection());
         let channel = opening
             .within_budget(
-                "opening the RabbitMQ publishing channel",
+                "opening the publishing channel",
                 RabbitMqChannel::open_channel(opening.connection(), mode),
             )
             .await
             .map_err(|failure| {
                 failure.beneath(EmitterOpenError::Initialize {
-                    connector: RABBITMQ,
+                    connector: crate::CONNECTOR.keyword(),
                 })
             })?;
         Ok(Self {
@@ -106,7 +106,7 @@ impl UnverifiedChannel {
             RabbitMqDestination::Queue(queue) => {
                 let declared = opening
                     .within_budget(
-                        "checking the RabbitMQ queue",
+                        "checking the queue",
                         channel.queue_declare(
                             queue.as_str().into(),
                             QueueDeclareOptions {
@@ -123,7 +123,7 @@ impl UnverifiedChannel {
                 // A passive declaration only looks the exchange up, so the broker reads no type.
                 opening
                     .within_budget(
-                        "checking the RabbitMQ exchange",
+                        "checking the exchange",
                         channel.exchange_declare(
                             exchange.as_str().into(),
                             ExchangeKind::Direct,

@@ -24,7 +24,7 @@ fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
             channel_incarnation: [93; 16],
             sequence,
         },
-        kind: RelayPayloadKind::Routed,
+        route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
         domain: DomainName::parse("progress").expect("the fixture domain is valid"),
         relay: RelayName::parse("records").expect("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,

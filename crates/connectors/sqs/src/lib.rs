@@ -1,8 +1,9 @@
-//! SqsQueueIngestor, SqsQueueEmitter connector entities.
+//! Amazon SQS queue ingestor and emitter implementations.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The public queue connector implementation surface.
-//! - **Depends on.** The connector contract, vocabulary values and its own driver stack.
+//! - **Owns.** The concrete queue connectors and the public entry point for checking SQS client
+//!   configuration before the host stores it.
+//! - **Depends on.** The connector contract, vocabulary values and the AWS SQS SDK.
 //! - **Must not know.** Graph routing, registry state, placement or other connector engines.
 
 #![cfg_attr(
