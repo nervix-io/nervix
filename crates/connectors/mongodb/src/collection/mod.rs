@@ -27,9 +27,7 @@
 //! Current boundary violations: a write looks its collection up itself, at its start, where the
 //! connector contract checks a provisioned entity through `verify_entity` after a ready resume, and
 //! a missing collection fails that write with a printable reason rather than the typed
-//! `MissingExternalEntity` that would name it. The client's last handle deletes its private
-//! identity file with a synchronous file deletion on the asynchronous task that lets it go, where
-//! the node's bounded executor owns blocking work.
+//! `MissingExternalEntity` that would name it.
 
 #![cfg_attr(
     nervix_lint,
@@ -92,10 +90,12 @@ use nervix_models::{
     FieldPath, MONGODB_MAX_DOCUMENT_BYTES, MongoDbCollectionName, Timestamp,
 };
 use nervix_primitives::{sync::Arc, time::Instant};
-use tempfile::NamedTempFile;
 use tracing::{debug, trace};
 
-use crate::{offline_config::MongoDbClientConfiguration, tls_identity::PreparedMongoDbClient};
+use crate::{
+    offline_config::MongoDbClientConfiguration,
+    tls_identity::{MongoDbIdentity, PreparedMongoDbClient},
+};
 
 const MONGODB: &str = "mongodb";
 
@@ -137,9 +137,9 @@ pub struct MongoDbClient(Arc<MongoDbClientInner>);
 
 struct MongoDbClientInner {
     driver: DriverClient,
-    /// Every client handle retains this client's private combined identity file; its final drop
-    /// removes the file together with the native client.
-    _identity: Option<NamedTempFile>,
+    /// Every handle retains the private combined identity. The final drop releases it for
+    /// removal through the node's executor.
+    _identity: Option<MongoDbIdentity>,
 }
 
 /// The node's shared client is the pooled client of a MongoDB `CLIENT`, which the host opens once

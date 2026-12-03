@@ -1269,6 +1269,8 @@ impl Runtime {
         self.inner.restored_materialized_stream_states.clear();
         self.inner.replicated_window_processor_states.clear();
         self.inner.replicated_branch_aggregated_states.clear();
+        self.publish_stop_step(RuntimeStopStep::BlockingCleanups);
+        self.inner.executor.wait_for_blocking_cleanups().await;
         self.publish_stop_step(RuntimeStopStep::Stopped);
     }
 
