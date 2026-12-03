@@ -531,7 +531,7 @@ Feature: MQTT emission
       """
     Then within "30s" DESCRIBE EMITTER "refused" on the leader node contains
       """
-      misconfigured: mqtt publish failed: v5 pub<answer> returned non-success reason: NotAuthorized
+      misconfigured: MQTT publish failed: v5 pub<answer> returned non-success reason: NotAuthorized
       """
     And within "30s" DESCRIBE EMITTER "refused" on the leader node contains
       """

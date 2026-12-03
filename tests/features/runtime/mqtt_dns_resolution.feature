@@ -196,7 +196,7 @@ Feature: MQTT name resolution
       """
     And within "30s" DESCRIBE EMITTER "mqtt_out" on the leader node contains
       """
-      resolving MQTT host 'mqtt.nervix.test' failed
+      MQTT broker name lookup failed: resolving 'mqtt.nervix.test' failed
       """
     When the DNS fixture answers "mqtt.nervix.test" with addresses "127.0.5.2"
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -280,7 +280,7 @@ Feature: MQTT name resolution
       """
     Then within "30s" DESCRIBE EMITTER "mqtt_boundary" on the leader node contains
       """
-      resolving MQTT host 'mqtt.nervix.test' failed: the name does not exist
+      MQTT broker name lookup failed: resolving 'mqtt.nervix.test' failed: the name does not exist
       """
     And within "2s" Kafka consumer group "mqtt_dns_boundary_group_{{test_id}}" next offset for topic "mqtt_dns_boundary_in_{{test_id}}" partition 0 is "below 1"
     When the DNS fixture answers "mqtt.nervix.test" with addresses "127.0.5.2"

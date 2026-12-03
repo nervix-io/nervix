@@ -44,7 +44,7 @@ use error_stack::Report;
 use nervix_dns::{
     DnsLookupError, DnsLookupFailure, DnsLookupReport, DnsResolver, LookupShare, OperationBudget,
 };
-use nervix_models::{ConnectorOutcome, MqttConnectRefusal};
+use nervix_models::{ConnectorKind, ConnectorOutcome, MqttConnectRefusal};
 use nervix_primitives::{net::TcpStream, time::timeout};
 use rumqttc::{ConnectReturnCode, ConnectionError, MqttOptions, NetworkOptions};
 use thiserror::Error;
@@ -55,7 +55,7 @@ pub enum MqttConnectionError {
     #[error("the MQTT driver asked to dial '{authority}', whose port is not a number")]
     InvalidPort { authority: String },
     /// The broker host did not resolve through the node resolver.
-    #[error("resolving MQTT host '{host}' failed: {failure}")]
+    #[error("{connector} broker name lookup failed", connector = ConnectorKind::Mqtt)]
     Resolve {
         host: String,
         failure: DnsLookupFailure,
