@@ -3267,6 +3267,9 @@ ordinary backoff, capped at `MAX`. See the [shared back-off hint rules](connecto
 
 ### OTEL
 
+See [OTEL export outcomes](#otel-export-outcomes) for how the receiver's answer affects one record
+or a request that contains several records.
+
 #### OTEL LOGS
 
 <!-- connector-matrix:emit-otel-logs:start -->
@@ -3562,34 +3565,33 @@ already answered, never sends them again, and never regroups the kept records wi
 arrived later. A receiver therefore sees a duplicate only as a repeat of a request it may already
 hold.
 
-Connection failures, timeouts, lost responses, HTTP `429` and `5xx`, and the gRPC codes the OTLP
-specification lets a client retry — `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`,
-`ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and `DATA_LOSS` — retry with backpressure.
-`Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. Bad IDs, enum strings,
-severity values, numeric ranges, or histogram shapes reject only the affected record through the
-error arms.
+#### OTEL export outcomes
 
-HTTP `400` and gRPC `INVALID_ARGUMENT` refuse what the request carries. A request of one record
-rejects it: the record follows the error arms as a `refused` error of the `publish` operation, with
-the status as `error.external_code`. The receiver's answer to a request of several records names
-none of them, so Nervix sends the records again one at a time, at once and ahead of the requests
-after it, each with the request's resource, scope and observed timestamp. Only a record the
-receiver refuses on its own is rejected; the others are delivered.
+The receiver's answer can affect one record or the whole request, depending on the status and how
+many records the request contains.
 
-HTTP `401`, `403` and `404`, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND` and
-`UNIMPLEMENTED`, and any other status that is neither a server error nor named above refuse the
-client as it is configured. Nervix keeps the records and does not hand them to the error arms:
-`DESCRIBE EMITTER` reports `misconfigured:` with the status, and each retry waits the retry
-policy's `MAX`, until the receiver takes the request or `GIVE UP AFTER` passes. HTTP
-`413 Payload Too Large` for a request of one record rejects that record as `destination_limit`. For
-a request of several records it is such a misconfiguration, and its reason names the emitter's
-`BATCH MAX SIZE`: declare `BATCH` with a `MAX SIZE` the receiver takes. gRPC has no such status; a
-gRPC receiver answers an oversized message with `RESOURCE_EXHAUSTED`, which retries. OTLP
-`partial_success` cannot be retried safely: Nervix acknowledges every record and logs a warning, so
-records rejected by the receiver in that response are lost.
-For a local conversion failure, the rejected record identifies its `otel.<key>` field and gives a
-bounded reason without quoting that field's value. The conversion cause stays in the connector's
-internal report; the failure does not reject other records in the request.
+| Receiver answer or connection result | What happens to the records |
+| --- | --- |
+| Connection failure, timeout, lost response, HTTP `429` or `5xx`, or gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` or `DATA_LOSS` | Nervix retries the request with backpressure. HTTP `Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. |
+| HTTP `400` or gRPC `INVALID_ARGUMENT`, one record | The record follows the error arms as a `refused` error of the `publish` operation. `error.external_code` holds the status. |
+| HTTP `400` or gRPC `INVALID_ARGUMENT`, several records | Nervix sends each record again on its own, immediately and ahead of later requests. Each request keeps the original resource, scope and observed timestamp. The receiver's answer to each separate request determines what happens to that record. |
+| HTTP `413 Payload Too Large`, one record | Nervix rejects the record as `destination_limit` with `error.external_code` set to `413`. |
+| HTTP `413 Payload Too Large`, several records | Nervix keeps the request for retry and reports a misconfiguration that names the emitter's `BATCH MAX SIZE`. Declare `BATCH` with a `MAX SIZE` the receiver accepts. |
+| HTTP `401`, `403` or `404`, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND` or `UNIMPLEMENTED`, or any other non-success status | Nervix keeps the request for retry and reports a misconfiguration. |
+
+For a misconfiguration, `DESCRIBE EMITTER` reports `misconfigured:` with the status. Each retry
+waits the retry policy's `MAX` until the receiver accepts the request or `GIVE UP AFTER` passes.
+An oversized request reported by gRPC as `RESOURCE_EXHAUSTED` follows the retry rule in the first
+row.
+
+An OTLP `partial_success` response can include records the receiver already accepted. Nervix
+acknowledges the whole request and logs a warning. Records the receiver rejected in that response
+are lost.
+
+Local conversion failures such as bad IDs, enum strings, severity values, numeric ranges or
+histogram shapes reject only the affected record through the error arms. The failure identifies
+its `otel.<key>` field and gives a bounded reason without quoting its value. The conversion cause
+stays in the connector's internal report.
 
 ### ClickHouse
 
