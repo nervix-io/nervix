@@ -2524,7 +2524,7 @@ client's request queue apply at `QOS 0`.
 | What the emitter met | Outcome | What the emitter does |
 | --- | --- | --- |
 | A `CONNACK` that refuses the client's setup: `ProtocolError` (130), `UnsupportedProtocolVersion` (132), `ClientIdentifierNotValid` (133), `BadUserNamePassword` (134), `NotAuthorized` (135), `Banned` (138) or `BadAuthenticationMethod` (140) | Misconfigured | Keeps its records, shows the refusal on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as ``Connection refused, return code: `BadUserNamePassword` ``, and connects again after its `RETRY POLICY`'s `MAX`, from the first refusal |
-| A `PUBACK` or `PUBREC` with `NotAuthorized` (135) | Misconfigured | Keeps the record pending, shows the answer on its `misconfigured:` line, such as `mqtt publish failed: v5 puback returned non-success reason: NotAuthorized`, and publishes it again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A `PUBACK` or `PUBREC` with `NotAuthorized` (135) | Misconfigured | Keeps the record pending, shows the answer on its `misconfigured:` line, such as `MQTT publish failed: v5 puback returned non-success reason: NotAuthorized`, and publishes it again after its `RETRY POLICY`'s `MAX`, from the first failure |
 | A `PUBACK` or `PUBREC` with `TopicNameInvalid` (144) or `PayloadFormatInvalid` (153) | Record rejection | Rejects that record through the error arms, as a `refused` error of the `publish` operation with the code as `error.external_code`, such as `144`, and keeps publishing the write's other records |
 | A `CONNACK` that refuses for now: `ServerUnavailable` (136), `ServerBusy` (137), `QuotaExceeded` (151) or `ConnectionRateExceeded` (159) | Transient | Keeps its records, shows the refusal on its `transient error:` line and connects again on its `RETRY POLICY`'s backoff |
 | A `PUBACK` or `PUBREC` with `QuotaExceeded` (151), or a publish the client fails because the broker resumed no session after a reconnect (`SessionReset`) | Transient | Keeps the record pending and publishes it again on its `RETRY POLICY`'s backoff |
@@ -4143,6 +4143,10 @@ before any document is sent: every row stays unresolved and is written again on 
 as the emitter's [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle) until the collection exists. The lookup and the write are
 separate commands, so a collection dropped between them can be created again by the write, as
 MongoDB creates a missing collection on its first insert.
+
+If an emitter must wait for a connection for either command, `DESCRIBE EMITTER` shows `WAITING`
+and names the shared client. When the driver hands over a connection, the wait clears even if the
+command is still running. See [Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
 
 Every write is unordered, and MongoDB's answer to a write says what became of its documents even
 when the write fails, so no separate isolation pass is needed. A document the server applied is

@@ -110,8 +110,11 @@ status: WAITING
 detail: waiting for a connection from client 'postgres_main' for 3s
 ```
 
-A MongoDB write waits for a connection inside its driver, which reports no waiting state, so
-`DESCRIBE EMITTER` never shows that wait as `WAITING`.
+MongoDB emitters report `WAITING` while the driver's checkout for a collection lookup, insert or
+bulk write remains pending. A checkout can wait briefly even when the pool has spare capacity.
+The status clears when the checkout succeeds, fails or is cancelled. Time spent selecting a server
+or waiting for the reply to a command is outside this measurement. Completed waits contribute to
+`nervix_emitter_pool_waits_total` and `nervix_emitter_pool_wait_seconds_total` for that emitter.
 
 An acquisition timeout, an inability to connect, or the loss of a connection is an infrastructure
 failure instead, and follows the emitter's existing retry policy and general-error reporting.

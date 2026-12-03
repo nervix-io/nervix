@@ -238,10 +238,7 @@ Feature: Kafka ingestor domain pacing
       ALTER KAFKA TOPIC INGESTOR stalled_ingestor
         SET DECODE USING resume_codec;
       """
-    Then within "30s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_running" with labels eventually reaches at least 1
-      """
-      class="connector_storage"
-      """
+    Then within "30s" node "{{kafka_owner}}" sees at least 1 connector calls running
     When http payload is posted to host "control-{{test_id}}.example.com" path "/events"
       """
       {"seq":42}

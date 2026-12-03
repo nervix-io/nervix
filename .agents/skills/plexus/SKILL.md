@@ -84,6 +84,9 @@ permissions first: while the broker has no such queue or exchange, or refuses th
 For connector-specific event counts, including Redis publishes with no subscribers, read
 [Connector-declared events](../../../docs/src/metrics-and-observability.md#connector-declared-events)
 and the entity's generated capability reference before interpreting delivery.
+For connector calls waiting on a node, read
+[Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
+before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),

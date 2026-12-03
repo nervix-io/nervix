@@ -2655,16 +2655,12 @@ impl Runtime {
                 let reader = self
                     .inner
                     .executor
-                    .run_storage(
-                        nervix_execution::StorageClass::Filesystem,
-                        charge,
-                        move |_charge, cancellation| {
-                            cancellation
-                                .check()
-                                .change_context(RuntimePersistenceError::Cancelled)?;
-                            store.checkpoint_reader(&placement)
-                        },
-                    )
+                    .run_blocking(charge, move |_charge, cancellation| {
+                        cancellation
+                            .check()
+                            .change_context(RuntimePersistenceError::Cancelled)?;
+                        store.checkpoint_reader(&placement)
+                    })
                     .await
                     .change_context(RuntimePersistenceError::StorageExecution)??;
                 let Some(reader) = reader else {
@@ -2801,20 +2797,16 @@ impl Runtime {
                     .await
                     .change_context(RuntimePersistenceError::StorageAdmission)?;
                 executor
-                    .run_storage(
-                        nervix_execution::StorageClass::Filesystem,
-                        charge,
-                        move |charge, cancellation| {
-                            cancellation
-                                .check()
-                                .change_context(RuntimePersistenceError::Cancelled)?;
-                            Ok::<_, Report<RuntimePersistenceError>>(
-                                store
-                                    .select_latest_snapshot(&placement, transferred, limit)?
-                                    .map(|snapshot| (snapshot, charge)),
-                            )
-                        },
-                    )
+                    .run_blocking(charge, move |charge, cancellation| {
+                        cancellation
+                            .check()
+                            .change_context(RuntimePersistenceError::Cancelled)?;
+                        Ok::<_, Report<RuntimePersistenceError>>(
+                            store
+                                .select_latest_snapshot(&placement, transferred, limit)?
+                                .map(|snapshot| (snapshot, charge)),
+                        )
+                    })
                     .await
                     .change_context(RuntimePersistenceError::StorageExecution)??
             }

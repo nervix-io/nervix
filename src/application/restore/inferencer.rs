@@ -232,7 +232,6 @@ impl<R: Read> Read for TensorSectionReader<'_, R> {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::StorageClass;
     use ubyte::ByteUnit;
 
     use super::*;
@@ -262,8 +261,7 @@ mod tests {
             .assured("the test's chunk fits");
         let bytes = *b"0123456789abcdefghij";
         let requested = executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_, cancellation| {
                     let mut reader = TensorSectionReader::buffered(

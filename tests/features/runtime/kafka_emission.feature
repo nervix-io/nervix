@@ -685,8 +685,8 @@ Feature: Kafka emission
       | 3            |
 
   # A finish waits for its producer's last record, and a topic without a leader keeps it waiting for
-  # the domain drain timeout. The process runs with as few threads for blocking calls as its settings
-  # allow, and more emitters wait than it has such threads. A finish holds none of them, so meanwhile
+  # the domain drain timeout. The process gives synchronous connector work one permit, and several
+  # emitters wait for their asynchronous finish. Meanwhile
   # another domain on the node delivers what it takes in and the node opens sessions. The records that
   # waited leave as soon as their topic has a leader again. The threads are one process's own, so one
   # server process shows it.
@@ -697,15 +697,12 @@ Feature: Kafka emission
     And mock Kafka topic "flowing_out_{{test_id}}" is observed
     And a nervix-server process is started with these command-line options
       | option                                 | value |
-      | --runtime-max-blocking-threads         | 8     |
       | --execution-control-cpu-workers        | 1     |
       | --execution-credentials-cpu-workers    | 1     |
       | --execution-data-cpu-workers           | 1     |
       | --execution-extension-cpu-workers      | 1     |
       | --execution-bulk-cpu-workers           | 1     |
-      | --execution-consensus-storage-workers  | 1     |
-      | --execution-filesystem-storage-workers | 1     |
-      | --execution-connector-storage-workers  | 1     |
+      | --execution-connector-blocking-permits | 1     |
       | --domain-drain-timeout                 | 60s   |
     And the server process is configured with these Plexus commands
       """
@@ -1055,10 +1052,7 @@ Feature: Kafka emission
       """
       messages_total sent relay=retired_events physical_node={{kafka_owner}} total=1
       """
-    And within "30s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_total" with labels eventually equals 0
-      """
-      class="connector_storage"
-      """
+    And within "30s" node "{{kafka_owner}}" sees exactly 0 connector calls submitted
     Given the mock Kafka broker holds every answer
     When these Plexus statements are executed on the leader node
       """
@@ -1072,19 +1066,10 @@ Feature: Kafka emission
       """
       "seq":42
       """
-    And within "120s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_completed_total" with labels eventually reaches at least 1
-      """
-      class="connector_storage"
-      """
+    And within "120s" node "{{kafka_owner}}" sees at least 1 connector calls completed
     When the mock Kafka broker releases its answers
-    Then within "60s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_waiting" with labels eventually equals 0
-      """
-      class="connector_storage"
-      """
-    And within "60s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_running" with labels eventually equals 0
-      """
-      class="connector_storage"
-      """
+    Then within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls waiting
+    And within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls running
 
     Examples:
       | cluster_size |

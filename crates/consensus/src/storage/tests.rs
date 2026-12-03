@@ -1,5 +1,7 @@
 //! Recovery and publication checks through the Raft storage traits.
 
+#[cfg(not(any(feature = "shuttle", feature = "loom")))]
+mod blocking_admission_tests;
 mod cluster_identity_tests;
 mod keyspace_name_tests;
 mod licensing_tests;
@@ -1046,7 +1048,7 @@ async fn a_queued_vote_runs_after_a_ready_append_batch() -> TestResult {
         log.save_vote(&VoteOf::new(4, Harness::node())).await
     });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while harness.executor.snapshot().consensus_storage.waiting == 0 {
+        while harness.store.inner.io.snapshot().waiting == 0 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1197,16 +1199,17 @@ struct FilledConsensusStorage {
 impl FilledConsensusStorage {
     /// Fills an executor whose consensus class has one worker: one job holds the worker until the
     /// fill is released, and a second waits behind it.
-    async fn fill(executor: &Executor) -> Self {
+    async fn fill(executor: &Executor, lane: &OrderedConsensusIo) -> Self {
         let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
         let (started, is_started) = nervix_primitives::sync::oneshot::channel();
         let holder = executor.clone();
+        let blocking = lane.clone();
         nervix_primitives::task::spawn(async move {
             let reservation = holder
                 .try_reserve(MemoryClass::Commands, 0)
                 .assured("an empty charge always fits");
-            holder
-                .run_storage(StorageClass::Consensus, reservation, move |_, _| {
+            blocking
+                .run(reservation, move |_, _| {
                     started
                         .send(())
                         .assured("the fixture waits for its occupied worker");
@@ -1223,12 +1226,12 @@ impl FilledConsensusStorage {
             .assured("the fixture's only worker is occupied");
         let (queued, is_queued) = nervix_primitives::sync::oneshot::channel();
         let waiter = executor.clone();
+        let blocking = lane.clone();
         nervix_primitives::task::spawn(async move {
             let reservation = waiter
                 .try_reserve(MemoryClass::Commands, 0)
                 .assured("an empty charge always fits");
-            let mut run =
-                std::pin::pin!(waiter.run_storage(StorageClass::Consensus, reservation, |_, _| ()));
+            let mut run = std::pin::pin!(blocking.run(reservation, |_, _| ()));
             assert!(run.as_mut().now_or_never().is_none());
             queued
                 .send(())
@@ -1255,7 +1258,7 @@ async fn a_busy_consensus_storage_worker_holds_an_append_back_instead_of_failing
 -> TestResult {
     let executor = Executor::new(ExecutionConfig::default())?;
     let mut harness = Harness::with_executor(executor.clone()).await?;
-    let filled = FilledConsensusStorage::fill(&executor).await;
+    let filled = FilledConsensusStorage::fill(&executor, &harness.store.inner.io).await;
 
     {
         let mut append = std::pin::pin!(harness.append(1));
@@ -1531,7 +1534,7 @@ async fn idle_wait_joins_a_blocking_job_abandoned_by_its_async_caller() -> TestR
     let store = harness.store.clone();
     let idle = nervix_primitives::task::spawn(async move { store.wait_for_idle().await });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while harness.executor.snapshot().consensus_storage.waiting == 0 {
+        while harness.store.inner.io.snapshot().waiting == 0 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1914,7 +1917,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
             .await
     });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while executor.snapshot().consensus_storage.waiting < 1 {
+        while source.store.inner.io.snapshot().waiting < 1 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1942,7 +1945,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
             .await
     });
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while executor.snapshot().consensus_storage.waiting < 1 {
+        while source.store.inner.io.snapshot().waiting < 1 {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
