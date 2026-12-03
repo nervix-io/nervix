@@ -212,11 +212,18 @@ impl ReingestorDrop {
         self.requested.is_cancelled()
     }
 
-    /// Runs `work` to its end, unless the drop is requested first: then the work is dropped where
-    /// it waits, and nothing is answered. Work that ends in the poll that sees the drop keeps its
-    /// outcome, so a step that already took effect is never released again.
-    pub(super) async fn cut<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
-        self.requested.run_until_cancelled(work).await
+    /// Runs the work `start` makes to its end, unless the drop is requested first: then the work
+    /// is dropped where it waits, and nothing is answered. Work that ends in the poll that sees the
+    /// drop keeps its outcome, so a step that already took effect is never released again.
+    pub(super) async fn cut<F: std::future::Future>(
+        &self,
+        start: impl FnOnce() -> F,
+    ) -> Option<F::Output> {
+        // The work is made where the cut keeps it, and the token's wait borrows it: handed to
+        // `run_until_cancelled` by value, it would be kept twice, as that call's argument and
+        // inside the future the call awaits.
+        let mut work = std::pin::pin!(start());
+        self.requested.run_until_cancelled(work.as_mut()).await
     }
 
     /// Releases every share of `batch` as done and counts its rows as unprocessed messages.
@@ -909,14 +916,16 @@ impl Runtime {
         let mut pending_errors = Vec::new();
         for (output_index, output) in input.routes.iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
-            let evaluation = self.evaluate_reingestor_output_events(
-                context,
-                &output.route,
-                output_index,
-                batch,
-                &mut scope,
-            );
-            let Some(evaluated) = reingestor_drop.cut(evaluation).await else {
+            let evaluation = reingestor_drop.cut(|| {
+                self.evaluate_reingestor_output_events(
+                    context,
+                    &output.route,
+                    output_index,
+                    batch,
+                    &mut scope,
+                )
+            });
+            let Some(evaluated) = evaluation.await else {
                 return ReingestorRouteEvaluation::Dropped;
             };
             let (batches, errors) = match evaluated {
@@ -1268,7 +1277,7 @@ impl Runtime {
         };
         // A reservation takes nothing from the batch, so a drop that ends its wait for room finds
         // the batch whole; a reserved place takes the batch at once.
-        let Some(reserved) = reingestor_drop.cut(parametrized_sender.reserve()).await else {
+        let Some(reserved) = reingestor_drop.cut(|| parametrized_sender.reserve()).await else {
             reingestor_drop.release_batch(forwarded);
             return ReingestorWorkEnd::Dropped;
         };
@@ -1410,9 +1419,9 @@ impl Runtime {
             now: execution_now,
             ack_timing: remote_ack_timing,
         };
-        let execution =
-            execute_filter_map_plan(run, operation, program, &batch, materialized_values);
-        let execution = match reingestor_drop.cut(execution).await {
+        let execution = reingestor_drop
+            .cut(|| execute_filter_map_plan(run, operation, program, &batch, materialized_values));
+        let execution = match execution.await {
             Some(Ok(execution)) => execution,
             Some(Err(error)) => {
                 self.handle_internal_processor_error_for_acks(
@@ -1818,18 +1827,20 @@ impl Runtime {
         // The resolution resolves the batch's shares only as it ends, so a drop that ends its wait
         // finds every one still held, as these copies of them.
         let dependency_error_acks = batch.acks.clone();
-        let resolution = self.resolve_materialized_dependencies_for_batch(
-            MaterializedDomainHandles {
-                routing: &mut *routing,
-                domain_clock,
-                domain,
-            },
-            &input.relay,
-            &input.materialized_state,
-            batch,
-            wait,
-        );
-        let resolved = match reingestor_drop.cut(resolution).await {
+        let resolution = reingestor_drop.cut(|| {
+            self.resolve_materialized_dependencies_for_batch(
+                MaterializedDomainHandles {
+                    routing: &mut *routing,
+                    domain_clock,
+                    domain,
+                },
+                &input.relay,
+                &input.materialized_state,
+                batch,
+                wait,
+            )
+        });
+        let resolved = match resolution.await {
             Some(Ok(Some(resolved))) => resolved,
             Some(Ok(None)) => return ReingestorWorkEnd::Finished,
             Some(Err(error)) => {
