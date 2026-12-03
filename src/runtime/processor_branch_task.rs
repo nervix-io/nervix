@@ -806,7 +806,9 @@ pub(super) async fn run_processor_node_runtime(
             // The runtime ended the step's task as it shut down, and ends this one with it.
             UnitEvent::Step(None) => continue,
             UnitEvent::Step(Some(done)) => {
-                progress = progress.wrapping_add(1);
+                progress = progress
+                    .checked_add(1)
+                    .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
                 match done {
                     StepDone::Checkpointed(checkpointed) => {
                         finish_checkpoint(&instances, checkpointed);
@@ -864,7 +866,9 @@ pub(super) async fn run_processor_node_runtime(
             }
             UnitEvent::Progressed => continue,
             UnitEvent::Built(built) => {
-                progress = progress.wrapping_add(1);
+                progress = progress
+                    .checked_add(1)
+                    .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
                 let pending = pending_build
                     .take()
                     .verified("the build that just ended is the pending one");
