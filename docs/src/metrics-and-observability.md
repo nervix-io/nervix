@@ -404,7 +404,7 @@ identifier.
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
 or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
 `state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `credentials_cpu`, `data_cpu`, `extension_cpu`,
-`bulk_cpu`, `consensus_storage`, `filesystem_storage`, `connector_storage` for workers. Execution byte-limit
+`bulk_cpu` for CPU workers. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
 `discovery`, `liveness`, `progress`, `admission`, `cancellation`, or `terminal`.
@@ -465,13 +465,10 @@ Relay admission:
 
 Execution admission:
 
-Worker series include the `connector_storage` class. Its running and waiting jobs show Kafka
-ingestor control calls, consumer-group commits and the destruction of retired consumers and producers
-waiting on their broker, independently of `filesystem_storage` and `consensus_storage`. A commit may
-keep its worker after its caller's thirty-second deadline; the next commit from that instance waits
-for the same job. A retired consumer whose group coordinator does not answer keeps its worker for up
-to five seconds, and a retired producer keeps one for its polling thread's last poll and up to half
-a second of flushing; see [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
+Startup logs and `DESCRIBE CLUSTER` report the configured connector blocking permits and derived
+blocking-thread ceiling. Connector interaction metrics describe the outcomes of the external calls.
+See [Kafka client retirement](./connector-contract.md#kafka-client-retirement) for the native
+lifetimes when a broker stops answering.
 
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding

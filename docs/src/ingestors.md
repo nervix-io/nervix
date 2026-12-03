@@ -2581,19 +2581,39 @@ of their own, and `CREATE MQTT CLIENT` refuses any key it does not declare:
 | `max_packet_size` | The largest complete publish, in bytes, an ingestor admits; see the oversized publishes below. From 1 through 268,435,460, `10240` when omitted. Emitters do not read it. |
 | `tls_ca_file`, `tls_cert_file`, `tls_key_file` | The TLS files of an `mqtts` connection, refused with `mqtt`. An `mqtts` client requires `tls_ca_file`, its only trust root, and writes the certificate and key together. |
 
-If a broker refuses the client's credentials or protocol, `DESCRIBE INGESTOR` shows
-`misconfigured` and the broker's reason, such as
-``Connection refused, return code: `BadUserNamePassword` ``. The ingestor waits the maximum delay
-on its [retry cadence](#retry-cadence) from the first refusal. It also reports `misconfigured` when
-the broker says shared subscriptions are unavailable or refuses a subscription for lack of
-permission. The ingestor stays unready until it has a valid subscription.
-
 Every `CONNECT` asks the broker for the client's `keep_alive_ms`. A broker that supplies a Server
 Keep Alive in `CONNACK` replaces it for that connection. The connection pings its broker after one
 interval without traffic and ends when the following interval passes without an answer, and one
 interval bounds each acknowledgement write. A broker-supplied zero disables the keep-alive and the
 acknowledgement-write deadline derived from it; it does not make a silent connection fail within a
 fixed time.
+
+#### MQTT broker refusals
+
+A broker answers every `CONNECT` with a `CONNACK` and the subscription with a `SUBACK`, and either
+can refuse with an MQTT 5 reason code. The ingestor classifies the answers it declares, which also
+supply the **External outcomes** row above and in the [MQTT TOPIC ingest
+table](connector-capabilities.md#mqtt-topic-ingest). That row writes a `SUBACK` refusal as its
+reason code alone, so the table below gives each code with the name `DESCRIBE INGESTOR` shows. Any
+other refusal, and a connection that fails without an answer, is transient. The subscription only
+receives publishes, so these answers describe its connection and its subscription, never a record.
+
+| What the broker answered | Shown as | `<failure>` |
+| --- | --- | --- |
+| A `CONNACK` that refuses the client's setup: `ProtocolError` (130), `UnsupportedProtocolVersion` (132), `ClientIdentifierNotValid` (133), `BadUserNamePassword` (134), `NotAuthorized` (135), `Banned` (138) or `BadAuthenticationMethod` (140) | misconfigured | ``Connection refused, return code: `BadUserNamePassword` `` |
+| A `CONNACK` whose Shared Subscription Available property says the broker has none | misconfigured | `the MQTT broker does not support shared subscriptions` |
+| A `SUBACK` with `NotAuthorized` (135) or `SharedSubscriptionsNotSupported` (158) | misconfigured | `the MQTT broker refused the subscription: [NotAuthorized]` |
+| A `CONNACK` that refuses for now: `ServerUnavailable` (136), `ServerBusy` (137), `QuotaExceeded` (151) or `ConnectionRateExceeded` (159) | transient error | ``Connection refused, return code: `ServerBusy` `` |
+| A `SUBACK` with `QuotaExceeded` (151) | transient error | `the MQTT broker refused the subscription: [QuotaExceeded]` |
+| Any other refusal, such as a `CONNACK` with `ImplementationSpecificError` (131) or a `SUBACK` with `Unspecified` (128) | transient error | The refusal, written the same way |
+| A host that does not resolve; a connection that cannot be opened, fails its TLS handshake or is lost | transient error | The connection's own cause |
+
+`DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
+transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
+misconfigured one it waits the cadence's `MAX` from the first failure, until an operator repairs the
+setup. The ingestor stays unready until it has a valid subscription, and after a refused
+subscription its next attempt first retires the broker session, as [MQTT sessions and delivery
+modes](#mqtt-sessions-and-delivery-modes) describes.
 
 #### MQTT sessions and delivery modes
 

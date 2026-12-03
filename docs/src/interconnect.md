@@ -2113,7 +2113,7 @@ published. The leader admits a replicated installation authority carrying its id
 the restore execution, mutation lease revision and installation generation. Every request carries
 that authority. A receiver waits for its generation to apply and authenticates the sending leader.
 A begin request declares placement, length and digest; chunks are ordered and at most 64 KiB;
-finish verifies the staged file, then reads it directly inside a filesystem storage job that
+finish verifies the staged file, then reads it directly inside an ordinary blocking job that
 reserves 2 MiB and stages bounded checkpoint chunks into an invisible installation namespace.
 It retains the upload's disk-quota owner through that job. There is no full checkpoint buffer or nested
 staged-reader reservation. Incomplete transfers expire under the node's staging quota.
@@ -2176,7 +2176,7 @@ toward the owner for as long as its transfer takes, which on a loaded node outla
 opening deadline. A completed fetch releases its stream before the coordinator verifies and stages
 what it received, and every installation action is one request that holds no stream while the
 installer awaits its next snapshot request to that peer.
-Staging and publication run on the admitted filesystem worker class. Authority is checked inside
+Staging and publication run on the blocking runtime. Authority is checked inside
 the storage job after admission, so waiting for a worker cannot preserve an expired installation
 right. Durable synchronization does not run on the async reactor.
 

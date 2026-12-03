@@ -104,8 +104,6 @@ use crate::topic::{
 )]
 const DECODED_PACKET_BATCH: usize = 1;
 
-const MQTT: &str = "mqtt";
-
 /// Why an MQTT ingestor could not build its client, subscribe, receive, or acknowledge.
 #[derive(Debug, Error)]
 pub enum MqttTopicIngestorError {
@@ -121,7 +119,7 @@ pub enum MqttTopicIngestorError {
     MissingInstance { instance: u64 },
     #[error("failed to connect MQTT ingestor to its broker")]
     Connect,
-    #[error("failed to subscribe MQTT ingestor")]
+    #[error("failed to subscribe {connector} ingestor", connector = ConnectorKind::Mqtt)]
     Subscribe,
     #[error("the MQTT broker refused the subscription: {reasons:?}")]
     SubscriptionRefused { reasons: Vec<SubscribeReasonCode> },
@@ -206,10 +204,11 @@ impl MqttTopicIngestorError {
     }
 
     fn report_resume(error: Report<Self>) -> Report<IngestorError> {
+        let connector = ConnectorKind::Mqtt.keyword();
         let context = if Self::resume_outcome(&error) == ConnectorOutcome::Misconfiguration {
-            IngestorError::Misconfigured { connector: MQTT }
+            IngestorError::Misconfigured { connector }
         } else {
-            IngestorError::Resume { connector: MQTT }
+            IngestorError::Resume { connector }
         };
         error.change_context(context)
     }
@@ -531,9 +530,7 @@ impl UnstartedConnection {
         self.client
             .subscribe_many([filter])
             .await
-            .map_err(|error| {
-                Report::new(MqttTopicIngestorError::Subscribe).attach_printable(error.to_string())
-            })?;
+            .change_context(MqttTopicIngestorError::Subscribe)?;
         loop {
             nervix_primitives::task::consume_budget().await;
             match self.eventloop.poll().await {
@@ -1224,9 +1221,9 @@ impl IngestorConnector for MqttTopicIngestor {
             // keeps both for every connection it opens. A node without its resolver opens no
             // instance.
             let read_ahead_overflow = host.read_ahead_overflow();
-            let dns = host
-                .dns()
-                .change_context(IngestorError::Open { connector: MQTT })?;
+            let dns = host.dns().change_context(IngestorError::Open {
+                connector: ConnectorKind::Mqtt.keyword(),
+            })?;
             // A session the preceding input left with another subscription is retired before the
             // first connection, through the phase a refused subscription retires its session in.
             let connection = match &plan.first_connection_retirement {
@@ -1258,9 +1255,11 @@ impl IngestorConnector for MqttTopicIngestor {
     }
 
     async fn resume(&mut self, host: &IngestorHost) -> IngestorResult<IngestorResume> {
+        let connector = ConnectorKind::Mqtt.keyword();
         if let Some(conflict) = self.plan.client_id_conflict.as_ref() {
-            return Err(Report::new(conflict.clone())
-                .change_context(IngestorError::Resume { connector: MQTT }));
+            return Err(
+                Report::new(conflict.clone()).change_context(IngestorError::Resume { connector })
+            );
         }
         if let MqttIngestorConnection::Disconnected | MqttIngestorConnection::RetiringSubscription =
             self.connection
@@ -1277,7 +1276,7 @@ impl IngestorConnector for MqttTopicIngestor {
             let mut connection = self
                 .plan
                 .client(self.instance_index, &self.dns)
-                .change_context(IngestorError::Resume { connector: MQTT })?;
+                .change_context(IngestorError::Resume { connector })?;
             let session_present = connection
                 .connect()
                 .await
@@ -1351,7 +1350,9 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
                 if error.current_context().ends_connection() {
                     self.disconnect();
                 }
-                Err(error.change_context(IngestorError::Read { connector: MQTT }))
+                Err(error.change_context(IngestorError::Read {
+                    connector: ConnectorKind::Mqtt.keyword(),
+                }))
             }
         }
     }
@@ -1362,9 +1363,11 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         let IngestorAcknowledgement::Manual { .. } = self.plan.acknowledgement else {
             return Ok(());
         };
+        let context = IngestorError::Acknowledge {
+            connector: ConnectorKind::Mqtt.keyword(),
+        };
         let MqttIngestorConnection::Running(connection) = &mut self.connection else {
-            return Err(Report::new(MqttTopicIngestorError::Disconnected)
-                .change_context(IngestorError::Acknowledge { connector: MQTT }));
+            return Err(Report::new(MqttTopicIngestorError::Disconnected).change_context(context));
         };
         let Err(error) = connection.acknowledge(positions).await else {
             return Ok(());
@@ -1373,7 +1376,7 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         // dropped with it: the broker delivers again what it never saw acknowledged once the
         // ingestor resumes, and a later acknowledgement can never repeat one written late.
         self.disconnect();
-        Err(error.change_context(IngestorError::Acknowledge { connector: MQTT }))
+        Err(error.change_context(context))
     }
 
     /// The broker delivers a QoS 1 publish again only when the session reconnects, so a rejected
@@ -1390,8 +1393,13 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         };
         if ended {
             self.disconnect();
-            return Err(Report::new(MqttTopicIngestorError::Disconnected)
-                .change_context(IngestorError::Reject { connector: MQTT }));
+            return Err(
+                Report::new(MqttTopicIngestorError::Disconnected).change_context(
+                    IngestorError::Reject {
+                        connector: ConnectorKind::Mqtt.keyword(),
+                    },
+                ),
+            );
         }
         for position in positions.iter().rev() {
             nervix_primitives::task::consume_budget().await;
@@ -1457,6 +1465,28 @@ mod tests {
             IngestorAcknowledgement::of(None, MqttReadAheadSettings::default()),
             fixture.dns.clone(),
         )
+    }
+
+    #[nervix_primitives::test]
+    async fn a_rejected_subscribe_request_keeps_the_drivers_typed_refusal() {
+        let config = [entry("addr", "mqtt://127.0.0.1:1883")];
+        let mut connection = build_client(&config)
+            .await
+            .expect("the client can open without connecting");
+        let filter = SubscribeFilter::new("", QoS::AtLeastOnce);
+        let error = connection
+            .subscribe(filter, QoS::AtLeastOnce)
+            .await
+            .expect_err("the driver rejects an empty filter before sending it");
+
+        assert!(matches!(
+            error.downcast_ref::<rumqttc::ClientError>(),
+            Some(rumqttc::ClientError::InvalidRequest(_))
+        ));
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to subscribe MQTT ingestor: Invalid MQTT request"
+        );
     }
 
     async fn build_client_error(
@@ -2264,7 +2294,7 @@ mod tests {
 
         assert!(matches!(
             error.current_context(),
-            IngestorError::Resume { connector: MQTT }
+            IngestorError::Resume { connector: "MQTT" }
         ));
         assert!(matches!(
             error.downcast_ref::<MqttTopicIngestorError>(),
@@ -2303,7 +2333,7 @@ mod tests {
 
         assert!(matches!(
             error.current_context(),
-            IngestorError::Open { connector: MQTT }
+            IngestorError::Open { connector: "MQTT" }
         ));
         assert_eq!(
             error.downcast_ref::<HostServiceError>(),

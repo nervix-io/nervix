@@ -36,9 +36,9 @@ async fn connection(client: &ReplacementCaTls) -> StdArc<RustlsClientConfig> {
         .assured("the fixture's trust store yields a configuration")
 }
 
-/// The store jobs `executor` has admitted to its filesystem workers.
+/// The ordinary blocking store jobs submitted to `executor`.
 fn file_work(executor: &Executor) -> u64 {
-    executor.snapshot().filesystem_storage.admitted
+    executor.ordinary_blocking().submitted
 }
 
 #[nervix_primitives::test]

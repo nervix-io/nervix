@@ -20,7 +20,7 @@ use error_stack::{Report, ResultExt as _};
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 
-use crate::Timestamp;
+use crate::{ConnectorKind, Timestamp};
 
 /// The one `resultType` a query ingestor reads: a `vector` of float samples, each delivered as a
 /// [`PrometheusSample`]. Everything else a query can answer is a [`PrometheusUnsupportedResult`].
@@ -65,7 +65,10 @@ pub enum PrometheusSampleValue {
 
 /// Why a sample's value is neither a number nor one of the API's non-finite strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("a Prometheus sample value is a decimal number, NaN, +Inf or -Inf")]
+#[error(
+    "a {connector} sample value is a decimal number, NaN, +Inf or -Inf",
+    connector = ConnectorKind::Prometheus
+)]
 pub struct PrometheusSampleValueError;
 
 /// Reads the text the API holds a sample's value as.
@@ -180,6 +183,14 @@ mod tests {
         ] {
             assert!(text.parse::<PrometheusSampleValue>().is_err(), "'{text}'");
         }
+    }
+
+    #[test]
+    fn connector_diagnostics_name_the_prometheus_sample_value() {
+        assert_eq!(
+            PrometheusSampleValueError.to_string(),
+            "a PROMETHEUS sample value is a decimal number, NaN, +Inf or -Inf"
+        );
     }
 
     #[test]

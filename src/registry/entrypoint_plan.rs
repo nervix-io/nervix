@@ -23,10 +23,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, Expression, FlushPolicy,
-    GeneralErrorPolicy, IngestorName, MessageErrorOperation, Model, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
+    GeneralErrorPolicy, IngestorEntityModel, IngestorName, MessageErrorOperation, Model, ModelKind,
+    ModelName, NodeRef, NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
     ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
-    SignalingProtocolName, Unit,
+    SignalingProtocolName, Unit, WebsocketsEndpointIngestor,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -109,8 +109,9 @@ pub(crate) enum EntrypointPlanError {
         quiesce: nervix_models::IngestQuiesceKind,
     },
     #[error(
-        "WebSocket endpoint ingestor '{ingestor}' in MODE ACK requires a signaling protocol on \
-         endpoint '{endpoint}'"
+        "{kind} ingestor '{ingestor}' in MODE ACK requires a signaling protocol on endpoint \
+         '{endpoint}'",
+        kind = WebsocketsEndpointIngestor::KIND
     )]
     MissingEndpointAckProtocol {
         ingestor: IngestorName,
@@ -751,6 +752,19 @@ mod tests {
         relay, relay_parametrized_by_relay_branch, schema, unplaced_schedule, wire_schema,
         with_inherit_all,
     };
+
+    #[test]
+    fn connector_diagnostics_name_the_websocket_endpoint_entity() {
+        let error = EntrypointPlanError::MissingEndpointAckProtocol {
+            ingestor: named("incoming"),
+            endpoint: named("intake"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "WEBSOCKETS ENDPOINT ingestor 'incoming' in MODE ACK requires a signaling protocol on \
+             endpoint 'intake'"
+        );
+    }
 
     /// A payload relay the ingestor fills and a relay parametrized by its `value` field.
     fn domain_models() -> Vec<Model> {

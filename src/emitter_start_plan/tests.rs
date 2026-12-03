@@ -1412,6 +1412,25 @@ fn reports_an_iceberg_catalog_client_of_another_kind() {
 }
 
 #[test]
+fn connector_diagnostics_name_the_iceberg_catalog_client() {
+    assert_eq!(
+        EmitterStartPlanError::MissingCatalogClient {
+            client: named("catalog"),
+        }
+        .to_string(),
+        "ICEBERG catalog client 'catalog' does not exist"
+    );
+    assert_eq!(
+        EmitterStartPlanError::CatalogClientKindMismatch {
+            client: named("catalog"),
+            found: "S3",
+        }
+        .to_string(),
+        "ICEBERG catalog client 'catalog' must be an ICEBERG_REST client, found S3"
+    );
+}
+
+#[test]
 fn reports_a_client_model_registered_under_another_name() {
     let mut case = EmitterKind::Sentry.case();
     case.client = Model::ClientSentry(CreateClientSentry {

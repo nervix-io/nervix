@@ -74,7 +74,7 @@ fn explicit_cpu_capacities_are_used_and_remaining_shares_are_derived() {
     let (_, data) = snapshot
         .worker_classes()
         .into_iter()
-        .find(|(class, _)| *class == crate::WorkerClassName::Cpu(crate::CpuClass::Data))
+        .find(|(class, _)| *class == crate::CpuClass::Data)
         .expect("the data worker class is reported");
     assert_eq!((data.workers, data.running, data.waiting), (3, 0, 0));
     assert_eq!(executor.snapshot().extension_cpu.workers, 2);
@@ -237,7 +237,6 @@ fn unknown_capacity_has_explicit_conservative_defaults_without_a_measured_claim(
         .expect("unknown capacity still has valid declared defaults")
         .config();
     assert_eq!(config.workers.data_cpu.get(), 1);
-    assert_eq!(config.workers.filesystem_storage.get(), 2);
     assert_eq!(config.budgets.total(), Some(ByteUnit::Mebibyte(2851)));
     assert_eq!(config.limits.relay_encoded_bytes, ByteUnit::Mebibyte(32));
 }

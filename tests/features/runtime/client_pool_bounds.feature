@@ -173,3 +173,98 @@ Feature: Database client connection pool bounds
           'addr' = '********'
         };
       """
+
+  @mongodb_pool_wait
+  Scenario Outline: A MongoDB emitter reports a wait for the shared pool's only connection
+    Given a <nodes> node nervix cluster is started
+    And a dedicated MongoDB server with collection "pool_writes_{{test_id}}" is running
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA wire_notification MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC decode_notification FROM WIRE SCHEMA wire_notification TO SCHEMA notification;
+      CREATE RELAY first_input SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY second_input SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT first_endpoint ON edge PATH '/first';
+      CREATE HTTP ENDPOINT second_endpoint ON edge PATH '/second';
+      CREATE HTTP ENDPOINT INGESTOR first_reader FROM first_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING decode_notification
+        TO first_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR second_reader FROM second_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING decode_notification
+        TO second_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE MONGODB CLIENT shared_mongo POOL SIZE MIN 1 MAX 1
+        CONFIG { 'addr' = '{{mongodb_pool_addr}}', 'database' = 'nervix' };
+      CREATE MONGODB COLLECTION EMITTER first_writer FROM first_input
+        TO shared_mongo COLLECTION 'pool_writes_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        VALUES { "user_id" = input.user_id, "writer" = 'first' }
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE MONGODB COLLECTION EMITTER second_writer FROM second_input
+        TO shared_mongo COLLECTION 'pool_writes_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        VALUES { "user_id" = input.user_id, "writer" = 'second' }
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER first_writer, EMITTER second_writer ONTO NODE node-1 IGNORE PREFERENCES;
+      """
+    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/first"
+      """
+      {"user_id":41}
+      """
+    And node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/second"
+      """
+      {"user_id":41}
+      """
+    And both MongoDB emitters eventually write one document for user 41
+    Given the dedicated MongoDB server has locked writes
+    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/first"
+      """
+      {"user_id":42}
+      """
+    And the dedicated MongoDB server sees the first insert waiting to write
+    Then node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/second"
+      """
+      {"user_id":42}
+      """
+    And within "30s" DESCRIBE EMITTER "second_writer" on the leader node contains
+      """
+      waiting for a connection from client 'shared_mongo'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE EMITTER first_writer;
+      """
+    Then the last command output does not contain
+      """
+      waiting for a connection
+      """
+    When the dedicated MongoDB server unlocks writes
+    Then both MongoDB emitters eventually write one document for user 42
+    And node "node-1" observability metric "nervix_emitter_pool_waits_total" with labels eventually reaches at least 1
+      """
+      emitter="second_writer"
+      """
+    And node "node-1" observability metric "nervix_emitter_pool_wait_seconds_total" with labels eventually becomes positive
+      """
+      emitter="second_writer"
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE EMITTER second_writer;
+      """
+    Then the last command output does not contain
+      """
+      waiting for a connection
+      """
+
+    Examples:
+      | nodes |
+      | 1     |
+      | 3     |
