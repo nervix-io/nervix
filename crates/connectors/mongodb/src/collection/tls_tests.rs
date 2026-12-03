@@ -161,7 +161,7 @@ async fn combined_identity_lives_until_the_last_shared_client_is_dropped() {
     assert_eq!(
         executor.ordinary_blocking().submitted,
         before + 1,
-        "the native constructor reads and parses TLS files on the filesystem executor"
+        "the native constructor reads and parses TLS files in one ordinary blocking call"
     );
     let retained = client.clone();
     drop(client);
@@ -220,7 +220,7 @@ async fn an_explicit_ca_enables_tls_when_the_url_does_not_select_a_mode() {
 }
 
 #[nervix_primitives::test]
-async fn native_tls_file_refusal_retains_its_driver_cause_after_worker_admission() {
+async fn native_tls_file_refusal_retains_its_driver_cause_from_its_blocking_call() {
     let executor = executor();
     let directory = tempfile::tempdir().assured("test directory is available");
     let missing = directory.path().join("missing-ca.pem");
@@ -243,7 +243,7 @@ async fn native_tls_file_refusal_retains_its_driver_cause_after_worker_admission
     assert_eq!(
         executor.ordinary_blocking().submitted,
         1,
-        "CA-only native construction also runs on the filesystem executor"
+        "CA-only native construction also runs as one ordinary blocking call"
     );
 }
 

@@ -3072,8 +3072,10 @@ build records one diagnostic selection in its evidence whichever selection runs 
 runs in every selection unless the inventory names the selections that run it. Each selection runs
 the Postgres and MongoDB pool wait scenarios in a dedicated invocation. Two emitters share one
 connection. The queued emitter's status shows the wait, and its metrics record how long it lasted.
-The MongoDB scenarios reach the filesystem executor's tracked admission and drain fences. The pool
-registry, driver checkouts and database locks are outside the detector's tracked surface.
+The MongoDB scenarios reach the blocking dispatch's tracked queued-work lock in
+`crates/execution/src/blocking.rs` when the node constructs the shared client's native driver as an
+ordinary blocking call. The pool registry, driver checkouts and database locks are outside the
+detector's tracked surface.
 
 The stress selection runs every probe, conformance check and owner test of the active-only
 selection, its `stress-scenarios` invocation of the one- and three-node lifecycle scenarios tagged
@@ -3353,12 +3355,14 @@ observations and transport waits remain outside Deloxide; the public outcomes an
 state-machine regressions cover the retention decision. No synchronization protocol or memory
 ordering changes at this boundary.
 
-The MongoDB client-identity workloads reach the filesystem executor's tracked class-queue fences
-while preparing a private combined PEM and constructing native TLS on one- and three-node
-clusters. Active, order-analysis and lifecycle-stress selections use the real mutual-TLS server,
-require an identity-equipped client to write, and require its CA-only control to fail. Both
-callbacks run outside the queue fence; driver-internal locks, certificate I/O and network waits
-remain outside Deloxide's observation. All four diagnostic lanes apply to these lifecycle jobs;
+The MongoDB client-identity workloads prepare a private combined PEM and construct native TLS as
+two ordinary blocking calls on one- and three-node clusters. Each call reaches the blocking
+dispatch's tracked queued-work lock in `crates/execution/src/blocking.rs`, under which the queued
+job is taken exactly once: by a blocking thread, or back by a caller that stops waiting. Active,
+order-analysis and lifecycle-stress selections use the real mutual-TLS server, require an
+identity-equipped client to write, and require its CA-only control to fail. Both callbacks run
+after that lock is released; driver-internal locks, certificate I/O and network waits remain
+outside Deloxide's observation. All four diagnostic lanes apply to these lifecycle jobs;
 restore stress retains its existing selection. The jobs add no synchronization or memory-ordering
 protocol of their own, so they add no Shuttle or Loom model.
 
