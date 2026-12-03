@@ -1360,9 +1360,7 @@ Feature: Iceberg emission
         CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-        CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
         CREATE RELAY failed_notifications SCHEMA failed_notification UNPARAMETRIZED;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -1374,8 +1372,7 @@ Feature: Iceberg emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        PARAMETRIZED BY by_mqtt_notifications
-        SET user_id = message.user_id
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
         CREATE S3 CLIENT s3_main
@@ -1397,7 +1394,11 @@ Feature: Iceberg emission
         CREATE SUBSCRIPTION failed_notifications_subscription TO failed_notifications;
         START;
       """
-    And MQTT message is published to topic "iceberg_init_notifications_in_{{test_id}}"
+    Then within "30s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
+      """
+      ready: true
+      """
+    When MQTT message is published to topic "iceberg_init_notifications_in_{{test_id}}"
       """
       {"user_id":45,"action":"INIT"}
       """
