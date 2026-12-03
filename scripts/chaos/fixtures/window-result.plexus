@@ -1,0 +1,154 @@
+BEGIN;
+
+CREATE SCHEMA window_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  value I64
+);
+CREATE SCHEMA window_key (
+  branch_name STRING
+);
+CREATE SCHEMA window_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  total I64
+);
+CREATE SCHEMA window_ratio (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  ratio I64
+);
+CREATE SCHEMA window_failure (
+  error_reference STRING,
+  error_class STRING,
+  operation STRING
+);
+
+CREATE WIRE JSON SCHEMA window_reading_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  value INTEGER
+);
+CREATE WIRE JSON SCHEMA window_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  total INTEGER
+);
+CREATE WIRE JSON SCHEMA window_ratio_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  ratio INTEGER
+);
+CREATE WIRE JSON SCHEMA window_failure_wire MODE STRICT (
+  error_reference STRING,
+  error_class STRING,
+  operation STRING
+);
+CREATE WIRE JSON CODEC window_reading_json
+  FROM WIRE SCHEMA window_reading_wire
+  TO SCHEMA window_reading;
+CREATE WIRE JSON CODEC window_total_json
+  FROM WIRE SCHEMA window_total_wire
+  TO SCHEMA window_total;
+CREATE WIRE JSON CODEC window_ratio_json
+  FROM WIRE SCHEMA window_ratio_wire
+  TO SCHEMA window_ratio;
+CREATE WIRE JSON CODEC window_failure_json
+  FROM WIRE SCHEMA window_failure_wire
+  TO SCHEMA window_failure;
+
+CREATE PARAMETRIZER by_window_key SCHEMA window_key TTL 1h;
+CREATE RELAY window_input SCHEMA window_reading PARAMETRIZED BY by_window_key CAPACITY 16;
+CREATE RELAY window_totals SCHEMA window_total PARAMETRIZED BY by_window_key CAPACITY 16;
+CREATE RELAY window_ratios SCHEMA window_ratio PARAMETRIZED BY by_window_key CAPACITY 16;
+CREATE RELAY window_failures SCHEMA window_failure PARAMETRIZED BY by_window_key CAPACITY 16;
+
+CREATE KAFKA CLIENT window_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT window_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR window_ack
+  FROM window_source TOPIC 'chaos_window_ack_input' OFFSET BY CONSUMER GROUP 'chaos_window_ack' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING window_reading_json
+  TO window_input
+    INHERIT ALL
+    PARAMETRIZED BY by_window_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  ON GENERAL ERROR LOG;
+
+CREATE KAFKA TOPIC INGESTOR window_no_ack
+  FROM window_source TOPIC 'chaos_window_no_ack_input' OFFSET BY CONSUMER GROUP 'chaos_window_no_ack' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING window_reading_json
+  TO window_input
+    INHERIT ALL
+    PARAMETRIZED BY by_window_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  ON GENERAL ERROR LOG;
+
+CREATE WINDOW PROCESSOR reading_pairs
+  FROM window_input
+  ATTACHED
+  WIDTH 2 MESSAGES
+  STEP 2 MESSAGES
+  PARAMETRIZED BY by_window_key
+  TO window_ratios
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        ratio = 100 / sum(input.value)
+    ON EVALUATION ERROR SEND TO window_failures SET error_reference = error.reference, error_class = error.class, operation = error.operation
+  TO window_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        total = sum(input.value);
+
+CREATE KAFKA TOPIC EMITTER window_totals_out
+  FROM window_totals
+  ATTACHED
+  TO window_destination TOPIC 'chaos_window_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING window_total_json
+  INHERIT ALL
+  FLUSH IMMEDIATE
+  ON GENERAL ERROR LOG;
+
+CREATE KAFKA TOPIC EMITTER window_ratios_out
+  FROM window_ratios
+  ATTACHED
+  TO window_destination TOPIC 'chaos_window_ratios'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING window_ratio_json
+  INHERIT ALL
+  FLUSH IMMEDIATE
+  ON GENERAL ERROR LOG;
+
+CREATE KAFKA TOPIC EMITTER window_failures_out
+  FROM window_failures
+  ATTACHED
+  TO window_destination TOPIC 'chaos_window_failures'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING window_failure_json
+  INHERIT ALL
+  FLUSH IMMEDIATE
+  ON GENERAL ERROR LOG;
+
+COMMIT;
