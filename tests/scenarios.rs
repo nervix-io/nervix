@@ -31946,6 +31946,45 @@ async fn given_mongodb_collection_with_unique_user_id_exists(
     prepare_mongodb_collection_schema(world, collection, MongoDbServer::Standalone, true).await;
 }
 
+#[given(expr = "MongoDB has a read-only client {string}")]
+async fn given_mongodb_has_read_only_client(world: &mut ScenarioWorld, username: String) {
+    let username = expand_placeholders(world, &username);
+    let password = "reader";
+    let dependencies = world.dependencies.endpoints();
+    let client = MongoDbServer::Standalone
+        .client(dependencies)
+        .await
+        .assured("the authenticated MongoDB fixture has an administrator client");
+    client
+        .database("admin")
+        .run_command(mongodb_doc! {
+            "createUser": &username,
+            "pwd": password,
+            "roles": [{ "role": "read", "db": "nervix" }],
+        })
+        .await
+        .assured("the fixture administrator can create a uniquely named reader");
+    let address = dependencies
+        .get(MONGODB_ADDR)
+        .assured("MongoDB was started before creating a reader");
+    let mut address = url::Url::parse(address).assured("the fixture provides a MongoDB URL");
+    address
+        .set_username(&username)
+        .assured("the MongoDB URL accepts a username");
+    address
+        .set_password(Some(password))
+        .assured("the MongoDB URL accepts a password");
+    world
+        .placeholders
+        .insert("mongodb_read_only_addr".into(), address.to_string());
+    address
+        .set_password(Some("wrong_password"))
+        .assured("the fixture can configure a deliberately incorrect password");
+    world
+        .placeholders
+        .insert("mongodb_bad_password_addr".into(), address.into());
+}
+
 #[given(expr = "MongoDB replica set collection {string} exists")]
 async fn given_mongodb_replica_set_collection_exists(
     world: &mut ScenarioWorld,
@@ -31999,6 +32038,15 @@ async fn given_mongodb_collection_recording_insert_command_sizes_exists(
         })
         .await
         .expect("failed to enable MongoDB command profiling");
+    client
+        .database("nervix")
+        .run_command(mongodb_doc! {
+            "find": &prepared.name,
+            "limit": 1,
+            "comment": &prepared.name,
+        })
+        .await
+        .assured("the profiler records a marker before the writer starts");
 }
 
 #[given(expr = "MongoDB TLS collection {string} exists")]
@@ -38902,6 +38950,56 @@ async fn then_mongodb_collection_eventually_contains_documents_across_bounded_in
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[then(expr = "MongoDB recorded exactly {int} lookup of the collection")]
+async fn then_mongodb_recorded_exactly_collection_lookups(
+    world: &mut ScenarioWorld,
+    expected: u64,
+) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .assured("the scenario prepared a collection and enabled its profiler");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    // MongoDB 8.2 logs these metadata commands in its slow-query log. Its system.profile
+    // collection records the inserts, but does not contain the collection lookups.
+    let result = client
+        .database("admin")
+        .run_command(mongodb_doc! { "getLog": "global" })
+        .await
+        .assured("the fixture administrator can read the profiling log");
+    let lines = result
+        .get_array("log")
+        .assured("getLog returns its retained entries");
+    let collection = prepared.name.as_str();
+    let mut marked = false;
+    let mut lookups = 0;
+    for line in lines {
+        let Some(line) = line.as_str() else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let command = &entry["attr"]["command"];
+        if command["find"].as_str() == Some(collection)
+            && command["comment"].as_str() == Some(collection)
+        {
+            marked = true;
+        }
+        if marked
+            && command["listCollections"].as_u64() == Some(1)
+            && command["filter"]["name"].as_str() == Some(collection)
+        {
+            lookups += 1;
+        }
+    }
+    assert!(
+        marked,
+        "the profiling log lost the start marker for {collection}"
+    );
+    assert_eq!(lookups, expected, "lookups of collection {}", prepared.name);
 }
 
 #[then(expr = "within {string} the Iceberg table {string} contains a row")]

@@ -4174,17 +4174,21 @@ required: each write carries at most `MAX MESSAGES` documents, which measure at 
 bytes, as [Database writes](#database-writes) describes. A document larger than MongoDB's 16 MiB
 document limit is rejected before the write that would carry it.
 
-Nervix never creates a collection: provision it, with any validator and indexes it needs, before
-the emitter writes to it. Whenever the emitter writes rows, on a flush and again on every retry, it
-first looks the collection up by name in the client's database. The lookup needs no privilege
-beyond those that let the client's user write the collection. A missing collection fails the write
-before any document is sent: every row stays unresolved and is written again on the emitter's
-`RETRY POLICY` backoff, and `DESCRIBE EMITTER` shows `MongoDB target collection is not provisioned`
-as the emitter's [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle) until the collection exists. The lookup and the write are
-separate commands, so a collection dropped between them can be created again by the write, as
-MongoDB creates a missing collection on its first insert.
+Provision the collection, with any validator and indexes it needs, before starting the emitter.
+As it starts, each emitter instance checks for the named collection in the client's database.
+The names-only check can see collections for which the client has privileges. Until the check
+succeeds, the instance stays unready and `DESCRIBE EMITTER` names a missing collection under
+`misconfigured`, for example `collection 'orders' does not exist`. Once verified, writes go
+directly to MongoDB. A command answer of `NamespaceNotFound` (26) makes the instance check again
+before its next write. MongoDB can also create a missing collection on insert or upsert, so a
+collection dropped after verification can be recreated if MongoDB accepts the write.
 
-If an emitter must wait for a connection for either command, `DESCRIBE EMITTER` shows `WAITING`
+A command refusal for authorization or authentication (13 or 18) is also reported under
+`misconfigured`. The emitter waits the `RETRY POLICY` maximum before retrying a
+misconfiguration. An unanswered lookup, network or topology failure, or failed write concern
+uses the ordinary backoff. See [emitter outcomes](metrics-and-observability.md#emitter-outcomes-and-lifecycle).
+
+If an emitter must wait for a connection during verification or a write, `DESCRIBE EMITTER` shows `WAITING`
 and names the shared client. When the driver hands over a connection, the wait clears even if the
 command is still running. See [Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
 
@@ -4293,8 +4297,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | MongoDB error code: a decimal number; for example `11000` |
+| External outcomes | `13`: misconfigured<br>`18`: misconfigured<br>`26`: misconfigured<br>`121`: record rejection<br>`10334`: record rejection<br>`11000`: record rejection |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, the collection lookup and a write: unbounded |
+| Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, verification at open or after a missing namespace answer, and a write: unbounded |
 | Driver limits | A document above the declared BSON document limit is rejected.<br>The driver sends a write, or the collection lookup at open, again by itself: once after a network error or a retryable server error, a write only on a replica set or sharded cluster, and up to twice with its own backoff after an error the server labels as overload. A resent write carries the same transaction number, so the server applies each document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries what the driver leaves unresolved. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
