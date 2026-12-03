@@ -488,7 +488,8 @@ lifetimes when a broker stops answering.
 
 For `state_read_cache`, an optional retained view that finds no room is not retained, and the
 generator still returns a complete uncached read using `state_read` admission. Active decoded
-snapshots hold that class through installation or source evaluation and dispatch. Both read
+snapshots hold that class until a state is built from them, or through source evaluation and
+dispatch, and a reopened window until its rows are the running window's. Both read
 classes default to the relay budget, accept independent overrides and count separately in the startup total.
 - `nervix_execution_job_queue_seconds_total` and `nervix_execution_job_work_seconds_total`: time
   admitted jobs spent waiting for a worker, and time completed jobs spent holding one

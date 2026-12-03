@@ -530,8 +530,12 @@ Retained input keys may repeat, and argument rows are unparametrized. The relay 
 applies one-record-per-branch validation after this shared decoder; that relay invariant
 does not restrict retained window rows. A relay's restored row views stay within its 8 MiB metadata
 ceiling, while a branch reopening its window charges the row views of every retained row to the
-independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining more rows than that ceiling reopens after a restart or a
-restore. Relay snapshot transfers use quota-owned files independently of the window's encoding.
+independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining
+more rows than that ceiling reopens after a restart or a restore. The branch reads in place what the
+rows of both sections keep and takes it as one charge before it opens either section, so windows
+that reopen beside each other wait for each other's room and never hold it while they wait. A window
+the whole class could not hold is refused at once. Relay snapshot transfers use quota-owned files
+independently of the window's encoding.
 
 ## Worked Example: `clamp`
 

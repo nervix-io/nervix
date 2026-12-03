@@ -1569,6 +1569,14 @@ WASM branch resumes the state it checkpointed. The restore reads only the node's
 processor's execution plan, which carries the schema a window's retained rows are read under, so it
 does not wait for the domain's routing, which installation publishes after it starts the tasks.
 
+A window reopens in the node's state-read memory, which it takes whole before it opens anything and
+gives back once its rows are the running window's. Any number of windows that reopen together
+therefore wait for each other and all reopen, as long as the pool holds the largest of them. A
+window the pool could never hold is refused at once: its processor logs the bytes the window needs
+beside the pool's size, and tries again after its backoff until the node is started with a larger
+[`--execution-state-read-memory-bytes`](sizing.md). A materialized relay's units start the same way,
+one after another on each node, so the pool need only hold the largest of them.
+
 The entity's branch-aggregate metric checkpoint also retains exact bytes for its revision, including
 elapsed metric fields. Capture, persistence and bulk transfer agree on those bytes while the handoff
 gate is held, and the recovering owner retains them until its next dirty metric revision.

@@ -500,27 +500,9 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let state = PlacedNodeState::of(node, &revision);
             if let Some(PlacedNodeState::MaterializedRelay(schema)) = state.as_ref() {
-                for unit in node.units.keys() {
-                    let state_placement = self
-                        .state_placement_for_unit(
-                            domain,
-                            RuntimeStateKind::MaterializedRelay,
-                            ModelKind::Relay,
-                            RelayName::from(&node.identifier),
-                            *unit,
-                            None,
-                        )
-                        .change_context_lazy(|| ExecutionBuildError::PlaceState {
-                            node: node.identity(),
-                        })
-                        .change_context_lazy(build)?;
-                    Box::pin(self.prepare_materialized_stream_restore(&state_placement, schema))
-                        .await
-                        .change_context_lazy(|| ExecutionBuildError::PrepareMaterializedRestore {
-                            relay: RelayName::from(&node.identifier),
-                        })
-                        .change_context_lazy(build)?;
-                }
+                Box::pin(self.prepare_relay_restores(domain, node, local_node_id, schema, None))
+                    .await
+                    .change_context_lazy(build)?;
             }
             let placement = self
                 .build_scheduled_node_placement(

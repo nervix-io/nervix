@@ -321,11 +321,16 @@ holds nothing of that class; an open that outgrows its share gives everything ba
 container again within the share it needed. A container another node transferred, whole in memory,
 declares exactly that share, which its open takes first; it then takes the container and its
 decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
-memory. Memory pressure therefore delays a snapshot's read and never fails it or becomes absent or
-corrupt state. The admission failure left is a share larger than its whole class,
-`AdmissionError::ExceedsBudget` beneath `MaterializedSnapshotError::Admission`. A decoder that draws
-from the share of an operation such as a backup's capture or a restore's conversion reports a
-shortfall, which that operation gives everything back for and waits on.
+memory. A stored window's input and argument sections declare their shares the same way, and the
+window takes both as one charge before it opens either section. Memory pressure therefore delays a
+snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
+a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath
+`MaterializedSnapshotError::Admission`, or beneath `WindowSnapshotError::Admission` for a window's
+whole share. A processor whose window the node's state-read memory could never hold logs that
+refusal beneath `WindowProcessorError::RestoreSnapshotEntry` at every restore attempt, and takes no
+input until the pool is large enough; a state inspection of the window answers `reply_too_large`. A
+decoder that draws from the share of an operation such as a backup's capture or a restore's
+conversion reports a shortfall, which that operation gives everything back for and waits on.
 
 Interconnect rkyv decoders take the room their decoding needs together with the encoded input,
 as one charge waited for while the decoder holds nothing else of the class. Their local reports

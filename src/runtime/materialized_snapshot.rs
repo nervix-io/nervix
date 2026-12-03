@@ -39,11 +39,12 @@ use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 pub(crate) use checkpoint_reader::CapturedMaterializedCheckpoint;
 use container_memory::{
-    ColumnCharge, EncodingCharges, GroupFill, RelayOpening, identity_job_bytes,
-    identity_metadata_bytes, retained_column_bytes,
+    ColumnCharge, EncodingCharges, GroupFill, identity_job_bytes, identity_metadata_bytes,
+    retained_column_bytes,
 };
 pub(in crate::runtime) use container_memory::{
-    ResidentContainer, ResidentEncodingPlan, SealedContainerLayout, SealedGroupLayout,
+    ContainerOpening, ResidentContainer, ResidentEncodingPlan, SealedContainerLayout,
+    SealedGroupLayout,
 };
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -1189,7 +1190,7 @@ impl RestoredMaterializedSnapshot {
             // read, none of which answers a caller that waits on it, so a full bulk queue holds
             // it back.
             RelayContainerSource::Sealed(source) => {
-                Self::open(executor, schema, source, RestoredRows::Relay).await?
+                Self::open_sealed_relay(executor, schema, source).await?
             }
             RelayContainerSource::Transferred(container) => {
                 Self::open_transferred_relay(executor, schema, container).await?
@@ -1271,7 +1272,7 @@ impl RestoredMaterializedSnapshot {
         schema: &StdArc<ArrowSchema>,
         container: Vec<u8>,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let opening = RelayOpening::of_container(executor, &container)?;
+        let opening = ContainerOpening::of_container(executor, &container, RestoredRows::Relay)?;
         let length: u64 = container.len().arch_into();
         let working = length
             .checked_add(opening.scratch)
@@ -1311,12 +1312,59 @@ impl RestoredMaterializedSnapshot {
             sections,
         } = container;
         let mut cursor = SealedSource::memory_with_working(sealed, scratch);
-        let attempt = Self::open_within(
+        Self::open_provided(
             executor,
             schema,
             &mut cursor,
             RestoredRows::Relay,
-            ShareSource::Provided { share, sections },
+            ProvidedShare { share, sections },
+        )
+        .await
+    }
+
+    /// Opens one of a window checkpoint's two containers, held in memory by its owner, within
+    /// `share`, the state-read memory its owner admitted for what `opening` says its rows keep.
+    ///
+    /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
+    /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
+    /// for bulk memory only while it holds none.
+    pub(in crate::runtime) async fn open_window(
+        executor: &Executor,
+        schema: &StdArc<ArrowSchema>,
+        container: &[u8],
+        opening: ContainerOpening,
+        share: Reservation,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let mut cursor = SealedSource::borrowed(executor, container);
+        Self::open_provided(
+            executor,
+            schema,
+            &mut cursor,
+            RestoredRows::Window,
+            ProvidedShare {
+                share,
+                sections: opening.sections,
+            },
+        )
+        .await
+    }
+
+    /// Opens a container within the share its caller admitted for its whole opening, drawing every
+    /// charge its rows keep from that share. An opening that needs more is refused as an admission
+    /// failure rather than opened again.
+    async fn open_provided(
+        executor: &Executor,
+        schema: &StdArc<ArrowSchema>,
+        cursor: &mut SealedSource<'_>,
+        rows: RestoredRows,
+        provided: ProvidedShare,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let attempt = Self::open_within(
+            executor,
+            schema,
+            cursor,
+            rows,
+            ShareSource::Provided(provided),
         )
         .await?;
         let OpenAttempt::Opened(snapshot) = attempt else {
@@ -1327,7 +1375,7 @@ impl RestoredMaterializedSnapshot {
         Ok(snapshot)
     }
 
-    /// Open a sealed snapshot against the schema installed here.
+    /// Open a relay's sealed snapshot against the schema installed here.
     ///
     /// Every length the container declares is checked against the limit for the section it names
     /// and against the bytes that actually remain, so a truncated or overstated snapshot is
@@ -1341,11 +1389,10 @@ impl RestoredMaterializedSnapshot {
     /// open takes while it holds nothing else of the bulk class. So the open waits for room only
     /// while it holds nothing of the class it waits for, and it fails only for a share larger than
     /// the whole class.
-    pub(in crate::runtime) async fn open(
+    async fn open_sealed_relay(
         executor: &Executor,
         schema: &StdArc<ArrowSchema>,
         source: SealedSource<'_>,
-        rows: RestoredRows,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let mut cursor = source;
         let mut share = None;
@@ -1355,7 +1402,7 @@ impl RestoredMaterializedSnapshot {
                 executor,
                 schema,
                 &mut cursor,
-                rows,
+                RestoredRows::Relay,
                 ShareSource::Reserve(share),
             )
             .await?
@@ -1586,9 +1633,15 @@ enum ShareSource {
     /// A state-read share the attempt waits for: of this many bytes, or of what the container's
     /// size suggests.
     Reserve(Option<u64>),
-    /// A share its caller already holds, admitted for a container whose sections keep exactly
-    /// `sections` bytes once decoded.
-    Provided { share: Reservation, sections: u64 },
+    /// A share its caller already holds.
+    Provided(ProvidedShare),
+}
+
+/// A state-read share admitted for a container whose sections keep exactly `sections` bytes once
+/// decoded.
+struct ProvidedShare {
+    share: Reservation,
+    sections: u64,
 }
 
 impl ShareSource {
@@ -1618,7 +1671,7 @@ impl ShareSource {
                 };
                 RetainedShare::reserve(executor, share.max(metadata_bytes)).await
             }
-            Self::Provided { share, sections } => {
+            Self::Provided(ProvidedShare { share, sections }) => {
                 // A container opened within memory admitted for its declared layout has exactly
                 // that layout: what its sections keep is what the admission counted for them.
                 if cursor.scanned_retained_bytes(header.groups, section_limit) != Some(sections) {
@@ -1868,7 +1921,7 @@ impl<'a> SealedSource<'a> {
     /// Open an already resident snapshot one bounded section at a time, charging each copied
     /// section only while its decoder reads it. A persisted window container can exceed the bulk
     /// budget without holding the whole container under that budget during restore.
-    pub(in crate::runtime) fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
+    fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
         Self::Borrowed {
             bytes,
             offset: 0,

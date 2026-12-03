@@ -276,9 +276,10 @@ pub(in crate::runtime) struct RuntimeInner {
     )]
     pub(in crate::runtime) replicated_materialized_stream_states:
         DashMap<RuntimeStatePlacement, Arc<ReplicatedMaterializedRelayState>, RandomState>,
-    /// Sealed materialized snapshots that have been opened and are waiting for the state they
-    /// belong to to be built. Opening one is bulk work, so it happens on a path that can wait and
-    /// the synchronous construction consumes the result.
+    /// The states built from the sealed materialized snapshots of placements that are about to be
+    /// built, each published by the placement that takes it. Opening a snapshot is bulk work, so it
+    /// happens on a path that can wait, and the synchronous construction of the placement consumes
+    /// the result. A state kept here holds its rows and none of the memory they were opened in.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -287,7 +288,7 @@ pub(in crate::runtime) struct RuntimeInner {
         )
     )]
     pub(in crate::runtime) restored_materialized_stream_states:
-        DashMap<RuntimeStatePlacement, RestoredMaterializedSnapshot, RandomState>,
+        DashMap<RuntimeStatePlacement, Arc<ReplicatedMaterializedRelayState>, RandomState>,
     pub(in crate::runtime) relay_state_epochs: DashMap<DomainName, Arc<AtomicU64>, RandomState>,
     pub(in crate::runtime) materialized_state_changed: Notify,
     #[cfg_attr(
