@@ -7449,7 +7449,6 @@ dependencies = [
 name = "nervix-connector-postgres"
 version = "0.1.0-dev"
 dependencies = [
- "ahash",
  "arrow-array",
  "arrow-schema",
  "async-trait",

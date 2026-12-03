@@ -275,6 +275,7 @@ fn bolero_postgres_conflict_plan() {
             ] {
                 let PostgresTableEmitterConfig {
                     table: opened_table,
+                    columns: opened_columns,
                     conflict_action,
                     batch: opened_batch,
                 } = PostgresTableEmitterPlan {
@@ -287,6 +288,7 @@ fn bolero_postgres_conflict_plan() {
                 }
                 .connector_config();
                 assert_eq!(opened_table, table);
+                assert_eq!(opened_columns, mapping.columns);
                 assert_eq!(opened_batch, batch);
                 let read_back = match conflict_action {
                     PgAction::None => Declared::None,

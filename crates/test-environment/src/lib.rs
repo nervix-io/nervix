@@ -885,7 +885,8 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
              /tmp/server.key; cp /certs/ca.pem /tmp/ca.pem; chown postgres:postgres \
              /tmp/server.crt /tmp/server.key /tmp/ca.pem; chmod 600 /tmp/server.key; exec \
              docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c \
-             ssl_key_file=/tmp/server.key -c ssl_ca_file=/tmp/ca.pem",
+             ssl_key_file=/tmp/server.key -c ssl_ca_file=/tmp/ca.pem -c \
+             shared_preload_libraries=pg_stat_statements",
         ];
         let container = self
             .start_container("postgres", 5432.tcp(), "Postgres", || {

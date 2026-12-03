@@ -275,6 +275,7 @@ mod paced_replication;
 mod paced_simulation;
 mod password_credentials;
 mod postgres_fixtures;
+mod postgres_rules;
 mod process_cluster;
 mod processor_state_inspection;
 mod pulsar_delivery;

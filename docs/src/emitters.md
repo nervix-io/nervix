@@ -1201,7 +1201,7 @@ destination schema changes.
 | Emitter | One write | `MAX SIZE` measures |
 | --- | --- | --- |
 | ClickHouse | One `INSERT INTO <table> FORMAT JSONEachRow` request | The request body, one JSON line and newline per row, before the driver compresses it with LZ4 |
-| Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement binding one text array per mapped column | The statement text and every bound array as the extended-query protocol encodes it: a 20-byte array header, then a four-byte length and the value's text for each row |
+| Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement binding one text array per mapped column, after the table, its mapped columns and their types, which the statement checks | The statement text, the table's name, and the mapped columns' names, their types and every bound array as the extended-query protocol encodes each array: a 20-byte array header, then a four-byte length and the element's text for each element |
 | MySQL | One multi-row `INSERT ... VALUES (...), (...)` statement | The statement text and every bound value as the binary protocol encodes it |
 | MongoDB | One unordered `insert_many`, or one unordered bulk write of upserts under `ON CONFLICT` | Each inserted document as the driver writes it, with the `_id` it adds to a document that has none, or each upsert's filter and update documents |
 
@@ -1220,8 +1220,8 @@ The destination's own limits bound every write too. A MySQL statement binds at m
 placeholders, so an insert carries at most as many rows as fit them: 13,107 rows of five mapped
 columns, whatever `MAX MESSAGES` allows. Postgres reads no protocol message above 1,073,741,822
 bytes, so a Postgres emitter accepts `MAX SIZE` up to `1073741822B` and is refused above it at
-`CREATE`; a write's measured size is never smaller than the message that carries its arrays, so
-every Postgres insert stays within the message the server reads. A MongoDB document holds at most 16
+`CREATE`; a write's measured size is never smaller than the message that carries its parameters,
+so every Postgres insert stays within the message the server reads. A MongoDB document holds at most 16
 MiB, so a row whose document exceeds it follows the error arms as a `destination_limit`
 `publish` error naming 16777216 bytes before any write, and the rows around it are written. MongoDB
 takes 100,000 writes in one command, more than `MAX MESSAGES` allows, and its driver divides a write
@@ -3749,14 +3749,20 @@ CREATE POSTGRES TABLE EMITTER to_pg
 
 Postgres emitters use `VALUES` expressions and insert batches with `INSERT ... SELECT ... FROM
 unnest(...)`. The [batching clause](#batching) is required: each insert carries at most
-`MAX MESSAGES` records, and its statement text and bound arrays measure at most `MAX SIZE` bytes, as
+`MAX MESSAGES` records, and its statement text and bound parameters measure at most `MAX SIZE` bytes, as
 [Database writes](#database-writes) describes. The insert result acknowledges those records. An
 insert names only the mapped columns, so every other column of the row takes its table default.
 
-Each run of rows a flush hands the emitter, and each retry of the rows a run left unresolved, starts
-with one catalog query that reads the declared type of every mapped column. It runs on the
-connection the run's first insert then uses and adds one round trip to every run, and a change to
-the table's columns applies from the next run.
+Before it first writes, the emitter reads its table: whether it exists and the declared type of every
+mapped column. A missing table or mapped column shows the emitter as misconfigured, naming it, such
+as `misconfigured: column 'events.action' does not exist`, and the emitter, which creates nothing,
+checks again at its `RETRY POLICY` maximum delay until the table and the column exist. It keeps the
+types it read. Every insert binds the types it casts to and reads the columns' types again within
+the same statement, storing its rows only while they still match, so a write is one statement and
+a column whose type an operator changes is written with its new type from the next insert on. An
+insert that finds a type changed stores nothing, and the emitter writes its rows again at once with
+the types the insert's answer named. An answer that the table, a mapped column or a type an insert
+names is gone makes the emitter read its table again before it writes more.
 
 An insert is one statement, so an insert Postgres refuses stores none of its rows. When Postgres
 refuses one for its rows, the emitter writes them again one at a time on the same connection: each
@@ -3769,7 +3775,7 @@ where duplicates matter.
 `TABLE 'Orders'` or `TABLE 'sales.Orders'`. The complete name uses 1–128 ASCII bytes from letters,
 digits, `_`, `-`, `~` and the separating dot. Nervix sends each part as its own quoted identifier
 with its case kept, so `'sales.Orders'` is the relation `"sales"."Orders"`, and the insert and the
-catalog query name that same relation. A one-part name resolves through the connection's
+table's lookup name that same relation. A one-part name resolves through the connection's
 `search_path`. An empty part or a third part is refused at `CREATE`. Each `VALUES` key names one
 column and is sent as one quoted identifier with its case kept: the key `createdAt` writes the
 column `"createdAt"`, and a dot in a key belongs to the column's name.
@@ -3835,6 +3841,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | SQLSTATE: five characters, as PostgreSQL documents them; for example `23505` |
+| External outcomes | `3D000`: misconfigured<br>`3F000`: misconfigured<br>`42501`: misconfigured<br>`42P01`: misconfigured<br>`42703`: misconfigured<br>`class 21`: record rejection<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 28`: misconfigured<br>`class 08`: transient<br>`class 40`: transient<br>`class 53`: transient<br>`class 57`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | a pool checkout: the wait for the pool, name resolution, connection, TLS, authentication and the borrow test: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
@@ -3854,25 +3861,31 @@ because the clause writes no `WHERE`. Postgres refuses a `DO UPDATE` insert that
 conflict key twice, so such an insert is written again one record at a time, and the later record
 updates the earlier one.
 
-Postgres answers a refused statement with a SQLSTATE. The emitter treats an insert as refused for
+Postgres answers a refused statement with a SQLSTATE, and the emitter's declared SQLSTATE table,
+its External outcomes below, says what each one means. The emitter treats an insert as refused for
 its rows when the SQLSTATE's class is `21` (cardinality violation), `22` (data exception, such as a
 value its column cannot read) or `23` (integrity constraint violation, such as a `NOT NULL`,
 `CHECK`, unique or foreign-key violation), and writes its rows again one at a time. A row Postgres
 still refuses on its own follows the error arms, named by its SQLSTATE only, such as
 `Postgres rejected record with SQLSTATE 23505`, because the server's message can quote a value; its
 `error.external_code` is that SQLSTATE.
+A setup Postgres refuses is a misconfiguration: a refused login (class `28`), a database, schema,
+table or column that does not exist (`3D000`, `3F000`, `42P01`, `42703`) and a missing privilege
+(`42501`). The emitter keeps the rows, `DESCRIBE EMITTER` shows it as misconfigured, such as
+`misconfigured: Postgres request failed with SQLSTATE 42501` or
+`misconfigured: table 'events' does not exist`, and it retries at its `RETRY POLICY` maximum delay
+until the operator repairs the setup; its `GIVE UP AFTER` still applies.
 Every other answer leaves the insert's rows unresolved for `RETRY POLICY` as a transient publish
-failure: a lost connection, an expired `timeout_ms`, any other SQLSTATE, such as
-`Postgres request failed with SQLSTATE 42P10`, and a missing table or mapped column, which the
-catalog query reports as `Postgres table '<table>' has no column '<column>'`, naming the first
-mapped column when the table itself is missing. A failure no retry cures until the table or the
-statement changes is retried the same way, such as a conflict target no unique index matches
-(`42P10`), a missing privilege (`42501`) or a value mapped to a generated column (`428C9`).
+failure: a lost connection (class `08`), a rolled-back transaction (`40`), a server short of
+resources (`53`), an operator's intervention or an expired `timeout_ms` (`57`), and any other
+SQLSTATE, such as `Postgres request failed with SQLSTATE 42P10`. A failure no retry cures until the
+table or the statement changes is retried the same way, such as a conflict target no unique index
+matches (`42P10`) or a value mapped to a generated column (`428C9`).
 
 If a transient failure interrupts row-by-row isolation, the rows already acknowledged or rejected
 keep their outcomes. The interrupted row and every later unanswered row remain unresolved. The
-next attempt reads the catalog again and packs those unresolved rows into bounded inserts; it does
-not retain the interrupted pass's single-row request boundaries. An interrupted INSERT may already
+next attempt packs those unresolved rows into bounded inserts; it does not retain the interrupted
+pass's single-row request boundaries. An interrupted INSERT may already
 have stored its row, so that row can be written again in a multi-row insert. A flush and its
 isolation pass are not one database transaction; use a stable conflict key where retries must be
 idempotent.

@@ -1403,11 +1403,19 @@ value it cannot read for an option it knows, such as `port`, and ignores an opti
 know, logging a warning that names it. The driver fills what the URL leaves out from the node's
 environment, its `PG*` variables and password file, and under `verify-full` trusts its bundled
 `webpki-roots` set together with the certificates in `tls_ca_file`; the connector applies the
-client's TLS files over the URL's own `sslrootcert`, `sslcert` and `sslkey`. Every run of rows the
-host hands it starts with one catalog query for the mapped columns' declared types, and an insert
-is refused for its rows only for a SQLSTATE of class 21, 22 or 23; every other answer leaves the
-rows unresolved for the host to retry. Its table declaration admits one or two nonempty, case-preserving
-identifier parts, which the connector quotes separately in the insert and its catalog lookup. Its
+client's TLS files over the URL's own `sslrootcert`, `sslcert` and `sslkey`. Its `verify_entity`
+reads the table and the declared type of every mapped column, and the connector keeps those types
+until an answer says the table changed. Each insert binds the types it casts to, and reads the
+columns' types again within the same statement: it stores its rows only while they still match, and
+answers with the types it read, so a write stays one statement and a column whose type changed is
+written with its new type from the next insert on. The entity's declared SQLSTATE table classifies
+every answer: classes `21`, `22` and `23` refuse the insert's rows, a refused login (class `28`), a
+missing database, schema, table or column (`3D000`, `3F000`, `42P01`, `42703`) and a missing
+privilege (`42501`) are misconfigurations, and every other answer leaves the rows unresolved for the
+host to retry. An undefined table, schema, column or type, and a cast its column no longer takes
+(`42804`), make the next attempt verify the table again. Its table declaration admits one or two
+nonempty, case-preserving identifier parts, which the connector quotes separately in the insert and
+the table's lookup. Its
 declared batch maximum is the largest protocol message the server reads, the same bound the
 statement divider keeps every insert within, and its conflict rule is the vocabulary's, which the
 grammar applies at `CREATE`. The pool reads `pool_acquire_timeout_ms`, `pool_idle_timeout_ms`,
@@ -4677,9 +4685,11 @@ affected work.
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
 reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
-SQLSTATE or a Prometheus `errorType`, the name an entity gives a failure that carries no code, such
-as a WebSocket client's `TLS failure`, or identified text where a driver provides only text, as AMQP
-does for a message above RabbitMQ's `max_message_size`. The capability matrix projects these
+a SQLSTATE or a Prometheus `errorType`, a class of named codes that every code beginning with it
+belongs to, such as SQLSTATE class `23`, which a code the entity declares on its own row precedes,
+the name an entity gives a failure that carries no code, such as a WebSocket client's
+`TLS failure`, or identified text where a driver provides only text, as AMQP does for a message
+above RabbitMQ's `max_message_size`. The capability matrix projects these
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
@@ -4730,7 +4740,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `RABBITMQ EXCHANGE` | The emitter checks the exchange with a passive declaration. | On RabbitMQ 4.3.1 and later, any of `configure`, `write` or `read` on the exchange. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
 | `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
-| `POSTGRES TABLE` | The emitter reads mapped column types from `pg_attribute` before an insert. | Read access on the catalog query. |
+| `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | The emitter asks for the authorized collection with the configured name before publishing. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
