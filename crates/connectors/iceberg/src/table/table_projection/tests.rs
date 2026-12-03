@@ -1,5 +1,13 @@
 //! The projection of staged batches onto a table's current schema, planned from the staged Arrow
 //! schema and the table's Iceberg schema alone, without a catalog.
+//!
+//! Layer: test harness.
+//! - **Owns.** Staged schemas and table schemas of every column kind the emitter lays out, the
+//!   batches projected between them, the refusals each mismatch must name, and the registered
+//!   property that staged columns land in the table columns of their names.
+//! - **Depends on.** The projection owner beside it, the commit tests' rendering of a refusal,
+//!   Iceberg's schema types, Arrow, Bolero and `meticulous`.
+//! - **Must not know.** A catalog, staging files, commits or the host.
 
 use ::iceberg::spec::{ListType, MapType, NestedField, PrimitiveType, StructType};
 use arrow_array::{

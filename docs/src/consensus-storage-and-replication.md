@@ -575,8 +575,9 @@ the replacement and current-shape validation succeed.
 | `<db-path>/consensus` | The dedicated consensus database and journal: log entries, votes and log metadata, applied state-machine records, snapshot manifests, installation markers, and snapshot sections. |
 
 The databases have independent journals, memtables, rotation, and synchronization. A consensus
-`SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both use
-the bounded storage executor, but consensus has its own single ordered worker.
+`SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both
+submit blocking calls through the executor. The consensus store owns one ordered lane with a
+protected blocking thread so it can work even when file and connector calls use the shared pool.
 
 The archived command and response shapes include conditional orphaned model-pause recovery under
 an exact mutation lease, its typed outcome and its mutation-fence and restore-installation
@@ -1104,8 +1105,8 @@ snapshot/replay and restore validate metadata under the policy captured with tha
 [Node Settings](node-settings.md#consensus-capacities) lists the local consensus capacity and
 pacing options. The composition root supplies them to storage, the append network factory,
 retention and membership operations. The node and dedicated consensus database each receive
-explicit cache, journal, worker and open-file options through their existing bounded
-storage-executor job. Every keyspace of both databases opens with a fixed 64 MiB memtable, which
+explicit cache, journal, worker and open-file options through their executor blocking jobs.
+Every keyspace of both databases opens with a fixed 64 MiB memtable, which
 the engine records when it creates the keyspace and reuses on every later open. The engine sets no
 total memtable cap and Nervix does not limit either database at runtime, so memtable memory stays
 outside the startup memory check.

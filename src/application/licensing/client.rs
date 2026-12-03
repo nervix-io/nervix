@@ -139,8 +139,7 @@ impl<'a> LicensingClient<'a> {
             .await
             .change_context(LicensingRequestError::Admission)?;
         let client = executor
-            .run_storage(
-                nervix_execution::StorageClass::Filesystem,
+            .run_blocking(
                 reservation,
                 move |_reservation,
                       cancellation|

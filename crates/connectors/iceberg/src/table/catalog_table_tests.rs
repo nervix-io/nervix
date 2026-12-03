@@ -1,6 +1,14 @@
-//! What opening an Iceberg emitter reports of the catalog table its statement names, driven
-//! against Iceberg's in-memory catalog and against the answers a REST catalog gives the same
-//! requests.
+//! What loading the catalog table an Iceberg emitter's statement names reports, driven against
+//! Iceberg's in-memory catalog and against the answers a REST catalog gives the same requests.
+//!
+//! Layer: test harness.
+//! - **Owns.** The declared namespace and table, a catalog that answers as Iceberg's in-memory
+//!   catalog, as a REST catalog or with an outage of the load or of the namespace lookup, and what
+//!   each answer's load must report.
+//! - **Depends on.** The catalog table owner beside it, Iceberg's in-memory catalog, errors and
+//!   schema types, the connector contract's open failures, `error-stack`'s frames and
+//!   `meticulous`.
+//! - **Must not know.** A real REST catalog, staging, commits or the host's retry policy.
 
 use ::iceberg::{
     CatalogBuilder as _, Error as IcebergError, MemoryCatalog, Namespace, Result as IcebergResult,

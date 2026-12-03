@@ -38,9 +38,7 @@ use nervix_backup::{
     ArchiveContents, ArchiveReadError, DescribedRuntimeState, DescribedSection, SectionPath,
     read_archive_contents,
 };
-use nervix_execution::{
-    Cancellation, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation, StorageClass,
-};
+use nervix_execution::{Cancellation, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation};
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
@@ -462,20 +460,16 @@ impl SessionServiceImpl {
         let executor = self.inner.runtime.executor();
         let reader_artifact = artifact.clone();
         let read = executor
-            .run_storage(
-                StorageClass::Filesystem,
-                description,
-                move |charge, cancellation| {
-                    let file = std::fs::File::open(reader_artifact.path())
-                        .map_err(Report::new)
-                        .change_context(ArchiveReadError::Read)?;
-                    let contents = read_archive_contents(CancellableRead {
-                        inner: BufReader::new(file),
-                        cancellation,
-                    })?;
-                    Ok::<_, Report<ArchiveReadError>>((contents, charge))
-                },
-            )
+            .run_blocking(description, move |charge, cancellation| {
+                let file = std::fs::File::open(reader_artifact.path())
+                    .map_err(Report::new)
+                    .change_context(ArchiveReadError::Read)?;
+                let contents = read_archive_contents(CancellableRead {
+                    inner: BufReader::new(file),
+                    cancellation,
+                })?;
+                Ok::<_, Report<ArchiveReadError>>((contents, charge))
+            })
             .await
             .change_context(RestoreRefusal::Unreadable)?;
         let (contents, description) = read.change_context(RestoreRefusal::InvalidArchive)?;

@@ -1,17 +1,35 @@
-//! MongoDB emitter connector.
+//! MongoDB collection emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The node's shared MongoDB client and its TLS and pool options, the database its
-//!   configuration names, the BSON document each mapped row becomes, the mapped values it has no
-//!   BSON representation for, the documents the server's document limit refuses, the insert or
-//!   bulk write every write becomes under the emitter's `BATCH` limits and the exact BSON size of
-//!   what it carries, the upsert model of a conflict action, write-error classification, and the
-//!   account a failed write gives of each document it carried.
-//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, `error-stack`, Tokio
-//!   and the `mongodb` driver.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** The plan a MongoDB collection emitter opens from, and the node's shared MongoDB
+//!   client as the pooled client of a `MONGODB` client: its driver built with `POOL SIZE` as the
+//!   bounds of each server's pool and with the TLS options the `tls_identity` module prepared, the
+//!   `ping` that opens it, and the private identity file it keeps until its last handle ends. The
+//!   database its configuration names and the collection's complete namespace in it. The collection
+//!   lookup at the start of every write, the BSON document each mapped row becomes, the mapped
+//!   values it has no BSON representation for, the documents the server's document limit refuses,
+//!   the inserts or bulk writes a write becomes under the emitter's `BATCH` limits with the exact
+//!   BSON size of what each carries, the upsert model of a conflict action, the server codes that
+//!   refuse a document for good, and the account a failed write gives of each document it carried.
+//!   The `checkout_wait` module beside it publishes the emitter's waits for a pooled connection.
+//! - **Depends on.** The `checkout_wait`, `offline_config` and `tls_identity` modules; the
+//!   connector contract's row emitter, host handle, pooled-client service and lease, division of
+//!   rows into requests and per-record outcomes; the node's bounded executor, which the
+//!   pooled-client host hands over; vocabulary values; the primitives boundary's shared ownership,
+//!   cooperative budget and instants; and `async-trait`, `error-stack`, `meticulous`, `thiserror`,
+//!   `strum`, `tracing`, Arrow's arrays and data types, `chrono`, `tempfile` and the `mongodb`
+//!   driver with its BSON types.
+//! - **Must not know.** Models or Plexus, how a name is looked up, the cadence the host publishes
+//!   on or what it makes of a failed write, how a host shows or measures a wait, relays, branches,
+//!   schedules, registry state, placement, or another connector implementation.
+//!
+//! Current boundary violations: a write looks its collection up itself, at its start, where the
+//! connector contract checks a provisioned entity through `verify_entity` after a ready resume, and
+//! a missing collection fails that write with a printable reason rather than the typed
+//! `MissingExternalEntity` that would name it. The client's last handle deletes its private
+//! identity file with a synchronous file deletion on the asynchronous task that lets it go, where
+//! the node's bounded executor owns blocking work.
 
 #![cfg_attr(
     nervix_lint,
@@ -58,6 +76,7 @@ use mongodb::{
         BulkWriteError, Error as DriverError, ErrorKind, InsertManyError, PartialBulkWriteResult,
         WriteConcernError, WriteFailure,
     },
+    event::EventHandler,
     options::{UpdateOneModel as MongoDbUpdateOneModel, WriteModel as MongoDbWriteModel},
 };
 use nervix_connector::{
@@ -67,7 +86,7 @@ use nervix_connector::{
     PooledClientHost, PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest,
     RowRequestLimits,
 };
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, EmitterBatchPolicy, ExternalErrorCode,
     FieldPath, MONGODB_MAX_DOCUMENT_BYTES, MongoDbCollectionName, Timestamp,
@@ -103,6 +122,8 @@ impl nervix_connector::EmitterConnector for MongoDbCollectionEmitter {
         Self::prepare(plan, host)
     }
 }
+
+mod checkout_wait;
 
 #[cfg(test)]
 mod mapping_tests;
@@ -165,8 +186,8 @@ pub enum MongoDbConflictAction {
 pub struct MongoDbCollectionEmitter {
     host: EmitterHost,
     /// The lease its host took on the node-owned client this emitter writes through, held for as
-    /// long as the emitter lives. The driver pools its own connections per server in the topology,
-    /// so the shared client is never borrowed per write and no wait for a connection is published.
+    /// long as the emitter lives. The driver pools connections per server, and this lease publishes
+    /// the emitter's waits for those connections.
     client: PooledClientLease<MongoDbClient>,
     database: String,
     collection: MongoDbCollectionName,
@@ -224,11 +245,15 @@ impl MongoDbClient {
             .await
             .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
         executor
-            .run_storage(StorageClass::Filesystem, charge, move |_, cancellation| {
+            .run_blocking(charge, move |_, cancellation| {
                 cancellation
                     .check()
                     .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
-                let PreparedMongoDbClient { options, identity } = prepared;
+                let PreparedMongoDbClient {
+                    mut options,
+                    identity,
+                } = prepared;
+                options.cmap_event_handler = Some(EventHandler::callback(checkout_wait::on_event));
                 // The native constructor synchronously reads CA/identity files and parses PEM.
                 let driver = DriverClient::with_options(options).change_context(
                     EmitterOpenError::InvalidConfiguration { connector: MONGODB },
@@ -380,10 +405,11 @@ impl MongoDbCollectionEmitter {
         client: &MongoDbClient,
     ) -> EmitterWriteResult<mongodb::Database> {
         let database = client.0.driver.database(&self.database);
-        let collection_names = database
+        let lookup = database
             .list_collection_names()
             .filter(doc! { "name": self.collection.as_str() })
-            .authorized_collections(true)
+            .authorized_collections(true);
+        let collection_names = checkout_wait::observe(&self.client, lookup)
             .await
             .map_err(|driver| driver_failure("collection lookup request", driver))?;
         if collection_names.is_empty() {
@@ -453,10 +479,10 @@ impl MongoDbCollectionEmitter {
                 .iter()
                 .map(|document| document.row)
                 .collect::<Vec<_>>();
-            let inserted = collection
+            let insert = collection
                 .insert_many(carried.iter().map(|document| &document.raw))
-                .ordered(false)
-                .await;
+                .ordered(false);
+            let inserted = checkout_wait::observe(&self.client, insert).await;
             match inserted {
                 Ok(_) => {
                     for row in &rows {
@@ -548,13 +574,13 @@ impl MongoDbCollectionEmitter {
                 rows.push(upsert.row);
                 models.push(upsert.into_model(&namespace));
             }
-            let written = client
+            let write = client
                 .0
                 .driver
                 .bulk_write(models)
                 .ordered(false)
-                .verbose_results()
-                .await;
+                .verbose_results();
+            let written = checkout_wait::observe(&self.client, write).await;
             match written {
                 Ok(_) => {
                     for row in &rows {
@@ -1475,14 +1501,38 @@ impl<'a> MappedBsonColumn<'a> {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    //! Checks of the MongoDB collection emitter through its production owners.
+    //!
+    //! Layer: test harness.
+    //! - **Owns.** The driver cause an infrastructure report keeps without document text, the
+    //!   server codes that refuse a document for good, the account mixed, failed and
+    //!   write-concern-failed writes give of each document with the registered
+    //!   `mongodb-write-answers` property, the BSON each mapped field becomes and the rows whose
+    //!   values it refuses, the measure of an insert, an upsert and the document limit, the wait a
+    //!   pending checkout publishes, and an emitter's open from the lease its host gives it.
+    //! - **Depends on.** The production emitter, client and checkout owners, the fake connectors'
+    //!   emitter host and pooled-client waits, vocabulary values, Arrow arrays and schemas, the
+    //!   `mongodb` driver's error, event and result types, the primitives boundary's shared
+    //!   ownership and one-shot channel, and Bolero.
+    //! - **Must not know.** A live server, cluster state or graph execution.
+
+    use std::{
+        future::{Future, pending},
+        pin::pin,
+        task::{Context, Waker},
+    };
+
     use arrow_array::types::UInt64Type;
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use mongodb::{
+        bson::from_document,
         error::{BulkWriteError, InsertManyError, WriteConcernError, WriteError},
+        event::cmap::CmapEvent,
         results::{DeleteResult, InsertOneResult, UpdateResult, VerboseBulkWriteResult},
     };
+    use nervix_connector_fake::FakePooledClientWaits;
     use nervix_models::{MessageErrorOperation, RejectedErrorClass};
-    use nervix_primitives::sync::StdArc;
+    use nervix_primitives::sync::{StdArc, oneshot};
 
     use super::*;
 
@@ -2386,6 +2436,76 @@ mod tests {
             .expect("the driver constructs a client without connecting")
     }
 
+    fn checkout_started() -> CmapEvent {
+        CmapEvent::ConnectionCheckoutStarted(
+            from_document(doc! {}).assured("the checkout event's address has a default"),
+        )
+    }
+
+    fn checked_out() -> CmapEvent {
+        CmapEvent::ConnectionCheckedOut(
+            from_document(doc! {}).assured("the driver defaults checkout event fields"),
+        )
+    }
+
+    #[nervix_primitives::test]
+    async fn a_checkout_that_finishes_in_one_poll_publishes_no_wait() {
+        let client = Arc::new(unconnected_client(&collection_config().config).await);
+        let waits = FakePooledClientWaits::default();
+        let lease = PooledClientLease::new(client, waits.clone(), ());
+        let mut command = pin!(checkout_wait::observe(&lease, async {
+            checkout_wait::on_event(checkout_started());
+            checkout_wait::on_event(checked_out());
+            pending::<()>().await;
+        }));
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(command.as_mut().poll(&mut context).is_pending());
+        assert_eq!(waits.observations().begun, 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_pending_checkout_is_reported_until_success_failure_or_cancellation() {
+        let client = Arc::new(unconnected_client(&collection_config().config).await);
+        let failure = CmapEvent::ConnectionCheckoutFailed(
+            from_document(doc! { "reason": "connectionError" })
+                .assured("the driver deserializes a failed checkout event with its reason"),
+        );
+        let mut context = Context::from_waker(Waker::noop());
+        for completion in [Some(checked_out()), Some(failure), None] {
+            let waits = FakePooledClientWaits::default();
+            let lease = PooledClientLease::new(client.clone(), waits.clone(), ());
+            let (finish, checkout_answer) = oneshot::channel();
+            {
+                let mut command = pin!(checkout_wait::observe(&lease, async {
+                    checkout_wait::on_event(checkout_started());
+                    checkout_wait::on_event(
+                        checkout_answer
+                            .await
+                            .assured("the test supplies the answer"),
+                    );
+                    pending::<()>().await;
+                }));
+                assert!(command.as_mut().poll(&mut context).is_pending());
+                assert!(command.as_mut().poll(&mut context).is_pending());
+                let waiting = waits.observations();
+                assert_eq!((waiting.begun, waiting.ended), (1, 0));
+                assert!(waiting.waiting_since.is_some());
+
+                if let Some(completion) = completion {
+                    finish
+                        .send(completion)
+                        .assured("the command is still alive");
+                    assert!(command.as_mut().poll(&mut context).is_pending());
+                    assert_eq!(waits.observations().waiting_since, None);
+                }
+            }
+            let finished = waits.observations();
+            assert_eq!((finished.begun, finished.ended), (1, 1));
+            assert_eq!(finished.waiting_since, None);
+        }
+    }
+
     #[nervix_primitives::test]
     async fn an_emitter_whose_host_leased_no_client_fails_to_open_and_names_the_lease() {
         let opened = <MongoDbCollectionEmitter as nervix_connector::EmitterConnector>::open(
@@ -2412,9 +2532,9 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn an_emitter_writes_through_the_client_its_host_leased_and_publishes_no_wait() {
+    async fn an_emitter_uses_the_leased_client_without_reporting_server_selection_as_pool_wait() {
         let config = collection_config();
-        let waits = nervix_connector_fake::FakePooledClientWaits::default();
+        let waits = FakePooledClientWaits::default();
         let lease = PooledClientLease::new(
             Arc::new(unconnected_client(&config.config).await),
             waits.clone(),
@@ -2465,8 +2585,6 @@ mod tests {
             "{:?}",
             cause.driver.kind
         );
-        // The driver pools its own connections per server, so the emitter borrows none per write
-        // and has no wait for one to publish.
         let published = waits.observations();
         assert_eq!((published.begun, published.ended), (0, 0));
         assert_eq!(published.waiting_since, None);

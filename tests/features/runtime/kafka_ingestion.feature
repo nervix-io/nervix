@@ -671,10 +671,7 @@ Feature: Kafka ingestion
       """
       DROP INGESTOR retiring_ingestor;
       """
-    Then within "30s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_running" with labels eventually reaches at least 1
-      """
-      class="connector_storage"
-      """
+    Then within "30s" node "{{kafka_owner}}" sees at least 1 connector calls running
     And the background Plexus execution succeeds
     When http payload is posted to host "retire-{{test_id}}.example.com" path "/events"
       """
@@ -685,14 +682,8 @@ Feature: Kafka ingestion
       "seq":42
       """
     When the mock Kafka broker releases its answers
-    Then within "60s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_waiting" with labels eventually equals 0
-      """
-      class="connector_storage"
-      """
-    And within "60s" node "{{kafka_owner}}" observability metric "nervix_execution_jobs_running" with labels eventually equals 0
-      """
-      class="connector_storage"
-      """
+    Then within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls waiting
+    And within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls running
 
     Examples:
       | cluster_size |

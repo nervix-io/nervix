@@ -6,18 +6,29 @@
 //! - **Must not know.** Live connectors or how the node schedules and admits a publish.
 
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_connector::{BrokerPublishingMode, ParsedRetryPolicy, ResolvedClientConfig};
+use nervix_connector::{
+    BrokerPublishingMode, ParsedRetryPolicy, ResolvedClientConfig, RowRequestEmitter,
+};
 use nervix_connector_mongodb::MongoDbConflictAction as MongoAction;
 use nervix_connector_mqtt::MqttPublishingMode;
 use nervix_connector_mysql::MySqlConflictAction as MySqlAction;
-use nervix_connector_otel::{OtelAggregationTemporality, OtelLiteral, OtelMetricKind};
+use nervix_connector_otel::{
+    OtelAggregationTemporality, OtelExportConfig, OtelLiteral, OtelMetric, OtelMetricKind,
+};
 use nervix_connector_postgres::{PostgresConflictAction as PgAction, PostgresTableEmitterConfig};
+use nervix_models::{
+    BatchMessageLimit, EmitterBatchPolicy, EmitterValueMapping,
+    OtelAggregationTemporality as DeclaredTemporality, OtelMetricKind as DeclaredKind, ParseAsType,
+};
 
 use super::{
     super::*,
     broker_publication_properties::{Acknowledgement, BrokerCase, CASE_BYTES},
+    composition::{
+        EmitterComposition, EmitterInput, EmitterUnit, MappedEmitter, MappedRowRequests,
+    },
 };
-use crate::runtime::test_fixtures::named;
+use crate::runtime::test_fixtures::{emitter_context, expression, named, test_schema};
 
 const CASES: usize = 256;
 
@@ -137,6 +148,46 @@ fn bolero_nats_stream_emitter_plan() {
                 Acknowledgement::read_back(BrokerPublishingMode::Ack(opened.confirmation)),
                 case.declares((), false).acknowledgement,
             );
+        });
+}
+
+#[test]
+fn bolero_sqs_queue_plans() {
+    bolero::check!()
+        .with_iterations(CASES)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut generator = Arbitrary::new(input, Domain::Vocabulary);
+            let queue = generator.sqs_queue_name();
+            let entries = generator.config_entries();
+            let config = ResolvedClientConfig {
+                entries: entries.clone(),
+                mounts: None,
+            };
+
+            let ingestor =
+                SqsQueueIngestorStartPlan::connector_config(queue.clone(), config.clone());
+            assert_eq!(ingestor.queue, queue);
+            assert_eq!(ingestor.config, entries);
+
+            for send in [
+                nervix_models::SqsSend::Single,
+                nervix_models::SqsSend::Batch,
+            ] {
+                let emitter = SqsQueueEmitterPlan {
+                    client: EmitterClientSpec {
+                        name: named("publisher"),
+                        config: config.clone(),
+                    },
+                    queue: queue.clone(),
+                    send,
+                    batch: None,
+                }
+                .connector_config();
+                assert_eq!(emitter.queue, queue);
+                assert_eq!(emitter.config, entries);
+                assert_eq!(emitter.send, send);
+            }
         });
 }
 
@@ -435,81 +486,254 @@ fn assert_same_resource(declared: &OtelResourceValue, connector: &OtelLiteral) {
     }
 }
 
-#[test]
-fn bolero_otel_emitter_plan() {
-    use nervix_models::{
-        OtelAggregationTemporality as DeclaredTemporality, OtelMetricKind as DeclaredKind,
-    };
+fn assert_same_otel_metric(declared: &nervix_models::OtelMetric, opened: OtelMetric) {
     fn temporality(value: OtelAggregationTemporality) -> DeclaredTemporality {
         match value {
             OtelAggregationTemporality::Delta => DeclaredTemporality::Delta,
             OtelAggregationTemporality::Cumulative => DeclaredTemporality::Cumulative,
         }
     }
+
+    let kind = match opened.kind {
+        OtelMetricKind::Gauge => DeclaredKind::Gauge,
+        OtelMetricKind::Sum {
+            monotonic,
+            temporality: value,
+        } => DeclaredKind::Sum {
+            monotonic,
+            temporality: temporality(value),
+        },
+        OtelMetricKind::Histogram { temporality: value } => DeclaredKind::Histogram {
+            temporality: temporality(value),
+        },
+    };
+    assert_eq!(
+        nervix_models::OtelMetric {
+            name: opened.name,
+            unit: opened.unit,
+            description: opened.description,
+            kind,
+        },
+        *declared
+    );
+}
+
+fn assert_otel_opening_plan<P, Config>(
+    plan: &P,
+    declared: &OtelExportPlan,
+    unit: &EmitterUnit<'_>,
+    export: impl FnOnce(Config) -> OtelExportConfig,
+) where
+    P: EmitterComposition<Input = MappedRowRequests> + MappedEmitter,
+    P::Connector: nervix_connector::EmitterConnector<Plan = Config> + RowRequestEmitter + 'static,
+{
+    let input = P::Input::prepare(plan, unit)
+        .assured("the host compiles the fixture's typed VALUES and ATTRIBUTES");
+    let opened = plan
+        .connector_plan(unit, &input)
+        .assured("the OpenTelemetry connector can take these valid mapped columns");
+    let opened = export(opened);
+    assert_eq!(opened.config, declared.client.config.entries);
+    assert_eq!(opened.batch, declared.batch);
+    assert_eq!(opened.values, declared.values);
+    assert_eq!(opened.attributes, declared.attributes);
+    assert_eq!(&opened.mapped_schema, input.projection.mapped_schema());
+    assert_eq!(input.projection.target_columns(), declared.mapping.columns);
+    let opened_scope = opened.scope.map(|scope| nervix_models::OtelScope {
+        name: scope.name,
+        version: scope.version,
+    });
+    assert_eq!(opened_scope, declared.scope);
+    assert_eq!(opened.resource.len(), declared.resource.len());
+    for (opened, declared) in opened.resource.iter().zip(&declared.resource) {
+        assert_eq!(opened.key, declared.key);
+        assert_same_resource(&declared.value, &opened.value);
+    }
+}
+
+fn otel_mapping(values: &[(&str, &str)], attributes: &[(&str, &str)]) -> MappedValuesPlan {
+    let mappings = values
+        .iter()
+        .chain(attributes)
+        .map(|(key, source)| EmitterValueMapping {
+            column: (*key).to_owned(),
+            expression: expression(source),
+        })
+        .collect::<Vec<_>>();
+    MappedValuesPlan::decide(
+        &named("output"),
+        &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Otel),
+        &mappings,
+    )
+    .assured("each fixture is a valid mapping of the emitter's input")
+}
+
+#[nervix_primitives::test]
+async fn bolero_otel_emitter_plan() {
     bolero::check!()
         .with_iterations(CASES)
         .with_max_len(CASE_BYTES)
         .for_each(|input| {
             let mut generator = Arbitrary::new(input, Domain::Vocabulary);
-            let scope = nervix_models::OtelScope {
-                name: generator.string(),
-                version: generator.entropy().flag().then(|| generator.string()),
+            let protocol = generator.entropy().pick(["grpc", "http/protobuf"]);
+            let client = super::tests::client(&[
+                ("endpoint", "http://127.0.0.1:4318/"),
+                ("protocol", protocol),
+                ("timeout_ms", "1000"),
+            ]);
+            let batch = generator.entropy().flag().then(|| EmitterBatchPolicy {
+                max_messages: BatchMessageLimit::try_from(
+                    u32::from(generator.entropy().byte()) + 1,
+                )
+                .assured("one to 256 records is a valid batch limit"),
+                max_size: format!("{}KiB", u16::from(generator.entropy().byte()) + 1)
+                    .parse()
+                    .assured("one to 256 KiB is a valid batch limit"),
+            });
+            let scope = generator
+                .entropy()
+                .flag()
+                .then(|| nervix_models::OtelScope {
+                    name: generator.string(),
+                    version: generator.entropy().flag().then(|| generator.string()),
+                });
+            let resource = (0..generator.entropy().byte() % 4)
+                .map(|index| OtelResourcePlan {
+                    key: format!("resource.{index}.{}", generator.string()),
+                    value: resource_value(&mut generator, 2),
+                })
+                .collect::<Vec<_>>();
+            let reverse_columns = generator.entropy().flag();
+            let make_export = |signal_values: &[(&str, &str)]| {
+                let mut values = signal_values.to_vec();
+                let mut attributes = [("message", "input.message"), ("reading", "input.reading")];
+                if reverse_columns {
+                    values.reverse();
+                    attributes.reverse();
+                }
+                OtelExportPlan {
+                    client: client.clone(),
+                    batch,
+                    mapping: otel_mapping(&values, &attributes),
+                    values: values.iter().map(|(key, _)| (*key).to_owned()).collect(),
+                    attributes: attributes
+                        .iter()
+                        .map(|(key, _)| (*key).to_owned())
+                        .collect(),
+                    resource: resource.clone(),
+                    scope: scope.clone(),
+                }
             };
-            let opened_scope = OtelExportPlan::connector_scope(&scope);
-            assert_eq!(opened_scope.name, scope.name);
-            assert_eq!(opened_scope.version, scope.version);
-
-            let attribute = OtelResourcePlan {
-                key: generator.string(),
-                value: resource_value(&mut generator, 2),
-            };
-            let opened_attribute = attribute.connector_attribute();
-            assert_eq!(opened_attribute.key, attribute.key);
-            assert_same_resource(&attribute.value, &opened_attribute.value);
-
-            let declared_time = generator
+            let temporality = generator
                 .entropy()
                 .pick([DeclaredTemporality::Delta, DeclaredTemporality::Cumulative]);
-            let mut metric = nervix_models::OtelMetric {
+            let metric = nervix_models::OtelMetric {
                 name: generator.string(),
                 unit: generator.string(),
                 description: generator.entropy().flag().then(|| generator.string()),
                 kind: DeclaredKind::Gauge,
             };
-            for kind in [
-                DeclaredKind::Gauge,
-                DeclaredKind::Sum {
-                    monotonic: generator.entropy().flag(),
-                    temporality: declared_time,
-                },
-                DeclaredKind::Histogram {
-                    temporality: declared_time,
-                },
+            let trace_values = [
+                ("trace_id", "'0123456789abcdef0123456789abcdef'"),
+                ("span_id", "'0123456789abcdef'"),
+                ("name", "input.message"),
+                ("kind", "'INTERNAL'"),
+                ("start_time", "input.recorded_at"),
+                ("end_time", "input.recorded_at"),
+            ];
+            let point_values = [
+                ("time", "input.recorded_at"),
+                ("start_time", "input.recorded_at"),
+                ("value", "input.reading"),
+            ];
+            let histogram_values = [
+                ("time", "input.recorded_at"),
+                ("start_time", "input.recorded_at"),
+                ("count", "input.count"),
+                ("bucket_counts", "input.counts"),
+                ("explicit_bounds", "input.bounds"),
+            ];
+            let context = emitter_context();
+            let schema = test_schema(&[
+                ("recorded_at", ParseAsType::Datetime),
+                ("reading", ParseAsType::I64),
+                ("count", ParseAsType::U64),
+                (
+                    "counts",
+                    ParseAsType::Vec {
+                        element: Box::new(ParseAsType::U64),
+                    },
+                ),
+                (
+                    "bounds",
+                    ParseAsType::Vec {
+                        element: Box::new(ParseAsType::F64),
+                    },
+                ),
+                ("message", ParseAsType::String),
+            ]);
+            for connector in [
+                OtelEmitterPlan::Logs(OtelLogsEmitterPlan {
+                    export: make_export(&[
+                        ("time", "input.recorded_at"),
+                        ("body", "input.message"),
+                    ]),
+                }),
+                OtelEmitterPlan::Traces(OtelTracesEmitterPlan {
+                    export: make_export(&trace_values),
+                }),
+                OtelEmitterPlan::Metrics(OtelMetricsEmitterPlan {
+                    export: make_export(&[
+                        ("time", "input.recorded_at"),
+                        ("value", "input.reading"),
+                    ]),
+                    metric: metric.clone(),
+                }),
+                OtelEmitterPlan::Metrics(OtelMetricsEmitterPlan {
+                    export: make_export(&point_values),
+                    metric: nervix_models::OtelMetric {
+                        kind: DeclaredKind::Sum {
+                            monotonic: generator.entropy().flag(),
+                            temporality,
+                        },
+                        ..metric.clone()
+                    },
+                }),
+                OtelEmitterPlan::Metrics(OtelMetricsEmitterPlan {
+                    export: make_export(&histogram_values),
+                    metric: nervix_models::OtelMetric {
+                        kind: DeclaredKind::Histogram { temporality },
+                        ..metric
+                    },
+                }),
             ] {
-                metric.kind = kind;
-                let opened_metric = OtelMetricsEmitterPlan::connector_metric(&metric);
-                let kind = match opened_metric.kind {
-                    OtelMetricKind::Gauge => DeclaredKind::Gauge,
-                    OtelMetricKind::Sum {
-                        monotonic,
-                        temporality: value,
-                    } => DeclaredKind::Sum {
-                        monotonic,
-                        temporality: temporality(value),
-                    },
-                    OtelMetricKind::Histogram { temporality: value } => DeclaredKind::Histogram {
-                        temporality: temporality(value),
-                    },
+                let plan = super::tests::plan(EmitterConnectorPlan::Otel(connector));
+                let unit = EmitterUnit {
+                    plan: &plan,
+                    context: &context,
+                    input_schema: &schema,
+                    output_schema: &schema,
+                    codec: None,
                 };
-                assert_eq!(
-                    nervix_models::OtelMetric {
-                        name: opened_metric.name,
-                        unit: opened_metric.unit,
-                        description: opened_metric.description,
-                        kind,
-                    },
-                    metric
-                );
+                let EmitterConnectorPlan::Otel(connector) = &plan.connector else {
+                    panic!("the fixture built an OpenTelemetry emitter plan");
+                };
+                match connector {
+                    OtelEmitterPlan::Logs(logs) => {
+                        assert_otel_opening_plan(logs, &logs.export, &unit, |opened| opened.export);
+                    }
+                    OtelEmitterPlan::Traces(traces) => {
+                        assert_otel_opening_plan(traces, &traces.export, &unit, |opened| {
+                            opened.export
+                        });
+                    }
+                    OtelEmitterPlan::Metrics(metrics) => {
+                        assert_otel_opening_plan(metrics, &metrics.export, &unit, |opened| {
+                            assert_same_otel_metric(&metrics.metric, opened.metric);
+                            opened.export
+                        });
+                    }
+                }
             }
         });
 }
