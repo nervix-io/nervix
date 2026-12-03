@@ -1,6 +1,19 @@
 //! Every outcome of one ClickHouse write, observed through the emitter's own `publish` against a
 //! scripted ClickHouse on a loopback listener.
 //!
+//! Layer: test harness.
+//! - **Owns.** The scripted ClickHouse and the answers it gives, the reading of an insert request
+//!   back into the `JSONEachRow` lines its compressed body carries, the writes each check
+//!   publishes, and what every row of a write must get: delivered once, rejected with its class,
+//!   operation and code, or left unanswered by the write's failure, with the measured inserts and
+//!   halvings the host must see.
+//! - **Depends on.** The table module with the resolver of its connection checks, the fake emitter
+//!   host, the connector contract's mapped rows and per-record outcome, the shared columnar JSON
+//!   writer's errors, vocabulary values, Arrow arrays, `lz4_flex`'s block decompression, Tokio's
+//!   I/O traits, and the primitives boundary's sockets, tasks and channels.
+//! - **Must not know.** A real ClickHouse server and its own refusals, the host's retry policy or
+//!   the cadence it publishes on.
+//!
 //! The scripted server reads each insert request whole and recovers the `JSONEachRow` lines its body
 //! carries. The driver streams an insert's body in chunks. Its client compresses, so the body is
 //! ClickHouse's native compressed frames, each holding an LZ4 block, and the request asks the server

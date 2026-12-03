@@ -4428,6 +4428,66 @@ scheduled, so a capped hint reads shorter there.
   it names, no buffer between its transport and the host, one wait, for a request, which the
   required `timeout_ms` bounds, and the 1,000,000-byte event limit.
   [Sentry emission](./emitters.md#sentry) defines the public behavior.
+- **ClickHouse table.** `CLICKHOUSE TABLE` is an emitter; the crate has no ingestor. It implements
+  `EmitterConnector` and `RowEmitter`, and the composition root asserts at compile time that its
+  `KIND` is the vocabulary's table entity. Its plan carries configuration only: its client's
+  resolved entries in their order, its table and its `BATCH` limits, which
+  `ClickHouseTableEmitterPlan::connector_config` takes from the decided plan. Before a client is
+  committed, the pre-commit check holds its rendered entries to the vocabulary's
+  `validate_clickhouse_client_config`, which checks the declared keys, among them `tls_ca_file` for
+  an `https` address, and adds that an `http` address names no TLS file; the check also opens each
+  file the client names. The emitter declares the three services it reaches: its node's resolver and
+  outward TLS policy, which it takes in `open`, and the `metrics` recorders, through which each
+  write reports the inserts it prepares and the candidates it halves. A node without its resolver
+  fails the start beneath `EmitterOpenError::Initialize`, which the host retries, before anything
+  the client's entries say is read.
+
+  `open` reads the client's entries once, with their declared defaults, into the one ClickHouse
+  client the emitter inserts through: its address, user, password and database, the request
+  timeout of every insert from the required `timeout_ms`, the HTTP connector over the node's
+  resolver with `tcp_keepalive_ms`, and the Hyper pool with `pool_idle_timeout_ms`, as
+  [DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) describes. Where the client names TLS
+  files, the shared `RustlsClientConfigProvider` builds its TLS from them and from the host's trust
+  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`. It
+  makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
+  connections, for as long as it lives. It therefore has nothing to acquire, end or repair, and
+  keeps the contract's defaults for `resume`, `suspend`, `close`, `needs_resume` and
+  `verify_entity`: it is ready before ClickHouse has answered anything, a server it cannot reach
+  shows as failed writes, a failed write leaves it ready for the next, and a table it cannot write
+  to shows only in ClickHouse's answer to an insert, as
+  [Verification of provisioned entities](#verification-of-provisioned-entities) lists. `finish`
+  answers that it holds nothing, because each insert is answered before its publish returns.
+
+  A write encodes each of its rows once, as the `JSONEachRow` line the ClickHouse paragraph under
+  [Emitter boundary](#emitter-boundary) describes, and divides them by the contract's rule for a row
+  emitter's run, which that section also describes, measuring each candidate insert at the exact
+  body it would send. Each insert sends `INSERT INTO ... FORMAT JSONEachRow` with the table's parts
+  quoted, and as its body a slice of the write's lines, which the driver compresses with LZ4;
+  `timeout_ms` bounds its send and its answer. The inserts go one at a time and in order. A row
+  whose own insert exceeds `MAX SIZE` is rejected without reaching ClickHouse. An insert ClickHouse
+  stores delivers its rows. An insert refused for a row rejects that row when it carried no other,
+  and is sent again one row at a time when it carried more: each row stored alone is delivered, and
+  each row refused alone is rejected, with ClickHouse's exception name as its
+  `error.external_code`, or as over the destination's limit, with no code, where the HTTP interface
+  refused the body as too large. Any other answer, and an insert that got no answer, ends the write
+  beneath `EmitterWriteError::Publish`, which is transient, and leaves that insert's rows and every
+  later one unanswered for the host's retry policy, with a failed lookup as the typed
+  `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
+
+  The crate decides which answers refuse a row by its own list of exception names, found in the
+  answer's text, and not by outcomes its entity declares, as
+  [Failure and observation](#failure-and-observation) requires: the entity names ClickHouse's
+  exceptions as the code space of `error.external_code` and declares no outcome. An answer that refuses the client's login or names a missing table is
+  therefore transient rather than a misconfiguration. Reading the TLS files and the trust store
+  still runs on the host's asynchronous task rather than on the
+  [node's bounded executor](#blocking-work-and-the-nodes-executor).
+
+  The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
+  `BATCH` with no protocol maximum, no headers, a `VALUES` body written as `JSONEachRow`, a
+  case-preserving `TABLE` of one or two parts, no options, envelope clauses or `PROPERTIES` keys, no
+  connector events, no buffer between its transport and the host, and one wait, for an insert with
+  its connection, TLS, upload and answer, which the required `timeout_ms` bounds.
+  [ClickHouse emission](./emitters.md#clickhouse) defines the public behavior.
 - **Listening entities.** A configured server-side listening port is bound on every live Nervix
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;

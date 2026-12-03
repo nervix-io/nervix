@@ -1,6 +1,20 @@
 //! How a ClickHouse client reaches its server, observed against a local DNS authority and loopback
 //! listeners that stand in for the server's addresses.
 //!
+//! Layer: test harness.
+//! - **Owns.** The resolver that asks one local DNS authority, which the crate's other checks
+//!   share, the listeners that stand in for the server's addresses, and what a client must show:
+//!   the answer it dials, the authority it keeps, a literal address dialled without a lookup, the
+//!   quoted table of its insert, an idle connection reused or retired by `pool_idle_timeout_ms`,
+//!   the typed refusal of a connection interval, the typed failure of a lookup and the description
+//!   of a refused connection, no answer's text in any report, the client an emitter keeps after an
+//!   insert loses its connection, and a client without TLS entries refusing an `https` address.
+//! - **Depends on.** The table module, the node's resolver with the DNS test authority, the fake
+//!   emitter host, the connector contract's mapped rows, Arrow arrays, `tempfile`, Tokio's I/O
+//!   traits, and the primitives boundary's sockets, tasks, `select!` and paused clock.
+//! - **Must not know.** A real ClickHouse server, TLS certificate checks or the host's retry
+//!   policy.
+//!
 //! A stand-in reads one insert request whole and answers it with an empty success, which is all the
 //! driver needs to finish an insert. The real server, and the HTTPS client's certificate checks, are
 //! the Cucumber suite's.
