@@ -20,13 +20,13 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::RecordEnvelope;
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, CodecName, CreateEmitter, DomainPlacement,
-    EmitterInstances, EmitterName, EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType,
-    Expression, FieldName, FlushPolicy, GeneralErrorPolicy, HeaderValues, InputCollectPolicy,
-    MaterializedStateDependency, Model, ModelKind, ModelName, NodePlacement, NodeRef,
-    PropertyDeclaration, RelayName, ResolvedParametrization, ResolvedParametrizerPartitions,
-    RouteConstruction, ScheduledNodes, SchemaDefinition, SchemaField, SchemaName, Unit, UnitKind,
-    parse_duration_text,
+    AckMode, Assignment, AssignmentTarget, CodecName, ConnectorKind, CreateEmitter,
+    DomainPlacement, EmitterEntityModel, EmitterInstances, EmitterName, EnvelopeClauseForm,
+    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FlushPolicy, GeneralErrorPolicy,
+    HeaderValues, HttpRequestEmitter, InputCollectPolicy, MaterializedStateDependency, Model,
+    ModelKind, ModelName, NodePlacement, NodeRef, PropertyDeclaration, RelayName,
+    ResolvedParametrization, ResolvedParametrizerPartitions, RouteConstruction, ScheduledNodes,
+    SchemaDefinition, SchemaField, SchemaName, Unit, UnitKind, parse_duration_text,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::{
@@ -67,7 +67,10 @@ pub(crate) enum EmitterExecutionPlanError {
         emitter: EmitterName,
         codec: CodecName,
     },
-    #[error("emitter '{emitter}' exports a missing CLIENT output schema '{schema}'")]
+    #[error(
+        "emitter '{emitter}' exports a missing {connector} output schema '{schema}'",
+        connector = ConnectorKind::Client
+    )]
     MissingClientSchema {
         emitter: EmitterName,
         schema: nervix_models::SchemaName,
@@ -88,7 +91,10 @@ pub(crate) enum EmitterExecutionPlanError {
         emitter: EmitterName,
         connector: &'static str,
     },
-    #[error("HTTP emitter '{emitter}' has invalid request fields")]
+    #[error(
+        "{kind} emitter '{emitter}' has invalid request fields",
+        kind = HttpRequestEmitter::KIND
+    )]
     HttpRequest { emitter: EmitterName },
     #[error("emitter '{emitter}' has an invalid ordering group expression")]
     OrderingGroup { emitter: EmitterName },
@@ -919,6 +925,25 @@ mod tests {
         for<'a> <N as TryFrom<&'a str>>::Error: std::fmt::Debug,
     {
         N::try_from(raw).expect("the fixture uses valid names")
+    }
+
+    #[test]
+    fn connector_diagnostics_name_the_http_entity_and_client_output() {
+        assert_eq!(
+            EmitterExecutionPlanError::HttpRequest {
+                emitter: named("output"),
+            }
+            .to_string(),
+            "HTTP REQUEST emitter 'output' has invalid request fields"
+        );
+        assert_eq!(
+            EmitterExecutionPlanError::MissingClientSchema {
+                emitter: named("output"),
+                schema: named("events"),
+            }
+            .to_string(),
+            "emitter 'output' exports a missing CLIENT output schema 'events'"
+        );
     }
 
     fn expression(raw: &str) -> Expression {

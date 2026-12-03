@@ -72,7 +72,7 @@ use nervix_connector::{
     EmitterRecord, EmitterRecordId, EmitterResume, EmitterStartResult, EmitterWriteError,
     EmitterWriteResult, PerRecordOutcome, RecordEmitter, RejectedEmitterMember,
 };
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode, KafkaTopicName,
     Timestamp,
@@ -438,7 +438,9 @@ impl KafkaPartitionMetadata {
             .change_context(KafkaPartitionMetadataError::Admission)
             .change_context_lazy(failure)?;
         self.executor
-            .run_storage(StorageClass::Connector, charge, operation)
+            .connector_blocking_permit()
+            .await
+            .run(charge, operation)
             .await
             .change_context(KafkaPartitionMetadataError::Execution)
             .change_context_lazy(failure)?

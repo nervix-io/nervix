@@ -1,8 +1,14 @@
 //! Resource-mounted NATS credentials preparation.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Filesystem admission, the credentials-byte charge and clearing the temporary file.
-//! - **Depends on.** The node executor and the NATS authentication decoder.
+//!
+//! - **Owns.** Reading a mounted credentials file through the node's bounded executor, charging its
+//!   exact length to the credentials memory class before allocating or reading it, checking
+//!   cancellation before and after the read, keeping the filesystem's typed cause without the path,
+//!   and clearing the temporary bytes once they are decoded.
+//! - **Depends on.** The node's bounded executor and its credentials memory class, the
+//!   authentication decoder beside it, `error-stack`, `zeroize`, and the driver's connection
+//!   options.
 //! - **Must not know.** Graph routing, placement, source records or retry policy.
 
 #![cfg_attr(
@@ -14,7 +20,7 @@ use std::{fs::File, io::Read as _};
 
 use async_nats::ConnectOptions;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use zeroize::Zeroizing;
 
 use super::{NatsClientOptionsError, authentication};
@@ -27,11 +33,9 @@ pub(super) async fn options(
         .try_reserve(MemoryClass::Credentials, 0)
         .change_context(NatsClientOptionsError::CredentialsPreparation)?;
     executor
-        .run_storage(
-            StorageClass::Filesystem,
-            charge,
-            move |charge, cancellation| read_options(&path, charge, cancellation),
-        )
+        .run_blocking(charge, move |charge, cancellation| {
+            read_options(&path, charge, cancellation)
+        })
         .await
         .change_context(NatsClientOptionsError::CredentialsPreparation)?
 }

@@ -28,7 +28,7 @@ use std::{
 use error_stack::{Report, ResultExt as _};
 use mongodb::options::{ClientOptions, Tls, TlsOptions};
 use nervix_connector::{ClientConfigError, ClientTlsPaths, client_tls_paths};
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::ClientConfigEntry;
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -194,33 +194,29 @@ impl IdentityFiles {
             .await
             .change_context(MongoDbTlsError::PrepareIdentity)?;
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_, cancellation| {
+            .run_blocking(reservation, move |_, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(MongoDbTlsError::PrepareIdentity)?;
+                let mut identity =
+                    NamedTempFile::new_in(root).change_context(MongoDbTlsError::CreateIdentity)?;
+                for (path, part) in [
+                    (&self.certificate, IdentityPart::Certificate),
+                    (&self.private_key, IdentityPart::PrivateKey),
+                ] {
                     cancellation
                         .check()
                         .change_context(MongoDbTlsError::PrepareIdentity)?;
-                    let mut identity = NamedTempFile::new_in(root)
-                        .change_context(MongoDbTlsError::CreateIdentity)?;
-                    for (path, part) in [
-                        (&self.certificate, IdentityPart::Certificate),
-                        (&self.private_key, IdentityPart::PrivateKey),
-                    ] {
-                        cancellation
-                            .check()
-                            .change_context(MongoDbTlsError::PrepareIdentity)?;
-                        let mut source = File::open(path)
-                            .change_context(MongoDbTlsError::OpenIdentityPart { part })?;
-                        io::copy(&mut source, identity.as_file_mut())
-                            .change_context(MongoDbTlsError::CopyIdentityPart { part })?;
-                        identity
-                            .write_all(b"\n")
-                            .change_context(MongoDbTlsError::SeparateIdentityParts)?;
-                    }
-                    Ok(identity)
-                },
-            )
+                    let mut source = File::open(path)
+                        .change_context(MongoDbTlsError::OpenIdentityPart { part })?;
+                    io::copy(&mut source, identity.as_file_mut())
+                        .change_context(MongoDbTlsError::CopyIdentityPart { part })?;
+                    identity
+                        .write_all(b"\n")
+                        .change_context(MongoDbTlsError::SeparateIdentityParts)?;
+                }
+                Ok(identity)
+            })
             .await
             .change_context(MongoDbTlsError::PrepareIdentity)?
     }

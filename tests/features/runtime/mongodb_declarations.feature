@@ -131,18 +131,18 @@ Feature: MongoDB collection declarations
       """
 
     Examples:
-      | cluster_size | collection | mode                                  | extra_value             | construction                       | diagnostic   |
-      | 1            | bad$name   | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         |                                    | $            |
-      | 3            | bad$name   | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         |                                    | $            |
-      | 1            | Orders     | NO ACK                                |                         |                                    | ACK          |
-      | 3            | Orders     | NO ACK                                |                         |                                    | ACK          |
-      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s | , 'value' = input.value |                                    | duplicate    |
-      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s | , 'value' = input.value |                                    | duplicate    |
-      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | INVOKE write_header('x', 'value')  | INVOKE       |
-      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | INVOKE write_header('x', 'value')  | INVOKE       |
-      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT DO NOTHING             | DO           |
-      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT DO NOTHING             | DO           |
-      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('missing') DO NOTHING | not mapped   |
-      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('missing') DO NOTHING | not mapped   |
-      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('value') DO UPDATE    | non-conflict |
-      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('value') DO UPDATE    | non-conflict |
+      | cluster_size | collection | mode                                  | extra_value             | construction                       | diagnostic                                                                              |
+      | 1            | bad$name   | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         |                                    | $                                                                                       |
+      | 3            | bad$name   | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         |                                    | $                                                                                       |
+      | 1            | Orders     | NO ACK                                |                         |                                    | ACK                                                                                     |
+      | 3            | Orders     | NO ACK                                |                         |                                    | ACK                                                                                     |
+      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s | , 'value' = input.value |                                    | duplicate                                                                               |
+      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s | , 'value' = input.value |                                    | duplicate                                                                               |
+      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | INVOKE write_header('x', 'value')  | INVOKE                                                                                  |
+      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | INVOKE write_header('x', 'value')  | INVOKE                                                                                  |
+      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT DO NOTHING             | DO                                                                                      |
+      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT DO NOTHING             | DO                                                                                      |
+      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('missing') DO NOTHING | MONGODB ON CONFLICT target column 'missing' is not mapped in VALUES                     |
+      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('missing') DO NOTHING | MONGODB ON CONFLICT target column 'missing' is not mapped in VALUES                     |
+      | 1            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('value') DO UPDATE    | MONGODB ON CONFLICT DO UPDATE requires at least one non-conflict VALUES field to update |
+      | 3            | Orders     | ACK RETRY POLICY BACKOFF 100ms MAX 1s |                         | ON CONFLICT ('value') DO UPDATE    | MONGODB ON CONFLICT DO UPDATE requires at least one non-conflict VALUES field to update |

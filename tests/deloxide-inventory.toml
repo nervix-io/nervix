@@ -21,24 +21,30 @@
 bound_seconds = 600
 concurrency = 1
 evidence = true
-id = "postgres-pool-wait"
-inputs = ["tests/features/runtime/client_pool_sharing.feature"]
+id = "pool-wait"
+inputs = [
+  "tests/features/runtime/client_pool_bounds.feature",
+  "tests/features/runtime/client_pool_sharing.feature",
+]
 kind = "cucumber"
 package = "nervix-scenarios"
 selections = ["deloxide", "deloxide-order"]
-tags = ["@postgres_pool_wait"]
+tags = ["@mongodb_pool_wait", "@postgres_pool_wait"]
 target = "test:scenarios"
 
 [[invocation]]
 bound_seconds = 600
 concurrency = 1
 evidence = true
-id = "stress-postgres-pool-wait"
-inputs = ["tests/features/runtime/client_pool_sharing.feature"]
+id = "stress-pool-wait"
+inputs = [
+  "tests/features/runtime/client_pool_bounds.feature",
+  "tests/features/runtime/client_pool_sharing.feature",
+]
 kind = "cucumber"
 package = "nervix-scenarios"
 selections = ["deloxide-stress", "deloxide-stress-restore"]
-tags = ["@postgres_pool_wait"]
+tags = ["@mongodb_pool_wait", "@postgres_pool_wait"]
 target = "test:scenarios"
 
 [[workload]]
@@ -47,7 +53,7 @@ examples = 1
 feature = "tests/features/runtime/client_pool_sharing.feature"
 id = "scenario.postgres-pool-wait"
 invariant = "Two emitters share one connection, and a borrower reports its wait and writes when the connection becomes available."
-invocation = "postgres-pool-wait"
+invocation = "pool-wait"
 scenario = "A borrower waiting on a full pool reports the wait and recovers"
 selections = ["deloxide", "deloxide-order"]
 
@@ -57,7 +63,7 @@ examples = 1
 feature = "tests/features/runtime/client_pool_sharing.feature"
 id = "stress.postgres-pool-wait"
 invariant = "Two emitters share one connection, and a borrower reports its wait and writes when the connection becomes available."
-invocation = "stress-postgres-pool-wait"
+invocation = "stress-pool-wait"
 scenario = "A borrower waiting on a full pool reports the wait and recovers"
 selections = ["deloxide-stress", "deloxide-stress-restore"]
 
@@ -4249,7 +4255,7 @@ selections = ["deloxide-stress"]
 
 
 [[workload]]
-coverage = "Filesystem-class queue admission and drain fences while MongoDB prepares a private combined identity and constructs native TLS on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked, and callbacks execute outside the queue fence."
+coverage = "Blocking dispatch and exact queued-work ownership while MongoDB prepares a private combined identity and constructs native TLS on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/mongodb_tls_resource_mounts.feature"
 id = "scenario.mongodb-client-identity"
@@ -4268,6 +4274,40 @@ invocation = "stress-scenarios"
 scenario = "MongoDB emitter inserts over mutual TLS with a mounted client identity"
 selections = ["deloxide-stress"]
 
+[[workload]]
+coverage = "Filesystem executor queue admission and drain fences when the shared MongoDB client opens for two emitters on one node, in one- and three-node clusters. The driver's checkout queue, its monitoring callback and Nervix's wait publication are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/client_pool_bounds.feature"
+id = "scenario.mongodb-pool-wait"
+invariant = "With one shared connection held by an insert, Nervix reports the other emitter's checkout and clears its wait once both documents are written."
+invocation = "pool-wait"
+scenario = "A MongoDB emitter reports a wait for the shared pool's only connection"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: filesystem executor queue admission and drain fences during shared MongoDB client construction and node teardown. Pool checkout and its wait publication have no tracked blocking locks."
+examples = 2
+feature = "tests/features/runtime/client_pool_bounds.feature"
+id = "stress.mongodb-pool-wait"
+invariant = "With one shared connection held by an insert, Nervix reports the other emitter's checkout and clears its wait once both documents are written."
+invocation = "stress-pool-wait"
+scenario = "A MongoDB emitter reports a wait for the shared pool's only connection"
+selections = ["deloxide-stress", "deloxide-stress-restore"]
+
+[[owner]]
+gap = "The tracked queued-work lock is taken to hand ordinary blocking jobs to a thread or return them to a dropping caller. A caller racing the first native callback is not forced by these public scenarios. The runtime and connector semaphore are external async primitives, so these workloads make no lock-order claim about their internals."
+path = "crates/execution/src/blocking.rs"
+workloads = [
+  "scenario.diagnostic-server-processes",
+  "scenario.resource-upload-publication",
+  "stress.diagnostic-server-processes",
+  "stress.resource-upload-publication",
+  "scenario.mongodb-client-identity",
+  "stress.mongodb-client-identity",
+  "scenario.materialized-bulk-generations",
+  "stress.materialized-bulk-generations",
+]
+
 [[owner]]
 gap = "CPU-worker interruption between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios, nor is a carrying job withdrawn as a worker frees to take it, whose race the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back covers. Native workloads reach normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
 path = "crates/execution/src/workers.rs"
@@ -4284,6 +4324,8 @@ workloads = [
   "stress.materialized-bulk-generations",
   "scenario.mongodb-client-identity",
   "stress.mongodb-client-identity",
+  "scenario.mongodb-pool-wait",
+  "stress.mongodb-pool-wait",
 ]
 
 [[owner]]
@@ -4547,6 +4589,7 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads reach the consensus store's tracked locks and dispatch its persistence operations through the store-owned FIFO lane. The execution owner's workers.rs entry accounts for that lane's queue lock. Ordering of concurrently admitted batches is checked via Shuttle."
 path = "crates/consensus/src/storage.rs"
 workloads = [
   "scenario.entity-label-publication-4",

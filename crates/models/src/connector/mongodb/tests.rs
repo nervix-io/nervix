@@ -15,6 +15,21 @@ use meticulous::ResultExt as _;
 use super::*;
 
 #[test]
+fn connector_diagnostics_name_both_mongodb_conflict_refusals() {
+    assert_eq!(
+        MongoDbConflictError::UnmappedTarget {
+            column: "missing".to_owned(),
+        }
+        .to_string(),
+        "MONGODB ON CONFLICT target column 'missing' is not mapped in VALUES"
+    );
+    assert_eq!(
+        MongoDbConflictError::NothingToUpdate.to_string(),
+        "MONGODB ON CONFLICT DO UPDATE requires at least one non-conflict VALUES field to update"
+    );
+}
+
+#[test]
 fn collection_names_preserve_the_external_namespace() {
     for text in ["Orders", "sales.archive", "Orders 2026", "注文", "café"] {
         let name = MongoDbCollectionName::parse(text).assured("a legal collection name parses");
