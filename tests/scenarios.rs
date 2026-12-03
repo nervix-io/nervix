@@ -16884,6 +16884,39 @@ async fn then_owner_relay_fanout_has_finished(world: &mut ScenarioWorld, domain:
     });
 }
 
+#[then(expr = "the relay holds the drop batch in domain {string} at {string}")]
+async fn hold_relay_batch_for_drop(world: &mut ScenarioWorld, domain: String, place: String) {
+    let domain = expand_placeholders(world, &domain);
+    match place.as_str() {
+        // The preceding step observed the owner take the batch and pause before fan-out.
+        "the owner" => {}
+        "two remote nodes" => {
+            let faults = &world.fault_injection;
+            faults.pause_remote_relay_dispatch(domain.clone());
+            faults.pause_relay_before_grant(domain.clone());
+            faults.release_relay_before_grant_pause(&domain);
+            faults.release_owner_relay_fanout_pause(&domain);
+            nervix_primitives::time::timeout(
+                Duration::from_secs(30),
+                faults.wait_for_owner_relay_fanout_completion(&domain),
+            )
+            .await
+            .expect("the owner finished handing the batch to both remote nodes");
+            let mut receipts = Vec::new();
+            for (node, rows, _) in faults.capability_relay_admissions(&domain) {
+                receipts.push((node.as_str().to_owned(), rows));
+            }
+            receipts.sort_unstable();
+            assert_eq!(
+                receipts,
+                [(String::from("node-2"), 3), (String::from("node-3"), 3)],
+                "both nodes admitted a copy of the three-message batch and still hold it"
+            );
+        }
+        _ => panic!("unknown place to hold the relay batch: {place}"),
+    }
+}
+
 fn emitter_swap_pause_key(
     world: &ScenarioWorld,
     domain: &str,

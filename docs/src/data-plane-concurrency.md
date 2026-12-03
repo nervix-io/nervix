@@ -393,6 +393,14 @@ schedule application that fences it) and replaces no routing generation, so no c
 destination that stays is interrupted, and a fan-out that already holds a withdrawn destination's
 channel delivers there and is answered as above.
 
+Each relay fan-out on a node owns one atomic publication of the message ranges it holds. The
+live table has one entry per admitted physical batch, bounded by the existing relay buffers and
+admitted deliveries. Copies in local consumer queues share that entry, which the last holder
+releases. The receiver publishes its range before it makes admission visible to the sender, so
+the sender can release its copy. During a `DROP` that removes the relay, departing consumers
+publish the returned ranges before releasing their holds. Relay destruction closes the live
+table and takes the returned ranges, so the report includes every batch captured by either step.
+
 Channel gates serialize encode, sequence assignment and dispatch for that channel only. Gate waits
 select cancellation, and transport admission retains its existing physical deadline. They do not
 serialize unrelated branches or peers. A subscription snapshot selects only live advertised peers,
