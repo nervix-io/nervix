@@ -1435,8 +1435,15 @@ shows the broker's server error and reason. `ConsumerBusy` and `ServiceNotReady`
 so at open they leave the instance to its first resume, which reports them; any other refusal fails
 the open. A join that fails without a refusal is `Subscribe` above the driver's error.
 
-A Kafka emitter keeps librdkafka's `KafkaError` beneath `EmitterWriteError::Publish` when a producer
-failure ends admission or a delivery report leaves a confirmed publish's record unresolved.
+A Kafka emitter keeps librdkafka's `KafkaError` when a producer failure ends admission or a
+delivery report leaves a confirmed publish's record unresolved. A setup refusal is
+`EmitterWriteError::Misconfigured` and other unresolved writes are `EmitterWriteError::Publish`.
+The Kafka declaration maps typed driver codes to their outcomes. Where a broker answered the
+record, `error.external_code` keeps librdkafka's name for the answer.
+The emitter uses a metadata request to check the topic before it publishes. A confirmed absence
+names the topic through `EntityVerificationError::Missing`. A refused login or topic access is
+`Refused`. An interrupted lookup is `Unavailable`. The report retains the driver's typed cause
+where available. These outcomes keep staged records available to the host's recovery policy.
 Temporary `QueueFull` applies confirmation-window backpressure in `ACK`; in `NO ACK` it is the
 producer failure that ends the attempt. A payload exceeding the entire native queue byte capacity
 is a record rejection naming the payload bytes and the capacity in either mode. An empty-window
@@ -1460,13 +1467,15 @@ failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
-The named topic is the semantic failure shown in `DESCRIBE INGESTOR` until the operator provisions
-it. Partition watches recognize this variant as an empty topology; other inspection failures keep
-their existing reporting path. A Kafka client's attempt to set a host-owned key, such as
+`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until the operator provisions it.
+Authentication and authorization refusals from the driver also show as `misconfigured`.
+Partition watches recognize `MissingTopic` as an empty topology. A Kafka client's attempt to set
+a host-owned key, such as
 `allow.auto.create.topics` or `delivery.report.only.error`, is
 `ClientConfigSchemaError::Reserved` beneath the registry's client context, naming the domain,
-client and owned key without its configured value. The ingestor and both inspectors enforce `false`
-after pass-through configuration. A key librdkafka reads as another name for a property the
+client and owned key without its configured value. The emitter, ingestor and both inspectors
+enforce `allow.auto.create.topics=false` after pass-through configuration. A key librdkafka reads
+as another name for a property the
 client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
 `ClientConfigSchemaError::DriverAlias`, naming the key and the accepted name. A key written under
 librdkafka's `topic.` prefix is `ClientConfigSchemaError::DriverPrefix`, naming the key and the

@@ -1695,9 +1695,8 @@ consumers and producers it runs, which the client refuses: `group.id`, `auto.off
 commits. The consumer group's `START AT`
 sets `auto.offset.reset`, and domain-offset consumers set it to `earliest`; a client that writes
 that key is refused with the statement clause to use. Consumers disable EOF events and
-topic auto-creation; producers request every delivery report so retained records can be released.
-The producer keeps its topic auto-creation default, so an operator provisions output topics even
-when ingestion guarantees it will not create an input topic. Offline validation creates only a
+topic auto-creation. Producers also disable topic auto-creation and request every delivery report
+so retained records can be released. The operator provisions input and output topics. Offline validation creates only a
 native configuration object; broker reachability, authentication and topic availability remain
 runtime checks.
 
@@ -2312,9 +2311,8 @@ A driver's retries do not stand beneath the cadence. A connector turns off every
 request its driver would repeat by itself, or gives the driver the policy its plan carries, so the
 host never retries on top of a driver that also retries. Where a driver offers neither, the entity's
 driver limits and its manual section state what it repeats and its bound, and the host's wait paces
-only the next call into it. The Kafka ingestor relies on librdkafka to reconnect between
-`reconnect.backoff.ms` and `reconnect.backoff.max.ms`. Those retries are still missing from its
-driver limits. The ZeroMQ PULL declaration lists connecting, including the driver's retries
+only the next call into it. Kafka declares the librdkafka reconnect interval bounds
+`reconnect.backoff.ms` and `reconnect.backoff.max.ms` on both entities. The ZeroMQ PULL declaration lists connecting, including the driver's retries
 after a refused connection, and the handshake as unbounded waits, and the driver limits of both
 ZeroMQ entities state how often the driver retries a refused connection.
 
@@ -3162,14 +3160,12 @@ batch payload where two members' envelopes differ. A payload shares its members'
 batch they came from rather than copying it, and a retained payload keeps it with its bytes. An
 emitter that writes no envelope carries nothing beside its batches or in its payloads.
 
-Kafka discovers the destination partition count only for `PARTITION FROM BRANCH`, through
-the same producer and one charged blocking job with a connector permit per publish attempt. Executor admission
-and the native metadata wait share the effective native `socket.timeout.ms` budget. Cancellation
-is checked before and after the bounded driver call. Admission, timeout and metadata failures
-remain retryable publish failures; no record was rejected or handed over. Queue retries within
-that attempt reuse the discovered count. Ordinary key or unkeyed publication adds no metadata call. Producer metadata keeps
-librdkafka's existing auto-creation default; the broker may create a missing topic, unlike
-Nervix's consumers, which disable creation.
+Kafka verifies the topic on its retained producer before marking the emitter ready. The
+read-only metadata call runs under a connector permit, and the native call is bounded by the
+client's effective `socket.timeout.ms`. Kafka also reads the destination partition count per
+publish attempt for `PARTITION FROM BRANCH`. Queue retries within that attempt reuse the discovered
+count. Ordinary key or unkeyed publication reuses readiness. Both metadata checks disable
+automatic topic creation.
 
 A record emitter reads its record's `write_header` writes in the form its entity's header model
 declares. `EmitterRecord::headers` holds them, name and text, where the model's values are text,
@@ -4018,8 +4014,8 @@ scheduled, so a capped hint reads shorter there.
   consumer and both partition inspectors after applying the client's pass-through entries. The
   registry refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting
   ever creates a topic. A topic the broker does not have is the typed missing-topic failure, from the
-  subscription's error or from the topic's metadata, and the host shows it as the ingestor's
-  transient error until the topic is provisioned.
+  subscription's error or from the topic's metadata. The host shows it as `misconfigured` until
+  the topic is provisioned.
   Partition inspectors preserve that typed outcome across their admitted control call so their
   watches observe an empty topology until provisioning, then publish the available partitions.
   The consumer settings Nervix owns are reserved in client `CONFIG`. They select the statement's
@@ -4034,11 +4030,11 @@ scheduled, so a capped hint reads shorter there.
   Under `OFFSET BY CONSUMER GROUP` in an `ACK` mode, the ingestor commits the latest offset of each
   partition of an acknowledged batch and waits for the coordinator's answer, one round trip per
   batch, which `ACK PARALLEL` amortizes over the batch. A commit the coordinator refuses fails the
-  acknowledgement with the driver's typed cause, so the host shows it as the ingestor's transient
-  status and rejects the positions. librdkafka keeps retrying a commit it could not send for as
-  long as the group has no reachable coordinator, so the ingestor waits for an answer at most thirty
-  seconds and then fails the acknowledgement the same way. Such a commit stays in flight until
-  librdkafka answers it, and the ingestor's next commit waits for it first, so an instance never
+  acknowledgement with the driver's typed cause, and the host rejects the positions. The declared
+  outcome table classifies setup refusals as misconfigured. librdkafka keeps retrying a commit
+  it could not send for as long as the group has no reachable coordinator. The ingestor waits for
+  an answer at most thirty seconds and then fails the acknowledgement. Such a commit stays in flight
+  until librdkafka answers it, and the ingestor's next commit waits for it first, so an instance never
   holds more than one blocking job with a connector permit on commits. Cancelling an awaiting caller retains
   that same job. In `MODE NO ACK` the driver commits on its
   own cadence, and suspending or closing the ingestor commits what it delivered since.
@@ -5127,7 +5123,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 
 | Entity | Lookup | Permission for the lookup |
 | --- | --- | --- |
-| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
+| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
 | `PULSAR TOPIC` | The ingestor probes a provisioned subscription and looks up partitions when it has an explicit assignment. The emitter opens the producer. | Consume access for the subscription. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
 | `NATS STREAM` | The ingestor reads its durable pull consumer, including its stream and pull configuration. The emitter reads its destination stream. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
 | `RABBITMQ QUEUE` | The ingestor opens a consumer on the named queue. The emitter checks the queue with a passive declaration. | Read access on the ingestor's queue. On RabbitMQ 4.3.1 and later, a passive declaration requires any of `configure`, `write` or `read` on the target. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
