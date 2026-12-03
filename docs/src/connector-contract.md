@@ -4392,7 +4392,12 @@ scheduled, so a capped hint reads shorter there.
   for returned messages. For a `406` channel close, the emitter recognizes the declared
   `PRECONDITION_FAILED - message size` text and reads the reported limit before attributing the
   rejection to a message. Other closes, including a size reply that identifies no message, leave
-  unanswered work pending on the ordinary retry schedule.
+  unanswered work pending on the ordinary retry schedule. The answer stays the typed cause of the
+  failure it ends, on every step and operation, a read, an acknowledgement and a requeue included.
+  A failure no broker answered keeps Lapin's error, typed, instead, and the emitter's own write
+  failures are typed too, as [Errors And Diagnostics](./errors-and-diagnostics.md) lists them. The
+  crate names its connector by `ConnectorKind`'s keyword and each entity by its kind's phrase, held
+  once in the crate as the vocabulary's kind, so no report spells either another way.
 
   The ingestor implements `BrokerIngestorConnector`. `open` reads nothing and connects nothing, so a
   client it cannot read fails its resumes, not its start. `resume` reads the client, opens the
