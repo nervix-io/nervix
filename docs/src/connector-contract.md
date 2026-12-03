@@ -3736,7 +3736,17 @@ appends wrote and that a refused append leaves the file as before, and
 `iceberg-staged-file-encoding` that rows read back from a staging file count the same Parquet bytes
 the encoded data file holds.
 
-OTEL is a row request emitter, which the host hands one carrier per preparation. Without `BATCH` it
+The OpenTelemetry (OTEL) logs, traces and metrics emitters each open through `open(plan, host)`.
+The server's composition root turns the validated configuration into a typed plan for each
+entity. The plan carries the resolved client entries, the mapped Arrow schema, the ordered signal
+and attribute fields, resource attributes, instrumentation scope and optional batch limits. The
+metrics plan also carries its metric declaration. The shared row-request host applies the compiled
+projection and hands the connector mapped rows. The connector converts them to OpenTelemetry
+Protocol (OTLP) records, encodes requests and interprets the collector's replies. When an emitter
+resumes after a failed publish, it keeps the HTTP client or lazy gRPC channel it opened with. The
+host keeps the requests that still need an answer.
+
+The host hands OTEL one carrier per preparation. Without `BATCH` the connector
 prepares the successfully mapped rows of the carrier as one Export request. With `BATCH`, its typed
 plan passes the emitter's limits to the connector, which divides the successful positions by the
 same rule, measuring the exact uncompressed protobuf Export request, including resource and scope,
