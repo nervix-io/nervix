@@ -20,7 +20,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_checkpoint_replication::{CheckpointReplication, ReplicaProgress};
 use nervix_connector::DomainOffsetPosition;
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeName, ConnectorKind};
 use nervix_primitives::{
     publication::ArcSwap,
     sync::{
@@ -120,13 +120,17 @@ pub(super) fn decode_start_positions(
 #[derive(Debug, thiserror::Error)]
 enum KafkaOffsetCheckpointError {
     #[error(
-        "Kafka offset checkpoint format signature does not match the current format; recreate the \
-         runtime state"
+        "{connector} offset checkpoint format signature does not match the current format; \
+         recreate the runtime state",
+        connector = ConnectorKind::Kafka
     )]
     FormatSignature,
     #[error("the ingestor layout is not a concrete instance within its declared count")]
     InstanceSelection,
-    #[error("Kafka start generation {expected} is no longer held (observed {observed:?})")]
+    #[error(
+        "{connector} start generation {expected} is no longer held (observed {observed:?})",
+        connector = ConnectorKind::Kafka
+    )]
     StartGeneration {
         expected: u64,
         observed: Option<u64>,
@@ -1410,6 +1414,23 @@ mod tests {
 
     use super::*;
     use crate::runtime::{RuntimeState, StateReplicationRoles, native_checkpoint_properties};
+
+    #[test]
+    fn connector_diagnostics_name_the_kafka_checkpoint_and_start() {
+        assert_eq!(
+            KafkaOffsetCheckpointError::FormatSignature.to_string(),
+            "KAFKA offset checkpoint format signature does not match the current format; recreate \
+             the runtime state"
+        );
+        assert_eq!(
+            KafkaOffsetCheckpointError::StartGeneration {
+                expected: 5,
+                observed: Some(4),
+            }
+            .to_string(),
+            "KAFKA start generation 5 is no longer held (observed Some(4))"
+        );
+    }
 
     fn aligned(payload: &[u8]) -> rkyv::util::AlignedVec<16> {
         let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(payload.len());

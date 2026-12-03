@@ -362,19 +362,24 @@ class Confinement:
     declared_in: PurePosixPath | None
 
 
-EXECUTOR_WORKERS = "crates/execution/src/workers.rs"
+EXECUTOR_BLOCKING = "crates/execution/src/blocking.rs"
 BLOCKING_POOL = ("nervix_primitives", "task", "spawn_blocking")
 BLOCK_IN_PLACE = ("nervix_primitives", "task", "block_in_place")
 # Items of the boundary only their owners may name.
 CONFINED = {
     ("nervix_primitives", "task", "spawn_cpu"): Confinement(
-        owners=frozenset({EXECUTOR_WORKERS}),
+        owners=frozenset({EXECUTOR_BLOCKING}),
         meaning="the bounded executor's mechanism for an admitted CPU job",
         declared_in=None,
     ),
+    ("nervix_primitives", "task", "spawn_blocking_on"): Confinement(
+        owners=frozenset({EXECUTOR_BLOCKING}),
+        meaning="the bounded executor's dispatch to its own native blocking runtimes",
+        declared_in=None,
+    ),
     BLOCKING_POOL: Confinement(
-        owners=frozenset({EXECUTOR_WORKERS}),
-        meaning="the runtime's blocking pool, which the bounded executor runs its storage jobs on",
+        owners=frozenset({EXECUTOR_BLOCKING}),
+        meaning="the runtime's blocking pool, which the bounded executor uses for blocking I/O",
         declared_in=BLOCKING_PERMISSIONS,
     ),
     BLOCK_IN_PLACE: Confinement(

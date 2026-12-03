@@ -100,9 +100,16 @@ pub(super) enum EmitterStartPlanError {
         expected: ClientName,
         found: ClientName,
     },
-    #[error("Iceberg catalog client '{client}' does not exist")]
+    #[error(
+        "{connector} catalog client '{client}' does not exist",
+        connector = ConnectorKind::Iceberg
+    )]
     MissingCatalogClient { client: ClientName },
-    #[error("Iceberg catalog client '{client}' must be an ICEBERG_REST client, found {found}")]
+    #[error(
+        "{connector} catalog client '{client}' must be an {required} client, found {found}",
+        connector = ConnectorKind::Iceberg,
+        required = ConnectorKind::IcebergRest
+    )]
     CatalogClientKindMismatch {
         client: ClientName,
         found: &'static str,

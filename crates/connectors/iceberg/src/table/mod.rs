@@ -94,7 +94,7 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{
-    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation, StorageClass,
+    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
     ClientConfigEntry, EmitterBatchPolicy, IcebergCatalogProperties, IcebergStorageBackend,
@@ -173,7 +173,7 @@ pub struct IcebergTableEmitter {
     commit_policy: IcebergCommitPolicy,
     batch_policy: Option<EmitterBatchPolicy>,
     staging_dir: TempDir,
-    /// The node's bounded executor, whose filesystem workers write and read the staging files.
+    /// The node's bounded executor, whose blocking threads write and read the staging files.
     executor: Executor,
     /// The sequence the newest staging file is named by.
     staging_sequence: u64,
@@ -986,7 +986,7 @@ impl IcebergTableEmitter {
         (self.staging_sequence, staging::AppendTarget::New { path })
     }
 
-    /// Appends `batches` to the staging file `target` names on the node's filesystem workers,
+    /// Appends `batches` to the staging file `target` names on the node's blocking runtime,
     /// creating it first when it is new. The batches are already in memory and the writer streams
     /// them to the file, so the charge only admits the append.
     async fn append_staged(
@@ -996,22 +996,18 @@ impl IcebergTableEmitter {
         batches: Vec<RecordBatch>,
     ) -> EmitterWriteResult<staging::Staged> {
         // The append allocates nothing beyond the batches it streams, so it takes only the
-        // admission token onto the filesystem workers.
+        // admission token onto the blocking runtime.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(EmitterWriteError::Publish { connector: ICEBERG })?;
         let target = target.clone();
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation: &Cancellation| {
-                    target
-                        .append(&schema, &batches, || cancellation.check())
-                        .change_context(EmitterWriteError::Publish { connector: ICEBERG })
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation: &Cancellation| {
+                target
+                    .append(&schema, &batches, || cancellation.check())
+                    .change_context(EmitterWriteError::Publish { connector: ICEBERG })
+            })
             .await
             .change_context(EmitterWriteError::Publish { connector: ICEBERG })?
     }
@@ -1024,7 +1020,7 @@ impl IcebergTableEmitter {
     /// A full class holds the commit back until it has room: the commit holds nothing of the
     /// class while it waits, because the previous group's charge ended with its data files, and
     /// the emitter shows the wait as its transient status, through `host`, until the charge is
-    /// granted. The read waits for a place among the filesystem workers in the same way, because
+    /// granted. The read waits for a blocking thread in the same way, because
     /// nothing could present again the rows the emitter already accepted. Only a charge larger
     /// than the whole class, or a class closed because the node stops, fails the commit.
     async fn load_group(
@@ -1052,26 +1048,22 @@ impl IcebergTableEmitter {
             Err(refusal) => return Err(charge.refused(refusal)),
         };
         executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |reservation, cancellation| {
-                    let mut batches = Vec::new();
-                    for span in spans {
-                        cancellation
-                            .check()
-                            .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
-                        let read = span
-                            .read(schema.as_ref())
-                            .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
-                        batches.extend(read);
-                    }
-                    Ok(IcebergLoadedGroup {
-                        batches,
-                        charge: reservation,
-                    })
-                },
-            )
+            .run_blocking(reservation, move |reservation, cancellation| {
+                let mut batches = Vec::new();
+                for span in spans {
+                    cancellation
+                        .check()
+                        .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
+                    let read = span
+                        .read(schema.as_ref())
+                        .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
+                    batches.extend(read);
+                }
+                Ok(IcebergLoadedGroup {
+                    batches,
+                    charge: reservation,
+                })
+            })
             .await
             .change_context(EmitterWriteError::Commit { connector: ICEBERG })?
     }
@@ -1337,7 +1329,7 @@ impl IcebergTableEmitter {
             .project(staged)
             .map_err(IcebergColumnError::publish_failure)?;
         // Measuring the staged file allocates nothing the caller can charge up front, so it takes
-        // only the admission token onto the filesystem workers.
+        // only the admission token onto the blocking runtime.
         let reservation = self
             .executor
             .reserve_admission(MemoryClass::Bulk)

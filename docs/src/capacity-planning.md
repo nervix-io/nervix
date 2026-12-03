@@ -49,7 +49,7 @@ and never a worker another class needs. See the
 ## Bounded Execution And Transient Memory
 
 Every variable-size encode, decode, validation, hash, compilation and program execution a node
-runs off its asynchronous runtime is admitted into one of eight bounded classes, and is charged
+runs off its asynchronous runtime is admitted into one of five CPU classes and is charged
 against a reserved byte budget before it allocates. Each class has its own admission, so work
 saturating one cannot take the slots another is entitled to.
 
@@ -60,14 +60,23 @@ saturating one cannot take the slots another is entitled to.
 | Data | Share of remaining CPUs | Per-message relay body encoding, decoding and validation, expressions over batches above 1,024 messages, and ingest branch preparation |
 | Extension | Share of remaining CPUs | Operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations and inferencer model runs |
 | Bulk | Share of remaining CPUs | Whole-transfer work: resource archives, large read results, and compiling UDFs, WASM modules, protobuf descriptors and ONNX models |
-| Consensus storage | 1, ordered | Consensus storage batches, applied in the order they were admitted |
-| Filesystem storage | 2 | Every other synchronous filesystem and database operation, including Iceberg's staged files |
-| Connector storage | 2 | Blocking external driver work, independent of filesystem and consensus |
 
 Control and credentials reserve their own admission first. Data, extension and bulk divide the
 remaining CPU claim, with one place each on small nodes; the total is at most the larger of CPU
 count and five. [Execution Capabilities](node-settings.md#execution-capabilities) lists the per-class
-worker and queue overrides and their validation.
+CPU worker settings and their validation.
+
+Ordinary file and database jobs use the shared blocking threads directly. The number of
+outstanding calls follows the number of submitting owners. Each branch state writer awaits
+its database job before issuing another. Snapshot writers await each staged write and keep
+their existing byte reservations. An Iceberg emitter awaits a staging or read-back job before
+issuing its next one. These call sites keep their own deadlines or cancellation lifetimes.
+
+The consensus store keeps a single ordered lane. The node's blocking ceiling includes
+protected capacity for it and for every admitted CPU job. Blocking driver calls first take a
+permit on one node-wide semaphore. The connector limit and the thread ceiling are resolved
+together so there is room for two ordinary file or database calls with all connector permits
+occupied. See [Execution Capabilities](node-settings.md#execution-capabilities) for the sizing rule.
 
 The staged snapshot encoder uses a buffer of one resolved bulk chunk. When sizing bulk memory
 for concurrent backup and restore work, allow that buffer for each encoding job alongside its
@@ -94,11 +103,7 @@ those when the run ends; `WORKING MEMORY RETAINED` keeps up to the largest run's
 next run. Size node memory for the models and retained working memory of the branches a node runs,
 beyond the executor ceilings below.
 
-These counts bound admission, not threads. Jobs run on the process-wide blocking pool, so a
-class's count is the number of its jobs that may be on that pool at once. A class is guaranteed its
-share of admission; it is not guaranteed an idle thread. Apart from the classes, only the one read
-of the resolver configuration at startup uses the pool.
-A class is its workers and nothing more: a job that finds every worker busy waits for one, in the
+Each CPU class has its own admission count. A job that finds every worker busy waits for one, in the
 order it asked, and nothing bounds how many jobs wait. Busy workers and a full memory class are
 backpressure on the machine's resources, never a reason to refuse work: every job waits for a
 worker and every charge waits for room, requests included. An HTTP endpoint body, a statement or an inspection waits within its own limit

@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** A librdkafka client its creator shares with the jobs it admits, the commands charge
 //!   of the job that will destroy it, taken before the client exists, and the retirement that
-//!   destroys it on the connector storage workers once the last holder lets it go.
+//!   destroys it on the connector permits once the last holder lets it go.
 //! - **Depends on.** The bounded executor, the primitive boundary, `error-stack` and the recovery
 //!   vocabulary.
 //! - **Must not know.** Which client it holds or what destroying it waits for, graphs, placement,
@@ -20,7 +20,7 @@ use std::{marker::PhantomData, ops::Deref};
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 use nervix_recovery::Reported as _;
 
@@ -128,7 +128,7 @@ impl<C: NativeClient> Drop for SharedClient<C> {
 }
 
 impl<C: NativeClient> OwnedClient<C> {
-    /// Hands the client to a supervisor that waits for a place among the connector storage workers
+    /// Hands the client to a supervisor that waits for a place among the connector permits
     /// and destroys it there.
     ///
     /// Spawning does not wait, so the holder that let the last handle go, an async worker
@@ -146,8 +146,9 @@ impl<C: NativeClient> OwnedClient<C> {
         } = self;
         nervix_primitives::task::spawn(async move {
             let destroyed = executor
-                .run_storage(
-                    StorageClass::Connector,
+                .connector_blocking_permit()
+                .await
+                .run(
                     charge,
                     // Destruction cannot stop part way, so the job never checks its cancellation.
                     move |_charge, _cancellation| drop(client),
