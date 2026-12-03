@@ -161,6 +161,11 @@ All emitters declare `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IM
 means Nervix collects an in-memory Arrow batch before handing it to the external emitter. `FLUSH EACH`
 is a domain-logical duration, so a paced domain's `TIME RATE` accelerates or slows it; retry
 backoff, acknowledgement keepalive, and emitter acknowledgement timeouts stay on the physical clock.
+
+You can change the flush settings with `ALTER ... SET FLUSH` while the emitter waits for its
+destination. Buffered records use the new settings. A publish already underway continues with the
+records it took and the retry schedule it was following.
+
 While a partial buffer or staging connector holds acknowledged work, the host keeps its source
 alive every committed `REMOTE_ACK_ALIVE_INTERVAL` of physical time, 100 milliseconds by default,
 including while another input waits for materialized state. A committed change reaches the next beat.
@@ -4326,12 +4331,12 @@ file replaces only its counterpart among the URL's TLS options, `tlsCAFile` for 
 `tlsCertificateKeyFile` for the identity, and keeps the driver's other TLS options, such as
 `tlsAllowInvalidCertificates`. Without these keys, the URL's own TLS options apply unchanged.
 
-The MongoDB driver reads a combined certificate/key PEM. Nervix prepares that file privately on
-its filesystem executor and retains it for the shared client's lifetime, including all clones;
-the final client drop removes it. The mounted source files remain separate. This preparation and
-the driver's certificate parsing happen on the filesystem executor when the client opens. The connector's offline
-configuration check performs no filesystem or network I/O; resource binding keeps its own
-validation boundary.
+The MongoDB driver reads a combined certificate/key PEM. Nervix prepares that file privately when
+the client opens and retains it for the shared client's lifetime, including all clones; the final
+client drop removes it. The mounted source files remain separate. This preparation and the
+driver's certificate parsing are ordinary blocking file work, which the node runs on its blocking
+threads, apart from the threads that run its graphs. The connector's offline configuration check
+performs no filesystem or network I/O; resource binding keeps its own validation boundary.
 
 ### Iceberg
 
