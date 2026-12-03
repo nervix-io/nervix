@@ -32,10 +32,16 @@ impl EmitterComposition for SqsQueueEmitterPlan {
         _unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
     ) -> EmitterStartResult<SqsQueueEmitterConfig> {
-        Ok(SqsQueueEmitterConfig {
+        Ok(self.connector_config())
+    }
+}
+
+impl SqsQueueEmitterPlan {
+    pub(super) fn connector_config(&self) -> SqsQueueEmitterConfig {
+        SqsQueueEmitterConfig {
             config: self.client.config.entries.clone(),
             queue: self.queue.clone(),
             send: self.send,
-        })
+        }
     }
 }

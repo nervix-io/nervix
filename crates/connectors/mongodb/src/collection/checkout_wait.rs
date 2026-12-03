@@ -1,5 +1,17 @@
 //! Publishes the part of a MongoDB operation spent checking out a connection.
 //!
+//! Layer: engines and infrastructure.
+//!
+//! - **Owns.** The task-local scope each collection lookup, insert and bulk write runs in, the
+//!   driver's checkout events that scope attributes to its operation, and the wait it publishes
+//!   through the emitter's lease from the poll in which the operation yields with a checkout
+//!   outstanding until the checkout is answered or fails, or the operation ends.
+//! - **Depends on.** The shared client type beside it, the connector contract's pooled-client lease
+//!   and its wait guard, the primitives boundary's unmodeled task-local storage, and the `mongodb`
+//!   driver's connection-pool events.
+//! - **Must not know.** What an operation sends or what its answer means, how a host shows or
+//!   measures a wait, or the driver's checkout queue and connection limits.
+//!
 //! The driver does its own pool checkout. Its synchronous monitoring callback runs inside the
 //! poll of the operation that owns the checkout, so a task-local scope can attribute it to that
 //! operation's emitter even when emitters share the same driver client.

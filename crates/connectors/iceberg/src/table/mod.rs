@@ -1,22 +1,35 @@
-//! Iceberg emitter connector.
+//! The Iceberg table emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The REST catalog and object-store clients one Iceberg table is loaded and committed
-//!   through, the staged batches it appends to local Arrow IPC staging files and the file each
-//!   write continues, what the staged rows wait for — the `COMMIT EACH` cadence the host measures
-//!   from their staging, or the maximum commit size that makes them due at once — the Parquet data
-//!   files one commit writes, the bulk memory charge of the staged batches it loads, and the
-//!   acknowledgements it retains until that commit succeeds.
-//! - **Depends on.** The connector contract, the bounded executor its host hands it, vocabulary
-//!   values, Arrow arrays, `error-stack`, Tokio, `nervix-dns`, Reqwest, OpenDAL, and the `iceberg`
-//!   crates.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** The plan an Iceberg table emitter opens from and what opening prepares from it: the
+//!   staged schema, with UTC datetimes narrowed to microseconds, its staging directory, the checked
+//!   location, the paired catalog properties, both clients' TLS configurations and the object-store
+//!   factory. The catalog client and the table the first successful resume keeps for its life. The
+//!   staged batches with the acknowledgements they retain, due at the `COMMIT EACH` cadence or the
+//!   maximum commit size, and its answers to the lifecycle's staged-commit hooks. Each commit's
+//!   groups under a bulk memory charge, its Parquet data files, its one fast-append attempt with
+//!   the append identity that recognizes it in the table's history, and what it reports published.
+//! - **Depends on.** The modules beside it; the connector contract's emitter lifecycle, row
+//!   emitter, host handle, deadlines, `BATCH` division, TLS provider and physical time; the node's
+//!   DNS resolver and bounded executor; vocabulary values; the primitives boundary's shared
+//!   pointer, instants and cooperative budget; Arrow, Parquet, the `iceberg` and
+//!   `iceberg-catalog-rest` crates, Reqwest, Rustls, `tempfile`, Tokio's file system,
+//!   `error-stack`, `meticulous`, `thiserror`, `tracing`, `url` and `uuid`.
+//! - **Must not know.** When the host commits or what it makes of a failed write or commit,
+//!   runtime batches, relays, branches, schedules, registry state, or another connector
+//!   implementation.
 //!
 //! Local staging is not an acknowledgement boundary. The emitter completion point for `MODE ACK` is
 //! the successful catalog commit, and an appended row is never idempotent, as
 //! [Emitters](docs/src/emitters.md) documents.
+//!
+//! Current boundary violation: opening the emitter reads both clients' TLS files and the host's
+//! trust store, and creates its staging directory, with blocking file I/O on the host's
+//! asynchronous task. Removing a staging file that no staged batch holds any longer goes through
+//! Tokio's file system, which runs it on the runtime's blocking pool outside the executor, and the
+//! staging directory, with any staging file still in it, is removed by whichever thread drops the
+//! emitter. The connector contract gives such work to the node's bounded executor.
 
 #![cfg_attr(
     nervix_lint,
@@ -1012,10 +1025,10 @@ impl IcebergTableEmitter {
             .change_context(EmitterWriteError::Publish { connector: ICEBERG })?
     }
 
-    /// Read the contiguous staged batches each of `spans` names back on the node's filesystem
-    /// workers once the bulk memory class has granted their `charge`, checking before each span
-    /// whether the commit stopped waiting. The reservation comes back with the rows it covers, so
-    /// it lasts for as long as the commit holds them.
+    /// Read the contiguous staged batches each of `spans` names back on the runtime's shared
+    /// blocking threads once the bulk memory class has granted their `charge`, checking before
+    /// each span whether the commit stopped waiting. The reservation comes back with the rows it
+    /// covers, so it lasts for as long as the commit holds them.
     ///
     /// A full class holds the commit back until it has room: the commit holds nothing of the
     /// class while it waits, because the previous group's charge ended with its data files, and

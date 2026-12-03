@@ -1,5 +1,14 @@
 //! Which table column an Iceberg commit writes each mapped column into, and which tables the mapped
 //! columns are refused for, driven through the emitter against Iceberg's in-memory catalog.
+//!
+//! Layer: test harness.
+//! - **Owns.** Tables of chosen columns, their evolution after the emitter loaded them, the rows a
+//!   commit leaves in them read back as JSON, and the refusals of the emitter's table-schema check.
+//! - **Depends on.** The emitter beside it, the commit tests' in-memory catalog and rendering of a
+//!   refusal, Iceberg's schema and transaction types, Arrow, `futures-util`'s streams and
+//!   `serde_json`.
+//! - **Must not know.** A REST catalog, an object store, the host or another connector
+//!   implementation.
 
 use ::iceberg::{
     NamespaceIdent, TableCreation, TableIdent,

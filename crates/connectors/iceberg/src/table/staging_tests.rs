@@ -1,4 +1,13 @@
 //! A staging file reads back exactly the staged batches its appends recorded, from any of them.
+//!
+//! Layer: test harness.
+//! - **Owns.** Staged batches with dictionaries, appends that are refused partway, files that are
+//!   gone or damaged, and the registered property that every span of staged batches reads back
+//!   what its appends wrote.
+//! - **Depends on.** The staging owner beside it, Arrow, the executor's cancellation outcome,
+//!   Bolero, the primitives boundary's shared pointer, `meticulous` and the filesystem.
+//! - **Must not know.** The emitter, commits, acknowledgements, the catalog or the executor's
+//!   blocking threads.
 
 use arrow_array::{DictionaryArray, Int64Array, RecordBatch, StringArray, types::Int32Type};
 use arrow_schema::{DataType, Field, Schema};
