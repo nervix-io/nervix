@@ -924,6 +924,10 @@ completes, while the owner keeps answering its other commands. The owner never r
 stay responsive either: the work still waits for capacity, and only the other commands stop waiting
 behind it.
 
+A materialized relay unit captures a row for release in its state task. The task serving the
+release request encodes that row on the bulk workers and asks the state task to confirm it before
+answering. The state task keeps applying input and handling requests while the encoding waits.
+
 New owners serve the two planes from separate tasks. A processor unit still serves both from one
 supervisor loop, which dispatches the unit's input to its branches and handles every
 `ProcessorNodeCommand`. A checkpoint, a handoff and a WASM reset's preparation drain that input
@@ -2031,6 +2035,11 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    lifecycle as a released slot, and answers with the key's lifetime and the descriptor of each
    checkpoint. Batches the branch held for `REQUIRED WAIT` are refused, since their
    acknowledgements cannot move between nodes. A materialized holder answers with the key's row.
+   The request encodes a captured row outside the holder's state loop. Before sending the encoded
+   row, the state task checks the current row. If the partition expired, evicted or forgot the row, the
+   request finds it absent. If the row or its origin has changed, the request encodes the current
+   capture. The holder refreshes the row's retention when it confirms the release. Stopping the
+   state task or retiring its transition ends its outstanding encoding waits.
 3. A processor claimant fetches each checkpoint through `FetchStateCheckpoint` on the bulk pool,
    writes it under its own placement as the placement's newest revision, and builds the branch as
    a restored lifetime with the holder's incarnation. The build reopens the branch's retained state
