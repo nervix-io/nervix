@@ -340,6 +340,17 @@ outcomes. The host owns pool sharing, lease lifetimes and startup retries. A fai
 pool keeps its typed cause in the emitter's initialization report. See
 [Database Client Connection Pools](database-client-pools.md) for the operator-facing behavior.
 
+The MySQL table emitter uses the same service. The server takes a `MySqlPool` lease for the
+named client and its declared `POOL SIZE`. The typed connector plan carries the table name,
+conflict action and batch limits. `MySqlTableEmitter::open(plan, host)` takes that lease from
+`EmitterHost::pool::<MySqlPool>()` and prepares the writer locally. The MySQL crate configures
+the driver's pool and validates one authenticated connection with `SELECT 1` when the pool
+opens. Its typed open failure reaches the emitter's initialization report through the shared
+service. For each bounded insert, the lease publishes any checkout wait. The write holds the
+connection through row isolation and then returns it. The connector supplies the maintenance
+work for a positive minimum, and the host runs it once for the shared pool. See
+[Database Client Connection Pools](database-client-pools.md) for startup, waiting and maintenance.
+
 A lease is held for exactly as long as its emitter can use the client. If the driver needs help
 reaching the declared minimum, its connector supplies the maintenance work with its validated
 interval. The host starts that work once per shared client and cancels it on final release, before
