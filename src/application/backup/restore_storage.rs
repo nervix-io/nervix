@@ -25,7 +25,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{AdmissionError, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{AdmissionError, MemoryClass, Reservation};
 use nervix_interconnect::RemoteOperationFailure;
 use nervix_models::{DomainName, RestoreStateAuthority};
 use nervix_primitives::sync::Arc;
@@ -112,21 +112,17 @@ impl SessionServiceImpl {
         let executor = self.inner.runtime.executor();
         let service = self.clone();
         let result = executor
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    service
-                        .inner
-                        .consensus
-                        .with_restore_state_reclamation(|retention| {
-                            service.inner.runtime.reclaim_restore_checkpoint_staging(
-                                |domain, generation| retention.retains(domain, generation),
-                                cancellation,
-                            )
-                        })
-                },
-            )
+            .run_blocking(charge, move |_charge, cancellation| {
+                service
+                    .inner
+                    .consensus
+                    .with_restore_state_reclamation(|retention| {
+                        service.inner.runtime.reclaim_restore_checkpoint_staging(
+                            |domain, generation| retention.retains(domain, generation),
+                            cancellation,
+                        )
+                    })
+            })
             .await;
         match result {
             Ok(Ok(observation)) => self
@@ -216,38 +212,34 @@ impl SessionServiceImpl {
         self.inner
             .runtime
             .executor()
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    cancellation.check().change_context_lazy(|| {
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation.check().change_context_lazy(|| {
+                    failure_context(&domain_owned, "restore state installation failed")
+                })?;
+                let reader = source.open().map_err(|error| {
+                    Report::new(error).change_context(failure_context(
+                        &domain_owned,
+                        "restore state installation failed",
+                    ))
+                })?;
+                service
+                    .inner
+                    .consensus
+                    .with_restore_state_installation(&domain_owned, &authority, || {
+                        service.inner.runtime.stage_restored_domain_state(
+                            &authority,
+                            checkpoint,
+                            reader,
+                            cancellation,
+                        )
+                    })
+                    .change_context_lazy(|| {
                         failure_context(&domain_owned, "restore state installation failed")
-                    })?;
-                    let reader = source.open().map_err(|error| {
-                        Report::new(error).change_context(failure_context(
-                            &domain_owned,
-                            "restore state installation failed",
-                        ))
-                    })?;
-                    service
-                        .inner
-                        .consensus
-                        .with_restore_state_installation(&domain_owned, &authority, || {
-                            service.inner.runtime.stage_restored_domain_state(
-                                &authority,
-                                checkpoint,
-                                reader,
-                                cancellation,
-                            )
-                        })
-                        .change_context_lazy(|| {
-                            failure_context(&domain_owned, "restore state installation failed")
-                        })?
-                        .change_context_lazy(|| {
-                            failure_context(&domain_owned, "restore state installation failed")
-                        })
-                },
-            )
+                    })?
+                    .change_context_lazy(|| {
+                        failure_context(&domain_owned, "restore state installation failed")
+                    })
+            })
             .await
             .change_context_lazy(|| failure_context(&domain, "restore state installation failed"))?
     }
@@ -276,47 +268,43 @@ impl SessionServiceImpl {
         self.inner
             .runtime
             .executor()
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |_charge, cancellation| {
-                    cancellation.check().change_context_lazy(|| {
-                        failure_context(&domain_owned, "restore state installation failed")
-                    })?;
-                    let publication = service.inner.consensus.with_restore_state_installation(
-                        &domain_owned,
-                        &authority,
-                        || {
-                            service.inner.runtime.publish_restored_domain_state(
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation.check().change_context_lazy(|| {
+                    failure_context(&domain_owned, "restore state installation failed")
+                })?;
+                let publication = service.inner.consensus.with_restore_state_installation(
+                    &domain_owned,
+                    &authority,
+                    || {
+                        service.inner.runtime.publish_restored_domain_state(
+                            &domain_owned,
+                            &authority,
+                            inventory,
+                            cancellation,
+                        )
+                    },
+                );
+                let state = match publication {
+                    Ok(state) => state,
+                    Err(error) => {
+                        #[cfg(feature = "testing")]
+                        service
+                            .inner
+                            .runtime
+                            .mark_restore_state_publication_refused(
                                 &domain_owned,
-                                &authority,
-                                inventory,
-                                cancellation,
-                            )
-                        },
-                    );
-                    let state = match publication {
-                        Ok(state) => state,
-                        Err(error) => {
-                            #[cfg(feature = "testing")]
-                            service
-                                .inner
-                                .runtime
-                                .mark_restore_state_publication_refused(
-                                    &domain_owned,
-                                    &authority.leader,
-                                );
-                            return Err(error.change_context(failure_context(
-                                &domain_owned,
-                                "restore state publication was refused",
-                            )));
-                        }
-                    };
-                    state.change_context_lazy(|| {
-                        failure_context(&domain_owned, "restore state installation failed")
-                    })
-                },
-            )
+                                &authority.leader,
+                            );
+                        return Err(error.change_context(failure_context(
+                            &domain_owned,
+                            "restore state publication was refused",
+                        )));
+                    }
+                };
+                state.change_context_lazy(|| {
+                    failure_context(&domain_owned, "restore state installation failed")
+                })
+            })
             .await
             .change_context_lazy(|| failure_context(domain, "restore state installation failed"))?
     }

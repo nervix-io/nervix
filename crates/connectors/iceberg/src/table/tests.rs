@@ -1332,7 +1332,7 @@ async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_
         vec![batch.clone()],
     )
     .await
-    .assured("the filesystem workers append the staged batch to a new staging file");
+    .assured("the blocking job appends the staged batch to a new staging file");
     let range = staged.appended.ranges[0].clone();
     let written = range.end - range.start;
     let host = nervix_connector_fake::FakeEmitterHost::on(executor.clone()).host();
@@ -1349,7 +1349,7 @@ async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_
         IcebergLoadCharge::Staged { bytes: written },
     )
     .await
-    .assured("the filesystem workers read the staged batch back");
+    .assured("the blocking job reads the staged batch back");
 
     assert!(written > 0);
     assert_eq!(batches, vec![batch]);
@@ -1357,7 +1357,7 @@ async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_
     assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, written);
     drop(charge);
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.filesystem_storage.admitted, 2);
-    assert_eq!(snapshot.filesystem_storage.completed, 2);
+    assert_eq!(executor.ordinary_blocking().submitted, 2);
+    assert_eq!(executor.ordinary_blocking().completed, 2);
     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
 }

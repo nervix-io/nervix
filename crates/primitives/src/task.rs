@@ -13,8 +13,8 @@
 //! has no cooperative budget, and there it only forwards the poll.
 //!
 //! [`spawn_blocking`] is the runtime's mechanism, not a policy: variable-size and blocking work
-//! belongs to the bounded executor, which admits, charges and cancels it and runs its storage jobs
-//! here. `just validate-primitive-boundary` rejects it outside the executor's worker pools unless
+//! belongs to the bounded executor, which charges and cancels it and runs blocking I/O here.
+//! `just validate-primitive-boundary` rejects it outside the executor's dispatch owner unless
 //! `crates/primitives/blocking-permissions.toml` lists it for the file that names it, with the
 //! owner, why that owner stays outside the executor, and what bounds its work instead.
 //!
@@ -24,9 +24,10 @@
 //! Shuttle build does not provide it.
 //!
 //! [`spawn_cpu`] runs an admitted CPU worker. Each callback runs one bounded job and says whether
-//! another is ready. Ordinary and Shuttle workers drain on the blocking pool; Turmoil workers
-//! yield on the simulated scheduler between jobs. The executor owns admission and termination.
-//! `just validate-primitive-boundary` confines this mechanism to the executor's worker pools.
+//! another is ready. Ordinary workers drain on the executor's protected blocking runtime, Shuttle
+//! workers use its modeled blocking pool, and Turmoil workers yield on the simulated scheduler
+//! between jobs. The executor owns admission and termination. `just validate-primitive-boundary`
+//! confines worker dispatch to the executor.
 
 #[cfg(feature = "shuttle")]
 pub use shuttle_tokio::task::coop::unconstrained;
@@ -45,6 +46,20 @@ pub use tokio::task::{
 };
 #[cfg(not(feature = "shuttle"))]
 pub use tokio_util::task::{AbortOnDropHandle, TaskTracker};
+
+/// Dispatch work on an executor-owned native blocking runtime, entering the submitting runtime
+/// while it runs so a job sees the same timers and services as its caller.
+#[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
+pub fn spawn_blocking_on<T: Send + 'static>(
+    target: &crate::runtime::Handle,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> JoinHandle<T> {
+    let caller = crate::runtime::Handle::current();
+    target.spawn_blocking(move || {
+        let _entered = caller.enter();
+        job()
+    })
+}
 
 /// A task handle that aborts its task when dropped.
 ///

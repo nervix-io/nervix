@@ -4255,7 +4255,7 @@ selections = ["deloxide-stress"]
 
 
 [[workload]]
-coverage = "Filesystem-class queue admission and drain fences while MongoDB prepares a private combined identity and constructs native TLS on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked, and callbacks execute outside the queue fence."
+coverage = "Blocking dispatch and exact queued-work ownership while MongoDB prepares a private combined identity and constructs native TLS on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/mongodb_tls_resource_mounts.feature"
 id = "scenario.mongodb-client-identity"
@@ -4293,6 +4293,20 @@ invariant = "With one shared connection held by an insert, Nervix reports the ot
 invocation = "stress-pool-wait"
 scenario = "A MongoDB emitter reports a wait for the shared pool's only connection"
 selections = ["deloxide-stress", "deloxide-stress-restore"]
+
+[[owner]]
+gap = "The tracked queued-work lock is taken to hand ordinary blocking jobs to a thread or return them to a dropping caller. A caller racing the first native callback is not forced by these public scenarios. The runtime and connector semaphore are external async primitives, so these workloads make no lock-order claim about their internals."
+path = "crates/execution/src/blocking.rs"
+workloads = [
+  "scenario.diagnostic-server-processes",
+  "scenario.resource-upload-publication",
+  "stress.diagnostic-server-processes",
+  "stress.resource-upload-publication",
+  "scenario.mongodb-client-identity",
+  "stress.mongodb-client-identity",
+  "scenario.materialized-bulk-generations",
+  "stress.materialized-bulk-generations",
+]
 
 [[owner]]
 gap = "CPU-worker interruption between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios, nor is a carrying job withdrawn as a worker frees to take it, whose race the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back covers. Native workloads reach normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
@@ -4575,6 +4589,7 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The listed workloads reach the consensus store's tracked locks and dispatch its persistence operations through the store-owned FIFO lane. The execution owner's workers.rs entry accounts for that lane's queue lock. Ordering of concurrently admitted batches is checked via Shuttle."
 path = "crates/consensus/src/storage.rs"
 workloads = [
   "scenario.entity-label-publication-4",

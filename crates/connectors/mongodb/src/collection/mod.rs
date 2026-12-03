@@ -68,7 +68,7 @@ use nervix_connector::{
     PooledClientHost, PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest,
     RowRequestLimits,
 };
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, EmitterBatchPolicy, ExternalErrorCode,
     FieldPath, MONGODB_MAX_DOCUMENT_BYTES, MongoDbCollectionName, Timestamp,
@@ -227,7 +227,7 @@ impl MongoDbClient {
             .await
             .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;
         executor
-            .run_storage(StorageClass::Filesystem, charge, move |_, cancellation| {
+            .run_blocking(charge, move |_, cancellation| {
                 cancellation
                     .check()
                     .change_context(EmitterOpenError::Initialize { connector: MONGODB })?;

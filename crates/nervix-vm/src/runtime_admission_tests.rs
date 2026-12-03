@@ -183,11 +183,8 @@ fn single_worker_executor() -> Executor {
             data_cpu: one,
             extension_cpu: one,
             bulk_cpu: one,
-            consensus_storage: one,
-            filesystem_storage: one,
-            connector_storage: nervix_execution::ConnectorStorageWorkers::resolve(Some(one))
-                .expect("one worker fits the primitive permit bound"),
         },
+        connector_blocking_permits: Some(one),
         ..ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")
