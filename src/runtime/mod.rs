@@ -532,7 +532,7 @@ pub(in crate::runtime) use events::RuntimeEvents;
 use filter_map::{
     ExecutedFilterMap, FilterMapBatchInputs, FilterMapOutcomeInputs, InferencerFilterMapTensors,
     ProgramRun, VmUninitializedInput, append_filter_map_nested_value, evaluate_filter_map_on_batch,
-    evaluate_output_branch_program, execute_filter_map_program_on_batch,
+    evaluate_parametrization_program, execute_filter_map_program_on_batch,
     expression_reads_sensitive_source, plan_emitter_filter_map_batch, plan_filter_map_messages,
 };
 use force_flush::{
@@ -743,7 +743,7 @@ use test_fixtures::{
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
-    CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyPartErrors,
+    CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
     compile_emitter_filter_map_program, compile_key_projection_program,
 };
@@ -751,7 +751,7 @@ use vm_compile::{
     CompiledMessageErrorSite, CompiledMessageErrorSites, GeneratorSetProgramSchemas,
     OutputNamespaceInput, RouteProgram, RuntimeFilterScope, RuntimeVmCompileError,
     RuntimeVmCompileResult, RuntimeVmSchema, RuntimeVmSchemaPair, bind_ingestor_filter_map_program,
-    bind_ingestor_measure_program, bind_output_branch_program,
+    bind_ingestor_measure_program, bind_parametrization_program,
     bind_processor_output_filter_map_program, bind_scoped_filter_program,
     collect_expression_field_paths, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,

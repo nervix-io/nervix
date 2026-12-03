@@ -1,7 +1,7 @@
 //! Branch-boundary reingestor execution.
 //!
 //! Layer: data plane.
-//! - **Owns.** Reingestor input evaluation, branch construction and route-local buffering.
+//! - **Owns.** Reingestor input evaluation, parametrization and route-local buffering.
 //! - **Depends on.** Decision-layer reingestor plans, their bound programs, Arrow batches,
 //!   materialized state and bound clocks.
 //! - **Must not know.** Plexus parsing, placement selection or ingestor transport lifecycle.
@@ -14,7 +14,7 @@
 use indexmap::IndexMap;
 use nervix_models::DiscardedWorkKind;
 
-use super::*;
+use super::{processor_output::PendingOutputKeys, *};
 
 /// Every way a reingestor fails to accept the input its relay interaction delivered. The
 /// reingestor names itself when it reports the failure, and the acknowledgements of the input fail
@@ -464,17 +464,15 @@ impl Runtime {
             let keys = match &output.parametrization {
                 BoundRouteParametrization::Inherited(_) => {
                     return Err(PlannedGeneralFailure::new(
-                        Report::new(PlannedGeneralError::InheritedBranchConstruction),
+                        Report::new(PlannedGeneralError::InheritedReingestorParametrization),
                         batch.acks.clone(),
                     ));
                 }
-                BoundRouteParametrization::Unparametrized => {
-                    vec![None; output_batch.batch().num_rows()]
-                }
-                BoundRouteParametrization::Constructed(branch_program) => {
+                BoundRouteParametrization::Unparametrized => PendingOutputKeys::Unparametrized,
+                BoundRouteParametrization::Constructed(parametrization_program) => {
                     let input_batch = batch.batch.take(&success_input_rows).map_err(|error| {
                         PlannedGeneralFailure::new(
-                            error.change_context(PlannedGeneralError::SelectBranchInputs),
+                            error.change_context(PlannedGeneralError::SelectParametrizationInputs),
                             batch.acks.clone(),
                         )
                     })?;
@@ -485,13 +483,13 @@ impl Runtime {
                     let outcomes = remote_ack_timing
                         .keep_alive_while_pending(
                             batch,
-                            evaluate_output_branch_program(
+                            evaluate_parametrization_program(
                                 ProgramRun {
                                     executor: self.executor(),
                                     now: execution_now,
                                     ack_timing: remote_ack_timing,
                                 },
-                                branch_program,
+                                parametrization_program,
                                 &input_batch,
                                 &output_batch,
                                 &input_keys,
@@ -501,21 +499,39 @@ impl Runtime {
                         )
                         .await
                         .map_err(|error| PlannedGeneralFailure::new(error, batch.acks.clone()))?;
-                    // A row whose branch cannot be constructed fails the reingestor's whole
-                    // batch, which its error policy then reports.
-                    let mut keys = Vec::with_capacity(outcomes.len());
-                    for (input_row, outcome) in success_input_rows.iter().zip(outcomes) {
-                        match outcome {
-                            Ok(key) => keys.push(Some(key)),
-                            Err(error) => {
-                                let error = Report::new(error).change_context(
-                                    PlannedGeneralError::BranchRow { row: *input_row },
-                                );
-                                return Err(PlannedGeneralFailure::new(error, batch.acks.clone()));
-                            }
-                        }
+                    let construction_error_count = errors.len();
+                    for (output_row, (input_row, outcome)) in success_input_rows
+                        .iter()
+                        .copied()
+                        .zip(&outcomes)
+                        .enumerate()
+                    {
+                        let Err(error) = outcome else {
+                            continue;
+                        };
+                        let record = batch.runtime_row(input_row).map_err(|cause| {
+                            PlannedGeneralFailure::new(
+                                cause.change_context(PlannedGeneralError::MaterializeErrorInput {
+                                    operation: MessageErrorOperation::Parametrization,
+                                    row: input_row,
+                                }),
+                                batch.acks.clone(),
+                            )
+                        })?;
+                        errors.push(PendingProcessorOutputMessageError {
+                            row: input_row,
+                            key: batch.keys[input_row].clone(),
+                            record,
+                            error: error
+                                .reingestor_message_error(parametrization_program, execution_now),
+                            partial_output: finalized_partial_output(&output_batch, output_row),
+                            materialized_state: scope.state_snapshot.clone(),
+                        });
                     }
-                    keys
+                    if construction_error_count != 0 && errors.len() != construction_error_count {
+                        errors.sort_unstable_by_key(|error| error.row);
+                    }
+                    PendingOutputKeys::Parametrized(outcomes)
                 }
             };
             pending_output_batches_by_key(
@@ -523,7 +539,7 @@ impl Runtime {
                 &success_input_rows,
                 keys,
                 output_batch,
-                &metadata,
+                metadata,
             )
             .map_err(|error| {
                 PlannedGeneralFailure::new(
@@ -539,8 +555,8 @@ impl Runtime {
     /// Dispatches one admitted batch through every reingestor output route.
     ///
     /// `materialized_values` is the snapshot resolved when the batch was admitted; `FROM WHERE`,
-    /// the FILTER-MAP program and each route's branch program read it instead of re-reading the
-    /// state store, so the whole batch observes one consistent view of its dependencies.
+    /// the FILTER-MAP program and each route's parametrization program share it, so the whole
+    /// batch observes one consistent view of its dependencies.
     async fn dispatch_reingestor_outputs(
         &self,
         context: ReingestorDispatchContext<'_>,

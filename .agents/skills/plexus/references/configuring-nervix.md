@@ -405,7 +405,9 @@ current connection, retry and deadline limits.
 - Every agent-generated UDF includes Roto `test` blocks. Those tests run during `CREATE UDF` and
   must pass before the declaration is persisted.
 - Every flush-based route has a flush policy and every failure the user wants handled has an error
-  arm on its route. Treat `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
+  arm on its route. For key failures, check the [Reingestor](../../../../docs/src/processors.md#reingestor)
+  and [expression error](../../../../docs/src/filter-map-functions.md#errors) contracts. Treat
+  `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
   IMMEDIATE` as a branch-local physical 100 µs minimum; start either only when its route buffer
   changes from empty to non-empty.
 - Treat an emitter's `FLUSH EACH` and the Iceberg `COMMIT EACH` as domain-logical, and its publish
