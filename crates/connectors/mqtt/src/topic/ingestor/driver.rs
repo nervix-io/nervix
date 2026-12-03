@@ -278,6 +278,17 @@ struct DriverProgress {
     /// How many acknowledgements the event loop has written to the connection.
     written: u64,
     activity: DriverActivity,
+    /// Whether the broker granted the subscription the connection delivers under.
+    granted: bool,
+}
+
+/// The subscription a connection's driver starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubscriptionGrant {
+    /// The broker granted it before the driver started.
+    Held,
+    /// Its SUBSCRIBE at this quality of service is queued, and the driver reads the answer.
+    Requested(QoS),
 }
 
 /// Why the acknowledgements an ingestor requested stay unwritten until it reads again.
@@ -343,6 +354,7 @@ struct ConnectionDriver<E> {
     admission: NonZeroU32,
     /// How many publishes the driver has handed to the read-ahead.
     handed: u64,
+    grant: SubscriptionGrant,
     progress: watch::Sender<DriverProgress>,
 }
 
@@ -383,6 +395,18 @@ impl<E: ConnectionEvents> ConnectionDriver<E> {
                              node",
                         );
                     });
+                }
+                Event::Incoming(Incoming::SubAck(suback)) => {
+                    let SubscriptionGrant::Requested(qos) = self.grant else {
+                        continue;
+                    };
+                    if let Err(refusal) = MqttTopicIngestorError::subscription_answer(&suback, qos)
+                    {
+                        return self.end(refusal);
+                    }
+                    self.grant = SubscriptionGrant::Held;
+                    self.progress
+                        .send_modify(|progress| progress.granted = true);
                 }
                 Event::Incoming(_) | Event::Outgoing(_) | Event::Auth(_) => {}
             }
@@ -458,9 +482,10 @@ pub(super) struct MqttConnection<R = AsyncClient> {
 }
 
 impl<R: AcknowledgementRequests> MqttConnection<R> {
-    /// Starts the driver of a subscribed connection, with the read-ahead and acknowledgement mode
-    /// its plan declares, the keep-alive its broker keeps, if any, the largest complete publish its
-    /// client admits, and the host's report of the QoS 0 publishes its read-ahead has no room for.
+    /// Starts the driver of a connection whose subscription stands as `grant` says, with the
+    /// read-ahead and acknowledgement mode its plan declares, the keep-alive its broker keeps, if
+    /// any, the largest complete publish its client admits, and the host's report of the QoS 0
+    /// publishes its read-ahead has no room for.
     pub(super) fn start<E: ConnectionEvents>(
         requests: R,
         events: E,
@@ -468,12 +493,14 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
         keep_alive: Option<Duration>,
         admission: NonZeroU32,
         read_ahead_overflow: IngestorReadAheadOverflow,
+        grant: SubscriptionGrant,
     ) -> Self {
         let read_ahead_capacity = acknowledgement.read_ahead();
         let (read_ahead, publishes) = mpsc::channel(read_ahead_capacity.get());
         let (progress, observed) = watch::channel(DriverProgress {
             written: 0,
             activity: DriverActivity::Polling,
+            granted: grant == SubscriptionGrant::Held,
         });
         let driver = ConnectionDriver {
             events,
@@ -482,6 +509,7 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
             read_ahead_overflow,
             admission,
             handed: 0,
+            grant,
             progress,
         };
         let driver = AbortOnDropHandle::new(nervix_primitives::task::spawn(driver.run()));
@@ -501,6 +529,34 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
     /// Whether the connection ended, so that nothing it delivered can be acknowledged on it.
     pub(super) fn has_ended(&self) -> bool {
         self.progress.borrow().activity == DriverActivity::Ended
+    }
+
+    /// Whether the broker granted the subscription the connection delivers under.
+    pub(super) fn subscription_granted(&self) -> bool {
+        self.progress.borrow().granted
+    }
+
+    /// Waits until the broker granted the requested subscription or the ingestor must read before
+    /// the driver can poll for the answer. A refusal fails once the ingestor has nothing the
+    /// session delivered left to read; until then the read that takes the last of it reports it.
+    pub(super) async fn subscription_answered(&mut self) -> MqttTopicIngestorResult<()> {
+        let ended = {
+            let answered = self
+                .progress
+                .wait_for(|progress| {
+                    progress.granted || progress.activity != DriverActivity::Polling
+                })
+                .await;
+            match answered {
+                Ok(progress) => !progress.granted && progress.activity == DriverActivity::Ended,
+                // The driver drops its end only once it ended.
+                Err(_) => true,
+            }
+        };
+        if ended && self.read_ahead.is_empty() {
+            return Err(self.ended().await);
+        }
+        Ok(())
     }
 
     /// Requests the acknowledgement of every publish of `positions` that asks for one, and returns

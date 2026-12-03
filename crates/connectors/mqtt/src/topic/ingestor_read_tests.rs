@@ -962,7 +962,8 @@ async fn an_acknowledgement_after_its_connection_ended_fails_and_drops_the_conne
             super::MqttIngestorConnection::Running(connection) => connection.has_ended(),
             super::MqttIngestorConnection::Disconnected
             | super::MqttIngestorConnection::RetiringSubscription
-            | super::MqttIngestorConnection::Establishing(_) => {
+            | super::MqttIngestorConnection::Establishing(_)
+            | super::MqttIngestorConnection::Confirming(_) => {
                 panic!("the ingestor keeps its connection until it reads or acknowledges")
             }
         };
@@ -1685,4 +1686,172 @@ async fn a_subscription_setup_lost_after_retirement_retires_the_session_again() 
     .assured("retirement and the subscription complete within the observation budget");
     result.assured("the instance retires the session again and subscribes");
     assert!(!retirement.is_outstanding());
+}
+
+/// A NO ACK ingestor instance subscribing to `events` at QoS 1 through `addr`, whose client
+/// acknowledges every publish on receipt.
+fn on_receipt_plan(addr: &str) -> MqttTopicIngestorPlan {
+    MqttTopicIngestorPlan::new(MqttTopicIngestorSettings {
+        instances: vec![vec![ClientConfigEntry {
+            key: "addr".to_string(),
+            value: addr.to_string(),
+        }]]
+        .into(),
+        default_client_id: "client".to_string(),
+        share_group: "default~ingestor".to_string(),
+        topic: "events".to_string(),
+        session: MqttSession::Persistent,
+        qos: MqttQos::Qos1,
+        acknowledgement_window: None,
+        read_ahead: MqttReadAheadSettings::default(),
+    })
+}
+
+/// Reads one publish of an ingestor that is ready to read.
+async fn read_one(ingestor: &mut MqttTopicIngestor, host: &IngestorHost) -> Read {
+    let cancellation = IngestorReadCancellation::new();
+    let batch = timeout(
+        OBSERVATION_BUDGET,
+        ingestor.next_batch(host, request(1, None), &cancellation),
+    )
+    .await
+    .assured("the publish reaches the ingestor within the observation budget")
+    .assured("reading the connection succeeds");
+    Read::of(batch)
+}
+
+#[nervix_primitives::test]
+async fn a_started_instance_subscribes_on_the_session_its_broker_kept() {
+    let fixture = DnsFixture::start().await;
+    let host = resolving_host(&fixture);
+    let broker = ScriptedBroker::start().await;
+    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
+    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+        .await
+        .assured("opening does not connect");
+
+    // The session may be one a previous start created and never subscribed in.
+    let grant = async {
+        let mut connection = broker.accept_retained_session().await;
+        connection.grant_subscription().await;
+        connection
+    };
+    let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), grant)
+    })
+    .await
+    .assured("the instance subscribes on the kept session within the observation budget");
+    result.assured("the granted subscription becomes ready");
+}
+
+#[nervix_primitives::test]
+async fn a_started_instance_keeps_the_publishes_a_kept_session_delivers_before_its_grant() {
+    let fixture = DnsFixture::start().await;
+    let host = resolving_host(&fixture);
+    let broker = ScriptedBroker::start().await;
+    for plan in [
+        acknowledged_plan(&broker.addr(), NonZeroU64::MIN),
+        on_receipt_plan(&broker.addr()),
+    ] {
+        let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+            .await
+            .assured("opening does not connect");
+        let grant = async {
+            let mut connection = broker.accept_retained_session().await;
+            connection.write_publish(17, &[91]).await;
+            connection.grant_subscription().await;
+            connection
+        };
+        let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
+            tokio::join!(ingestor.resume(&host), grant)
+        })
+        .await
+        .assured("the instance subscribes on the kept session within the observation budget");
+        result.assured("the granted subscription becomes ready");
+        assert_eq!(
+            read_one(&mut ingestor, &host).await,
+            Read::Completed(vec![91])
+        );
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_started_instance_reads_a_kept_session_that_fills_its_read_ahead_before_its_grant() {
+    let fixture = DnsFixture::start().await;
+    let host = resolving_host(&fixture);
+    let broker = ScriptedBroker::start().await;
+    let plan = on_receipt_plan(&broker.addr());
+    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+        .await
+        .assured("opening does not connect");
+    // Two more than the read-ahead holds: one the driver holds, and one it has not read.
+    let queued = plan
+        .acknowledgement
+        .read_ahead()
+        .get()
+        .checked_add(2)
+        .assured("the read-ahead is a small node setting");
+    let flood = async {
+        let mut connection = broker.accept_retained_session().await;
+        for id in 1..=queued {
+            let id = u16::try_from(id).assured("the read-ahead fits a packet identifier");
+            let payload = u8::try_from(id).assured("the default read-ahead fits a byte");
+            connection.write_publish(id, &[payload]).await;
+        }
+        connection
+    };
+    let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), flood)
+    })
+    .await
+    .assured("a full read-ahead never holds the resume behind the grant it blocks");
+    result.assured("the kept session's publishes are ready to read");
+    for id in 1..=queued {
+        let payload = u8::try_from(id).assured("the default read-ahead fits a byte");
+        assert_eq!(
+            read_one(&mut ingestor, &host).await,
+            Read::Completed(vec![payload])
+        );
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_subscription_refused_on_a_kept_session_never_discards_the_session() {
+    let fixture = DnsFixture::start().await;
+    let host = resolving_host(&fixture);
+    let broker = ScriptedBroker::start().await;
+    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
+    let mut ingestor = MqttTopicIngestor::open(&plan, &host, 0)
+        .await
+        .assured("opening does not connect");
+    let refusal = async {
+        let mut connection = broker.accept_retained_session().await;
+        connection.refuse_subscription().await;
+        connection
+    };
+    let (result, connection) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), refusal)
+    })
+    .await
+    .assured("the broker answers the subscription within the observation budget");
+    let error = result.expect_err("a refused subscription is not ready");
+    assert!(matches!(
+        error.downcast_ref::<MqttTopicIngestorError>(),
+        Some(MqttTopicIngestorError::SubscriptionRefused)
+    ));
+    drop(connection);
+
+    // The session may hold publishes queued for this ingestor, so the next attempt keeps it, and
+    // asks again because this start has no grant yet.
+    let grant = async {
+        let mut connection = broker.accept_persistent_session().await;
+        connection.grant_subscription().await;
+        connection
+    };
+    let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), grant)
+    })
+    .await
+    .assured("the next attempt subscribes within the observation budget");
+    result.assured("the granted subscription becomes ready");
 }

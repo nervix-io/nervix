@@ -7,7 +7,10 @@
 //!   the event loop wrote every acknowledgement it requested, it never waits on a driver that
 //!   stopped polling and fails only when the driver cannot poll before the ingestor reads again, and
 //!   admitted publishes retain packet order, and a discarded publish's acknowledgement and size
-//!   outcome survive cancellation exactly once without losing its ordinary neighbours.
+//!   outcome survive cancellation exactly once without losing its ordinary neighbours; and, on a
+//!   kept session whose SUBSCRIBE waits for its answer, the wait for that answer ends at the grant
+//!   or the refusal with every publish the session delivered around it still read exactly once, in
+//!   order, and a refusal reported only after the publishes delivered before it.
 //! - **Depends on.** The connection and its driver, a fake event loop that writes the
 //!   acknowledgements the ingestor requested ahead of what it reads, as the client's does, and the
 //!   model harness's Shuttle runner.
@@ -36,10 +39,10 @@ use nervix_primitives::{
 };
 use rumqttc::{
     ClientError, ConnectionError, Event, Incoming, ManualAck, Outgoing, PubAck, Publish, QoS,
-    Request,
+    Request, SubAck, SubscribeReasonCode,
 };
 
-use super::{AcknowledgementRequests, ConnectionEvents, MqttConnection};
+use super::{AcknowledgementRequests, ConnectionEvents, MqttConnection, SubscriptionGrant};
 
 /// The largest complete publish a client that leaves `max_packet_size` out admits, below the checks'
 /// 20 KiB publishes, so those are discards.
@@ -172,6 +175,7 @@ fn connection(
         None,
         default_admission(),
         ReadAheadOverflowFixture::new().report(),
+        super::SubscriptionGrant::Held,
     );
     (connection, deliveries, record)
 }
@@ -310,6 +314,7 @@ fn an_acknowledgement_stays_writable_during_qos_zero_overflow() {
             None,
             default_admission(),
             overflow.report(),
+            super::SubscriptionGrant::Held,
         );
         let first = publish(1, QoS::AtLeastOnce);
         deliveries
@@ -596,6 +601,196 @@ fn a_cancelled_discard_preserves_acknowledgement_and_batch_order() {
         assert_eq!(writes, [1, 2, 3]);
         drop(broker.await.assured(CHECK_TASK_JOINS));
     });
+}
+
+/// A kept session's connection, whose broker answers the SUBSCRIBE queued before the driver started
+/// in the same ordered stream as its publishes, and ends once the broker's end closes. It writes
+/// every acknowledgement the ingestor requested before it reads what the broker sent, as the
+/// client's event loop does.
+struct KeptSessionEventLoop {
+    requests: mpsc::UnboundedReceiver<u16>,
+    incoming: mpsc::UnboundedReceiver<Incoming>,
+}
+
+impl ConnectionEvents for KeptSessionEventLoop {
+    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
+        let closed = || {
+            ConnectionError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "the broker closed the connection",
+            ))
+        };
+        nervix_primitives::select! {
+            biased;
+            requested = self.requests.recv() => match requested {
+                Some(packet_id) => Ok(Event::Outgoing(Outgoing::PubAck(packet_id))),
+                None => Err(closed()),
+            },
+            received = self.incoming.recv() => match received {
+                Some(incoming) => Ok(Event::Incoming(incoming)),
+                None => Err(closed()),
+            },
+        }
+    }
+}
+
+/// The answer to the one-filter SUBSCRIBE, granting QoS 1 or refusing it.
+fn subscription_answer(granted: bool) -> Incoming {
+    let reason = if granted {
+        SubscribeReasonCode::Success(QoS::AtLeastOnce)
+    } else {
+        SubscribeReasonCode::NotAuthorized
+    };
+    Incoming::SubAck(SubAck {
+        pkid: 1,
+        return_codes: vec![reason],
+        properties: None,
+    })
+}
+
+/// A connection of a kept session whose QoS 1 SUBSCRIBE waits for its answer, with a read-ahead of
+/// `read_ahead` publishes, and the broker's end of it.
+fn kept_session(
+    read_ahead: usize,
+) -> (MqttConnection<FakeClient>, mpsc::UnboundedSender<Incoming>) {
+    let (requests, requested) = mpsc::unbounded_channel();
+    let (broker, incoming) = mpsc::unbounded_channel();
+    let read_ahead =
+        u16::try_from(read_ahead).assured("a check's read-ahead fits MQTT's Receive Maximum");
+    let read_ahead = NonZeroU16::new(read_ahead).assured("a check's read-ahead holds a publish");
+    let connection = MqttConnection::start(
+        FakeClient { requests },
+        KeptSessionEventLoop {
+            requests: requested,
+            incoming,
+        },
+        IngestorAcknowledgement::Manual {
+            receive_maximum: read_ahead,
+            headroom: default_headroom(),
+        },
+        None,
+        default_admission(),
+        ReadAheadOverflowFixture::new().report(),
+        SubscriptionGrant::Requested(QoS::AtLeastOnce),
+    );
+    (connection, broker)
+}
+
+/// Sends `incoming` one scheduling point apart, and returns the broker's end so the connection
+/// stays open after the last.
+fn send(
+    broker: mpsc::UnboundedSender<Incoming>,
+    incoming: Vec<Incoming>,
+) -> JoinHandle<mpsc::UnboundedSender<Incoming>> {
+    nervix_primitives::task::spawn(async move {
+        for packet in incoming {
+            nervix_primitives::task::consume_budget().await;
+            broker
+                .send(packet)
+                .assured("the fake event loop reads the connection until the check ends");
+        }
+        broker
+    })
+}
+
+/// The kept session delivers two publishes, grants the subscription and delivers two more, while the
+/// ingestor waits for the answer and then reads.
+fn a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answer() {
+    shuttle::future::block_on(async {
+        let (mut connection, broker) = kept_session(8);
+        let broker = send(
+            broker,
+            vec![
+                Incoming::Publish(publish(1, QoS::AtLeastOnce)),
+                Incoming::Publish(publish(2, QoS::AtLeastOnce)),
+                subscription_answer(true),
+                Incoming::Publish(publish(3, QoS::AtLeastOnce)),
+                Incoming::Publish(publish(4, QoS::AtLeastOnce)),
+            ],
+        );
+        connection
+            .subscription_answered()
+            .await
+            .assured("a granted subscription ends the wait without a failure");
+        assert!(
+            connection.subscription_granted(),
+            "a read-ahead with room never ends the wait before the answer"
+        );
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let read = connection
+                .next_publish()
+                .await
+                .assured("a connection the broker keeps open fails no read");
+            let PublishReadOutcome::Message(publish) = read else {
+                panic!("the ordinary fixture yields an admitted publish");
+            };
+            ids.push(id(&publish));
+        }
+        assert_eq!(
+            ids,
+            [1, 2, 3, 4],
+            "every publish the session delivered around its answer is read exactly once, in order"
+        );
+        drop(broker.await.assured(CHECK_TASK_JOINS));
+    });
+}
+
+/// The kept session delivers a publish and then refuses the subscription, while the ingestor waits
+/// for the answer and then reads.
+fn a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered() {
+    shuttle::future::block_on(async {
+        let (mut connection, broker) = kept_session(8);
+        let broker = send(
+            broker,
+            vec![
+                Incoming::Publish(publish(1, QoS::AtLeastOnce)),
+                subscription_answer(false),
+            ],
+        );
+        connection
+            .subscription_answered()
+            .await
+            .assured("a publish is left to read, so the wait reports no refusal yet");
+        assert!(!connection.subscription_granted());
+        let read = connection
+            .next_publish()
+            .await
+            .assured("the publish delivered before the refusal is read first");
+        let PublishReadOutcome::Message(publish) = read else {
+            panic!("the ordinary fixture yields an admitted publish");
+        };
+        assert_eq!(id(&publish), 1);
+        let Err(error) = connection.next_publish().await else {
+            panic!("the read after the last delivered publish reports the refusal");
+        };
+        assert!(
+            matches!(
+                error.current_context(),
+                MqttTopicIngestorError::SubscriptionRefused
+            ),
+            "the refusal, not a lost connection, ends the reads: {error:?}"
+        );
+        drop(broker.await.assured(CHECK_TASK_JOINS));
+    });
+}
+
+/// The wait for a kept session's subscription ends at its grant, and every publish the session
+/// delivered around the grant is read exactly once, in order.
+#[test]
+fn shuttle_a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answer() {
+    check_interleavings(
+        a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answer,
+    );
+}
+
+/// A kept session's refused subscription is reported only after the publishes it delivered first,
+/// which are read.
+#[test]
+fn shuttle_a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered() {
+    check_interleavings(
+        a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered,
+    );
 }
 
 #[test]
