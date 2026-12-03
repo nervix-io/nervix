@@ -57,21 +57,21 @@ impl FaultInjection {
     )]
     pub(crate) async fn run_accepted_processor_input<F: Future>(
         &self,
-        processor: DomainNodeRef,
+        processor: &DomainNodeRef,
         future: F,
     ) -> F::Output {
         let armed = self
             .inner
             .command_pauses
-            .contains_key(&input_point(&processor, false));
+            .contains_key(&input_point(processor, false));
         let mut future = std::pin::pin!(future);
         if !armed {
             return future.await;
         }
-        self.pause_command_if_armed(input_point(&processor, false))
+        self.pause_command_if_armed(input_point(processor, false))
             .await;
         let first = futures_util::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
-        self.pause_command_if_armed(input_point(&processor, true))
+        self.pause_command_if_armed(input_point(processor, true))
             .await;
         match first {
             Poll::Ready(output) => output,

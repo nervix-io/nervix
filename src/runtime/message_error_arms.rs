@@ -49,6 +49,10 @@ pub(super) enum MessageErrorOutcome {
     Refused,
     /// The arm that would have handled the error failed, so the row is refused with that failure.
     ArmFailed,
+    /// A drop of the node handling the row ended the handling where it waited, for a condition's
+    /// program or for an error relay to take a record, so what the row still held was released as
+    /// done and no further record was sent.
+    Dropped,
 }
 
 /// One failed row with every fact an arm reads of it.
@@ -82,12 +86,56 @@ impl FailedRow<'_> {
     }
 }
 
+/// Runs `work` to its end, unless `dropped` is cancelled first: then the work is dropped where it
+/// waits, and nothing is answered. Work that ends in the poll that sees the drop keeps its outcome,
+/// so a step that already took effect is never answered as dropped.
+async fn until_dropped<T>(
+    dropped: Option<&CancellationToken>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match dropped {
+        Some(dropped) => dropped.run_until_cancelled(work).await,
+        None => Some(work.await),
+    }
+}
+
+/// Releases `shares`, what a dropped node still held of a failed row, as done.
+fn release_dropped_row<'a>(shares: impl IntoIterator<Item = &'a AckSet>) -> MessageErrorOutcome {
+    for share in shares {
+        share.ack_success();
+    }
+    MessageErrorOutcome::Dropped
+}
+
 impl Runtime {
     /// Offers the error of one row to the arms of its route, from top to bottom, and resolves the
     /// row as the first that covers the error's class and whose condition holds decides.
     pub(in crate::runtime) async fn handle_structured_message_error(
         &self,
         handling: MessageErrorHandling<'_>,
+    ) -> MessageErrorOutcome {
+        self.handle_message_error_until(handling, None).await
+    }
+
+    /// Offers the error of one row to the arms of its route as
+    /// [`Runtime::handle_structured_message_error`] does, for a node a drop can destroy while one
+    /// of its arms waits. Once `dropped` is cancelled, an arm that waits for its condition's
+    /// program or for its error relay to take a record ends there: what the row still holds is
+    /// released as done, no further record is sent, and the row answers
+    /// [`MessageErrorOutcome::Dropped`].
+    pub(in crate::runtime) async fn handle_structured_message_error_until_dropped(
+        &self,
+        handling: MessageErrorHandling<'_>,
+        dropped: &CancellationToken,
+    ) -> MessageErrorOutcome {
+        self.handle_message_error_until(handling, Some(dropped))
+            .await
+    }
+
+    async fn handle_message_error_until(
+        &self,
+        handling: MessageErrorHandling<'_>,
+        dropped: Option<&CancellationToken>,
     ) -> MessageErrorOutcome {
         let MessageErrorHandling {
             routing,
@@ -125,13 +173,14 @@ impl Runtime {
             ingest_metadata,
             execution_now,
         };
-        self.offer_to_arms(failed, offered).await
+        self.offer_to_arms(failed, offered, dropped).await
     }
 
     async fn offer_to_arms(
         &self,
         failed: FailedRow<'_>,
         arms: &[BoundErrorArm],
+        dropped: Option<&CancellationToken>,
     ) -> MessageErrorOutcome {
         // The scopes are gathered for the first program that reads them, so an arm that only logs,
         // drops or rethrows reads none.
@@ -143,10 +192,13 @@ impl Runtime {
             }
             if let Some(condition) = &arm.condition {
                 let scope = scope.get_or_insert_with(|| failed.scope());
-                match scope
-                    .holds(self.error_program_run(&failed), condition)
-                    .await
-                {
+                let holds = scope.holds(self.error_program_run(&failed), condition);
+                // The condition resolves nothing of the row, so a drop that ends its wait finds
+                // the row whole.
+                let Some(held) = until_dropped(dropped, holds).await else {
+                    return release_dropped_row([&failed.message.acks]);
+                };
+                match held {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(source) => {
@@ -165,7 +217,7 @@ impl Runtime {
                     }
                 }
             }
-            return self.run_arm(&failed, arm, &mut scope).await;
+            return self.run_arm(&failed, arm, &mut scope, dropped).await;
         }
         self.report_message_error(failed.domain, &failed.error);
         failed.refuse(&failed.message.acks)
@@ -178,6 +230,7 @@ impl Runtime {
         failed: &'row FailedRow<'_>,
         arm: &BoundErrorArm,
         scope: &mut Option<MessageErrorProgramScope<'row>>,
+        dropped: Option<&CancellationToken>,
     ) -> MessageErrorOutcome {
         // Each record the arm sends resolves a share of the row once its relay accepted it, and an
         // arm that also rethrows keeps one more to refuse the row with. An arm that sends nothing
@@ -207,10 +260,13 @@ impl Runtime {
                         .pop_front()
                         .verified("the row was split into one share per record the arm sends");
                     let scope = scope.get_or_insert_with(|| failed.scope());
-                    if let Err(failure) = self
-                        .send_error_record(failed, scope, route, share.clone())
-                        .await
-                    {
+                    let sending = self.send_error_record(failed, scope, route, share.clone());
+                    // A send resolves its share only as its relay takes the record, so a drop that
+                    // ends its wait leaves the share, and every share after it, still the row's.
+                    let Some(sent) = until_dropped(dropped, sending).await else {
+                        return release_dropped_row(std::iter::once(&share).chain(&shares));
+                    };
+                    if let Err(failure) = sent {
                         shares.push_front(share);
                         let refused = shares.make_contiguous();
                         return self.fail_arm(

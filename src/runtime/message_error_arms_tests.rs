@@ -69,6 +69,11 @@ fn parsed(source: &str) -> Model {
 
 impl Route {
     fn with_arms(arms: &str) -> Self {
+        Self::with_arms_on(arms, Runtime::default(), nervix_vm::VmSettings::default())
+    }
+
+    /// The route on `runtime`, its arms' programs compiled with `vm_settings`.
+    fn with_arms_on(arms: &str, runtime: Runtime, vm_settings: nervix_vm::VmSettings) -> Self {
         let domain = domain("orders");
         let node = named::<ModelName>("calculate");
         let models = [
@@ -93,7 +98,6 @@ impl Route {
         let specs = ErrorArmsSpecs::from_scheduled_nodes(&domain, &nodes, &activation)
             .assured("the fixture's arms are planned");
 
-        let runtime = Runtime::default();
         install_unpaced_test_domain(&runtime, &domain);
         let mut relays = BTreeMap::new();
         let mut services = HashMap::default();
@@ -119,7 +123,7 @@ impl Route {
             MessageErrorRouteBindingContext {
                 immediate_minimum: nervix_models::DataPlaneSettings::default()
                     .immediate_flush_minimum(),
-                vm_settings: nervix_vm::VmSettings::default(),
+                vm_settings,
                 counters: &MessageErrorCounters::default(),
                 relay_services: &services,
                 materialized_stream_specs: &HashMap::default(),
@@ -197,6 +201,86 @@ impl Route {
         }
     }
 
+    /// Offers an error of `class` on one row to the arms of the route for a node a drop can
+    /// destroy, and requests that drop once an arm waits for a data worker of `executor`, whose
+    /// class the test holds full.
+    async fn fail_until_dropped_while_waiting(
+        &self,
+        executor: &Executor,
+        class: MessageErrorClass,
+        amount: i64,
+    ) -> Failed {
+        let (acks, completion) = AckSet::root();
+        let at = Timestamp::from_unix_nanos(1);
+        let error = raised_message_error(
+            at,
+            class,
+            "the order cannot be computed".to_owned(),
+            MessageErrorOperation::Set,
+            None,
+            [],
+        );
+        let reference = error.reference;
+        let dropped = CancellationToken::new();
+        let mut handling =
+            std::pin::pin!(self.runtime.handle_structured_message_error_until_dropped(
+                MessageErrorHandling {
+                    routing: Some(&self.routing),
+                    domain: &self.domain,
+                    node_kind: ModelKind::Junction,
+                    node: &self.node,
+                    arms: Some(ErrorArmsSite::Route(0)),
+                    message: RelayMessage {
+                        key: None,
+                        record: test_runtime_row([
+                            ("amount".to_owned(), RuntimeValue::I64(amount)),
+                            ("divisor".to_owned(), RuntimeValue::I64(0)),
+                        ]),
+                        acks,
+                    },
+                    error,
+                    partial_output: None,
+                    materialized_state: HashMap::default(),
+                    ingest_metadata: None,
+                    execution_now: at,
+                },
+                &dropped,
+            ));
+        let waited = timeout(OBSERVATION, async {
+            loop {
+                if futures_util::poll!(handling.as_mut()).is_ready() {
+                    return false;
+                }
+                // The filler's queued job and the arm's.
+                if executor.snapshot().data_cpu.waiting >= 2 {
+                    return true;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .assured("the arm reaches its wait for a data worker within the observation window");
+        assert!(waited, "the arm waits for the data worker the filler holds");
+        dropped.cancel();
+        let outcome = timeout(OBSERVATION, handling)
+            .await
+            .assured("the drop ends the arm's wait while the class stays full");
+        Failed {
+            outcome,
+            reference,
+            completion,
+        }
+    }
+
+    /// Whether `relay` holds no record a send accepted.
+    fn holds_no_record(&mut self, relay: &str) -> bool {
+        let receiver = self
+            .relays
+            .get_mut(relay)
+            .assured("the test names a relay of the fixture");
+        receiver.recv().now_or_never().is_none()
+    }
+
     /// The event of an error of `class` that was reported as `message`.
     fn event(&self, class: MessageErrorClass, message: String) -> RuntimeErrorEvent {
         RuntimeErrorEvent {
@@ -269,6 +353,11 @@ impl Failed {
 
     async fn resolves_as_acknowledged(self) {
         assert_eq!(self.outcome, MessageErrorOutcome::Handled);
+        assert_eq!(self.resolved().await, AckOutcome::Ack);
+    }
+
+    async fn resolves_as_dropped_and_done(self) {
+        assert_eq!(self.outcome, MessageErrorOutcome::Dropped);
         assert_eq!(self.resolved().await, AckOutcome::Ack);
     }
 
@@ -536,5 +625,82 @@ async fn runtime_report_chain_arm_failure_event_and_negative_acknowledgement() {
              {reference}: {cause}"
         ))
     );
+    route.stop().await;
+}
+
+/// A drop of the node handling a failed row ends an arm's condition where it waits for a data
+/// worker: the row is released as done, the arm sends nothing and nothing is reported.
+#[nervix_primitives::test]
+async fn a_drop_ends_an_arms_condition_waiting_for_a_data_worker_and_releases_its_row() {
+    let executor = crate::runtime::test_fixtures::single_worker_executor();
+    let runtime = Runtime::with_environment(
+        RuntimeEnvironment::transient(executor.clone()),
+        RuntimeSettings::default(),
+    )
+    .assured("the test executor is valid");
+    let mut route = Route::with_arms_on(
+        "ON EVALUATION ERROR WHERE input.amount > 0 SEND TO failed SET reason = error.message, \
+         amount = input.amount",
+        runtime,
+        crate::runtime::test_fixtures::offloaded_vm_settings(),
+    );
+    let filled = crate::runtime::test_fixtures::FilledCpuClass::fill(
+        &executor,
+        nervix_execution::CpuClass::Data,
+    )
+    .await;
+    route
+        .fail_until_dropped_while_waiting(&executor, MessageErrorClass::EVALUATION, 4)
+        .await
+        .resolves_as_dropped_and_done()
+        .await;
+    filled.release().await;
+    assert!(
+        route.holds_no_record("failed"),
+        "the dropped arm sends nothing"
+    );
+    assert_eq!(route.reported(), []);
+    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    route.stop().await;
+}
+
+/// A drop of the node handling a failed row ends an arm's SEND TO where it waits: every share the
+/// arm split the row into, those of its later sends and of its rethrow included, is released as
+/// done, so the row resolves as done, and no record is sent.
+#[nervix_primitives::test]
+async fn a_drop_ends_an_arms_send_and_releases_every_share_it_split_its_row_into() {
+    let executor = crate::runtime::test_fixtures::single_worker_executor();
+    let runtime = Runtime::with_environment(
+        RuntimeEnvironment::transient(executor.clone()),
+        RuntimeSettings::default(),
+    )
+    .assured("the test executor is valid");
+    let mut route = Route::with_arms_on(
+        "ON EVALUATION ERROR SEND TO failed SET reason = error.message, amount = input.amount \
+         SEND TO audit SET reason = error.class, amount = 1 RETHROW",
+        runtime,
+        crate::runtime::test_fixtures::offloaded_vm_settings(),
+    );
+    let filled = crate::runtime::test_fixtures::FilledCpuClass::fill(
+        &executor,
+        nervix_execution::CpuClass::Data,
+    )
+    .await;
+    route
+        .fail_until_dropped_while_waiting(&executor, MessageErrorClass::EVALUATION, 4)
+        .await
+        .resolves_as_dropped_and_done()
+        .await;
+    filled.release().await;
+    assert!(
+        route.holds_no_record("failed"),
+        "the dropped send sends nothing"
+    );
+    assert!(
+        route.holds_no_record("audit"),
+        "a later send of the dropped arm sends nothing"
+    );
+    assert_eq!(route.reported(), []);
+    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
     route.stop().await;
 }

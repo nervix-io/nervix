@@ -1218,6 +1218,7 @@ How the error ends decides what the row's source is told:
 | An arm handles it and ends with `RETHROW` | Not acknowledged, with the error's message as the reason |
 | No arm handles it, or the route writes none | Reported as `LOG` reports it, and not acknowledged, with the error's message as the reason |
 | The arm itself fails: its `WHERE` cannot be evaluated, or a record it sends cannot be constructed or is refused | The failure is reported as a runtime event and the row is not acknowledged, with that failure as the reason. What the arm sent before it failed stays sent, and no other arm is tried |
+| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker or for memory, or a record for room in its error relay | Released as done, as a drop releases everything the node holds. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
 
 No arm is added that a route does not write, so dropping a row is always a written choice. `RETHROW`
 reports nothing by itself: a route that expects failures at a high rate returns them to its source
