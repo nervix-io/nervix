@@ -44,8 +44,9 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 /// again left to send.
 const STREAM_BYTES: u64 = 2 * 1024 * 1024;
 /// The current serialized grant for this fixture's names, unit, decoded-size claim, empty row
-/// metadata, the captured acknowledgement timing group and one registrar.
-const HELD_RELAY_METADATA_BYTES: u64 = 200;
+/// metadata, original routed message position, captured acknowledgement timing group and one
+/// registrar.
+const HELD_RELAY_METADATA_BYTES: u64 = 232;
 /// How long one more shared management request waits for a stream on the saturated connection,
 /// and one more resource stream for a reserved stream, before its caller stops waiting.
 const SLOT_WAIT: Duration = Duration::from_millis(250);
