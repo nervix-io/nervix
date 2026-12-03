@@ -2101,6 +2101,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "testing")]
     #[test]
     fn an_armed_stall_cuts_the_next_row_request_write_that_hands_over_requests() {
         /// A write that delivered request 0 and divided request 1.

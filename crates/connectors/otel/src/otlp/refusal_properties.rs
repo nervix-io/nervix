@@ -77,7 +77,7 @@ impl<'input> Draw<'input> {
 
 /// A status drawn from `draw`: an HTTP status from 100 to 599, or a gRPC status code from 0 to 16.
 fn drawn_status(draw: &mut Draw<'_>) -> OtlpStatus {
-    if draw.byte() % 2 == 0 {
+    if draw.byte().is_multiple_of(2) {
         let offset = u16::from_le_bytes([draw.byte(), draw.byte()]) % 500;
         let status = StatusCode::from_u16(100 + offset)
             .assured("every number from 100 to 599 is an HTTP status");
