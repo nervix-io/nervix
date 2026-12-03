@@ -4322,12 +4322,12 @@ file replaces only its counterpart among the URL's TLS options, `tlsCAFile` for 
 `tlsCertificateKeyFile` for the identity, and keeps the driver's other TLS options, such as
 `tlsAllowInvalidCertificates`. Without these keys, the URL's own TLS options apply unchanged.
 
-The MongoDB driver reads a combined certificate/key PEM. Nervix prepares that file privately on
-its filesystem executor and retains it for the shared client's lifetime, including all clones;
-the final client drop removes it. The mounted source files remain separate. This preparation and
-the driver's certificate parsing happen on the filesystem executor when the client opens. The connector's offline
-configuration check performs no filesystem or network I/O; resource binding keeps its own
-validation boundary.
+The MongoDB driver reads a combined certificate/key PEM. Nervix prepares that file privately when
+the client opens and retains it for the shared client's lifetime, including all clones; the final
+client drop removes it. The mounted source files remain separate. This preparation and the
+driver's certificate parsing are ordinary blocking file work, which the node runs on its blocking
+threads, apart from the threads that run its graphs. The connector's offline configuration check
+performs no filesystem or network I/O; resource binding keeps its own validation boundary.
 
 ### Iceberg
 
