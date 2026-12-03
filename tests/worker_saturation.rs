@@ -26,6 +26,9 @@ use crate::{ScenarioWorld, expand_placeholders};
 /// The public count of jobs waiting for a worker of a class whose workers are all busy.
 const WAITING: &str = "nervix_execution_jobs_waiting";
 
+/// The public count of jobs a class or semaphore holds a place for while they run.
+const RUNNING: &str = "nervix_execution_jobs_running";
+
 /// How often a wait for a waiting job reads the nodes' counts again.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -231,6 +234,38 @@ async fn then_a_job_waits_for_a_place_on_some_node(
 ) {
     let nodes = world.cluster().node_ids();
     wait_for_waiting_jobs(world, &duration, worker_class(&class), nodes, 1.0).await;
+}
+
+/// The node runs `expected` jobs of operator code the node cannot bound, such as UDF calls, at the
+/// same moment. The step reads the node's public count of running jobs until it reaches
+/// `expected`, and reports the most it saw when it never does.
+#[then(expr = "within {string} node {string} runs {int} operator-code jobs at once")]
+async fn then_node_runs_operator_code_jobs_at_once(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    expected: u32,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let budget =
+        crate::parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let deadline = Instant::now() + budget;
+    let expected = f64::from(expected);
+    let mut most = 0.0_f64;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let running = class_count(world, &node_id, RUNNING, CpuClass::Extension).await;
+        most = most.max(running);
+        if running >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' never ran {expected} operator-code jobs at once within {budget:?}; \
+             it ran at most {most}"
+        );
+        nervix_primitives::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 async fn saturate(world: &ScenarioWorld, node_id: String, class: CpuClass) {

@@ -23,7 +23,35 @@ Feature: Capability-derived execution capacity
       """
     Then the last command output contains
       """
-      blocking execution: threads=512 connector_permits=256
+      blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Explicit data-path and password permits size their semaphores on a cluster of <cluster_size>
+    Given node-1 starts with cpu-count = 8
+    And node-1 starts with execution-data-path-permits = 3
+    And node-1 starts with execution-password-permits = 2
+    And a <cluster_size> node nervix cluster is started
+    Then node "node-1" eventually observes a stable leader
+    And node "node-1" observability metric "nervix_execution_permits" with labels eventually equals 3
+      """
+      nervix_execution_permits{semaphore="data_path"}
+      """
+    And node "node-1" observability metric "nervix_execution_permits" with labels eventually equals 2
+      """
+      nervix_execution_permits{semaphore="password"}
+      """
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      blocking execution: threads=512 connector_permits=256 data_path_permits=3 password_permits=2
       """
 
     Examples:

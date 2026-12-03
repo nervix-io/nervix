@@ -59,6 +59,74 @@ Feature: Bounded execution and transient memory
       | 1            |
       | 3            |
 
+  # Operator code the node cannot bound, such as a UDF, runs behind the data-path semaphore, which
+  # has one place for each CPU, so a graph of slow operator code can use the whole machine. Each
+  # tenant's branch submits its own call of the slow UDF, so ten branches ask for ten places at
+  # once and eight of them hold one together on an eight-CPU node.
+  @operator_code_runs_one_job_per_cpu @slots_8
+  Scenario Outline: Slow operator code on an eight-CPU node runs one job for each CPU at once on <cluster_size> nodes
+    Given node-1 starts with cpu-count = 8
+    And node-2 starts with cpu-count = 8
+    And node-3 starts with cpu-count = 8
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE UDF spin WITH ROTO_0_13 ARGS (value I64) RETURNS I64
+        CODE $roto$
+          fn spin(value: I64Column) -> I64Column {
+              let count = 0;
+              while count < 1500000000 {
+                  count = count + 1;
+              }
+              value.add_s(count - 1500000000)
+          }
+        $roto$;
+      CREATE SCHEMA job ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE RELAY done SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge spin-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/jobs';
+      CREATE HTTP ENDPOINT INGESTOR job_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
+        TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION spin_jobs FROM jobs PARAMETRIZED BY by_tenant
+        TO done SET tenant = input.tenant, seq = udf::spin(input.seq)
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT one_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE SUBSCRIPTION done_subscription TO done;
+      START;
+      """
+    When http payload is posted to node "node-1" with host "spin-{{test_id}}.example.com" path "/jobs"
+      """
+      [{"tenant":"a","seq":1},{"tenant":"b","seq":2},{"tenant":"c","seq":3},{"tenant":"d","seq":4},{"tenant":"e","seq":5},{"tenant":"f","seq":6},{"tenant":"g","seq":7},{"tenant":"h","seq":8},{"tenant":"i","seq":9},{"tenant":"j","seq":10}]
+      """
+    Then within "60s" node "node-1" runs 8 operator-code jobs at once
+    And within "120s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"a"} | "tenant":"a" | "seq":1
+      key={"tenant":"b"} | "tenant":"b" | "seq":2
+      key={"tenant":"c"} | "tenant":"c" | "seq":3
+      key={"tenant":"d"} | "tenant":"d" | "seq":4
+      key={"tenant":"e"} | "tenant":"e" | "seq":5
+      key={"tenant":"f"} | "tenant":"f" | "seq":6
+      key={"tenant":"g"} | "tenant":"g" | "seq":7
+      key={"tenant":"h"} | "tenant":"h" | "seq":8
+      key={"tenant":"i"} | "tenant":"i" | "seq":9
+      key={"tenant":"j"} | "tenant":"j" | "seq":10
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @emitter_encoding_waits_for_extension_room
   Scenario Outline: An emitter's transformed encoding waits for the extension workers while no node has room for it
     Given Kafka is running
