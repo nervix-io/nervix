@@ -257,6 +257,7 @@ mod licensing;
 mod listener_bounds;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
+mod mongodb_pool;
 mod mqtt_fixtures;
 mod mqtt_properties;
 mod mqtt_publish_properties;
@@ -702,6 +703,7 @@ struct ScenarioWorld {
     /// Independent MySQL sessions holding the table locks of this scenario's pool contention.
     mysql_table_locks: BTreeMap<String, mysql_isolation::HeldTableLock>,
     mongodb_collection: Option<PreparedMongoDbCollection>,
+    mongodb_pool: Option<mongodb_pool::Fixture>,
     domain: String,
     test_id: String,
     /// The address this scenario's nodes bind a ZeroMQ PULL socket to.
@@ -41333,6 +41335,10 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.active_session_has_subscription = false;
                 world.last_server_error = None;
                 world.release_mysql_table_locks().await;
+                let mongodb_unlock = match world.mongodb_pool.as_mut() {
+                    Some(fixture) => fixture.unlock().await,
+                    None => Ok(()),
+                };
                 let cleanup_deadline = PhaseDeadline::after(CLUSTER_TEARDOWN_BUDGET);
                 if backup_gates_released > 0 {
                     world.finish_background_backups(cleanup_deadline).await;
@@ -41423,11 +41429,17 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                         "scenario teardown failed: isolated Pulsar: {error}"
                     ));
                 }
+                let mongodb_cleanup = match world.mongodb_pool.take() {
+                    Some(fixture) => fixture.shutdown().await,
+                    None => Ok(()),
+                };
                 world.enter_phase(
                     ScenarioPhase::Finished,
                     &format!("body={body} {cluster_cleanup}"),
                 );
                 world.scenario_admission = None;
+                mongodb_unlock.assured("scenario cleanup releases the isolated MongoDB write lock");
+                mongodb_cleanup.assured("scenario cleanup stops the isolated MongoDB server");
                 if let Some(cleanup) = websocket_handoff_cleanup {
                     cleanup.assured(
                         "the responsive WebSocket handoff peer is checked after all other cleanup",
