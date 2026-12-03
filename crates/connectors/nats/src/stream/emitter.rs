@@ -1,9 +1,19 @@
-//! JetStream publication through one named stream.
+//! The `NATS STREAM` emitter: JetStream publication through one named stream.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Stream lookup, expected-stream publication, message IDs, and PubAck outcomes.
-//! - **Depends on.** The NATS client, connector confirmation window, vocabulary and async-nats.
-//! - **Must not know.** Runtime batches, relays, branches, schedules or registry state.
+//!
+//! - **Owns.** The plan it opens from, the JetStream context whose requests and acknowledgements
+//!   each wait at most `ACK TIMEOUT` and which keeps at most the ACK window's publishes in flight,
+//!   looking the stream up on resume without ever creating it, publication with the expected-stream
+//!   header and a record's `MESSAGE ID`, the refusals that reject a record for good, the JetStream
+//!   error code an answer carries, and `PubAck` outcomes.
+//! - **Depends on.** The connector contract's record emitter, host handle, retry pacing and
+//!   confirmation window; the `subject` module's emitter connection, which prepares the client's
+//!   options through the node's bounded executor and reconnects after the delay the emitter's
+//!   `RETRY POLICY` sets; vocabulary names and external codes; `error-stack`; the primitives
+//!   boundary's instants; and `async-nats`' JetStream API.
+//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
+//!   connector implementation.
 
 #![cfg_attr(
     nervix_lint,

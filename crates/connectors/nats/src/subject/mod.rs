@@ -1,15 +1,21 @@
-//! NATS ingestor and emitter connector.
+//! The `NATS SUBJECT` entities of Core NATS: the emitter here and the ingestor in a module of its
+//! own, and how every NATS emitter's client connects.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The NATS connection a client configures, its reconnect delay, the queue
-//!   subscription an ingestor reads through, core publication, the bound the client's
-//!   `timeout_ms` sets on a core write and the records a core client still holds unflushed,
-//!   header mapping in both directions, and per-record rejection classification.
-//! - **Depends on.** The connector contract and its confirmation window, vocabulary values,
-//!   the node executor, `error-stack`, Tokio and `async-nats`.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** How a NATS emitter's client connects and reconnects, for the `NATS SUBJECT` and the
+//!   `NATS STREAM` emitter alike: in the background, after the delay its emitter's `RETRY POLICY`
+//!   sets. The Core emitter: publishing each record to its subject with its reply subject and
+//!   headers, the client's refusal of a payload above the server's `max_payload` or of a reply
+//!   subject as a rejection of that record, the bound the client's `timeout_ms` sets on a core
+//!   write, and the records a core client still holds unflushed, which `finish` flushes on their
+//!   connection.
+//! - **Depends on.** The connector contract's record emitter, host handle, deadlines and retry
+//!   pacing, the crate's client connection options, the node's bounded executor, vocabulary names,
+//!   `error-stack`, `futures-util`'s sinks, the primitives boundary's atomics and instants, and
+//!   `async-nats`.
+//! - **Must not know.** How an ingestor subscribes, runtime batches, relays, branches, schedules,
+//!   registry state, or another connector implementation.
 
 #![cfg_attr(
     nervix_lint,

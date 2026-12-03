@@ -1,9 +1,17 @@
-//! Unit evidence for the Iceberg table engine.
+//! Unit evidence for the Iceberg table emitter.
 //!
 //! Layer: test harness.
-//! - **Owns.** Table configuration, projection, staging and commit-owner tests.
-//! - **Depends on.** Parent table helpers, connector host fixtures, selected primitives and local transports.
-//! - **Must not know.** Server graph execution, registry state or another connector implementation.
+//! - **Owns.** Tests of the emitter's opening and the services it takes from its handle, the
+//!   storage properties it reads, its catalog client's resolver, TLS files and single attempts,
+//!   its staged schema and table-schema check, its commit bookkeeping, its staged-commit answers
+//!   and retained acknowledgements, the stand-in REST catalogs those tests reach over local
+//!   sockets, and the registered nested-datetime staging property.
+//! - **Depends on.** The emitter and the modules beside it, the fake connector's emitter host, the
+//!   node's resolver with the DNS test authority, Iceberg's catalog, file I/O and specification
+//!   types, Arrow builders, Bolero, the primitives boundary's sockets and atomics, and Tokio's I/O
+//!   traits.
+//! - **Must not know.** A real catalog or object store, server graph execution, registry state or
+//!   another connector implementation.
 
 use ::iceberg::{
     TableIdent,
