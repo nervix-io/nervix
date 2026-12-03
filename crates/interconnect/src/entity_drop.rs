@@ -17,10 +17,42 @@
     )
 )]
 
-use nervix_models::{CoordinationIdentity, DiscardedWork, DomainName};
+use nervix_models::{
+    CoordinationIdentity, DiscardedWork, DiscardedWorkKind, DomainName, ModelName,
+};
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
+use crate::{
+    InterconnectRequest, PoolClass, RelayMessageSpan, RemoteOperationFailure, RequestSubquota,
+};
+
+/// The work discarded by one node. Relay messages carry their identity so the coordinator can
+/// count the union of copies discarded by different nodes.
+#[derive(Debug, Clone, Default, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeDropReport {
+    pub counts: Vec<DiscardedWork>,
+    pub relay_messages: Vec<DroppedRelayMessages>,
+}
+
+impl NodeDropReport {
+    pub fn is_well_formed(&self) -> bool {
+        self.counts
+            .iter()
+            .all(|work| work.kind != DiscardedWorkKind::RelayMessages)
+            && self.relay_messages.iter().all(|relay| {
+                relay
+                    .spans
+                    .iter()
+                    .all(|span| span.message_count().is_some())
+            })
+    }
+}
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DroppedRelayMessages {
+    pub relay: ModelName,
+    pub spans: Vec<RelayMessageSpan>,
+}
 
 /// What a node discarded when it applied the runtime revision that dropped entities of a domain.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,7 +64,7 @@ pub enum DropReportAnswer {
     Unknown,
     /// Everything the node discarded, entity by entity and kind by kind; empty when it ran none of
     /// the dropped entities or they held nothing.
-    Reported(Vec<DiscardedWork>),
+    Reported(NodeDropReport),
 }
 
 /// The report the coordinator of a change collects from a node once the change's runtime revision

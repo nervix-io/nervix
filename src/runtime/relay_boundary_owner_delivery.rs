@@ -230,7 +230,7 @@ impl RelayBoundaryServices {
                     ack_timing: remote_acks.timing(),
                     decoded_bytes: crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
                     delivery,
-                    kind: RelayPayloadKind::Ingress,
+                    route: RelayPayloadRoute::Ingress,
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,

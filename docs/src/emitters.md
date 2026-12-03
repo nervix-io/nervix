@@ -2223,7 +2223,7 @@ The broker's reply tells Nervix what can be retried and what can be settled.
 - **Misconfigured.** `403 ACCESS_REFUSED` means the broker refused the login, lookup or write.
   `404 NOT_FOUND` during verification means the destination is missing. A publish that finds its
   named exchange has disappeared also gets `404`. `DESCRIBE EMITTER` shows the refusal or
-  `RabbitMQ queue '<name>' does not exist` or `RabbitMQ exchange '<name>' does not exist` on its
+  `RABBITMQ QUEUE '<name>' does not exist` or `RABBITMQ EXCHANGE '<name>' does not exist` on its
   `misconfigured:` line. The emitter keeps the unresolved records unacknowledged and waits its
   `RETRY POLICY`'s `MAX` from the first failure. `GIVE UP AFTER` still applies. When the emitter
   gives up after a broker reply, the error carries its decimal code, such as `403`, as
@@ -2240,7 +2240,7 @@ a queue deleted under a `RABBITMQ QUEUE` emitter, is the broker's to drop unless
 `MANDATORY`. Without it the broker drops the message and answers it as taken, so the emitter reports
 its record delivered and the record is lost. With `MANDATORY`, on either entity, the broker returns
 the message, and the emitter rejects its record through the error arms as a `refused` error of
-the `publish` operation naming the broker's reply, such as `rabbitmq returned the message unrouted
+the `publish` operation naming the broker's reply, such as `RABBITMQ returned the message unrouted
 with reply code 312: NO_ROUTE`, in every mode, and keeps publishing the write's other records.
 Under `ACK` the broker returns the message ahead of its confirmation, but the driver can attach
 that return to another message's confirm. Nervix publishes up to `MAX` messages concurrently,
@@ -4331,12 +4331,12 @@ file replaces only its counterpart among the URL's TLS options, `tlsCAFile` for 
 `tlsCertificateKeyFile` for the identity, and keeps the driver's other TLS options, such as
 `tlsAllowInvalidCertificates`. Without these keys, the URL's own TLS options apply unchanged.
 
-The MongoDB driver reads a combined certificate/key PEM. Nervix prepares that file privately on
-its filesystem executor and retains it for the shared client's lifetime, including all clones;
-the final client drop removes it. The mounted source files remain separate. This preparation and
-the driver's certificate parsing happen on the filesystem executor when the client opens. The connector's offline
-configuration check performs no filesystem or network I/O; resource binding keeps its own
-validation boundary.
+The MongoDB driver reads a combined certificate/key PEM. Nervix prepares that file privately when
+the client opens and retains it for the shared client's lifetime, including all clones; the final
+client drop removes it. The mounted source files remain separate. This preparation and the
+driver's certificate parsing are ordinary blocking file work, which the node runs on its blocking
+threads, apart from the threads that run its graphs. The connector's offline configuration check
+performs no filesystem or network I/O; resource binding keeps its own validation boundary.
 
 ### Iceberg
 

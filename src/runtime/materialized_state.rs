@@ -131,6 +131,22 @@ pub struct MaterializedRelayStateRead {
     state: Arc<ReplicatedMaterializedRelayState>,
 }
 
+/// One published row and the branch origin read with it.
+pub(super) struct PublishedMaterializedRow {
+    branch: Option<BranchKey>,
+    row: StdArc<RuntimeRow>,
+}
+
+impl PublishedMaterializedRow {
+    pub(super) fn row(&self) -> &RuntimeRow {
+        &self.row
+    }
+
+    pub(super) fn same_publication(&self, other: &Self) -> bool {
+        StdArc::ptr_eq(&self.row, &other.row) && BranchKey::same_origin(&self.branch, &other.branch)
+    }
+}
+
 /// Authoritative materialization access for one concrete assignment generation.
 #[derive(Debug)]
 pub struct MaterializedRelayStateOriginator {
@@ -625,12 +641,32 @@ impl MaterializedRelayStateRead {
         )
     )]
     pub(super) fn record(&self, key: &Option<BranchKey>) -> Option<MaterializedGenerationRecord> {
+        let published = self.published_record(key)?;
+        Some(MaterializedGenerationRecord {
+            branch: published.branch,
+            row: (*published.row).clone(),
+        })
+    }
+
+    /// Reads one published row with its identity intact so a release can confirm the same row
+    /// and branch origin after encoding.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "one keyed read of the branch's current published row"
+        )
+    )]
+    pub(super) fn published_record(
+        &self,
+        key: &Option<BranchKey>,
+    ) -> Option<PublishedMaterializedRow> {
         let entries = self.state.entries.load();
         let (stored, published) = entries.get_key_value(key)?;
         let row = published.load_full()?;
-        Some(MaterializedGenerationRecord {
+        Some(PublishedMaterializedRow {
             branch: stored.clone(),
-            row: (*row).clone(),
+            row,
         })
     }
 

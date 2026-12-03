@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_execution::{ChargedBytes, MemoryClass};
-use nervix_interconnect::{RelayDelivery, RelayPayload};
+use nervix_interconnect::{RelayDelivery, RelayMessagePosition, RelayPayload};
 use nervix_models::{
     AckMode, ClusterNodeName, DomainName, RelayName, RemoteAckRegistration, RemoteRuntimeField,
     RemoteRuntimeValue, Unit,
@@ -122,6 +122,7 @@ impl RoutedCase {
             batch: Arc::new(schema.runtime_batch(rows)),
             metadata: RecordMetadataColumns::from_nanos(low, high),
             acks: vec![AckSet::empty(); row_count],
+            relay_hold: None,
         };
         let mut channel_incarnation = [0; 16];
         for byte in &mut channel_incarnation {
@@ -163,6 +164,7 @@ impl RoutedCase {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: crate::runtime_schema::batch_payload_bytes(self.batch.batch.batch()),
             delivery: self.delivery,
+            first_message: RelayMessagePosition::new(self.delivery.channel_incarnation, 0),
             domain: &self.domain,
             unit: self.unit,
             consumer: &self.consumer,

@@ -293,7 +293,7 @@ Feature: RabbitMQ emission
       """
       {"sequence":2}
       """
-    Then the server process log eventually contains "rabbitmq returned the message unrouted with reply code 312: NO_ROUTE"
+    Then the server process log eventually contains "RABBITMQ returned the message unrouted with reply code 312: NO_ROUTE"
     When the server process receives SIGKILL
     Then the server process is terminated by SIGKILL within "30s" of the last signal
     And the server process log does not contain "Server returned us a message"
@@ -340,7 +340,7 @@ Feature: RabbitMQ emission
       """
     Then within "30s" DESCRIBE EMITTER "queued" on the leader node contains
       """
-      misconfigured: RabbitMQ queue 'unprovisioned_{{test_id}}' does not exist
+      misconfigured: RABBITMQ QUEUE 'unprovisioned_{{test_id}}' does not exist
       """
     And within "30s" DESCRIBE EMITTER "queued" on the leader node contains
       """
@@ -422,12 +422,12 @@ Feature: RabbitMQ emission
 
     Examples:
       | cluster_size | entity   | destination                                               | mode                               | standing                 | refusal                                                                                                             |
-      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK SEQUENTIAL ACK TIMEOUT 30s     | is unknown to the broker | the AMQP handshake with RabbitMQ host '127.0.0.1' failed: RabbitMQ answered 403: ACCESS_REFUSED - Login was refused |
-      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | is unknown to the broker | the AMQP handshake with RabbitMQ host '127.0.0.1' failed: RabbitMQ answered 403: ACCESS_REFUSED - Login was refused |
-      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | NO ACK                             | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
-      | 3            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
-      | 1            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | ACK SEQUENTIAL ACK TIMEOUT 30s     | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
-      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | may access nothing       | RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK SEQUENTIAL ACK TIMEOUT 30s     | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
+      | 3            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
+      | 1            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | ACK SEQUENTIAL ACK TIMEOUT 30s     | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
 
   # Every attempt ends in an answer of the broker, so its reply code is what the emitter knows of the
   # failure once it gives the record up, whether a login or the queue's lookup was answered.

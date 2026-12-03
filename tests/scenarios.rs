@@ -105,7 +105,9 @@ use nervix_server::{
     memory_pressure::MemoryPressureConfig,
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
 };
-use nervix_test_environment::{TestParallelism, TestParallelismArgs, workspace_root};
+use nervix_test_environment::{
+    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs, workspace_root,
+};
 use nervix_wasm::{
     WasmAckSidecar, WasmAckToken, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow,
     WasmRoutedOutput,
@@ -333,6 +335,7 @@ const DOMAIN_WRITE_LOAD_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMANDS_MEMORY_LABEL: &str = "class=\"commands\"";
 const BULK_MEMORY_LABEL: &str = "class=\"bulk\"";
 const DEPENDENCY_LIFECYCLE_STARTED: &str = "NERVIX_DEPENDENCY_LIFECYCLE_STARTED=";
+const DEPENDENCY_LIFECYCLE_CONTAINERS: usize = 3;
 
 /// What a scenario's own steps did, as its after hook sees it.
 ///
@@ -4048,8 +4051,11 @@ fn then_kafka_exposes_host_and_docker_network_benchmark_endpoints(world: &mut Sc
     );
 }
 
-#[then("an ephemeral dependency is cleaned up when its test process is killed")]
-async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
+#[then(
+    "three ephemeral dependencies started together are cleaned up when their test process is \
+     killed"
+)]
+async fn then_parallel_ephemeral_dependencies_are_cleaned_up_when_test_process_is_killed(
     _world: &mut ScenarioWorld,
 ) {
     use tokio::io::AsyncBufReadExt as _;
@@ -4057,7 +4063,6 @@ async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
     let scope = format!("lifecycle-{}", Uuid::now_v7().as_simple());
     let mut child = dependency_lifecycle_helper_command(&scope)
         .env("NERVIX_TESTCONTAINERS_MODE", "ephemeral")
-        .env("TESTCONTAINERS_COMMAND", "keep")
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4068,20 +4073,24 @@ async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
         .take()
         .expect("dependency lifecycle helper stdout should be piped");
     let mut lines = tokio::io::BufReader::new(stdout).lines();
-    let container_id = nervix_primitives::time::timeout(Duration::from_secs(180), async {
-        while let Some(line) = lines
-            .next_line()
-            .await
-            .expect("dependency lifecycle helper stdout should be readable")
-        {
+    let container_ids = nervix_primitives::time::timeout(Duration::from_secs(180), async {
+        let mut container_ids = Vec::with_capacity(DEPENDENCY_LIFECYCLE_CONTAINERS);
+        while container_ids.len() < DEPENDENCY_LIFECYCLE_CONTAINERS {
+            let Some(line) = lines
+                .next_line()
+                .await
+                .expect("dependency lifecycle helper stdout should be readable")
+            else {
+                panic!("dependency lifecycle helper exited before reporting every container");
+            };
             if let Some(container_id) = line.strip_prefix(DEPENDENCY_LIFECYCLE_STARTED) {
-                return container_id.to_string();
+                container_ids.push(container_id.to_string());
             }
         }
-        panic!("dependency lifecycle helper exited before reporting its container")
+        container_ids
     })
     .await
-    .expect("dependency lifecycle helper should start its container before the timeout");
+    .expect("dependency lifecycle helper should start its containers before the timeout");
 
     child
         .kill()
@@ -4097,25 +4106,31 @@ async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
     );
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let remains = TestDependencies::container_exists(&container_id)
-            .await
-            .expect("Docker should report whether the lifecycle container remains");
-        if !remains {
-            return;
-        }
-        if Instant::now() >= deadline {
-            TestDependencies::force_remove_container(&container_id)
+    let mut leaked = Vec::new();
+    for container_id in container_ids {
+        loop {
+            let remains = TestDependencies::container_exists(&container_id)
                 .await
-                .expect("leaked lifecycle reproducer container should be removed");
-            panic!(
-                "ephemeral dependency container {container_id} remained after its process was \
-                 killed\nhelper stderr:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+                .expect("Docker should report whether the lifecycle container remains");
+            if !remains {
+                break;
+            }
+            if Instant::now() >= deadline {
+                TestDependencies::force_remove_container(&container_id)
+                    .await
+                    .expect("leaked lifecycle reproducer container should be removed");
+                leaked.push(container_id);
+                break;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(100)).await;
         }
-        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        leaked.is_empty(),
+        "ephemeral dependency containers {leaked:?} remained after their process was \
+         killed\nhelper stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -16882,6 +16897,39 @@ async fn then_owner_relay_fanout_has_finished(world: &mut ScenarioWorld, domain:
     .unwrap_or_else(|error| {
         panic!("relay owner fan-out in domain '{domain}' did not finish: {error}")
     });
+}
+
+#[then(expr = "the relay holds the drop batch in domain {string} at {string}")]
+async fn hold_relay_batch_for_drop(world: &mut ScenarioWorld, domain: String, place: String) {
+    let domain = expand_placeholders(world, &domain);
+    match place.as_str() {
+        // The preceding step observed the owner take the batch and pause before fan-out.
+        "the owner" => {}
+        "two remote nodes" => {
+            let faults = &world.fault_injection;
+            faults.pause_remote_relay_dispatch(domain.clone());
+            faults.pause_relay_before_grant(domain.clone());
+            faults.release_relay_before_grant_pause(&domain);
+            faults.release_owner_relay_fanout_pause(&domain);
+            nervix_primitives::time::timeout(
+                Duration::from_secs(30),
+                faults.wait_for_owner_relay_fanout_completion(&domain),
+            )
+            .await
+            .expect("the owner finished handing the batch to both remote nodes");
+            let mut receipts = Vec::new();
+            for (node, rows, _) in faults.capability_relay_admissions(&domain) {
+                receipts.push((node.as_str().to_owned(), rows));
+            }
+            receipts.sort_unstable();
+            assert_eq!(
+                receipts,
+                [(String::from("node-2"), 3), (String::from("node-3"), 3)],
+                "both nodes admitted a copy of the three-message batch and still hold it"
+            );
+        }
+        _ => panic!("unknown place to hold the relay batch: {place}"),
+    }
 }
 
 fn emitter_swap_pause_key(
@@ -40991,26 +41039,41 @@ fn start_deadlock_diagnostics() {
     }
 }
 
-/// Holds one dependency container open until the parent scenario kills this process.
+/// Holds three independently started dependency containers until the parent kills this process.
 ///
 /// The helper never finishes on its own, so it never produces an outcome: the pending future
 /// carries the caller's return type rather than a value this function could never reach.
 async fn run_dependency_lifecycle_helper(scope: String) -> SuiteOutcome {
-    let mut dependencies = TestDependencies::default();
-    dependencies
-        .start_redis(&scope)
-        .await
-        .expect("lifecycle helper Redis container should start");
-    let container_ids = TestDependencies::suite_container_ids().await;
-    assert_eq!(
-        container_ids.len(),
-        1,
-        "lifecycle helper should own exactly one dependency container"
-    );
-    println!("{DEPENDENCY_LIFECYCLE_STARTED}{}", container_ids[0]);
+    let mut starts = Vec::with_capacity(DEPENDENCY_LIFECYCLE_CONTAINERS);
+    for index in 0..DEPENDENCY_LIFECYCLE_CONTAINERS {
+        let container_scope = format!("{scope}-{index}");
+        starts.push(nervix_primitives::task::spawn(async move {
+            let mut environment =
+                DependencyEnvironment::new(container_scope, ContainerMode::Ephemeral);
+            environment
+                .start_redis()
+                .await
+                .expect("lifecycle helper Redis container should start");
+            environment
+        }));
+    }
+
+    let mut environments = Vec::with_capacity(DEPENDENCY_LIFECYCLE_CONTAINERS);
+    for start in starts {
+        let environment = start
+            .await
+            .expect("a lifecycle helper startup task should finish");
+        let container_ids = environment.container_ids();
+        let [container_id] = container_ids.as_slice() else {
+            panic!("each lifecycle helper environment should own one dependency container");
+        };
+        println!("{DEPENDENCY_LIFECYCLE_STARTED}{container_id}");
+        environments.push(environment);
+    }
     std::io::stdout()
         .flush()
         .expect("lifecycle helper marker should flush");
+    let _environments = environments;
     std::future::pending::<SuiteOutcome>().await
 }
 
