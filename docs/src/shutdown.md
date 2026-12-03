@@ -1772,7 +1772,7 @@ The steps are, in order:
 | `stopping the background tasks` | The node's background tasks, failure detection excepted, each for at most the task grace period |
 | `ending the service tasks` | The service work the node still tracks |
 | `finishing the installation of the committed state` | The installation of the committed state still under way |
-| `stopping the runtime` | The runtime. Its own step is `ending the client ingestor endpoints`, `stopping the ingestors of domain '<domain>'`, `stopping the execution of domain '<domain>'`, `writing the last snapshots`, `ending the entity gates`, `ending the remote acknowledgement watchers` or `ending the checkpoint announcements` |
+| `stopping the runtime` | The runtime. Its own step is `ending the client ingestor endpoints`, `stopping the ingestors of domain '<domain>'`, `stopping the execution of domain '<domain>'`, `writing the last snapshots`, `ending the entity gates`, `ending the remote acknowledgement watchers`, `ending the checkpoint announcements` or `finishing blocking cleanups` |
 | `stopping failure detection` | The application-health probes and the view of live peers they publish |
 | `stopping consensus` | Consensus |
 | `leaving cluster membership` | The terminating advertisement to propagate, and then gossip |

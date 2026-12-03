@@ -435,11 +435,45 @@ fn every_step_of_a_stopping_runtime_names_what_it_waits_for() {
             RuntimeStopStep::CheckpointAnnouncements,
             "ending the checkpoint announcements",
         ),
+        (
+            RuntimeStopStep::BlockingCleanups,
+            "finishing blocking cleanups",
+        ),
         (RuntimeStopStep::Stopped, "stopped"),
     ];
     for (step, text) in read_as {
         assert_eq!(step.to_string(), text);
     }
+}
+
+#[nervix_primitives::test]
+async fn terminal_teardown_waits_for_registered_blocking_cleanup() {
+    let runtime = Runtime::default();
+    let cleanup = runtime.executor().defer_blocking_cleanup();
+    let mut steps = runtime.stop_steps();
+    let stopping = nervix_primitives::task::spawn(async move { runtime.shutdown().await });
+
+    timeout(
+        REACHED_WITHIN,
+        steps.wait_for(|step| *step == RuntimeStopStep::BlockingCleanups),
+    )
+    .await
+    .expect("the runtime reaches blocking cleanup")
+    .expect("the stop steps stay available");
+    assert!(!stopping.is_finished());
+
+    let (finish, finished) = oneshot::channel();
+    cleanup.spawn(move |_| async move {
+        finished.await.expect("the test releases cleanup");
+    });
+    assert!(!stopping.is_finished());
+    finish.send(()).expect("cleanup is waiting");
+
+    timeout(REACHED_WITHIN, stopping)
+        .await
+        .expect("the runtime stops once cleanup ends")
+        .expect("the stopping task does not panic");
+    assert_eq!(*steps.borrow(), RuntimeStopStep::Stopped);
 }
 
 /// A window branch whose task was ended at its stop grace leaves its snapshot task writing what

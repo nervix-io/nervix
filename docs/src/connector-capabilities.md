@@ -800,7 +800,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 
 | Capability | Declaration | Mirror and transport reason |
 | --- | --- | --- |
-| Entity | OTEL LOGS | No ingest entity is declared. The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings; this connector declares no OTLP receiver. |
+| Entity | OTEL LOGS | No ingest entity is declared. The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings. This connector declares no OTLP receiver. On HTTP `413`, Nervix rejects a one-record request and keeps a request with several records for retry as a misconfiguration. See [OTEL export outcomes](emitters.md#otel-export-outcomes). |
 | Reference | OTEL client |  |
 | Locator and validation rule | Not offered: The configured client owns the transport address; no separate external entity name is written in this body. |  |
 | Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |  |
@@ -829,7 +829,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 
 | Capability | Declaration | Mirror and transport reason |
 | --- | --- | --- |
-| Entity | OTEL TRACES | No ingest entity is declared. The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings; this connector declares no OTLP receiver. |
+| Entity | OTEL TRACES | No ingest entity is declared. The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings. This connector declares no OTLP receiver. On HTTP `413`, Nervix rejects a one-record request and keeps a request with several records for retry as a misconfiguration. See [OTEL export outcomes](emitters.md#otel-export-outcomes). |
 | Reference | OTEL client |  |
 | Locator and validation rule | Not offered: The configured client owns the transport address; no separate external entity name is written in this body. |  |
 | Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |  |
@@ -858,7 +858,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 
 | Capability | Declaration | Mirror and transport reason |
 | --- | --- | --- |
-| Entity | OTEL METRICS | No ingest entity is declared. The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings; this connector declares no OTLP receiver. |
+| Entity | OTEL METRICS | No ingest entity is declared. The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings. This connector declares no OTLP receiver. On HTTP `413`, Nervix rejects a one-record request and keeps a request with several records for retry as a misconfiguration. See [OTEL export outcomes](emitters.md#otel-export-outcomes). |
 | Reference | OTEL client |  |
 | Locator and validation rule | Not offered: The configured client owns the transport address; no separate external entity name is written in this body. |  |
 | Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |  |

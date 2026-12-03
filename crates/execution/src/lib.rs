@@ -109,7 +109,10 @@ pub use crate::{
     cancellation::{Cancellation, Cancelled},
     capacity_waits::CapacityWaits,
     cpu_semaphore::{CpuSemaphore, CpuSemaphoreSnapshot},
-    executor::{ADMISSION_TOKEN_BYTES, ExecutionFailure, Executor, ExecutorSnapshot},
+    executor::{
+        ADMISSION_TOKEN_BYTES, DeferredBlockingCleanup, ExecutionFailure, Executor,
+        ExecutorSnapshot,
+    },
     growing::Attempt,
     limits::{
         CpuClass, CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets,

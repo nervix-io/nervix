@@ -4,7 +4,11 @@
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_primitives::sync::{Arc, StdArc};
+use nervix_primitives::{
+    runtime::Handle,
+    sync::{Arc, StdArc},
+    task::{TaskTracker, TaskTrackerToken},
+};
 use thiserror::Error;
 
 use crate::{
@@ -67,6 +71,7 @@ struct ExecutorInner {
     blocking_runtime: BlockingRuntime,
     connector: blocking::ConnectorBlocking,
     ordinary_io: Arc<blocking::BlockingCallCounts>,
+    blocking_cleanups: TaskTracker,
     management_memory: MemoryBudget,
     commands_memory: MemoryBudget,
     relay_memory: MemoryBudget,
@@ -77,6 +82,35 @@ struct ExecutorInner {
     restore_metadata_memory: MemoryBudget,
     credentials_memory: MemoryBudget,
     intake_memory: MemoryBudget,
+}
+
+/// A blocking resource registered before it can outlive the task that created it.
+///
+/// Dropping an unused registration retires it. An owner that created a resource transfers the
+/// registration to its cleanup when it releases the resource.
+pub struct DeferredBlockingCleanup {
+    executor: Executor,
+    runtime: Handle,
+    registration: TaskTrackerToken,
+}
+
+impl DeferredBlockingCleanup {
+    /// Start cleanup on the registering runtime. The registration lives until the cleanup ends.
+    /// The cleanup submits its blocking work through the executor it receives.
+    pub fn spawn<F>(self, cleanup: impl FnOnce(Executor) -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let Self {
+            executor,
+            runtime,
+            registration,
+        } = self;
+        drop(runtime.spawn(async move {
+            let _registration = registration;
+            cleanup(executor).await;
+        }));
+    }
 }
 
 /// Everything one class of the executor is currently doing, for metrics and for tests that need a
@@ -210,6 +244,7 @@ impl Executor {
                     validated.blocking.connector_permits().value().get(),
                 ),
                 ordinary_io: Arc::default(),
+                blocking_cleanups: TaskTracker::new(),
                 blocking_runtime,
                 management_memory: MemoryBudget::new(
                     MemoryClass::Management,
@@ -450,6 +485,23 @@ impl Executor {
             job,
         )
         .await
+    }
+
+    /// Register cleanup on the submitting runtime before creating a resource that needs blocking
+    /// cleanup. The resource can be released from any thread, including an executor worker.
+    pub fn defer_blocking_cleanup(&self) -> DeferredBlockingCleanup {
+        DeferredBlockingCleanup {
+            executor: self.clone(),
+            runtime: Handle::current(),
+            registration: self.inner.blocking_cleanups.token(),
+        }
+    }
+
+    /// After the owners that create resources have stopped, wait for their registered blocking
+    /// cleanups before tearing down the executor's runtime.
+    pub async fn wait_for_blocking_cleanups(&self) {
+        self.inner.blocking_cleanups.close();
+        self.inner.blocking_cleanups.wait().await;
     }
 
     /// Take the node-wide connector turn in FIFO order. The waiter takes no blocking thread.
