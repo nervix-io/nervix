@@ -342,6 +342,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/otel/src/otlp/__fuzz__/otlp__refusal_properties__bolero_otlp_statuses_keep_their_declared_outcome_and_external_code/corpus"
+domain_version = 1
+features = []
+id = "otel-status-outcomes"
+invariant = "Every OTLP/HTTP status from 100 to 599 and every OTLP/gRPC status code from 0 to 16 has exactly the outcome the OTEL emitters declare for it, read independently from the declaration, or the documented rule for a status they name nowhere, transient for an HTTP server error and a misconfiguration otherwise; its external code reads back as the number the transport carries, and only HTTP 413 says that a request is larger than the receiver takes."
+manifest = "Cargo.toml"
+max_input_bytes = 3
+package = "nervix-connector-otel"
+random_iterations = 256
+source = "crates/connectors/otel/src/otlp/refusal_properties.rs"
+test = "otlp::refusal_properties::bolero_otlp_statuses_keep_their_declared_outcome_and_external_code"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/otel/src/otlp/__fuzz__/otlp__refusal_properties__bolero_a_divided_export_request_keeps_each_record_with_its_resource_and_scope/corpus"
+domain_version = 1
+features = []
+id = "otel-request-division"
+invariant = "A logs, traces or metrics Export request of two to eight records under one resource and one scope, which a receiver refused as a whole, divides into one part for each record in order, each part exactly the bytes of the Export request that carries that record alone with the same resource, scope and metric, observed and record timestamps included."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-otel"
+random_iterations = 256
+source = "crates/connectors/otel/src/otlp/refusal_properties.rs"
+test = "otlp::refusal_properties::bolero_a_divided_export_request_keeps_each_record_with_its_resource_and_scope"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/models/src/connector/header_pairs/__fuzz__/connector__header_pairs__tests__bolero_percent_encoded_headers_decode_to_complete_pairs/corpus"
 domain_version = 1
 features = []

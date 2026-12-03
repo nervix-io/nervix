@@ -5,9 +5,9 @@
 //! - **Owns.** The record, mapped-row, row request and HTTP request emitter traits, their lifecycle
 //!   hooks, typed start and publish failures, the carriers one mapped-row write covers, the
 //!   identities an emitter answers for — a record or request the host assigned, or a mapped row's ingestor
-//!   position — the requests a row request emitter prepares from mapped rows, the outcome it answers
-//!   with, and the opaque handles through which an emitter reports to its host or keeps host-owned
-//!   acknowledgements alive.
+//!   position — the requests a row request emitter prepares from mapped rows and the parts it divides
+//!   a refused one into, the outcome it answers with, and the opaque handles through which an emitter
+//!   reports to its host or keeps host-owned acknowledgements alive.
 //! - **Depends on.** Arrow batches, vocabulary values, `error-stack`, the node's resolver,
 //!   bounded executor, outward TLS policy and pooled clients a host hands over, the primitive
 //!   boundary's monotonic instant and cancellation token, and trait-object support.
@@ -456,6 +456,9 @@ impl EmitterHttpRequest {
 #[derive(Debug)]
 pub struct EmitterRowRequest {
     pub id: EmitterRecordId,
+    /// How many source rows the request carries: the members of the request as the emitter
+    /// prepared it, or of the part of a request it divided.
+    pub members: NonZeroUsize,
     /// Exactly the bytes the emitter prepared.
     pub body: Vec<u8>,
     /// When the host evaluated the mapping the request was prepared from, which a rejection of the
@@ -472,6 +475,91 @@ impl EmitterRowRequest {
         external_code: Option<ExternalErrorCode>,
     ) -> RejectedEmitterMember<EmitterRecordId> {
         RejectedEmitterMember::external(self.id, self.occurred_at, message, external_code)
+    }
+}
+
+/// One part of a request a row request emitter divided: a run of the request's members, in the
+/// order the request carried them, and the bytes every attempt to send the part writes.
+#[derive(Debug)]
+pub struct RowRequestPart {
+    /// How many of the request's members the part carries, following the members of the parts
+    /// before it.
+    pub members: NonZeroUsize,
+    /// Exactly the bytes every attempt sends.
+    pub body: Vec<u8>,
+}
+
+/// A request its outside system refused as a whole, in an answer that names none of the source rows
+/// the request carries, which the emitter divides so that the answer to each part settles only the
+/// rows that part carries.
+#[derive(Debug)]
+pub struct RowRequestDivision {
+    /// The request the outside system refused.
+    pub id: EmitterRecordId,
+    /// The parts, which carry every member of the request once and in the request's order: the
+    /// first part its first members, and each later part the members after those of the part
+    /// before it. There are at least two, so each part carries fewer members than the request did.
+    pub parts: Vec<RowRequestPart>,
+}
+
+/// What one write of a row request emitter answered: its answer for each request it settled, and
+/// the request it divided, if it divided one.
+///
+/// A division ends the write. The requests handed over after the divided one stay unanswered, which
+/// says nothing about them: the host retains the parts in the divided request's place and sends
+/// them, then those requests, at once, in its next write. A write that failed ends without a
+/// division.
+pub struct RowRequestOutcome {
+    answers: PerRecordOutcome<EmitterRecordId>,
+    division: Option<RowRequestDivision>,
+}
+
+/// The named parts of a [`RowRequestOutcome`] consumed by the host.
+pub struct RowRequestOutcomeParts {
+    pub answers: PerRecordOutcome<EmitterRecordId>,
+    pub division: Option<RowRequestDivision>,
+}
+
+impl RowRequestOutcome {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            answers: PerRecordOutcome::with_capacity(capacity),
+            division: None,
+        }
+    }
+
+    pub fn deliver(&mut self, id: EmitterRecordId) {
+        self.answers.deliver(id);
+    }
+
+    pub fn reject(&mut self, rejected: RejectedEmitterMember<EmitterRecordId>) {
+        self.answers.reject(rejected);
+    }
+
+    pub fn fail(&mut self, error: Report<EmitterWriteError>) {
+        self.answers.fail(error);
+    }
+
+    /// Divides the request `division` names and ends the write there.
+    pub fn divide(&mut self, division: RowRequestDivision) {
+        self.division = Some(division);
+    }
+
+    pub fn into_parts(self) -> RowRequestOutcomeParts {
+        RowRequestOutcomeParts {
+            answers: self.answers,
+            division: self.division,
+        }
+    }
+}
+
+/// The outcome of a write that divided no request.
+impl From<PerRecordOutcome<EmitterRecordId>> for RowRequestOutcome {
+    fn from(answers: PerRecordOutcome<EmitterRecordId>) -> Self {
+        Self {
+            answers,
+            division: None,
+        }
     }
 }
 
@@ -1217,6 +1305,9 @@ pub trait RowEmitter: EmitterLifecycle {
 /// The host retains every prepared request with the source rows it carries, beside the batches they
 /// came from, so an attempt that follows an unknown outcome, such as a lost response or a timeout,
 /// sends exactly what the first attempt sent, even through a connector the host reopened in between.
+/// A request the outside system refused as a whole can be divided: the connector prepares each part
+/// once from the request's own bytes, and the host retains and sends each part unchanged in the same
+/// way.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,
@@ -1236,11 +1327,10 @@ pub trait RowRequestEmitter: EmitterLifecycle {
 
     /// Sends `requests` in the order they are handed over and answers for each of them by its
     /// identity. A request the connector leaves unanswered stays with the host, which hands it over
-    /// again unchanged.
-    async fn publish(
-        &mut self,
-        requests: Vec<EmitterRowRequest>,
-    ) -> PerRecordOutcome<EmitterRecordId>;
+    /// again unchanged. A request of several rows that its outside system refuses as a whole, in an
+    /// answer naming none of them, can be divided instead of rejected, which ends the write:
+    /// [`RowRequestOutcome::divide`].
+    async fn publish(&mut self, requests: Vec<EmitterRowRequest>) -> RowRequestOutcome;
 }
 
 /// Operations the host owns for acknowledgements retained by an emitter.

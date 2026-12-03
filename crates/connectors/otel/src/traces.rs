@@ -13,8 +13,8 @@
 
 use async_trait::async_trait;
 use nervix_connector::{
-    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterRecordId, EmitterRowRequest,
-    EmitterStartResult, EmitterWriteResult, MappedEmitterRows, PerRecordOutcome, RowRequestEmitter,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterRowRequest, EmitterStartResult,
+    EmitterWriteResult, MappedEmitterRows, RowRequestEmitter, RowRequestOutcome,
     RowRequestPreparation,
 };
 use nervix_primitives::time::Instant;
@@ -59,10 +59,7 @@ impl RowRequestEmitter for OtelTracesEmitter {
     ) -> EmitterWriteResult<RowRequestPreparation> {
         self.0.prepare(rows).await
     }
-    async fn publish(
-        &mut self,
-        requests: Vec<EmitterRowRequest>,
-    ) -> PerRecordOutcome<EmitterRecordId> {
+    async fn publish(&mut self, requests: Vec<EmitterRowRequest>) -> RowRequestOutcome {
         self.0.publish(requests).await
     }
 }

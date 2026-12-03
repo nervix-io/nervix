@@ -3218,7 +3218,20 @@ exactly one request or refused, every request must carry a row, and every member
 members of the requests before it in source order, so the retained requests are sent in the order
 the connector prepared them. A preparation that breaks any of these fails the attempt without a
 retry and retains nothing, because the same connector would prepare the same rows the same way
-again. The host applies the answers to the corresponding ACK roots and error arms. They are all it
+again. Every request a row request emitter is handed carries how many rows it holds. When the
+outside system refuses a request of several rows as a whole, in an answer that names none of them,
+the connector may divide the request instead of rejecting it: it prepares each part once from the
+request's own bytes, every part carrying a run of the request's rows in their order, and the
+division ends the write. The host checks a division before it applies any answer of the write: it
+must name a request the write handed over, have at least two parts, and its parts must carry that
+request's rows once each, so every part holds fewer rows than the request did and divisions end.
+A division that breaks any of these fails the attempt without a retry and resolves nothing. The
+host then applies the answers for the requests before the divided one, replaces the divided
+request in its buffer with its parts, each keeping the request's execution time, and sends the
+parts, followed by the requests the write left after them, at once in its next write; those
+requests were not sent, which is no failure. A part is then retained and answered like any request,
+so its rows are never mapped or prepared again, and a part whose outcome is unknown is sent again
+byte for byte. The host applies the answers to the corresponding ACK roots and error arms. They are all it
 knows of a delivery: a record is delivered once the connector answers that it is, whatever the
 connector and its driver waited for, and a stop counts as undelivered every record the emitter holds
 that is neither delivered nor rejected. The emitter task owns its buffer, maximum batch size, flush
@@ -3786,25 +3799,43 @@ attempt, and the gRPC client compresses a message itself. Over gRPC the connecto
 bytes through a pass-through codec rather than re-encoding a message.
 
 The host hands the retained requests to the connector in the order they were prepared, ahead of any
-request prepared after them. An accepted request delivers every row it carries, a request the
-receiver refuses rejects every row it carries with one shared error reference, and neither is sent
+request prepared after them. An accepted request delivers every row it carries and is not sent
 again. A request whose outcome the connector did not learn stays retained with its bytes and rows,
 and so does every request after it in that write. The next attempt, whether a retry, a force flush
 or a drain, sends it byte for byte, observed timestamps included, through whichever connector the
 emitter holds by then; the host resumes the retained OTEL connector after a failed publish, and the
-retained request lives with the buffer. Its rows are never mapped, converted or regrouped again.
-A receiver's `partial_success` still acknowledges the whole request with a warning, because OTLP
-does not identify the rejected members.
+retained request lives with the buffer. Its rows are never mapped or converted again. A receiver's
+`partial_success` still acknowledges the whole request with a warning, because OTLP does not
+identify the rejected members.
 
 An OTLP/gRPC export whose receiver never answered is retried: tonic reports a request timeout, a
 connection lost before the answer, or an answer it cannot read as a status carrying the local
-failure as its source, which no status a receiver sends has. An answered status is classified by
-its code: `INVALID_ARGUMENT` refuses the request, `RESOURCE_EXHAUSTED` and the codes the OTLP
-specification lists as retryable — `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`,
-`UNAVAILABLE` and `DATA_LOSS` — are retried with the receiver's `RetryInfo` as their back-off
-hint, and any other code fails the attempt as a configuration the endpoint cannot accept. OTLP/HTTP
-retries a connection failure, a timeout, a lost response, and HTTP `429` or `5xx`, with the
-response's `Retry-After` as their back-off hint, refuses on `400`, and fails on any other status.
+failure as its source, which no status a receiver sends has. OTLP/HTTP likewise retries a
+connection failure, a timeout and a lost response. An answered status, the decimal gRPC status code
+or the three-digit HTTP status, is classified in one place by the outcome the OTEL emitters declare
+for it in `OTEL_EXPORT_STATUS_CODES`, which the capability matrix renders as their `External
+outcomes`: `400` and `INVALID_ARGUMENT` refuse what the request carries, and so does `413`, which
+says the request is larger than the receiver takes; `401`, `403`, `404`, `UNAUTHENTICATED`,
+`PERMISSION_DENIED`, `NOT_FOUND` and `UNIMPLEMENTED` are misconfigurations; `429` and the gRPC
+codes the OTLP specification lets a client retry — `CANCELLED`, `DEADLINE_EXCEEDED`,
+`RESOURCE_EXHAUSTED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and `DATA_LOSS` — are transient,
+with the answer's `RetryInfo` or `Retry-After` as their back-off hint. A status the declaration
+names nowhere is transient when it is an HTTP `5xx` and otherwise a misconfiguration, because the
+OTLP specification forbids sending it again unchanged. A transient answer or a misconfiguration
+ends the write and leaves the request, and every request after it, unanswered, keeping the status as
+`error.external_code` for a later give-up.
+
+A refusal of a request that carries one record rejects that record, as `destination_limit` for a
+`413` and `refused` otherwise, and the write goes on. A refusal of a request of several records names
+none of them. For `413` the emitter's requests are larger than the receiver takes, a
+misconfiguration whose reason names the emitter's `BATCH MAX SIZE`, or asks for `BATCH` when the
+emitter declares none. Any other refusal divides the request as a row request emitter may: the
+connector decodes the request's exact bytes once and encodes one Export request for each record it
+carries, in their order, each with the request's resource and scope and its record exactly as the
+request carried it, observed timestamp included. The host sends the parts at once, ahead of the
+requests after the divided one, so the receiver's answer to each part settles only its record: a
+record the receiver refuses alone is rejected, and the others are delivered. The division prepares
+no payload of its own, so payload preparation totals count the request once.
 
 An HTTP emitter's request fields are the host's, not the connector's. When the emitter admits a
 batch, the host evaluates one compiled program over each record's original input, its finalized
