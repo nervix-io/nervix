@@ -2,10 +2,10 @@
 //! the work it could not take waited for a worker.
 //!
 //! Outside the layer order: a harness module.
-//! - **Owns.** Saturating and releasing one CPU or storage worker class on every node or on one
-//!   node, and the waiting jobs a step last saw on a node's full class.
-//! - **Depends on.** The fault injector's execution controls and each node's metrics endpoint.
-//! - **Must not know.** Which product work runs on a class, or how a node sizes its classes.
+//! - **Owns.** Saturating CPU worker classes, observing their waiting jobs and reading the
+//!   connector semaphore during public scenarios.
+//! - **Depends on.** The fault injector's execution controls, executor snapshots and node metrics.
+//! - **Must not know.** Which product work runs on a class, or how a node sizes its capacity.
 
 #![cfg_attr(
     nervix_lint,
@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use cucumber::{then, when};
-use nervix_execution::{CpuClass, StorageClass, WorkerClassName};
+use nervix_execution::{ConnectorBlockingSnapshot, CpuClass, Executor};
 use nervix_primitives::time::Instant;
 
 use crate::{ScenarioWorld, expand_placeholders};
@@ -46,25 +46,95 @@ struct SaturatedClass {
 }
 
 /// The worker class a step spells. The step's own pattern admits only these names.
-fn worker_class(name: &str) -> WorkerClassName {
+fn worker_class(name: &str) -> CpuClass {
     match name {
-        "control" => CpuClass::Control.into(),
-        "credentials" => CpuClass::Credentials.into(),
-        "data" => CpuClass::Data.into(),
-        "extension" => CpuClass::Extension.into(),
-        "bulk" => CpuClass::Bulk.into(),
-        "consensus storage" => StorageClass::Consensus.into(),
-        "filesystem storage" => StorageClass::Filesystem.into(),
-        "connector storage" => StorageClass::Connector.into(),
+        "control" => CpuClass::Control,
+        "credentials" => CpuClass::Credentials,
+        "data" => CpuClass::Data,
+        "extension" => CpuClass::Extension,
+        "bulk" => CpuClass::Bulk,
         other => panic!("no worker class is spelled '{other}'"),
     }
 }
 
+fn node_executor(world: &ScenarioWorld, node_id: &str) -> Executor {
+    let node_id = expand_placeholders(world, node_id);
+    world
+        .fault_injection
+        .executor_on(&crate::common::cluster::node_name(&node_id))
+}
+
+#[then(
+    regex = r#"^within "([^"]+)" node "([^"]+)" sees (exactly|at least) (\d+) connector calls (running|waiting|completed|submitted)$"#
+)]
+async fn then_connector_call_count(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    relation: String,
+    expected: u64,
+    stage: String,
+) {
+    let executor = node_executor(world, &node_id);
+    let budget = crate::parse_duration_text(&duration).expect("the step names a valid duration");
+    let deadline = Instant::now() + budget;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let snapshot = executor.connector_blocking();
+        let ConnectorBlockingSnapshot {
+            active,
+            waiting,
+            submitted,
+            completed,
+            ..
+        } = snapshot;
+        let count = match stage.as_str() {
+            "running" => u64::try_from(active).expect("the active count fits u64"),
+            "waiting" => u64::try_from(waiting).expect("the waiting count fits u64"),
+            "completed" => completed,
+            "submitted" => submitted,
+            _ => unreachable!("the step names a valid stage"),
+        };
+        if count == expected || (count > expected && relation == "at least") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "'{node_id}' did not see {relation} {expected} connector calls {stage} within \
+             {budget:?}: {snapshot:?}"
+        );
+        nervix_primitives::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[then(expr = "node {string} saves the number of connector calls as placeholder {string}")]
+fn then_save_connector_call_count(world: &mut ScenarioWorld, node_id: String, name: String) {
+    let count = node_executor(world, &node_id)
+        .connector_blocking()
+        .submitted;
+    world.placeholders.insert(name, count.to_string());
+}
+
+#[then(expr = "node {string} still has the number of connector calls in placeholder {string}")]
+fn then_connector_call_count_is_unchanged(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    name: String,
+) {
+    let expected = world.placeholders[&name]
+        .parse::<u64>()
+        .expect("the earlier step saved a count");
+    assert_eq!(
+        node_executor(world, &node_id)
+            .connector_blocking()
+            .submitted,
+        expected
+    );
+}
+
 /// Hold every worker of the class on every node, so the next job a node is handed for that class
 /// waits for a worker.
-#[when(
-    regex = r"^(control|credentials|data|extension|bulk|consensus storage|filesystem storage|connector storage) execution is saturated on every node$"
-)]
+#[when(regex = r"^(control|credentials|data|extension|bulk) execution is saturated on every node$")]
 async fn when_execution_is_saturated_on_every_node(world: &mut ScenarioWorld, class: String) {
     let class = worker_class(&class);
     for node_id in world.cluster().node_ids() {
@@ -75,7 +145,7 @@ async fn when_execution_is_saturated_on_every_node(world: &mut ScenarioWorld, cl
 
 /// Hold every worker of the class on one node.
 #[when(
-    regex = r#"^(control|credentials|data|extension|bulk|consensus storage|filesystem storage|connector storage) execution on node "([^"]+)" is saturated$"#
+    regex = r#"^(control|credentials|data|extension|bulk) execution on node "([^"]+)" is saturated$"#
 )]
 async fn when_execution_on_node_is_saturated(
     world: &mut ScenarioWorld,
@@ -88,9 +158,7 @@ async fn when_execution_on_node_is_saturated(
 
 /// Give back the class's workers on every node. The work that waited for them takes the freed
 /// workers in the order it asked.
-#[when(
-    regex = r"^(control|credentials|data|extension|bulk|consensus storage|filesystem storage|connector storage) execution is released on every node$"
-)]
+#[when(regex = r"^(control|credentials|data|extension|bulk) execution is released on every node$")]
 async fn when_execution_is_released_on_every_node(world: &mut ScenarioWorld, class: String) {
     let class = worker_class(&class);
     for node_id in world.cluster().node_ids() {
@@ -103,7 +171,7 @@ async fn when_execution_is_released_on_every_node(world: &mut ScenarioWorld, cla
 /// A job of the class waits for a place on the node's workers: its caller found every worker of the
 /// class busy and keeps the work instead of having it refused.
 #[then(
-    regex = r#"^within "([^"]+)" a (control|credentials|data|extension|bulk|consensus storage|filesystem storage|connector storage) job waits for a place on node "([^"]+)"$"#
+    regex = r#"^within "([^"]+)" a (control|credentials|data|extension|bulk) job waits for a place on node "([^"]+)"$"#
 )]
 async fn then_a_job_waits_for_a_place_on_node(
     world: &mut ScenarioWorld,
@@ -127,7 +195,7 @@ async fn then_a_job_waits_for_a_place_on_node(
 /// Work the node runs on its own cadence may already wait in the class, so only the growth tells
 /// that the work the scenario just let go of waits as well.
 #[then(
-    regex = r#"^within "([^"]+)" another (control|credentials|data|extension|bulk|consensus storage|filesystem storage|connector storage) job waits for a place on node "([^"]+)"$"#
+    regex = r#"^within "([^"]+)" another (control|credentials|data|extension|bulk) job waits for a place on node "([^"]+)"$"#
 )]
 async fn then_another_job_waits_for_a_place_on_node(
     world: &mut ScenarioWorld,
@@ -154,7 +222,7 @@ async fn then_another_job_waits_for_a_place_on_node(
 /// A job of the class waits for a place on one of the cluster's nodes, where the scenario does not
 /// fix which node runs the work.
 #[then(
-    regex = r#"^within "([^"]+)" a (control|credentials|data|extension|bulk|consensus storage|filesystem storage|connector storage) job waits for a place on some node$"#
+    regex = r#"^within "([^"]+)" a (control|credentials|data|extension|bulk) job waits for a place on some node$"#
 )]
 async fn then_a_job_waits_for_a_place_on_some_node(
     world: &mut ScenarioWorld,
@@ -165,7 +233,7 @@ async fn then_a_job_waits_for_a_place_on_some_node(
     wait_for_waiting_jobs(world, &duration, worker_class(&class), nodes, 1.0).await;
 }
 
-async fn saturate(world: &ScenarioWorld, node_id: String, class: WorkerClassName) {
+async fn saturate(world: &ScenarioWorld, node_id: String, class: CpuClass) {
     let fault_injection = world.fault_injection.clone();
     let node_name = crate::common::cluster::node_name(&node_id);
     nervix_primitives::time::timeout(
@@ -186,7 +254,7 @@ async fn saturate(world: &ScenarioWorld, node_id: String, class: WorkerClassName
 async fn wait_for_waiting_jobs(
     world: &ScenarioWorld,
     duration: &str,
-    class: WorkerClassName,
+    class: CpuClass,
     nodes: Vec<String>,
     at_least: f64,
 ) -> f64 {
@@ -212,12 +280,7 @@ async fn wait_for_waiting_jobs(
 }
 
 /// One of the class's public counts on a node.
-async fn class_count(
-    world: &ScenarioWorld,
-    node_id: &str,
-    metric: &str,
-    class: WorkerClassName,
-) -> f64 {
+async fn class_count(world: &ScenarioWorld, node_id: &str, metric: &str, class: CpuClass) -> f64 {
     let label = format!("class=\"{}\"", class.as_str());
     match world
         .cluster()

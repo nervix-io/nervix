@@ -355,22 +355,18 @@ impl SessionServiceImpl {
         // charged through the capture's shares.
         let reservation = executor.charge_nothing(MemoryClass::Bulk);
         let read = executor
-            .run_storage(
-                nervix_execution::StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    runtime.capture_backup_state(
-                        &cut_executor,
-                        crate::runtime::BackupCut {
-                            domain: &domain_owned,
-                            quiesced,
-                            status: &status,
-                            primaries: &primaries,
-                        },
-                        cancellation,
-                    )
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                runtime.capture_backup_state(
+                    &cut_executor,
+                    crate::runtime::BackupCut {
+                        domain: &domain_owned,
+                        quiesced,
+                        status: &status,
+                        primaries: &primaries,
+                    },
+                    cancellation,
+                )
+            })
             .await
             .change_context_lazy(|| failure_context(domain, "state capture execution failed"))?;
         read.change_context_lazy(|| {

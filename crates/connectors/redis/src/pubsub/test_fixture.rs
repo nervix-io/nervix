@@ -1,23 +1,27 @@
-//! The node a Redis connector test runs on: its resolver, its host handles, and its file workers.
+//! The node a Redis connector test runs on, with its resolver, host handles and blocking thread.
 //!
 //! Outside the layer order: a test harness.
 //!
 //! - **Owns.** Temporary resolver files, one loopback DNS authority, the host handles of a node
-//!   that resolves through it, and a hold on the file workers of a node's executor.
+//!   that resolves through it, and a hold on a fixture runtime's blocking thread.
 //! - **Depends on.** The DNS engine, the bounded executor, the connector contract's handles, the
 //!   scripted ingestor host and test environment, and the primitives boundary's channels and tasks.
 //! - **Must not know.** The server's graph, a Redis server, or the runtime host.
 
 use std::{fmt::Display, net::IpAddr, time::Duration};
 
+#[cfg(not(feature = "shuttle"))]
 use meticulous::ResultExt as _;
 use nervix_connector::{IngestorHost, OutwardTlsPolicy, PooledClientHost};
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettingValues, DnsSettings, NameServers};
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::Executor;
+#[cfg(not(feature = "shuttle"))]
+use nervix_execution::MemoryClass;
+#[cfg(not(feature = "shuttle"))]
 use nervix_primitives::{
     sync::{blocking::mpsc, oneshot},
-    task::{AbortOnDropHandle, consume_budget, spawn},
+    task::{AbortOnDropHandle, spawn},
 };
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
 use tempfile::TempDir;
@@ -118,44 +122,39 @@ impl Fixture {
     }
 }
 
-/// Every file worker of one executor, held until this is dropped.
-pub(crate) struct HeldFileWorkers {
-    _releases: Vec<mpsc::Sender<()>>,
-    _holding: Vec<AbortOnDropHandle<()>>,
+/// The test runtime's sole blocking thread, held until this is dropped.
+#[cfg(not(feature = "shuttle"))]
+pub(crate) struct HeldBlockingThread {
+    _release: mpsc::Sender<()>,
+    _holding: AbortOnDropHandle<()>,
 }
 
-impl HeldFileWorkers {
-    /// Takes every file worker of `executor`, which runs nothing else there meanwhile.
+#[cfg(not(feature = "shuttle"))]
+impl HeldBlockingThread {
     pub(crate) async fn take(executor: &Executor) -> Self {
-        let mut releases = Vec::new();
-        let mut holding = Vec::new();
-        for _ in 0..executor.snapshot().filesystem_storage.workers {
-            consume_budget().await;
-            let (release, held) = mpsc::channel();
-            let (started, has_started) = oneshot::channel();
-            let holder = executor.clone();
-            let job = async move {
-                let charge = holder.charge_nothing(MemoryClass::Management);
-                holder
-                    .run_storage(StorageClass::Filesystem, charge, move |_, _| {
-                        started
-                            .send(())
-                            .assured("the fixture awaits the job's start");
-                        match held.recv() {
-                            Ok(()) | Err(mpsc::RecvError) => {}
-                        }
-                    })
-                    .await
-                    .assured("the fixture's executor admits work for as long as the test runs");
-            };
-            holding.push(AbortOnDropHandle::new(spawn(job)));
-            has_started
+        let (release, held) = mpsc::channel();
+        let (started, has_started) = oneshot::channel();
+        let holder = executor.clone();
+        let job = async move {
+            let charge = holder.charge_nothing(MemoryClass::Management);
+            holder
+                .run_blocking(charge, move |_, _| {
+                    started
+                        .send(())
+                        .assured("the fixture awaits the job's start");
+                    match held.recv() {
+                        Ok(()) | Err(mpsc::RecvError) => {}
+                    }
+                })
                 .await
-                .assured("a job that holds nothing starts on a free worker");
-            releases.push(release);
-        }
+                .assured("the fixture runtime is still running");
+        };
+        let holding = AbortOnDropHandle::new(spawn(job));
+        has_started
+            .await
+            .assured("the only blocking thread takes the fixture job");
         Self {
-            _releases: releases,
+            _release: release,
             _holding: holding,
         }
     }

@@ -221,6 +221,11 @@ Feature: Signed license activation
     Given an HTTPS licensing test service is available
     And the licensing notification stream is "blocked"
     And a 3 node nervix cluster is started
+    # Keep release confirmation retries inside the inspection step's observation window.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET LICENSING_REQUEST_TIMEOUT = 5s, LICENSING_RETRY_BACKOFF_MAX = 2s;
+      """
     Then the current leader node is saved as placeholder "activation_leader"
     And a node other than placeholder "activation_leader" is saved as placeholder "activation_successor"
     Given command reconciliation of execution reference "released-activation-{{test_id}}" pauses on node "node-1"
@@ -287,6 +292,11 @@ Feature: Signed license activation
     Given an HTTPS licensing test service is available
     And the licensing notification stream is "blocked"
     And a 3 node nervix cluster is started
+    # Keep release confirmation retries inside the inspection step's observation window.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET LICENSING_REQUEST_TIMEOUT = 5s, LICENSING_RETRY_BACKOFF_MAX = 2s;
+      """
     Then the current leader node is saved as placeholder "activation_leader"
     And a node other than placeholder "activation_leader" is saved as placeholder "activation_successor"
     Given leadership moves from node "{{activation_leader}}" to node "{{activation_successor}}" before its next command outcome is recorded
@@ -321,6 +331,12 @@ Feature: Signed license activation
       mode: released
       policy: releasing
       release: awaiting_confirmation
+      """
+    # Observe an actual retry before bringing the service back.
+    And node "{{activation_successor}}" observability metric "nervix_licensing_requests_total" with labels eventually reaches at least 2
+      """
+      operation="activation.release"
+      outcome="unreachable"
       """
     When the licensing service becomes reachable
     Then node "{{activation_successor}}" eventually describes this license without a selected domain

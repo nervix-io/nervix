@@ -24,7 +24,7 @@ use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, Readable as _, Snapshot as FjallSnapshot};
 use futures_util::{FutureExt as _, Stream, StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Executor, MemoryClass, OrderedConsensusIo, Reservation};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -824,6 +824,7 @@ impl AppliedRange {
 pub(super) struct StoreState {
     db: Database,
     pub(super) executor: Executor,
+    io: OrderedConsensusIo,
     append_batch_entries: u64,
     pub(super) licensing_environment: Arc<crate::LicensingEnvironment>,
     admission: WorkingSetAdmission,
@@ -1000,16 +1001,12 @@ impl StoreInner {
         let inner = self.clone();
         // Consensus storage answers no waiting caller with a refusal: a full queue holds the
         // operation back until the ordered worker has room.
-        self.executor
-            .run_storage(
-                StorageClass::Consensus,
-                reservation,
-                move |reservation, cancellation| {
-                    let working_set = WorkingSet { reservation, turn };
-                    cancellation.check().map_err(io::Error::other)?;
-                    operation(&inner, &working_set.reservation)
-                },
-            )
+        self.io
+            .run(reservation, move |reservation, cancellation| {
+                let working_set = WorkingSet { reservation, turn };
+                cancellation.check().map_err(io::Error::other)?;
+                operation(&inner, &working_set.reservation)
+            })
             .await
             .map_err(io::Error::other)?
     }
@@ -1504,55 +1501,48 @@ impl StoreInner {
         expected_leader: Option<LeaderIdOf<TypeConfig>>,
     ) -> io::Result<LogChunkRead> {
         let WorkingSet { reservation, turn } = self.admit(StorageCharge::Commands).await?;
-        let executor = self.executor.clone();
         let inner = self.clone();
-        executor
-            .run_storage(
-                StorageClass::Consensus,
-                reservation,
-                move |reservation, cancellation| {
-                    let working_set = WorkingSet { reservation, turn };
-                    cancellation.check().map_err(io::Error::other)?;
-                    if let Some(expected_leader) = expected_leader {
-                        let current_vote = inner.read_vote()?;
-                        let is_current_leader = match &current_vote {
-                            Some(vote) => {
-                                vote.leader_id() == &expected_leader && vote.is_committed()
-                            }
-                            None => false,
-                        };
-                        if !is_current_leader {
-                            return Ok(LogChunkRead::LeaderChanged(LeaderChanged::new(
-                                expected_leader,
-                                current_vote,
-                            )));
-                        }
+        self.io
+            .run(reservation, move |reservation, cancellation| {
+                let working_set = WorkingSet { reservation, turn };
+                cancellation.check().map_err(io::Error::other)?;
+                if let Some(expected_leader) = expected_leader {
+                    let current_vote = inner.read_vote()?;
+                    let is_current_leader = match &current_vote {
+                        Some(vote) => vote.leader_id() == &expected_leader && vote.is_committed(),
+                        None => false,
+                    };
+                    if !is_current_leader {
+                        return Ok(LogChunkRead::LeaderChanged(LeaderChanged::new(
+                            expected_leader,
+                            current_vote,
+                        )));
                     }
+                }
 
-                    let decoded = inner.read_log_entries(
-                        (start, end),
-                        LogReadLimit::Bounded {
-                            bytes: append_batch_target_bytes(&inner.executor),
-                            entries: inner.append_batch_entries,
-                        },
-                    )?;
-                    let continuation = decoded.continuation;
-                    let entries = decoded.entries;
-                    if entries.is_empty() {
-                        return Ok(LogChunkRead::Entries {
-                            chunk: None,
-                            continuation,
-                        });
-                    }
-                    Ok(LogChunkRead::Entries {
-                        chunk: Some(LogEntryChunk {
-                            entries: entries.into_iter(),
-                            _working_set: working_set,
-                        }),
+                let decoded = inner.read_log_entries(
+                    (start, end),
+                    LogReadLimit::Bounded {
+                        bytes: append_batch_target_bytes(&inner.executor),
+                        entries: inner.append_batch_entries,
+                    },
+                )?;
+                let continuation = decoded.continuation;
+                let entries = decoded.entries;
+                if entries.is_empty() {
+                    return Ok(LogChunkRead::Entries {
+                        chunk: None,
                         continuation,
-                    })
-                },
-            )
+                    });
+                }
+                Ok(LogChunkRead::Entries {
+                    chunk: Some(LogEntryChunk {
+                        entries: entries.into_iter(),
+                        _working_set: working_set,
+                    }),
+                    continuation,
+                })
+            })
             .await
             .map_err(io::Error::other)?
     }
@@ -1605,103 +1595,100 @@ impl FjallStore {
         let admission = WorkingSetAdmission::new(&executor)?;
         let WorkingSet { reservation, turn } =
             admission.admit(&executor, StorageCharge::Commands).await?;
-        let store_executor = executor.clone();
-        let opened = executor
-            .run_storage(
-                StorageClass::Consensus,
-                reservation,
-                move |reservation, _| {
-                    let working_set = WorkingSet { reservation, turn };
-                    for name in db.list_keyspace_names() {
-                        // Consensus owns this complete database, so every keyspace must be one of
-                        // the four that make up its current durable shape.
-                        if !KEYSPACE_NAMES.contains(&name.as_ref()) {
-                            return Err(io::Error::other(StorageFailure::InvalidState));
-                        }
+        let io = executor.ordered_consensus_io();
+        let store_io = io.clone();
+        let opened = io
+            .run(reservation, move |reservation, _| {
+                let working_set = WorkingSet { reservation, turn };
+                for name in db.list_keyspace_names() {
+                    // Consensus owns this complete database, so every keyspace must be one of
+                    // the four that make up its current durable shape.
+                    if !KEYSPACE_NAMES.contains(&name.as_ref()) {
+                        return Err(io::Error::other(StorageFailure::InvalidState));
                     }
-                    let logs = db
-                        .keyspace(KEYSPACE_LOGS, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let meta = db
-                        .keyspace(KEYSPACE_META, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let sm = db
-                        .keyspace(KEYSPACE_STATE_MACHINE, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let snapshot = db
-                        .keyspace(KEYSPACE_SNAPSHOT, keyspace_options)
-                        .map_err(io::Error::other)?;
-                    let installing = read_key::<u64>(&snapshot, KEY_INSTALLING)?;
-                    // An install that was cut short has already cleared the state-machine
-                    // records, so the metadata naming them is absent until the replacement
-                    // finishes. Only a database with no install pending can be a fresh one.
-                    if installing.is_none() && StateMetadata::read(&sm)?.is_none() {
-                        if !sm.is_empty().map_err(io::Error::other)?
-                            || !logs.is_empty().map_err(io::Error::other)?
-                            || !meta.is_empty().map_err(io::Error::other)?
-                            || !snapshot.is_empty().map_err(io::Error::other)?
-                        {
-                            return Err(io::Error::other(StorageFailure::InvalidState));
-                        }
-                        let mut batch = DurableBatch::new(&working_set.reservation)?;
-                        let metadata = StateMetadata::from(&StateMachineData::default());
-                        batch.insert(&sm, KEY_METADATA, &StateMetadataRecord::from(&metadata))?;
-                        batch.commit(&db)?;
+                }
+                let logs = db
+                    .keyspace(KEYSPACE_LOGS, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let meta = db
+                    .keyspace(KEYSPACE_META, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let sm = db
+                    .keyspace(KEYSPACE_STATE_MACHINE, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let snapshot = db
+                    .keyspace(KEYSPACE_SNAPSHOT, keyspace_options)
+                    .map_err(io::Error::other)?;
+                let installing = read_key::<u64>(&snapshot, KEY_INSTALLING)?;
+                // An install that was cut short has already cleared the state-machine
+                // records, so the metadata naming them is absent until the replacement
+                // finishes. Only a database with no install pending can be a fresh one.
+                if installing.is_none() && StateMetadata::read(&sm)?.is_none() {
+                    if !sm.is_empty().map_err(io::Error::other)?
+                        || !logs.is_empty().map_err(io::Error::other)?
+                        || !meta.is_empty().map_err(io::Error::other)?
+                        || !snapshot.is_empty().map_err(io::Error::other)?
+                    {
+                        return Err(io::Error::other(StorageFailure::InvalidState));
                     }
-                    let mut retained_log_bytes = 0_u64;
-                    for item in logs.iter() {
-                        let (_, value) = item.into_inner().map_err(io::Error::other)?;
-                        let entry_bytes = u64::try_from(value.len()).map_err(io::Error::other)?;
-                        retained_log_bytes = retained_log_bytes
-                            .checked_add(entry_bytes)
-                            .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
+                    let mut batch = DurableBatch::new(&working_set.reservation)?;
+                    let metadata = StateMetadata::from(&StateMachineData::default());
+                    batch.insert(&sm, KEY_METADATA, &StateMetadataRecord::from(&metadata))?;
+                    batch.commit(&db)?;
+                }
+                let mut retained_log_bytes = 0_u64;
+                for item in logs.iter() {
+                    let (_, value) = item.into_inner().map_err(io::Error::other)?;
+                    let entry_bytes = u64::try_from(value.len()).map_err(io::Error::other)?;
+                    retained_log_bytes = retained_log_bytes
+                        .checked_add(entry_bytes)
+                        .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
+                }
+                let manifest = match read_key::<SnapshotManifestRecord>(&snapshot, KEY_MANIFEST)? {
+                    Some(record) => Some(record.try_into()?),
+                    None => None,
+                };
+                let generations = SnapshotGenerations::new(manifest);
+                let mut stored_generations = BTreeSet::new();
+                for item in snapshot.iter() {
+                    let key = item.key().map_err(io::Error::other)?;
+                    if let Some(generation) = section_generation(&key) {
+                        stored_generations.insert(generation);
                     }
-                    let manifest =
-                        match read_key::<SnapshotManifestRecord>(&snapshot, KEY_MANIFEST)? {
-                            Some(record) => Some(record.try_into()?),
-                            None => None,
-                        };
-                    let generations = SnapshotGenerations::new(manifest);
-                    let mut stored_generations = BTreeSet::new();
-                    for item in snapshot.iter() {
-                        let key = item.key().map_err(io::Error::other)?;
-                        if let Some(generation) = section_generation(&key) {
-                            stored_generations.insert(generation);
-                        }
-                    }
-                    generations.observe_stored(stored_generations.into_iter());
-                    Ok(OpenedStore {
-                        store: Self {
-                            inner: StoreInner {
-                                shared: Arc::new(StoreState {
-                                    db,
-                                    executor: store_executor,
-                                    append_batch_entries: *operations.append_batch_entries.value(),
-                                    licensing_environment,
-                                    admission,
-                                    faults: fault,
-                                    application_hold,
-                                    failed: AtomicBool::new(false),
-                                    logs,
-                                    meta,
-                                    sm,
-                                    snapshot,
-                                    state_machine: RwLock::new(StateMachineData::default()),
-                                    snapshots: generations,
-                                    log_bytes_since_snapshot: AtomicU64::new(0),
-                                    retained_log_bytes: AtomicU64::new(retained_log_bytes),
-                                    applied_tx: watch::channel(0).0,
-                                    schedule_tx: watch::channel(0).0,
-                                    domain_tx: watch::channel(0).0,
-                                    resource_tx: watch::channel(0).0,
-                                    transaction_tx: watch::channel(0).0,
-                                }),
-                            },
+                }
+                generations.observe_stored(stored_generations.into_iter());
+                Ok(OpenedStore {
+                    store: Self {
+                        inner: StoreInner {
+                            shared: Arc::new(StoreState {
+                                db,
+                                executor,
+                                io: store_io,
+                                append_batch_entries: *operations.append_batch_entries.value(),
+                                licensing_environment,
+                                admission,
+                                faults: fault,
+                                application_hold,
+                                failed: AtomicBool::new(false),
+                                logs,
+                                meta,
+                                sm,
+                                snapshot,
+                                state_machine: RwLock::new(StateMachineData::default()),
+                                snapshots: generations,
+                                log_bytes_since_snapshot: AtomicU64::new(0),
+                                retained_log_bytes: AtomicU64::new(retained_log_bytes),
+                                applied_tx: watch::channel(0).0,
+                                schedule_tx: watch::channel(0).0,
+                                domain_tx: watch::channel(0).0,
+                                resource_tx: watch::channel(0).0,
+                                transaction_tx: watch::channel(0).0,
+                            }),
                         },
-                        installing,
-                    })
-                },
-            )
+                    },
+                    installing,
+                })
+            })
             .await
             .map_err(io::Error::other)??;
         let OpenedStore { store, installing } = opened;
@@ -1763,8 +1750,8 @@ impl FjallStore {
     /// Join storage work whose async caller was cancelled after its blocking job began.
     ///
     /// Raft is stopped before this barrier is submitted, so no new storage operation can be
-    /// admitted behind it. The consensus storage class has one ordered worker; reaching this
-    /// no-op therefore proves every earlier blocking job has returned and released its store
+    /// admitted behind it. The consensus store owns one ordered lane. Reaching this no-op proves
+    /// every earlier blocking job has returned and released its store
     /// handle.
     pub(super) async fn wait_for_idle(&self) -> io::Result<()> {
         self.inner
@@ -2186,11 +2173,12 @@ impl RaftLogStorage<TypeConfig> for FjallStore {
                 return Err(error);
             }
         };
-        let executor = self.inner.executor.clone();
         let inner = self.inner.clone();
         let job_completion = completion.clone();
-        let submitted = executor
-            .submit_storage(StorageClass::Consensus, reservation, move |reservation| {
+        let submitted = self
+            .inner
+            .io
+            .submit(reservation, move |reservation| {
                 let working_set = WorkingSet { reservation, turn };
                 let result = inner.append_entries(entries, &working_set.reservation);
                 if result.is_err() {

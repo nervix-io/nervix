@@ -1158,7 +1158,7 @@ class TimerAndNetworkTests(CheckTestCase):
 class CpuJobTests(CheckTestCase):
     """The boundary's CPU-job mechanism belongs to the bounded executor."""
 
-    EXECUTOR = "crates/execution/src/workers.rs"
+    EXECUTOR = "crates/execution/src/blocking.rs"
 
     def test_the_executor_may_run_an_admitted_cpu_job(self) -> None:
         status, report = self.check(
@@ -1175,7 +1175,7 @@ class CpuJobTests(CheckTestCase):
             "use nervix_primitives::task::spawn_cpu;\n"
             "fn f(work: Work) { nervix_primitives::task::spawn_cpu(work); }\n",
             "`nervix_primitives::task::spawn_cpu` is the bounded executor's mechanism for an "
-            "admitted CPU job; only crates/execution/src/workers.rs may name it",
+            "admitted CPU job; only crates/execution/src/blocking.rs may name it",
         )
         self.assertIn("crates/engine/src/lib.rs:1", report)
         self.assertIn("crates/engine/src/lib.rs:2", report)
@@ -1195,8 +1195,18 @@ class BlockingPoolTests(CheckTestCase):
     """The runtime's blocking pool belongs to the bounded executor and to the owners a permission
     declares."""
 
-    EXECUTOR = "crates/execution/src/workers.rs"
+    EXECUTOR = "crates/execution/src/blocking.rs"
     POOL = "`nervix_primitives::task::spawn_blocking` is the runtime's blocking pool"
+
+    def test_only_the_executor_may_dispatch_on_protected_threads(self) -> None:
+        source = "fn start(pool: Pool, work: Work) { nervix_primitives::task::spawn_blocking_on(pool, work); }\n"
+        status, report = self.check({self.EXECUTOR: source})
+        self.assertEqual(status, 0, report)
+        self.assert_rejected(
+            source,
+            "dispatch to its own native blocking runtimes; only "
+            "crates/execution/src/blocking.rs may name it",
+        )
 
     def test_the_executor_and_a_declared_owner_may_name_the_pool(self) -> None:
         status, report = self.check(
