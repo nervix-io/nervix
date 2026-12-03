@@ -1048,18 +1048,18 @@ impl Runtime {
             return;
         };
         let policy = plan.flush_policy.clone();
-        let mut instance_commands = Vec::new();
+        let mut instance_policies = Vec::new();
         if let Some(execution) = self.inner.executions.get(restore.domain) {
             for (owner, task) in &execution.emitter_tasks {
                 if owner.node == node {
-                    instance_commands.push(task.commands.clone());
+                    instance_policies.push(task.flush_policy.clone());
                 }
             }
         }
-        for commands in instance_commands {
+        for flush_policy in instance_policies {
             nervix_primitives::task::consume_budget().await;
             if let Err(error) =
-                ScheduledEmitterTask::reconfigure_via(&commands, policy.clone()).await
+                ScheduledEmitterTask::publish_flush_policy(&flush_policy, policy.clone())
             {
                 self.restore_failed(
                     restore,

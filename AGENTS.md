@@ -392,8 +392,11 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   only in the Turmoil build. Timers grant no clock permission: UTC and physical deadlines keep the
   owners `scripts/check_clock_boundaries.py` declares, logical deadlines stay in the domain clock's
   coordinate, and only tests of elapsed-time behavior enable the `test-util` paused clock.
-- **The bounded executor.** Work off the async workers goes through `nervix-execution` with its CPU
-  or storage class, a charged memory class and `Cancellation` checks between bounded units; operator
+- **The bounded executor.** Work off the async workers goes through `nervix-execution` with a
+  charged memory class and `Cancellation` checks between bounded units. Operators' files and
+  non-consensus database calls use the blocking runtime directly. Connector calls acquire a turn
+  on one node-wide FIFO semaphore, with no blocking thread occupied during admission. Consensus
+  owns one ordered lane, and its runtime capacity is protected alongside CPU work. Operator
   code the node cannot bound (UDF calls, JAQ transformations, ONNX model runs) takes the extension
   class and password hashing the credentials class. Its worker classes and memory classes are
   backpressure on machine resources, never a reason to refuse work, requests included. A worker
@@ -414,8 +417,10 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   order, state-read and restore metadata before bulk and before it opens a bulk stream, and charges
   what it keeps while a later step waits for memory to the class it takes first. Loss is reserved
   for cluster disruption ([Planned operations cost backpressure, never
-  data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` belongs to the
-  executor's worker pools, `spawn_blocking` to its storage workers, and `block_in_place` to no file
+  data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` and
+  `task::spawn_blocking_on` belong to the executor's dispatch owner. It uses
+  `task::spawn_blocking` for ordinary I/O and admitted connector jobs, with the consensus lane
+  using the selected blocking primitive in modeled builds. `block_in_place` belongs to no file
   by default. An embedded engine's own parallelism (ONNX Runtime's threads, WASM parallel
   compilation) is pinned or disabled where the executor already owns that admission. See [Node
   memory and CPU](#node-memory-and-cpu) for the replacement of the memory and worker classes.
@@ -1033,7 +1038,6 @@ apply throughout the transition.
 | The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
-| The storage worker classes | [Node Memory 13](https://app.clickup.com/t/86bd821w7) |
 | The `extension` and `credentials` CPU classes | [Node Memory 14](https://app.clickup.com/t/86bd821z0) |
 | The `data`, `control` and `bulk` CPU classes | [Node Memory 15](https://app.clickup.com/t/86bd821zm) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |

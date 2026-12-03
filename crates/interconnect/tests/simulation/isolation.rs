@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness outside the product layer order.
 //!
-//! - **Owns.** The three-host stalled-peer plan, its bounded request fixtures, and the capacity
-//!   bounds every owner observation of that plan is checked against.
+//! - **Owns.** The three-host stalled-peer plan, including an occupied connector permit during
+//!   replication, its bounded request fixtures and the capacity bounds it checks.
 //! - **Depends on.** The transport fixture, the production request, stream and relay APIs, the
 //!   transport and executor snapshots, and Turmoil link holds.
 //! - **Must not know.** Runtime graphs, persistent stores, or connector behavior.
@@ -129,6 +129,25 @@ impl InterconnectRequest for BulkProbe {
     const CLASS: PoolClass = PoolClass::Bulk;
 }
 
+/// One follower append in the transport's consensus replication subquota.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct AppendProbe {
+    last_index: u64,
+}
+
+#[derive(Debug, Archive, Serialize, Deserialize, PartialEq, Eq)]
+struct AppendReceipt {
+    last_index: u64,
+}
+
+impl InterconnectRequest for AppendProbe {
+    type Response = AppendReceipt;
+
+    const NAME: &'static str = "simulation_consensus_append";
+    const CLASS: PoolClass = PoolClass::Replication;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Append;
+}
+
 /// A flow-controlled resource stream the hub produces in charged chunks.
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct ResourceStream;
@@ -147,13 +166,8 @@ fn executor() -> Executor {
             data_cpu: NonZeroUsize::MIN,
             extension_cpu: NonZeroUsize::MIN,
             bulk_cpu: NonZeroUsize::MIN,
-            consensus_storage: NonZeroUsize::MIN,
-            filesystem_storage: NonZeroUsize::MIN,
-            connector_storage: nervix_execution::ConnectorStorageWorkers::resolve(Some(
-                NonZeroUsize::MIN,
-            ))
-            .expect("one worker fits the primitive permit bound"),
         },
+        connector_blocking_permits: Some(NonZeroUsize::MIN),
         ..ExecutionConfig::default()
     })
     .assured("the fixture keeps the default budgets and operation limits")
@@ -257,8 +271,6 @@ impl HostBounds {
             executor.data_cpu,
             executor.extension_cpu,
             executor.bulk_cpu,
-            executor.consensus_storage,
-            executor.filesystem_storage,
         ] {
             assert!(
                 workers.running <= workers.workers,
@@ -541,6 +553,12 @@ impl PeerHost {
             .assured("the hub answers shared management work");
         assert_eq!(probe.peer, *self.transport.node_id());
         assert_liveness(&self.transport, &self.hub).await;
+        let append = self
+            .transport
+            .request(&self.hub, AppendProbe { last_index: 2 })
+            .await
+            .assured("the hub answers replication while its connector permit is occupied");
+        assert_eq!(append.last_index, 2);
         let batch = self
             .transport
             .request(&self.hub, BatchRequest { ipc: arrow_batch() })
@@ -585,7 +603,7 @@ impl PeerHost {
         self.observe();
         self.trace.record(
             self.name,
-            format!("management, liveness, commands and relay {delivery:?} completed"),
+            format!("management, liveness, replication, commands and relay {delivery:?} completed"),
         );
     }
 
@@ -1669,6 +1687,26 @@ impl HubPlan {
         let executor = executor();
         let (transport, incoming) =
             bind_host(HUB, self.credentials, self.seed, executor.clone()).await;
+        let stalled_connector = executor.connector_blocking_permit().await;
+        let lane = executor.ordered_consensus_io();
+        let append_executor = executor.clone();
+        transport
+            .register_handler::<AppendProbe, _, _>(move |_, append| {
+                let io = lane.clone();
+                let executor = append_executor.clone();
+                async move {
+                    assert_eq!(executor.connector_blocking().available, 0);
+                    io.run(
+                        executor.charge_nothing(MemoryClass::Commands),
+                        move |_, _| AppendReceipt {
+                            last_index: append.last_index,
+                        },
+                    )
+                    .await
+                    .assured("the ordered I/O lane runs during the stalled connector call")
+                }
+            })
+            .assured("each handler is registered once per transport");
         transport
             .register_handler::<LivenessRequest, _, _>(|context, _| async move {
                 LivenessResponse {
@@ -1731,7 +1769,9 @@ impl HubPlan {
             handlers: self.handlers,
             held: Vec::new(),
         };
-        hub.run().await
+        let outcome = hub.run().await;
+        drop(stalled_connector);
+        outcome
     }
 }
 
@@ -1854,8 +1894,9 @@ fn stalled_peer_cannot_consume_unrelated_capacity_or_leak_reservations() {
     let scenario = Scenario {
         name: "stalled peer isolation",
         fault_plan: "one peer accepts shared management work and never answers while another \
-                     keeps exchanging every traffic class with the hub; the hub then holds the \
-                     stalled link, lets that peer depart and tears it down",
+                     keeps exchanging every traffic class with the hub, whose connector admission \
+                     is occupied; the hub then holds the stalled link and tears down the departed \
+                     peer",
         seeds: &[91, 92, 93],
     };
     scenario.check(isolation_config, stalled_peer_plan);

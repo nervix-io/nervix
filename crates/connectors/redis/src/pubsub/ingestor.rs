@@ -454,8 +454,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        connection::{RedisAttemptError, RedisClientError, tests::entry},
-        pubsub::test_fixture::{Fixture, HeldFileWorkers},
+        connection::{RedisClientError, tests::entry},
+        pubsub::test_fixture::Fixture,
     };
 
     #[test]
@@ -741,33 +741,43 @@ mod tests {
             .assured("a plaintext address reads no TLS file");
     }
 
-    #[nervix_primitives::test]
-    async fn a_subscription_that_trusts_its_host_waits_for_no_file_worker() {
-        let fixture = Fixture::start().await;
-        let executor = Executor::default();
-        let host = fixture.ingestor_host_on(executor.clone());
-        // The store is read when the instance opens. Nothing listens at the address, so each
-        // subscription is refused by the address it dials.
-        let subscriber = Subscriber::open(&plan("rediss://127.0.0.1:1"), &host)
-            .await
-            .assured("a client without TLS files trusts its host");
-        let _held = HeldFileWorkers::take(&executor).await;
-        for _ in 0..2 {
-            let refused = timeout(Duration::from_secs(10), subscriber.subscribe(&fixture.dns))
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_subscription_that_trusts_its_host_dials_while_the_blocking_pool_is_full() {
+        use crate::{connection::RedisAttemptError, pubsub::test_fixture::HeldBlockingThread};
+
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .assured("the fixture has one blocking thread");
+        runtime.block_on(async {
+            let fixture = Fixture::start().await;
+            let executor = Executor::default();
+            let host = fixture.ingestor_host_on(executor.clone());
+            let subscriber = Subscriber::open(&plan("rediss://127.0.0.1:1"), &host)
                 .await
-                .assured("a subscription waits for no file worker");
-            let Err(error) = refused else {
-                panic!("nothing listens at the fixture's address");
-            };
-            assert!(
-                matches!(
-                    error.downcast_ref(),
-                    Some(RedisAttemptError::Address { failure, .. })
-                        if failure.kind() == std::io::ErrorKind::ConnectionRefused
-                ),
-                "{error:?}"
-            );
-        }
+                .assured("a client without TLS files trusts its host");
+            // Nothing listens at this address. A direct connection attempt returns a refusal
+            // while a subscription that rereads a file would wait for the held thread.
+            let _held = HeldBlockingThread::take(&executor).await;
+            for _ in 0..2 {
+                let refused = timeout(Duration::from_secs(10), subscriber.subscribe(&fixture.dns))
+                    .await
+                    .assured("subscribing reaches the address while the blocking pool is full");
+                let Err(error) = refused else {
+                    panic!("nothing listens at the fixture's address");
+                };
+                assert!(
+                    matches!(
+                        error.downcast_ref(),
+                        Some(RedisAttemptError::Address { failure, .. })
+                            if failure.kind() == std::io::ErrorKind::ConnectionRefused
+                    ),
+                    "{error:?}"
+                );
+            }
+        });
     }
 
     #[nervix_primitives::test]

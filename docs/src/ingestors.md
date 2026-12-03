@@ -3278,8 +3278,8 @@ admission and downstream windows. A route may use `WHERE metadata.receive_count 
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
-Starting the ingestor sends no request to the service. Each ingestor instance looks its queue up
-before its first poll and keeps the queue's URL from then on, suspensions included. The ingestor
+Each ingestor instance prepares its client locally when it opens and looks up its queue on its
+first resume. It keeps the queue's URL from then on, suspensions included. The ingestor
 resolves the host of its client's `endpoint` through the node's asynchronous resolver each time it
 opens a connection, and dials the answers as [Dialling The
 Answers](name-resolution.md#dialling-the-answers) describes for Smithy's client. Every request is
