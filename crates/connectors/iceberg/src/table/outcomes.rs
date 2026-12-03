@@ -32,6 +32,10 @@ pub(super) fn declaration() -> ExternalCodeDeclaration {
 
 /// Reads the API's typed answer while the original driver causes are still present. A token
 /// endpoint can refuse credentials with a 400 and a declared OAuth error code.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "reads the borrowed error causes retained by the external drivers")
+)]
 fn answer(error: &IcebergError) -> ExternalResponseCode<'_> {
     let mut fallback = error.kind().into_static();
     let mut source = error.source();

@@ -112,8 +112,8 @@ use nervix_execution::{
     AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorOutcome, EmitterBatchPolicy, IcebergCatalogProperties,
-    IcebergStorageBackend, IcebergTableName, Timestamp,
+    ClientConfigEntry, EmitterBatchPolicy, IcebergCatalogProperties, IcebergStorageBackend,
+    IcebergTableName, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 pub use offline_config::{validate_catalog_configuration, validate_client_configuration};
@@ -1167,20 +1167,20 @@ impl EmitterLifecycle for IcebergTableEmitter {
                 storage: prepared.storage.clone(),
             }
             .open(&prepared.dns)
-            .await
-            .map_err(|error| {
-                let (outcome, report) = outcomes::classify(error);
-                let context = if outcome == ConnectorOutcome::Misconfiguration {
-                    EmitterLifecycleError::ResumeMisconfigured { connector: ICEBERG }
-                } else {
-                    EmitterLifecycleError::Resume { connector: ICEBERG }
-                };
-                let description = format!(
-                    "failed to initialize Iceberg catalog '{}': {report:#}",
-                    prepared.catalog_name
-                );
-                report.change_context(context).attach_printable(description)
-            })?;
+            .await;
+            let catalog = match catalog {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    let report = Report::new(error);
+                    let description = format!(
+                        "failed to initialize Iceberg catalog '{}': {report:#}",
+                        prepared.catalog_name
+                    );
+                    return Err(report
+                        .change_context(EmitterLifecycleError::Resume { connector: ICEBERG })
+                        .attach_printable(description));
+                }
+            };
             prepared.catalog = Some(StdArc::new(catalog));
             Ok(EmitterResume::Ready)
         })
