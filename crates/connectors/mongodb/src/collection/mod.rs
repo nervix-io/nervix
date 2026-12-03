@@ -1,17 +1,35 @@
-//! MongoDB emitter connector.
+//! MongoDB collection emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The node's shared MongoDB client and its TLS and pool options, the database its
-//!   configuration names, the BSON document each mapped row becomes, the mapped values it has no
-//!   BSON representation for, the documents the server's document limit refuses, the insert or
-//!   bulk write every write becomes under the emitter's `BATCH` limits and the exact BSON size of
-//!   what it carries, the upsert model of a conflict action, write-error classification, and the
-//!   account a failed write gives of each document it carried.
-//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, `error-stack`, Tokio
-//!   and the `mongodb` driver.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** The plan a MongoDB collection emitter opens from, and the node's shared MongoDB
+//!   client as the pooled client of a `MONGODB` client: its driver built with `POOL SIZE` as the
+//!   bounds of each server's pool and with the TLS options the `tls_identity` module prepared, the
+//!   `ping` that opens it, and the private identity file it keeps until its last handle ends. The
+//!   database its configuration names and the collection's complete namespace in it. The collection
+//!   lookup at the start of every write, the BSON document each mapped row becomes, the mapped
+//!   values it has no BSON representation for, the documents the server's document limit refuses,
+//!   the inserts or bulk writes a write becomes under the emitter's `BATCH` limits with the exact
+//!   BSON size of what each carries, the upsert model of a conflict action, the server codes that
+//!   refuse a document for good, and the account a failed write gives of each document it carried.
+//!   The `checkout_wait` module beside it publishes the emitter's waits for a pooled connection.
+//! - **Depends on.** The `checkout_wait`, `offline_config` and `tls_identity` modules; the
+//!   connector contract's row emitter, host handle, pooled-client service and lease, division of
+//!   rows into requests and per-record outcomes; the node's bounded executor, which the
+//!   pooled-client host hands over; vocabulary values; the primitives boundary's shared ownership,
+//!   cooperative budget and instants; and `async-trait`, `error-stack`, `meticulous`, `thiserror`,
+//!   `strum`, `tracing`, Arrow's arrays and data types, `chrono`, `tempfile` and the `mongodb`
+//!   driver with its BSON types.
+//! - **Must not know.** Models or Plexus, how a name is looked up, the cadence the host publishes
+//!   on or what it makes of a failed write, how a host shows or measures a wait, relays, branches,
+//!   schedules, registry state, placement, or another connector implementation.
+//!
+//! Current boundary violations: a write looks its collection up itself, at its start, where the
+//! connector contract checks a provisioned entity through `verify_entity` after a ready resume, and
+//! a missing collection fails that write with a printable reason rather than the typed
+//! `MissingExternalEntity` that would name it. The client's last handle deletes its private
+//! identity file with a synchronous file deletion on the asynchronous task that lets it go, where
+//! the node's bounded executor owns blocking work.
 
 #![cfg_attr(
     nervix_lint,
@@ -1483,6 +1501,21 @@ impl<'a> MappedBsonColumn<'a> {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    //! Checks of the MongoDB collection emitter through its production owners.
+    //!
+    //! Layer: test harness.
+    //! - **Owns.** The driver cause an infrastructure report keeps without document text, the
+    //!   server codes that refuse a document for good, the account mixed, failed and
+    //!   write-concern-failed writes give of each document with the registered
+    //!   `mongodb-write-answers` property, the BSON each mapped field becomes and the rows whose
+    //!   values it refuses, the measure of an insert, an upsert and the document limit, the wait a
+    //!   pending checkout publishes, and an emitter's open from the lease its host gives it.
+    //! - **Depends on.** The production emitter, client and checkout owners, the fake connectors'
+    //!   emitter host and pooled-client waits, vocabulary values, Arrow arrays and schemas, the
+    //!   `mongodb` driver's error, event and result types, the primitives boundary's shared
+    //!   ownership and one-shot channel, and Bolero.
+    //! - **Must not know.** A live server, cluster state or graph execution.
+
     use std::{
         future::{Future, pending},
         pin::pin,
