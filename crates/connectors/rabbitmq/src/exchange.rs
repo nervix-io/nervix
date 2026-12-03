@@ -41,7 +41,7 @@ use nervix_connector::{
 use nervix_models::{ClientConfigEntry, RabbitMqExchangeName};
 use nervix_primitives::time::Instant;
 
-use crate::publisher::{RABBITMQ, RabbitMqDestination, RabbitMqPublisher, RabbitMqPublisherConfig};
+use crate::publisher::{RabbitMqDestination, RabbitMqPublisher, RabbitMqPublisherConfig};
 
 /// What one RabbitMQ exchange emitter publishes through: its client entries, its exchange and its
 /// publishing mode.
@@ -74,7 +74,7 @@ impl RabbitMqExchangeEmitter {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
         let dns = host.dns().change_context(EmitterOpenError::Initialize {
-            connector: RABBITMQ,
+            connector: crate::CONNECTOR.keyword(),
         })?;
         let RabbitMqExchangeEmitterConfig {
             config,
@@ -157,7 +157,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step};
+    use crate::{
+        RABBITMQ,
+        stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step},
+    };
 
     #[nervix_primitives::test]
     async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
@@ -229,7 +232,7 @@ mod tests {
         assert_eq!(
             *unverified.current_context(),
             EntityVerificationError::Missing(MissingExternalEntity {
-                kind: "RabbitMQ exchange",
+                kind: "RABBITMQ EXCHANGE",
                 name: "events".to_string(),
             })
         );

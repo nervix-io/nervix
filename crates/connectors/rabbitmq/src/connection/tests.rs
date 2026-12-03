@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+use error_stack::{AttachmentKind, FrameKind};
 use lapin::protocol::{AMQPError, AMQPErrorKind, AMQPSoftError};
 use meticulous::ResultExt as _;
 use nervix_connector::DeadlineElapsed;
@@ -348,18 +349,29 @@ async fn no_answer_that_accepts_ends_within_the_budget() {
         Some((DeadlineKey::ConnectTimeout, budget)),
         "the silent answer ran the connection out of its deadline: {report:?}"
     );
-    let attempts: Vec<&String> = report
+    // Every answer is reported with why it took no connection, typed.
+    let attempts: Vec<&AddressAttemptFailure> = report
         .frames()
-        .filter_map(|frame| frame.downcast_ref::<String>())
+        .filter_map(|frame| frame.downcast_ref::<AddressAttemptFailure>())
         .collect();
     assert_eq!(attempts.len(), 2, "every answer is reported: {report:?}");
-    for address in [loopback(5), loopback(6)] {
-        let dialled = format!("{}: ", SocketAddr::new(address, port));
-        assert!(
-            attempts.iter().any(|attempt| attempt.starts_with(&dialled)),
-            "{dialled} is reported: {report:?}"
-        );
-    }
+    let refusing = SocketAddr::new(loopback(5), port);
+    let silent = SocketAddr::new(loopback(6), port);
+    assert!(
+        attempts.iter().any(|attempt| matches!(
+            attempt,
+            AddressAttemptFailure::Failed { address, failure }
+                if *address == refusing && failure.kind() == io::ErrorKind::ConnectionRefused
+        )),
+        "{refusing} is reported refusing: {report:?}"
+    );
+    assert!(
+        attempts.iter().any(|attempt| matches!(
+            attempt,
+            AddressAttemptFailure::Silent { address, .. } if *address == silent
+        )),
+        "{silent} is reported silent: {report:?}"
+    );
     assert!(started.elapsed() < GENEROUS_BUDGET);
 }
 
@@ -527,17 +539,30 @@ fn an_opening_step_failure_leads_its_report_beneath_its_owners_context() {
     assert!(lost.answer().is_none());
     let lost = lost.beneath(context());
     assert!(lost.downcast_ref::<DeadlineElapsed>().is_none());
-    assert!(lost.downcast_ref::<lapin::Error>().is_none());
-    let leading = lost
-        .frames()
-        .find_map(|frame| frame.downcast_ref::<String>());
-    let Some(leading) = leading else {
-        panic!("Lapin's failure leads the report: {lost:?}");
+    assert!(BrokerAnswer::beneath(&lost).is_none());
+    // No broker answered: Lapin's failure stays typed and leads the report, as an emitter shows it,
+    // while the step's own context stays the only one, as an ingestor shows it.
+    let Some(driver) = lost.downcast_ref::<lapin::Error>() else {
+        panic!("Lapin's failure stays typed: {lost:?}");
     };
     assert!(
-        leading.contains("the broker closed the connection"),
+        driver
+            .to_string()
+            .contains("the broker closed the connection"),
         "{lost:?}"
     );
+    let leading = lost.frames().find_map(|frame| match frame.kind() {
+        FrameKind::Attachment(AttachmentKind::Printable(attachment)) => {
+            Some(attachment.to_string())
+        }
+        FrameKind::Context(_) | FrameKind::Attachment(_) => None,
+    });
+    assert_eq!(leading, Some(driver.to_string()));
+    let contexts = lost
+        .frames()
+        .filter(|frame| matches!(frame.kind(), FrameKind::Context(_)))
+        .count();
+    assert_eq!(contexts, 1, "{lost:?}");
 
     let refused = OpeningStepFailure::Failed(lapin::Error::from(lapin::ErrorKind::ProtocolError(
         AMQPError::new(
@@ -558,13 +583,13 @@ fn an_opening_step_failure_leads_its_report_beneath_its_owners_context() {
         .find_map(|frame| frame.downcast_ref::<String>());
     assert_eq!(
         leading.map(String::as_str),
-        Some("RabbitMQ answered 403: ACCESS_REFUSED - Login was refused")
+        Some("RABBITMQ answered 403: ACCESS_REFUSED - Login was refused")
     );
     // The answer is named once, beneath the step it ended.
     assert_eq!(
         format!("{refused:#}"),
         format!(
-            "the AMQP handshake with RabbitMQ host '{BROKER}' failed: RabbitMQ answered 403: \
+            "the AMQP handshake with RABBITMQ host '{BROKER}' failed: RABBITMQ answered 403: \
              ACCESS_REFUSED - Login was refused"
         )
     );
