@@ -344,8 +344,9 @@ async fn an_event_loop_whose_broker_does_not_resolve_reports_the_lookup() {
         "{report:?}"
     );
     assert_eq!(
-        report.current_context().to_string(),
-        "resolving MQTT host 'mqtt.nervix.test' failed: the name does not exist"
+        format!("{report:#}"),
+        "MQTT broker name lookup failed: resolving 'mqtt.nervix.test' failed: the name does not \
+         exist"
     );
     let lookup = report
         .downcast_ref::<DnsLookupError>()
