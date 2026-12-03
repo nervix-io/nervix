@@ -168,7 +168,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
     Then within "30s" DESCRIBE EMITTER "routed" on the leader node contains
       """
-      misconfigured: RabbitMQ exchange 'provisioned_{{test_id}}' does not exist
+      misconfigured: RABBITMQ EXCHANGE 'provisioned_{{test_id}}' does not exist
       """
     When the operator provisions RabbitMQ exchange "provisioned_{{test_id}}" of type direct
     And the operator binds RabbitMQ queue "provisioned_{{test_id}}" to exchange "provisioned_{{test_id}}" with routing key "order.created"
@@ -239,14 +239,14 @@ Feature: RabbitMQ exchange emission and unroutable messages
       """
     Then within "30s" DESCRIBE EMITTER "routed" on the leader node contains
       """
-      misconfigured: RabbitMQ exchange 'deleted_{{test_id}}' does not exist
+      misconfigured: RABBITMQ EXCHANGE 'deleted_{{test_id}}' does not exist
       """
     When the operator lets RabbitMQ user "writer-{{test_id}}" access nothing
     And the operator provisions RabbitMQ exchange "deleted_{{test_id}}" of type direct
     And the operator binds RabbitMQ queue "deleted_{{test_id}}" to exchange "deleted_{{test_id}}" with routing key "order.created"
     Then within "30s" DESCRIBE EMITTER "routed" on the leader node contains
       """
-      misconfigured: RabbitMQ answered 403: ACCESS_REFUSED - write access to exchange 'deleted_{{test_id}}'
+      misconfigured: RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'deleted_{{test_id}}'
       """
     When the operator lets RabbitMQ user "writer-{{test_id}}" access everything
     Then within "30s" the observed broker receives exactly these payloads

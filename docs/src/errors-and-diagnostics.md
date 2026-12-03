@@ -1077,12 +1077,20 @@ is `FeatureUnsupported`. Building the storage HTTP client or an OpenDAL operatio
 `Unexpected`, with the underlying error retained as its source. Those failures enter the existing
 emitter failure and retry path; they do not release a staged record's acknowledgement before commit.
 
+The RabbitMQ connector names itself in every failure by the keyword `ConnectorKind` declares for it,
+`RABBITMQ`, and a queue or an exchange by its entity's phrase, as in `RABBITMQ QUEUE 'orders' does
+not exist`. The text of an elapsed deadline names its step without the connector, which the context
+above it names, as in `the AMQP handshake with the broker did not finish within connect_timeout_ms
+1s`.
+
 A RabbitMQ connection that fails is a `RabbitMqConnectError`, owned by the connector's connection
 module: an invalid address, with the address owner's typed reason beneath it, such as an address
 that names no host or port 0; an invalid CA file; an incomplete client identity; a client
 certificate or private key file that cannot be read, keeping the connector contract's file failure
 beneath it, or that holds no PEM certificate or key, naming which; a lookup failure that keeps the
-resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection; a socket the
+resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection, keeping why each
+address it tried took none as a typed attachment, the error the system returned or the share of the
+budget it did not answer within; a socket the
 node could not hold the second handle on that ends an unopened connection; a failed or overdue TLS
 handshake; a broker that refused the TLS session, carrying the TLS alert it sent as a typed field
 whether that alert ended the handshake or, under TLS 1.3, the first read of the AMQP handshake; a
@@ -1093,7 +1101,9 @@ CREATE-time check of the same address keeps the same typed reason beneath the cl
 reported beneath the ingestor's or emitter's own context for that step, with the elapsed deadline as its
 typed cause and its text leading the report. A handshake or a channel step the broker ended with an
 answer, by closing the connection or the channel, keeps that answer, a `BrokerAnswer` with its reply
-code and text, as the typed cause beneath the step. The ingestor keeps these beneath its connect and
+code and text, as the typed cause beneath the step. A step no broker answered, such as one its
+connection was lost under, keeps Lapin's error, typed, as the attachment that leads its report, so
+the step's own context stays the deepest cause. The ingestor keeps these beneath its connect and
 resume contexts, so `DESCRIBE INGESTOR` shows the deepest cause, such as the resolver's own lookup
 error, the deadline that ran out or the broker's answer. The emitter changes them into a
 configuration failure for an invalid address, CA file, client identity or deadline key and an
@@ -1115,8 +1125,10 @@ and an answer that decides nothing stays its `RabbitMqQueueIngestorError::Consum
 answered with 404 keeps `MissingExternalEntity` beneath its misconfigured write, naming the exchange.
 A resume or a write the broker answered carries the reply code as its external code.
 
-RabbitMQ consumption keeps a failed Lapin receive, ACK or NACK as the typed cause beneath
-`RabbitMqQueueIngestorError`; the host reports that chain through its ordinary ingestor-failure boundary.
+RabbitMQ consumption keeps the typed cause of a failed receive, ACK or NACK beneath
+`RabbitMqQueueIngestorError`: the broker's answer, a `BrokerAnswer`, where the broker closed the
+channel or the connection, as every other step of the crate keeps it, and Lapin's error where no
+broker answered. The host reports that chain through its ordinary ingestor-failure boundary.
 A requested batch deadline that cannot be represented is `RabbitMqQueueIngestorError::BatchDeadline`.
 If a stream failure or invalid deadline follows gathered deliveries, the reader hands those
 deliveries to the host before reporting the deferred failure on its next read. A parallel
@@ -1134,25 +1146,34 @@ close with 403 or 404 fails the attempt as a misconfiguration, which the emitter
 policy's `MAX`. Any other close, a
 lost connection, and a close whose reason never arrives fail the attempt as an infrastructure
 failure, which the emitter retries on its backoff. A write the broker answered keeps that
-`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RabbitMQ answered 403:
-ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`.
+`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RABBITMQ answered 403:
+ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`. A write no
+broker answered, such as one whose connection was lost, keeps Lapin's error, typed, as the
+attachment `DESCRIBE EMITTER` shows.
 
 A message the broker returns unrouted under `MANDATORY`, carried by a publisher confirm under `ACK` or
 before the round trip that ends a `NO ACK` write, is a record rejection with class `refused` and
-operation `publish` whose message names the broker's reply code and text, such as `rabbitmq
-returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer than an AMQP
+operation `publish` whose message is a `RabbitMqRecordError` naming the broker's reply code and text,
+such as `RABBITMQ returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer
+than an AMQP
 short string carries is a `RabbitMqRecordError` keeping the driver's `ShortStringError` as its
 source and the key's length as a typed field, and becomes the same kind of rejection before the
 message is written. A return the emitter cannot attribute to a message of its write fails the
 attempt instead, because no record can be named as unrouted. Under `ACK`, returns are attributed
-across the bounded confirmation window rather than to the confirm carrying them. An unmatched
-return keeps its reply code and text in `RabbitMqConfirmationError`; a nack or disabled confirms
-uses that same typed owning context. No payload is included. An incomplete mandatory attribution
-is an infrastructure failure, including during size-refusal recovery, so an unresolved positive
-answer cannot disappear when the publisher replaces its channel. An emitter whose passive check
+across the bounded confirmation window rather than to the confirm carrying them. The RabbitMQ
+emitter's own write failures are `RabbitMqWriteError`: an unmatched return in either mode, keeping
+its reply code and text and attaching the code as the write's external code; a nack; disabled
+confirms; an incomplete mandatory attribution; a channel the broker closed for a size refusal before
+it confirmed a message written ahead of the refused one; and an exchange record without the routing
+key its `ROUTING KEY` computes, which is a misconfigured write. Each leads its report with its own text, and none includes a payload. An
+incomplete mandatory attribution is an infrastructure failure, including during size-refusal
+recovery, so an unresolved positive answer cannot disappear when the publisher replaces its channel.
+A confirmation window that stopped waiting keeps the window's `ConfirmationWindowError` as its typed
+cause and leads with the window's own text, such as `the broker did not answer within ACK TIMEOUT
+30s`, as every brokered emitter does. An emitter whose passive check
 finds no queue or exchange fails its verification with `EntityVerificationError::Missing`, naming it
 and keeping the broker's `NOT_FOUND` answer, a `BrokerAnswer`, as its typed cause; `DESCRIBE EMITTER`
-shows it as `RabbitMQ queue '<name>' does not exist` or `RabbitMQ exchange '<name>' does not exist`
+shows it as `RABBITMQ QUEUE '<name>' does not exist` or `RABBITMQ EXCHANGE '<name>' does not exist`
 on its `misconfigured:` line. A check that runs out of `connect_timeout_ms`, or that the connection
 fails, decides nothing and is retried on the emitter's backoff, and `DESCRIBE EMITTER` shows it with
 its cause.
