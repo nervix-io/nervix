@@ -103,6 +103,7 @@ fn deadline_reporting_emitter(
     });
     ScheduledEmitterTask {
         commands,
+        flush_policy: watch::channel(FlushPolicy::Immediate).0,
         stop_signal,
         task,
         discard: super::emitter_supervision::emitter_discard_channel().0,

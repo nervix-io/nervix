@@ -161,6 +161,11 @@ All emitters declare `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IM
 means Nervix collects an in-memory Arrow batch before handing it to the external emitter. `FLUSH EACH`
 is a domain-logical duration, so a paced domain's `TIME RATE` accelerates or slows it; retry
 backoff, acknowledgement keepalive, and emitter acknowledgement timeouts stay on the physical clock.
+
+You can change the flush settings with `ALTER ... SET FLUSH` while the emitter waits for its
+destination. Buffered records use the new settings. A publish already underway continues with the
+records it took and the retry schedule it was following.
+
 While a partial buffer or staging connector holds acknowledged work, the host keeps its source
 alive every committed `REMOTE_ACK_ALIVE_INTERVAL` of physical time, 100 milliseconds by default,
 including while another input waits for materialized state. A committed change reaches the next beat.
