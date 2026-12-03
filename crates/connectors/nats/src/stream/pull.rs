@@ -1,13 +1,18 @@
 //! The pull a NATS STREAM ingestor instance reads its durable consumer's deliveries through.
 //!
 //! Layer: engines and infrastructure.
+//!
 //! - **Owns.** One instance's connection, the inbox its pull requests deliver to, the pull request
-//!   outstanding on it, gathering a requested batch with its physical deadline and cancellation
-//!   handover, a transport failure deferred until every gathered delivery has reached the host,
-//!   the acknowledgement and negative acknowledgement of a delivery, and returning what is in
-//!   transit when the instance lets its pull go.
-//! - **Depends on.** The connector read contract, the primitive clock and channels, and the
-//!   `async-nats` core client, pull consumer and acknowledgement encoding.
+//!   outstanding on it within the consumer's `MaxRequestBatch` and `MaxRequestExpires`, gathering a
+//!   requested batch with its physical deadline and cancellation handover, a transport failure
+//!   deferred until every gathered delivery has reached the host, the acknowledgement and negative
+//!   acknowledgement of a delivery as requests the server answers, and returning what is in transit
+//!   when the instance lets its pull go, within the client's `timeout_ms` or until its connection
+//!   is lost.
+//! - **Depends on.** The connector contract's read and deadline types, the stream ingestor's
+//!   messages, positions and errors, the recovery classes, `error-stack`, the primitives boundary's
+//!   clock and channels, and the `async-nats` core client, pull consumer and acknowledgement
+//!   encoding.
 //! - **Must not know.** Graphs, acknowledgement trees, placement, or Plexus Models.
 
 #![cfg_attr(
