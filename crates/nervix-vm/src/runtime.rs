@@ -59,7 +59,9 @@ use chrono::DateTime;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
-use nervix_execution::{Cancellation, CpuClass, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{
+    Cancellation, CpuClass, CpuSemaphore, ExecutionError, Executor, MemoryClass,
+};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
@@ -682,10 +684,15 @@ pub struct FunctionInvocation {
     pub span: Span,
 }
 
+/// Where a program that calls a function may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionExecutionPolicy {
+    /// The function is bounded work: a program that calls it runs inline over a small batch.
     Inline,
-    Extension,
+    /// The function runs operator-supplied code the node cannot bound, such as a user-defined
+    /// function, so every program that calls it runs behind the node's data-path semaphore,
+    /// whatever its batch size.
+    Unbounded,
 }
 
 /// Answers the calls a program makes out of the VM.
@@ -824,9 +831,10 @@ pub async fn execute_predicate_in_context(
 /// Executes `program` over `batch`, deciding where it runs.
 ///
 /// A small batch whose program calls no function that must leave the caller's task runs inline.
-/// A program that calls operator-supplied code, which the node cannot bound, is admitted onto the
-/// node's extension workers whatever the batch size, so code that never returns cannot take the
-/// data workers. Any other large batch is admitted onto the data workers. Either way it runs
+/// A program that calls operator-supplied code, which the node cannot bound, runs behind the
+/// node's data-path semaphore whatever the batch size, so code that never returns holds only its
+/// own permit and never takes the data workers. Any other large batch is admitted onto the data
+/// workers. Either way it runs
 /// through `executor` under a relay charge of the bytes the batch's columns hold, which is the
 /// usual order of what the program builds from them. The charge never exceeds what one relay batch
 /// may decode into, so a program over any batch the node accepted can be admitted, and a batch
@@ -847,15 +855,10 @@ async fn execute_program_for_work(
     batch: &TypedBatch,
     context: &ExecutionContext,
 ) -> error_stack::Result<ExecutionResult, RuntimeError> {
-    let calls_extension = program_calls_extension(program, context);
-    if batch.row_count() <= program.settings.inline_row_limit() && !calls_extension {
+    let calls_unbounded = program_calls_unbounded(program, context);
+    if batch.row_count() <= program.settings.inline_row_limit() && !calls_unbounded {
         return execute_program_with_selection_in_context_sync(program, batch, context, None);
     }
-    let class = if calls_extension {
-        CpuClass::Extension
-    } else {
-        CpuClass::Data
-    };
 
     let decoded_limit = executor.limits().relay_decoded_bytes.as_u64();
     let charge = match batch.payload_bytes() {
@@ -869,16 +872,21 @@ async fn execute_program_for_work(
     let program = program.clone();
     let batch = batch.clone();
     let context = context.clone();
-    let executed = executor
-        .run_cpu(class, reservation, move |_charge, cancellation| {
-            execute_program_with_selection_in_context_sync(
-                &program,
-                &batch,
-                &context,
-                Some(cancellation),
-            )
-        })
-        .await;
+    let job = move |_charge, cancellation: &Cancellation| {
+        execute_program_with_selection_in_context_sync(
+            &program,
+            &batch,
+            &context,
+            Some(cancellation),
+        )
+    };
+    let executed = if calls_unbounded {
+        executor
+            .run_behind(CpuSemaphore::DataPath, reservation, job)
+            .await
+    } else {
+        executor.run_cpu(CpuClass::Data, reservation, job).await
+    };
     match executed {
         Ok(result) => result,
         Err(error) => {
@@ -891,15 +899,15 @@ async fn execute_program_for_work(
     }
 }
 
-fn program_calls_extension(program: &CompiledProgram, context: &ExecutionContext) -> bool {
+fn program_calls_unbounded(program: &CompiledProgram, context: &ExecutionContext) -> bool {
     program.instructions.iter().any(|instruction| {
         let InstructionKind::Inject { function, .. } = &instruction.kind else {
             return false;
         };
         context.injector.as_ref().is_some_and(|injector| {
-            injector.execution_policy(function) == FunctionExecutionPolicy::Extension
+            injector.execution_policy(function) == FunctionExecutionPolicy::Unbounded
         }) || program.injector.as_ref().is_some_and(|injector| {
-            injector.execution_policy(function) == FunctionExecutionPolicy::Extension
+            injector.execution_policy(function) == FunctionExecutionPolicy::Unbounded
         })
     })
 }
@@ -6293,14 +6301,14 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct ExtensionPolicyInjector {
+    struct UnboundedPolicyInjector {
         release: Mutex<mpsc::Receiver<()>>,
     }
 
-    impl FunctionInjector for ExtensionPolicyInjector {
+    impl FunctionInjector for UnboundedPolicyInjector {
         fn execution_policy(&self, function: &FunctionName) -> FunctionExecutionPolicy {
             assert_eq!(*function, FunctionName::ReadHeader);
-            FunctionExecutionPolicy::Extension
+            FunctionExecutionPolicy::Unbounded
         }
 
         fn inject_with_context(
@@ -6318,7 +6326,7 @@ mod tests {
                 .map_err(|error| {
                     Report::new(RuntimeError::InjectedFunctionFailed {
                         function: function.as_str().to_string(),
-                        message: format!("extension injector was not released: {error}"),
+                        message: format!("unbounded injector was not released: {error}"),
                     })
                 })?;
             TestHeaderInjector.inject_with_context(
@@ -9492,7 +9500,7 @@ mod tests {
     }
 
     #[nervix_primitives::test(flavor = "current_thread")]
-    async fn extension_injector_policy_offloads_small_batches() {
+    async fn unbounded_injector_policy_offloads_small_batches() {
         let parsed = parse_program("SET route = read_header(input.header_name)")
             .expect("program must parse");
         let input_schema = schema(vec![
@@ -9523,7 +9531,7 @@ mod tests {
         let context = ExecutionContext {
             now: Timestamp::from_unix_nanos(1),
             injector: Some(nervix_primitives::sync::Arc::new(Box::new(
-                ExtensionPolicyInjector {
+                UnboundedPolicyInjector {
                     release: Mutex::new(release_rx),
                 },
             ))),
@@ -9535,10 +9543,10 @@ mod tests {
                 nervix_primitives::task::yield_now().await;
                 release_tx
                     .send(())
-                    .expect("extension injector must still be waiting");
+                    .expect("unbounded injector must still be waiting");
             }
         );
-        let result = result.expect("extension injector execution must succeed");
+        let result = result.expect("unbounded injector execution must succeed");
         let TypedArray::Utf8(route) = output_column(&result.batch, "route") else {
             panic!("route must be Utf8");
         };

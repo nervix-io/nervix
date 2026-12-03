@@ -49,32 +49,41 @@ total the node checks against it and the capabilities it resolved.
 | Capacity | Option | Default |
 | --- | --- | --- |
 | Control CPU workers | `--execution-control-cpu-workers` | 1 |
-| Credentials CPU workers | `--execution-credentials-cpu-workers` | 1 |
-| Data, extension and bulk CPU workers | `--execution-data-cpu-workers`, `--execution-extension-cpu-workers`, `--execution-bulk-cpu-workers` | The CPUs left after the control and credentials workers, divided among the three |
+| Data and bulk CPU workers | `--execution-data-cpu-workers`, `--execution-bulk-cpu-workers` | The CPUs left after the control worker, divided between the two |
+| Data-path permits | `--execution-data-path-permits` | One for each CPU |
+| Password permits | `--execution-password-permits` | 1 |
 | Node and consensus database workers | `--database-workers`, `--raft-database-workers` | The CPU count, at most 4 |
 | Runtime worker threads | `--runtime-worker-threads` | The CPU count |
 | Connector blocking calls | `--execution-connector-blocking-permits` | Half of the derived blocking-thread ceiling |
-| Blocking-thread ceiling | Derived | Twice the largest of 256, all CPU admission plus three, and any explicit connector limit |
+| Blocking-thread ceiling | Derived | Twice the largest of 256, all CPU admission and every semaphore permit plus three, and any explicit connector limit |
 
-The data, extension and bulk classes divide what the control and credentials workers leave as
-evenly as possible, a remainder going to data first and then to extension, and each keeps at least
-one worker. Explicit counts are kept as given, and the classes left out divide what remains. The
-five CPU classes together hold at most the larger of the CPU count and five: on a small node each
-still has its own place. A total above that bound refuses the start, naming both numbers, such as
-`the 11 CPU admission places exceed CPU count 8; each of the five independent classes needs at
-least one place`. These counts bound admission; they do not promise an idle core.
+The data and bulk classes divide what the control worker leaves as evenly as possible, a remainder
+going to data, and each keeps at least one worker. Explicit counts are kept as given, and a class
+left out takes what remains. The three CPU classes together hold at most the larger of the CPU count
+and three: on a small node each still has its own place. A total above that bound refuses the
+start, naming both numbers, such as `the 11 CPU admission places exceed CPU count 8; each of the
+three independent classes needs at least one place`. These counts bound admission; they do not
+promise an idle core.
+
+The data-path semaphore admits operator code the node cannot bound (UDF calls, JAQ transformations,
+model runs and the render of a WASM guest's state), and the password semaphore admits password
+hashing and verification. Their permits come on top of the classes: a job waits for a permit
+holding no thread and runs on a protected blocking thread once granted one, so a graph of such work
+can keep every CPU busy, and under full load it shares the CPUs with the classes' work, the control
+plane included. An explicit permit count is kept as given and refused only above what the
+semaphore can count.
 
 An explicit `--runtime-worker-threads` cannot exceed the CPU count. With an unknown CPU count,
-every CPU class has one worker and the database workers and runtime worker threads are one each.
-The blocking ceiling sets aside room for the CPU classes and one ordered consensus operation.
+every CPU class has one worker, the data-path semaphore one permit, and the database workers and
+runtime worker threads are one each. The blocking ceiling sets aside room for the CPU classes,
+every semaphore permit and one ordered consensus operation.
 An explicit connector limit changes the ceiling when needed, leaving room for ordinary file
 and database calls alongside the connector calls.
 
-An 8-CPU node therefore runs one control and one credentials worker, two data, two extension and
-two bulk workers; four workers for each database;
-eight runtime worker threads, a blocking-thread ceiling of 512 and 256 connector permits by
-default. A 16-CPU node runs five data,
-five extension and four bulk workers.
+An 8-CPU node therefore runs one control, four data and three bulk workers, eight data-path permits
+and one password permit; four workers for each database; eight runtime worker threads, a
+blocking-thread ceiling of 512 and 256 connector permits by default. A 16-CPU node runs eight data
+and seven bulk workers and has sixteen data-path permits.
 
 ## What Memory Sizes
 

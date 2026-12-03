@@ -14,8 +14,8 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use nervix_execution::{
     BulkChunkBytes, BulkCpuWorkers, BulkMemory, BulkWindowMemory, CommandsMemory,
-    ConnectorBlockingPermits, ControlCpuWorkers, CredentialsCpuWorkers, CredentialsMemory,
-    DataCpuWorkers, ExecutionOverrides, ExtensionCpuWorkers, IntakeMemory, ManagementMemory,
+    ConnectorBlockingPermits, ControlCpuWorkers, CredentialsMemory, DataCpuWorkers,
+    DataPathPermits, ExecutionOverrides, IntakeMemory, ManagementMemory, PasswordPermits,
     RelayDecodedBytes, RelayEncodedBytes, RelayMemory, RelayScratchBytes,
     ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
 };
@@ -46,14 +46,14 @@ pub struct ExecutionArgs {
     pub client_consumer_node_bytes: Option<HumanBytes>,
     #[arg(id = ControlCpuWorkers::NAME, long = ControlCpuWorkers::NAME, env = "NERVIX_EXECUTION_CONTROL_CPU_WORKERS", help = "Maximum admitted workers for the control cpu class; omitted values derive from resolved node capacity")]
     pub control_cpu_workers: Option<NonZeroUsize>,
-    #[arg(id = CredentialsCpuWorkers::NAME, long = CredentialsCpuWorkers::NAME, env = "NERVIX_EXECUTION_CREDENTIALS_CPU_WORKERS", help = "Maximum admitted workers for the credentials cpu class; omitted values derive from resolved node capacity")]
-    pub credentials_cpu_workers: Option<NonZeroUsize>,
     #[arg(id = DataCpuWorkers::NAME, long = DataCpuWorkers::NAME, env = "NERVIX_EXECUTION_DATA_CPU_WORKERS", help = "Maximum admitted workers for the data cpu class; omitted values derive from resolved node capacity")]
     pub data_cpu_workers: Option<NonZeroUsize>,
-    #[arg(id = ExtensionCpuWorkers::NAME, long = ExtensionCpuWorkers::NAME, env = "NERVIX_EXECUTION_EXTENSION_CPU_WORKERS", help = "Maximum admitted workers for the extension cpu class; omitted values derive from resolved node capacity")]
-    pub extension_cpu_workers: Option<NonZeroUsize>,
     #[arg(id = BulkCpuWorkers::NAME, long = BulkCpuWorkers::NAME, env = "NERVIX_EXECUTION_BULK_CPU_WORKERS", help = "Maximum admitted workers for the bulk cpu class; omitted values derive from resolved node capacity")]
     pub bulk_cpu_workers: Option<NonZeroUsize>,
+    #[arg(id = DataPathPermits::NAME, long = DataPathPermits::NAME, env = "NERVIX_EXECUTION_DATA_PATH_PERMITS", help = "Simultaneous data-path jobs that consume CPU and cannot yield, such as user-defined functions, JAQ transformations and model runs; defaults to one for each resolved CPU")]
+    pub data_path_permits: Option<NonZeroUsize>,
+    #[arg(id = PasswordPermits::NAME, long = PasswordPermits::NAME, env = "NERVIX_EXECUTION_PASSWORD_PERMITS", help = "Simultaneous password hashes and verifications; defaults to one")]
+    pub password_permits: Option<NonZeroUsize>,
     #[arg(id = ConnectorBlockingPermits::NAME, long = ConnectorBlockingPermits::NAME, env = "NERVIX_EXECUTION_CONNECTOR_BLOCKING_PERMITS", help = "Simultaneous synchronous connector calls; defaults to half of the derived blocking-thread ceiling")]
     pub connector_blocking_permits: Option<NonZeroUsize>,
     #[arg(id = ManagementMemory::NAME, long = ManagementMemory::NAME, env = "NERVIX_EXECUTION_MANAGEMENT_MEMORY_BYTES", help = "Reserved management capacity; omitted values derive from node memory")]
@@ -108,10 +108,10 @@ impl ExecutionArgs {
     pub(super) fn overrides(&self) -> ExecutionOverrides {
         ExecutionOverrides {
             control_cpu_workers: self.control_cpu_workers,
-            credentials_cpu_workers: self.credentials_cpu_workers,
             data_cpu_workers: self.data_cpu_workers,
-            extension_cpu_workers: self.extension_cpu_workers,
             bulk_cpu_workers: self.bulk_cpu_workers,
+            data_path_permits: self.data_path_permits,
+            password_permits: self.password_permits,
             connector_blocking_permits: self.connector_blocking_permits,
             management_memory_bytes: self.management_memory_bytes.map(|bytes| bytes.0),
             commands_memory_bytes: self.commands_memory_bytes.map(|bytes| bytes.0),
@@ -142,10 +142,10 @@ impl ExecutionArgs {
             client_producer_node_bytes: clients.producer_node_bytes.map(HumanBytes),
             client_consumer_node_bytes: clients.consumer_node_bytes.map(HumanBytes),
             control_cpu_workers: settings.control_cpu_workers,
-            credentials_cpu_workers: settings.credentials_cpu_workers,
             data_cpu_workers: settings.data_cpu_workers,
-            extension_cpu_workers: settings.extension_cpu_workers,
             bulk_cpu_workers: settings.bulk_cpu_workers,
+            data_path_permits: settings.data_path_permits,
+            password_permits: settings.password_permits,
             connector_blocking_permits: settings.connector_blocking_permits,
             management_memory_bytes: settings.management_memory_bytes.map(HumanBytes),
             commands_memory_bytes: settings.commands_memory_bytes.map(HumanBytes),
@@ -177,10 +177,10 @@ impl ExecutionArgs {
             self.client_consumer_node_bytes,
         );
         command_line.optional(ControlCpuWorkers::NAME, self.control_cpu_workers);
-        command_line.optional(CredentialsCpuWorkers::NAME, self.credentials_cpu_workers);
         command_line.optional(DataCpuWorkers::NAME, self.data_cpu_workers);
-        command_line.optional(ExtensionCpuWorkers::NAME, self.extension_cpu_workers);
         command_line.optional(BulkCpuWorkers::NAME, self.bulk_cpu_workers);
+        command_line.optional(DataPathPermits::NAME, self.data_path_permits);
+        command_line.optional(PasswordPermits::NAME, self.password_permits);
         command_line.optional(
             ConnectorBlockingPermits::NAME,
             self.connector_blocking_permits,

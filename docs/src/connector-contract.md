@@ -2104,8 +2104,8 @@ metadata carries; see [When The Codec Refuses A Payload](./ingestors.md#when-the
 In an acknowledged mode the host gives the refused payload a confirmed root and resolves it at once,
 so its position is acknowledged together with the batch's other positions and a drain or an
 ownership handoff waits for that confirmation, as it waits for a dispatched payload's. In
-`MODE NO ACK` the host drops it. A payload the extension workers have no room to unfold now has not
-been judged, so its whole batch waits for a place, whatever its delivery mode, as the unfolding
+`MODE NO ACK` the host drops it. A payload whose unfolding finds every data-path permit held has not
+been judged, so its whole batch waits for a permit, whatever its delivery mode, as the unfolding
 admission above describes.
 At group execution, the host resolves event timestamps into one Arrow column and tests paced-domain
 admission with one bitmap. It selects the accepted batch and its ACK and metadata sidecars together.
@@ -2163,8 +2163,7 @@ entries.
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
 with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
-behind it until then. The host waits for a place on the node's extension workers to unfold
-retained work. A shutdown or a new quiesce interrupts unfolding and returns the payload to the
+behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a new quiesce interrupts unfolding and returns the payload to the
 front. A payload its codec refuses leaves the buffer as a decode rejection.
 
 HTTP and WebSocket endpoint declarations list their pause-buffer response timings per delivery
@@ -2183,9 +2182,9 @@ batch's positions on the transport, so both the move and the in-place drain wait
 confirmation; see [Confirmed acknowledgements](#confirmed-acknowledgements). An ingestor started on
 the destination node after handoff uses that node's open intake.
 
-Every other payload an ingestor hands over waits for a place too, whatever its delivery mode: a live
-batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected for
-its ingestor to present again because the extension workers are full. Only an endpoint answers a
+Every other payload an ingestor hands over waits for a permit too, whatever its delivery mode: a
+live batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected
+for its ingestor to present again because every data-path permit is held. Only an endpoint answers a
 body its sender still holds with a retryable refusal. A waiting payload holds the ingestor's loop,
 so the ingestor takes nothing further from its transport, and the host keeps driving the
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
@@ -2375,8 +2374,8 @@ An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy: the ent
 whether, and in which delivery modes, its transport keeps what the host has not taken, and the host
 owns the allowance of each execution unit, its waits and its rejections. A connector learns of an
 allowance through the size of the reads it is asked for and the optional `IngestorReadHold`
-session-control hook, which the host also drives while a payload it took waits for a place on the
-node's extension workers.
+session-control hook, which the host also drives while a payload it took waits for a data-path
+permit.
 
 Before every broker read the host asks its services for the read's budget,
 `IngestorLoopServices::read_budget`, given the window its delivery mode leaves: one message under
@@ -2394,9 +2393,8 @@ cadence; a quiesce change or a stop ends the hold, and every turn asks for the b
 
 The host drives that hook during both waits for the allowance, before a read and when the
 allowance is still refilling for a measured payload the host already holds, and while a payload it
-took waits for a place on the node's extension workers. An allowance hold passes its deadline; a
-wait for the extension workers has none, and the host stops polling the hook once the payload has
-its place. The hook services transport control without deciding the outcome of records already
+took waits for a data-path permit. An allowance hold passes its deadline; a wait for a data-path
+permit has none, and the host stops polling the hook once the payload has its permit. The hook services transport control without deciding the outcome of records already
 held by the host. A transport that must read to keep its session, such as a WebSocket client that
 answers pings, parks what it reads in a declared read-ahead that its next read hands over first,
 and reads nothing further once that read-ahead is full. A transport error before a read goes
@@ -2870,7 +2868,7 @@ fails on its side fails the rejection.
 
 RabbitMQ registers `NO ACK` as an automatically acknowledging AMQP consumer, with no `basic.qos`
 request and no later ACK or NACK traffic. Its existing Lapin delivery queue is unbounded without
-broker prefetch, and grows while a payload waits for the node's extension workers. Closing the
+broker prefetch, and grows while a payload waits for a data-path permit. Closing the
 connection drops any auto-acknowledged deliveries it still held, and
 there is no transport position to recover. The gathered batch itself is bounded by the host's
 request: one delivery under `NO ACK` or `ACK SEQUENTIAL`, and at most the parallel maximum otherwise.
@@ -4975,7 +4973,7 @@ scheduled, so a capped hint reads shorter there.
   group, and its quiesce modes that what it reads while paused passes through the quiesce control.
   The start plan carries the signaling protocol its client names as the decision layer planned it,
   and the composition path hands the connector what that plan compiled to. While the host holds its
-  loop, such as while a frame waits for the node's extension workers, the ingestor's hold hook keeps
+  loop, such as while a frame waits for a data-path permit, the ingestor's hold hook keeps
   reading so it answers the peer's pings, parking the first data frame it reads for its next read.
   The ingestor's position carries no external acknowledgement, and its acknowledge and reject operations are
   no-ops; reconnection supplies no durable replay guarantee. The host owns graph intake, routing,
@@ -5182,10 +5180,10 @@ resolving labels or looking up a shared registry while recording a payload outco
 Broker read results and scheduled polls are observed once through the host's typed
 `IngestorReadOutcome`. The host counts returned raw payloads and bytes before decoding and only
 times paced polls; internal buffer replay is not another transport read. Neither observation
-changes delivery, cancellation, acknowledgement, error reporting or retry policy. An
-extension-worker unfolding refusal is counted only for an endpoint request the node could not
-unfold at all, because it is stopping or the unfolding needs a charge larger than its whole memory
-class; every other payload, endpoint bodies included, waits for a place, which is not a refusal.
+changes delivery, cancellation, acknowledgement, error reporting or retry policy. An unfolding
+refusal is counted only for an endpoint request the node could not unfold at all, because it is
+stopping or the unfolding needs a charge larger than its whole memory class; every other payload,
+endpoint bodies included, waits for a data-path permit, which is not a refusal.
 The request path records each endpoint request or frame
 once for every ingestor bound to its route, through retained children of that ingestor's unit,
 from the typed outcome that ingestor reached. A route that refuses a request before reading it
