@@ -482,6 +482,7 @@ Feature: Kafka emission
   @kafka_emitter_ack_boundary
   Scenario Outline: Kafka emitter mode controls when the input offset is committed
     Given Kafka is running
+    And a mock Kafka broker serves topic "mode_boundary_out_{{test_id}}"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -489,6 +490,7 @@ Feature: Kafka emission
       CREATE UNPACED DOMAIN {{domain}};
       """
     And Kafka topic "mode_boundary_in_{{test_id}}" exists with 1 partitions
+    And mock Kafka topic "mode_boundary_out_{{test_id}}" is observed
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification ( user_id I64 );
@@ -502,10 +504,9 @@ Feature: Kafka emission
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
-      CREATE KAFKA CLIENT unavailable_kafka_sink CONFIG {
-        'bootstrap.servers' = '127.0.0.1:1',
-        'delivery.timeout.ms' = '100',
-        'socket.timeout.ms' = '100'
+      CREATE KAFKA CLIENT kafka_sink CONFIG {
+        'bootstrap.servers' = '{{mock_kafka_addr}}',
+        'socket.timeout.ms' = '1000'
       };
       CREATE KAFKA TOPIC INGESTOR kafka_notifications
         FROM kafka_ingress TOPIC 'mode_boundary_in_{{test_id}}'
@@ -521,7 +522,7 @@ Feature: Kafka emission
         ON GENERAL ERROR LOG;
       CREATE KAFKA TOPIC EMITTER kafka_mode_boundary FROM notifications
         ATTACHED
-        TO unavailable_kafka_sink TOPIC 'unavailable_mode_boundary'
+        TO kafka_sink TOPIC 'mode_boundary_out_{{test_id}}'
           MODE <publishing_mode>
           ENCODE USING notification_codec
         INHERIT ALL
@@ -532,16 +533,28 @@ Feature: Kafka emission
     Then Kafka consumer group "mode_boundary_group_{{test_id}}" eventually has 1 consumers
     When Kafka message is published to topic "mode_boundary_in_{{test_id}}"
       """
+      {"user_id":1}
+      """
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"user_id":1}
+      """
+    And within "30s" Kafka consumer group "mode_boundary_group_{{test_id}}" next offset for topic "mode_boundary_in_{{test_id}}" partition 0 is "at least 1"
+    When the mock Kafka broker goes down
+    And Kafka message is published to topic "mode_boundary_in_{{test_id}}"
+      """
       {"user_id":42}
       """
     Then within "3s" Kafka consumer group "mode_boundary_group_{{test_id}}" next offset for topic "mode_boundary_in_{{test_id}}" partition 0 is "<offset_condition>"
+    When the mock Kafka broker comes back up
+    Then within "30s" Kafka consumer group "mode_boundary_group_{{test_id}}" next offset for topic "mode_boundary_in_{{test_id}}" partition 0 is "at least 2"
 
     Examples:
       | cluster_size | publishing_mode                                                       | offset_condition |
-      | 1            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 1       |
-      | 3            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 1       |
-      | 1            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 1          |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 1          |
+      | 1            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 2       |
+      | 3            | NO ACK RETRY POLICY BACKOFF 100ms MAX 200ms                           | at least 2       |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 2          |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms | below 2          |
 
   @detached_confirming_mode
   Scenario Outline: A DETACHED confirming emitter commits upstream while retaining publish retries
@@ -1589,6 +1602,7 @@ Feature: Kafka emission
       CREATE KAFKA CLIENT restarting_kafka CONFIG {
         'bootstrap.servers' = '{{owned_kafka_addr}}',
         'enable.idempotence' = 'true',
+        'socket.timeout.ms' = '2000',
         'reconnect.backoff.max.ms' = '500'
       };
       CREATE KAFKA TOPIC EMITTER restarted FROM events

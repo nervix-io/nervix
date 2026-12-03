@@ -31467,16 +31467,7 @@ impl EmissionTargetFixture {
 
     async fn observe(self, world: &mut ScenarioWorld, destination: String) {
         let observed = match self {
-            Self::Kafka => {
-                world
-                    .cluster()
-                    .ensure_kafka_topic_partitions(&destination, 1)
-                    .await
-                    .unwrap_or_else(|error| {
-                        panic!("failed to create Kafka topic '{destination}': {error}")
-                    });
-                world.cluster().observe_kafka(&destination).await
-            }
+            Self::Kafka => world.cluster().observe_kafka(&destination).await,
             Self::Pulsar => world.cluster().observe_pulsar(&destination).await,
             Self::RabbitMq => {
                 world
