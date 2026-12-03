@@ -202,6 +202,75 @@ Feature: OTEL Export requests through unknown outcomes
       | 1            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 400           |
       | 3            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 400           |
 
+  @otel_export_retries @emitter_payload_observations
+  Scenario Outline: An OTEL <signal> emitter resends the same request after the collector loses its answer
+    Given OTLP receiver "collector" is running for "<protocol>"
+    And OTLP receiver "collector" answers with
+      """
+      lose response
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge otel-signal-retry-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{otlp_receiver.collector}}',
+        'protocol' = '<protocol>',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL <signal> EMITTER retried_signal FROM events
+        TO otel_main
+          <metric>
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { <values> }
+          ATTRIBUTES { 'event.seq' = input.seq }
+          RESOURCE { 'service.name' = 'nervix-cucumber' }
+          SCOPE 'signal-retry' VERSION '1.0'
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "otel-signal-retry-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1}]
+      """
+    Then OTLP receiver "collector" eventually receives at least 2 export requests
+    And OTLP receiver "collector" request 2 repeats request 1
+    And within "30s" DESCRIBE EMITTER "retried_signal" on the leader node contains
+      """
+      payloads: 1 source_messages=1
+      """
+    And the last command output owner is saved as placeholder "signal_owner"
+    And node "{{signal_owner}}" observability metric "nervix_emitter_work_messages" with labels eventually equals 0
+      """
+      emitter="retried_signal"
+      state="prepared"
+      """
+    And OTLP receiver "collector" has captured exactly 2 export requests
+
+    Examples:
+      | cluster_size | protocol      | signal  | metric                                    | values                                                                                                                                                           |
+      | 1            | grpc          | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
+      | 3            | grpc          | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
+      | 1            | http/protobuf | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
+      | 3            | http/protobuf | TRACES  |                                           | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'retry', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now() |
+      | 1            | grpc          | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
+      | 3            | grpc          | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
+      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
+      | 3            | http/protobuf | METRICS | METRIC 'nervix.test.retry' UNIT '1' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                              |
+
   @otel_export_retries
   Scenario Outline: An OTEL Export request that timed out is sent again byte for byte
     Given OTLP receiver "collector" is running for "<protocol>"
