@@ -1,10 +1,19 @@
 //! MongoDB TLS options and the private identity file its driver reads.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Merging explicit TLS files into native options and preparing a private combined
-//!   identity on the bounded filesystem executor, with its lifetime handed to the client.
-//! - **Depends on.** Resolved connector entries, native driver options and the execution boundary.
-//! - **Must not know.** Models, resource installation, graph execution or another connector.
+//!
+//! - **Owns.** Merging a client's CA file and identity files into the driver's TLS options, each
+//!   file replacing only its counterpart among the address's options, and refusing an identity
+//!   that names only one of its two files or files beside `tls=false`. Preparing the private
+//!   combined identity the driver reads: the certificate and the key streamed into one temporary
+//!   file as an ordinary blocking call through the node's bounded executor, charged before it runs
+//!   and checked for cancellation between its parts, with the file handed to the client that
+//!   keeps it.
+//! - **Depends on.** The connector contract's reading of a client's TLS paths, resolved client
+//!   entries, the node's bounded executor, `error-stack`, `thiserror`, `strum`, `tempfile`, and the
+//!   `mongodb` driver's TLS options.
+//! - **Must not know.** Models or Plexus, resource installation, graph execution or another
+//!   connector.
 
 #![cfg_attr(
     nervix_lint,

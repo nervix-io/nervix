@@ -7535,7 +7535,6 @@ dependencies = [
  "criterion 0.5.1",
  "error-stack",
  "futures-util",
- "humantime",
  "lapin",
  "meticulous",
  "nervix-connector",

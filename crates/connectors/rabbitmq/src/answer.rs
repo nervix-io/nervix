@@ -3,10 +3,11 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Reading the reply code and the reply text the broker closed a channel or a connection
-//!   with, the outcome an entity declares for them, and what they say about an entity a step looked
-//!   up.
-//! - **Depends on.** Lapin's errors, the connector contract's verification outcomes and the outcomes
-//!   the RabbitMQ vocabulary declares.
+//!   with, the outcome an entity declares for them, what they say about an entity a step looked up,
+//!   and the typed cause a failed operation keeps: the answer, or the driver's error where no broker
+//!   answered.
+//! - **Depends on.** Lapin's errors, the connector contract's verification outcomes, and the
+//!   connector kind and the outcomes the RabbitMQ vocabulary declares.
 //! - **Must not know.** Records, publishing modes, consumers, or the host's retry policy.
 //!
 //! # One reading of every answer
@@ -19,7 +20,8 @@
 //! is a failure without an answer, such as a lost connection or an elapsed deadline, which says
 //! nothing about the setup. The answer is the typed cause of the failure it ends a step with. The
 //! driver's error that carries it prints its own cause, so a report that kept that error would show
-//! the answer twice.
+//! the answer twice. A failure no broker answered keeps the driver's own error, typed, where the
+//! answer would be.
 
 #![cfg_attr(
     nervix_lint,
@@ -33,7 +35,7 @@
     nervix::input(plans, reason = "connector host supplies validated plans")
 )]
 
-use error_stack::Report;
+use error_stack::{Context, Report};
 use lapin::{
     ErrorKind,
     protocol::{AMQPError, AMQPErrorKind, AMQPSoftError},
@@ -46,7 +48,12 @@ use thiserror::Error;
 
 /// The reply code and the reply text the broker closed a channel or a connection with.
 #[derive(Debug, Clone, PartialEq, Error)]
-#[error("RabbitMQ answered {}: {}", .close.get_id(), .close.get_message())]
+#[error(
+    "{connector} answered {}: {}",
+    .close.get_id(),
+    .close.get_message(),
+    connector = crate::CONNECTOR
+)]
 pub(crate) struct BrokerAnswer {
     close: AMQPError,
 }
@@ -63,14 +70,20 @@ impl BrokerAnswer {
         })
     }
 
-    /// The answer beneath `report`, whether its owner kept the answer itself or the driver's error
-    /// that carries it.
+    /// The answer beneath `report`. Every owner keeps the answer itself, never the driver's error
+    /// that carries it, so a report without one ended on a failure no broker answered.
     pub(crate) fn beneath<C>(report: &Report<C>) -> Option<Self> {
-        if let Some(answer) = report.downcast_ref::<Self>() {
-            return Some(answer.clone());
+        report.downcast_ref::<Self>().cloned()
+    }
+
+    /// `error`, which ended an operation, as the typed cause beneath `context`, the operation's
+    /// own failure: the broker's answer where the broker refused the operation, and otherwise the
+    /// driver's error, which no answer explains.
+    pub(crate) fn cause_beneath<C: Context>(error: lapin::Error, context: C) -> Report<C> {
+        match Self::of(&error) {
+            Some(answer) => Report::new(answer).change_context(context),
+            None => Report::new(error).change_context(context),
         }
-        let error = report.downcast_ref::<lapin::Error>()?;
-        Self::of(error)
     }
 
     /// The reply code, as AMQP numbers it.
