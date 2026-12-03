@@ -841,7 +841,6 @@ testcontainers = { version = "0.27.3", default-features = false, features = [
   "aws-lc-rs",
   "http_wait",
   "reusable-containers",
-  "watchdog",
 ] }
 thiserror = "2"
 tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats", "use_std"] }
