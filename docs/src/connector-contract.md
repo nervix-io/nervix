@@ -340,12 +340,15 @@ outcomes. The host owns pool sharing, lease lifetimes and startup retries. A fai
 pool keeps its typed cause in the emitter's initialization report. See
 [Database Client Connection Pools](database-client-pools.md) for the operator-facing behavior.
 
-A lease is held for exactly as long as its emitter can use the client. If the driver needs help
-reaching the declared minimum, its connector supplies the maintenance work with its validated
-interval. The host starts that work once per shared client and cancels it on final release, before
-letting the task's resource mounts go. A client that cannot open gives its interest back and leaves
-nothing leased. The emitter's initialization reports the connector's own typed failure beneath
-`failed to open client '<name>'`. A later acquisition can open it again.
+The host registers an emitter's interest before waiting for the pool to open. A cancelled startup
+or a failed open releases that emitter's interest. An open failure keeps the connector's typed
+cause beneath `failed to open client '<name>'`, and a waiting or later emitter can attempt the open
+again. Each starting or running emitter keeps its own interest. The last release checks the count
+and removes the slot in one registry update, so an emitter that has already joined keeps the pool.
+
+If the driver needs help reaching the declared minimum, its connector supplies the maintenance
+work with its validated interval. The host starts that work once per shared client and cancels it
+when the last emitter leaves. The maintenance task keeps its resource mounts until it ends.
 
 ### Host test fixtures
 
@@ -934,6 +937,12 @@ dials a name's answers under its dual-stack policy, described in [Dialling The
 Answers](./name-resolution.md#dialling-the-answers), and applies the URL's port or its scheme's
 default. The required positive `timeout_ms` bounds the send and the response of an insert, and the
 connection and its lookup run inside that response wait.
+
+Nervix pins the ClickHouse driver to a revision of its
+[maintained fork](https://github.com/nervix-io/clickhouse-rs). The fork lets a query attach named,
+temporary tables in the same request, using either encoded bytes or a byte stream for each table.
+It uses Reqwest's multipart encoder for query parameters and table uploads. The configured Hyper
+client sends the request and streams the result through the driver's existing cursors.
 
 An SQS ingestor and an SQS emitter build their client the same way, from the keys the client
 declares, and install a Smithy HTTP client whose connector resolves through the node resolver with

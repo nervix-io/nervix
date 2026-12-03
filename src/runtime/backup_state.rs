@@ -37,8 +37,8 @@ use meticulous::OptionExt as _;
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation, StorageClass};
 use nervix_interconnect::StatePlacementEnvelope;
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainStatus, ModelKind, ModelName, NodeRef, NodeUnitRef,
-    Timestamp,
+    BranchKeyFingerprint, ConnectorKind, DomainName, DomainStatus, ModelKind, ModelName, NodeRef,
+    NodeUnitRef, Timestamp,
 };
 use nervix_recovery::Reported as _;
 use thiserror::Error;
@@ -421,7 +421,10 @@ pub enum BackupStateCaptureError {
     Keyspace { entity: ModelName },
     #[error("the window checkpoint of '{entity}' could not be read")]
     Window { entity: ModelName },
-    #[error("the Kafka domain offsets of ingestor '{entity}' could not be read")]
+    #[error(
+        "the {connector} domain offsets of ingestor '{entity}' could not be read",
+        connector = ConnectorKind::Kafka
+    )]
     KafkaOffsets { entity: ModelName },
     #[error("reading the state of '{entity}' could not be admitted")]
     Admission { entity: ModelName },
@@ -1480,6 +1483,17 @@ mod tests {
 
     use super::*;
     use crate::runtime::encode_branch_lru_snapshot;
+
+    #[test]
+    fn connector_diagnostics_name_the_kafka_backup_offsets() {
+        let error = BackupStateCaptureError::KafkaOffsets {
+            entity: crate::runtime::test_fixtures::named("source"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the KAFKA domain offsets of ingestor 'source' could not be read"
+        );
+    }
 
     /// Runs `work` as one admitted storage job, as the owner's capture runs it.
     async fn in_storage_job<T: Send + 'static>(

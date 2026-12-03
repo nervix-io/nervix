@@ -75,9 +75,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
 /// names the key at fault and never quotes a value, which can name a credential's file.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PrometheusClientConfigError {
-    #[error("invalid Prometheus client CONFIG")]
+    #[error("invalid {connector} client CONFIG", connector = ConnectorKind::Prometheus)]
     Schema,
-    #[error("invalid Prometheus client config key 'addr'")]
+    #[error("invalid {connector} client config key 'addr'", connector = ConnectorKind::Prometheus)]
     Address,
 }
 
@@ -612,6 +612,21 @@ mod tests {
             address.downcast_ref::<PrometheusApiRootError>(),
             Some(&PrometheusApiRootError::Query)
         );
-        assert!(format!("{address:#}").contains("the URL has a query string"));
+        assert_eq!(
+            format!("{address:#}"),
+            "invalid PROMETHEUS client config key 'addr': the URL has a query string"
+        );
+    }
+
+    #[test]
+    fn connector_diagnostics_name_the_prometheus_configuration() {
+        assert_eq!(
+            PrometheusClientConfigError::Schema.to_string(),
+            "invalid PROMETHEUS client CONFIG"
+        );
+        assert_eq!(
+            PrometheusClientConfigError::Address.to_string(),
+            "invalid PROMETHEUS client config key 'addr'"
+        );
     }
 }

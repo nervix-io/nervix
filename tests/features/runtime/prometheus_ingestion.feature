@@ -172,14 +172,14 @@ Feature: Prometheus ingestion
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus statements fail with "invalid Prometheus client config key 'addr': the URL has a query string"
+    When these Plexus statements fail with "invalid PROMETHEUS client config key 'addr': the URL has a query string"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
         'addr' = 'http://prometheus.nervix.test:9090/?stale=true',
         'timeout_ms' = 5000
       };
       """
-    When these Plexus statements fail with "invalid Prometheus client config key 'addr': the URL has a fragment"
+    When these Plexus statements fail with "invalid PROMETHEUS client config key 'addr': the URL has a fragment"
       """
       CREATE PROMETHEUS CLIENT prom_main CONFIG {
         'addr' = 'http://prometheus.nervix.test:9090/#graph',

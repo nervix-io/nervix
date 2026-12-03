@@ -416,7 +416,8 @@ impl From<SqsReceiveMax> for NonZeroUsize {
 )]
 pub enum SqsReceiveMaxError {
     #[error(
-        "SQS ACK PARALLEL MAX must be between 1 and {max}, found {value}",
+        "{connector} ACK PARALLEL MAX must be between 1 and {max}, found {value}",
+        connector = ConnectorKind::Sqs,
         max = SqsReceiveMax::MAX
     )]
     OutOfRange { value: u64 },
