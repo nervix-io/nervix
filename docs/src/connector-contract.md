@@ -328,8 +328,14 @@ it, and hands the lease over in the emitter's handle. `EmitterHost::pool::<K>()`
 the emitter's wait from the moment the pool does not answer at once until the checkout is
 answered, fails or is abandoned, and `begin_wait` publishes a wait a connector bounds itself. A
 checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows the wait, and its
-duration is recorded in the emitter's pool-wait family when it ends. The MongoDB driver pools per
-server inside its client, so its emitter takes the client from its lease and publishes no wait.
+duration is recorded in the emitter's pool-wait family when it ends.
+
+The MongoDB driver owns a pool per server inside the shared client. It reports checkout start,
+success and failure synchronously to the operation requesting the connection. The emitter scopes
+these callbacks to each collection lookup, insert and bulk write, and calls `begin_wait` when the
+operation yields with a checkout outstanding. The wait guard is dropped on success, failure or
+cancellation. The scope attributes the wait to the borrowing emitter even when several emitters
+share the same client. The driver still owns its checkout queue and connection limits.
 
 The Postgres table emitter uses this service. The server leases the named client's `PostgresPool`
 and builds the connector's typed plan with its table name, conflict action and batch limits before

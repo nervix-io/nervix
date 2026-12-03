@@ -4144,6 +4144,10 @@ as the emitter's [transient error](metrics-and-observability.md#emitter-outcomes
 separate commands, so a collection dropped between them can be created again by the write, as
 MongoDB creates a missing collection on its first insert.
 
+If an emitter must wait for a connection for either command, `DESCRIBE EMITTER` shows `WAITING`
+and names the shared client. When the driver hands over a connection, the wait clears even if the
+command is still running. See [Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
+
 Every write is unordered, and MongoDB's answer to a write says what became of its documents even
 when the write fails, so no separate isolation pass is needed. A document the server applied is
 delivered. A document the server refuses for good — one the collection's validator refuses

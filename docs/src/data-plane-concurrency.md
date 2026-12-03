@@ -3072,9 +3072,10 @@ build feature it compiles, or extends that name and declares the feature when it
 the same build in a lane, budget and CI runner of their own; a
 build records one diagnostic selection in its evidence whichever selection runs it. An invocation
 runs in every selection unless the inventory names the selections that run it. Each selection runs
-the Postgres pool wait scenario in a dedicated invocation. Two emitters share one connection, and
-the waiting emitter's status and metrics show the wait until it can write. The pool registry, the
-driver checkout and the database's table lock are outside the detector's tracked surface.
+the Postgres and MongoDB pool wait scenarios in a dedicated invocation. Two emitters share one
+connection. The queued emitter's status shows the wait, and its metrics record how long it lasted.
+The MongoDB scenarios reach the filesystem executor's tracked admission and drain fences. The pool
+registry, driver checkouts and database locks are outside the detector's tracked surface.
 
 The stress selection runs every probe, conformance check and owner test of the active-only
 selection, its `stress-scenarios` invocation of the one- and three-node lifecycle scenarios tagged
