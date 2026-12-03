@@ -89,6 +89,7 @@ pub(super) enum CommandPausePoint {
     ProcessorPartitionInstall(DomainNodeRef),
     ProcessorPartitionForget(DomainNodeRef),
     ProcessorBranchRestore(DomainNodeRef),
+    WasmStateResetPreparation(DomainNodeRef),
     MaterializedRowRelease(DomainNodeRef),
     MaterializedRowTake(DomainNodeRef),
     MaterializedCheckpointSeal(DomainNodeRef),

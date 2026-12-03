@@ -526,7 +526,8 @@ impl SelectedStateBranches {
     ///
     /// A key this unit released during a partition transition is not read here: its state moves
     /// to the unit that claims it, which reports the key once it installs that state, and this unit
-    /// keeps its copy only until that unit asks it to forget the key.
+    /// keeps its copy only until that unit asks it to forget the key. Nor is a key whose branch a
+    /// step of the unit is changing, since its task is stopping for that step.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the branch registry's iterator walks its own index map of \
@@ -893,7 +894,7 @@ impl Runtime {
         if selection.partition_exclusions.is_some() {
             return Err(Report::new(ProcessorStatePageError::Columns));
         }
-        let commands = {
+        let reads = {
             let execution = self
                 .inner
                 .executions
@@ -903,12 +904,12 @@ impl Runtime {
                 .node_tasks
                 .get(&NodeUnitRef::new(processor.clone(), unit))
                 .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?
-                .commands
+                .reads
                 .clone()
         };
         let (response, selected) = oneshot::channel();
-        commands
-            .send(ProcessorNodeCommand::SelectStateBranches {
+        reads
+            .send(ProcessorUnitRead::SelectStateBranches {
                 selection: selection.branch,
                 response,
             })

@@ -57,12 +57,26 @@ struct OpenWindowFixture {
 /// A processor task the fixture started, with the channels that drive it.
 struct RunningProcessor {
     commands: mpsc::Sender<ProcessorNodeCommand>,
+    reads: mpsc::Sender<ProcessorUnitRead>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl OpenWindowFixture {
     fn new() -> Self {
+        Self::compiled_with(nervix_vm::CompileOptions::default())
+    }
+
+    /// The same window processor whose aggregate runs every batch on the executor's data class,
+    /// so a branch whose batch finds that class full waits for a place before it takes a command.
+    fn offloaded() -> Self {
+        Self::compiled_with(nervix_vm::CompileOptions {
+            settings: offloaded_vm_settings(),
+            ..nervix_vm::CompileOptions::default()
+        })
+    }
+
+    fn compiled_with(options: nervix_vm::CompileOptions) -> Self {
         let processor = named::<ModelName>("open_windows");
         let input_relay = named::<RelayName>("events");
         let output_relay = named::<RelayName>("summaries");
@@ -78,7 +92,7 @@ impl OpenWindowFixture {
             &output_relay,
             &relay_schemas,
             None,
-            nervix_vm::CompileOptions::default(),
+            options,
         )
         .expect("the window aggregate compiles against its relays");
         let plan = WindowAccumulatorPlan::new([&compiled.route], None, None);
@@ -323,7 +337,26 @@ impl OpenWindowFixture {
         input: &RelayBroadcast<RelayRecordBatch>,
         handoffs: Vec<ProcessorBranchHandoff>,
     ) -> RunningProcessor {
-        self.spawn(runtime, domain, input, handoffs, false)
+        self.spawn(
+            runtime,
+            domain,
+            input,
+            handoffs,
+            false,
+            Duration::from_secs(60),
+        )
+    }
+
+    /// Start the processor's task over `input` on `runtime`, scanning its branches for expiry
+    /// every `interval`.
+    fn start_scanning_every(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        input: &RelayBroadcast<RelayRecordBatch>,
+        interval: Duration,
+    ) -> RunningProcessor {
+        self.spawn(runtime, domain, input, Vec::new(), false, interval)
     }
 
     /// Start the processor's task over `input` on `runtime` as a unit in its template's partition
@@ -334,7 +367,14 @@ impl OpenWindowFixture {
         domain: &DomainName,
         input: &RelayBroadcast<RelayRecordBatch>,
     ) -> RunningProcessor {
-        self.spawn(runtime, domain, input, Vec::new(), true)
+        self.spawn(
+            runtime,
+            domain,
+            input,
+            Vec::new(),
+            true,
+            Duration::from_secs(60),
+        )
     }
 
     fn spawn(
@@ -344,9 +384,11 @@ impl OpenWindowFixture {
         input: &RelayBroadcast<RelayRecordBatch>,
         handoffs: Vec<ProcessorBranchHandoff>,
         in_transition: bool,
+        expiration_scan_interval: Duration,
     ) -> RunningProcessor {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
+        let (reads, read_rx) = mpsc::channel(1);
         let claim_reports = if in_transition {
             Some(commands.clone())
         } else {
@@ -362,13 +404,15 @@ impl OpenWindowFixture {
             shutdown_rx,
             ProcessorNodeChannels {
                 commands: command_rx,
+                reads: read_rx,
                 claim_reports,
             },
             handoffs,
-            Duration::from_secs(60),
+            expiration_scan_interval,
         ));
         RunningProcessor {
             commands,
+            reads,
             shutdown,
             task,
         }
@@ -440,16 +484,16 @@ impl RunningProcessor {
         selection: nervix_models::StateInspectionBranchSelection,
     ) -> error_stack::Result<Vec<Option<BranchKey>>, BranchStateReadError> {
         let (response, answer) = oneshot::channel();
-        self.commands
-            .send(ProcessorNodeCommand::SelectStateBranches {
+        self.reads
+            .send(ProcessorUnitRead::SelectStateBranches {
                 selection,
                 response,
             })
             .await
-            .expect("the processor takes its command");
+            .expect("the processor takes its read");
         let selected = timeout(WAIT, answer)
             .await
-            .expect("the processor answers its command")
+            .expect("the processor answers its read")
             .expect("the processor keeps its response")?;
         let mut keys = Vec::with_capacity(selected.branches.len());
         for branch in selected.branches {
@@ -990,21 +1034,28 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         })
         .await
         .expect("the processor takes its checkpoint");
-    // The processor's commands hold one at a time, so this inspection is taken only once the
-    // processor took the checkpoint, which follows the build.
-    let (response, inspected) = oneshot::channel();
+    // The processor's commands hold one at a time, so a second command is taken only once the
+    // processor took the checkpoint, which waits for the build.
+    let (response, second_checkpoint) = oneshot::channel();
     timeout(
         WAIT,
-        processor
-            .commands
-            .send(ProcessorNodeCommand::SelectStateBranches {
-                selection: Selection::All,
-                response,
-            }),
+        processor.commands.send(ProcessorNodeCommand::Checkpoint {
+            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            response,
+        }),
     )
     .await
     .expect("the processor takes the checkpoint while its new branch waits")
     .expect("the processor takes its command");
+    // Reads go on beside the build the checkpoint waits for.
+    assert_eq!(
+        processor
+            .inspected_branches(Selection::All)
+            .await
+            .expect("a processor whose checkpoint waits for a build still names its branches"),
+        Vec::new(),
+        "the new branch is not installed while its build waits"
+    );
     assert!(
         executor.snapshot().bulk_cpu.waiting >= 1,
         "the new branch still waits for a place while the checkpoint follows it"
@@ -1021,17 +1072,16 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         vec![(alpha.clone(), 1)],
         "a checkpoint that followed the build names the branch it built"
     );
-    let inspected = timeout(WAIT, inspected)
+    timeout(WAIT, second_checkpoint)
         .await
-        .expect("the inspection after the checkpoint is answered")
-        .expect("the processor keeps the inspection's response")
-        .expect("the processor names its branches");
-    let mut keys = Vec::with_capacity(inspected.branches.len());
-    for branch in inspected.branches {
-        keys.push(branch.key);
-    }
+        .expect("the command taken behind the checkpoint is answered after it")
+        .expect("the processor keeps the second checkpoint's response")
+        .expect("the processor checkpoints its branches again");
     assert_eq!(
-        keys,
+        processor
+            .inspected_branches(Selection::All)
+            .await
+            .expect("the processor names its branches"),
         vec![alpha.clone()],
         "an inspection after the build names the branch it built"
     );
@@ -1720,3 +1770,10 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     );
     processor.stop().await;
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_unit_steps_loop_tests.rs"]
+mod unit_steps;

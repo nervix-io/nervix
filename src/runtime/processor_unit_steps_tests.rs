@@ -1,0 +1,739 @@
+//! The heavy lifecycle steps a processor unit runs beside its supervisor loop.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a branch
+//!   a step is changing, and of the branches an expiry or an eviction selects or passes over.
+//! - **Depends on.** The production step owner, the processor dispatch path and the runtime's test
+//!   fixtures.
+//! - **Must not know.** Production control-plane orchestration or external connector behavior.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::time::Duration;
+
+use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType, RelayName, WasmStateResetScope};
+use nervix_primitives::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+use nervix_recovery::{Discarded as _, NoReceiver as _};
+
+use super::*;
+use crate::{
+    runtime_ack::AckSet,
+    runtime_schema::{RuntimeValue, test_runtime_row},
+};
+
+/// How long a test waits for something that happens at once, so a regression that leaves it waiting
+/// fails the test instead of hanging it.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The time the oldest test branch last took input.
+fn long_ago() -> Timestamp {
+    Timestamp::from_unix_nanos(1_000_000_000)
+}
+
+/// The time the newest test branch last took input.
+fn just_now() -> Timestamp {
+    Timestamp::from_unix_nanos(3_600_000_000_000)
+}
+
+/// A moment shortly after [`just_now`], an hour after [`long_ago`].
+fn scan_time() -> Timestamp {
+    Timestamp::from_unix_nanos(3_600_500_000_000)
+}
+
+/// A branch task that takes input until it is told to stop, then ends once the test lets it or no
+/// longer holds it. A unit that drops the branch without stopping it ends it too.
+struct HeldBranch {
+    task: ProcessorBranchTask,
+    /// Each batch the branch took, in order.
+    took: mpsc::Receiver<RelayRecordBatch>,
+    /// Fires when the branch is told to stop.
+    told_to_stop: oneshot::Receiver<()>,
+    /// Lets the branch end once it was told to stop.
+    may_end: oneshot::Sender<()>,
+}
+
+fn held_branch() -> HeldBranch {
+    let (input, mut input_rx) = mpsc::channel::<ProcessorBranchInput>(4);
+    let (commands, mut command_rx) = mpsc::channel(1);
+    let (took_tx, took) = mpsc::channel(4);
+    let (stopping, told_to_stop) = oneshot::channel();
+    let (may_end, end) = oneshot::channel();
+    let task = nervix_primitives::task::spawn(async move {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                input = input_rx.recv() => {
+                    let Some(input) = input else {
+                        return;
+                    };
+                    let ProcessorBranchInput { batch, work, .. } = input;
+                    drop(work);
+                    took_tx
+                        .send(batch)
+                        .await
+                        .means_peer_left("test observer of a branch's input");
+                }
+                command = command_rx.recv() => {
+                    let Some(command) = command else {
+                        return;
+                    };
+                    let ProcessorBranchCommand::Stop(_) = command else {
+                        panic!("a test branch is only ever told to stop");
+                    };
+                    stopping
+                        .send(())
+                        .means_peer_left("test observer of a branch's stop");
+                    end.await.discarded(
+                        "a stopped test branch ends once the test lets it or no longer holds it",
+                    );
+                    return;
+                }
+            }
+        }
+    });
+    HeldBranch {
+        task: ProcessorBranchTask {
+            input,
+            commands,
+            delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
+            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+        },
+        took,
+        told_to_stop,
+        may_end,
+    }
+}
+
+/// A junction parametrized by tenant whose branches expire after a minute idle and number at most
+/// `max_branches`.
+fn tenant_junction(max_branches: Option<NonZeroUsize>) -> Arc<BranchTemplate> {
+    Arc::new(BranchTemplate {
+        parametrizer: Some(named("by_tenant")),
+        branch_ttl: Some(Duration::from_secs(60)),
+        branch_max_branches: max_branches,
+        ..junction_branch_template("route_orders", "orders")
+    })
+}
+
+/// One batch of one row for the branch of `key`, and the quiesce work the unit recorded for it.
+fn batch_for(
+    runtime: &Runtime,
+    domain: &DomainName,
+    key: &Option<BranchKey>,
+) -> ProcessorBranchInput {
+    let (acks, _completion) = AckSet::root();
+    let batch = RelayRecordBatch::single(
+        test_schema(&[("value", ParseAsType::I64)]),
+        key.clone(),
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
+        acks,
+    )
+    .assured("one test row forms a relay batch");
+    let counters = runtime.node_quiesce_counters(
+        domain,
+        NodeRef::new(ModelKind::Junction, named::<ModelName>("route_orders")),
+    );
+    ProcessorBranchInput {
+        relay: named::<RelayName>("orders"),
+        batch,
+        work: NodeQuiesceWorkGuard::begin(counters),
+    }
+}
+
+/// A step that never ends while the test runs; dropping its lane's owner ends it.
+fn endless_step() -> impl Future<Output = StepDone> + Send + 'static {
+    std::future::pending()
+}
+
+#[nervix_primitives::test]
+async fn each_lane_reports_its_step_once_in_the_order_the_steps_end() {
+    let mut steps = UnitSteps::new();
+    let (end_checkpoint, checkpoint_ends) = oneshot::channel::<()>();
+    let (end_expiry, expiry_ends) = oneshot::channel::<()>();
+    let (response, _checkpoint_answer) = oneshot::channel();
+    steps.start_unit_step(StepReach::WholeUnit, async move {
+        checkpoint_ends
+            .await
+            .assured("the test ends the checkpoint");
+        StepDone::Checkpointed(Checkpointed {
+            response,
+            visited: Ok(()),
+        })
+    });
+    steps.start_branch_step(StepReach::Branches, async move {
+        expiry_ends.await.assured("the test ends the expiry");
+        StepDone::Stopped(Stopped {
+            cause: LeaveCause::Expired,
+            branches: Vec::new(),
+        })
+    });
+    assert!(steps.unit_step_runs() && steps.branch_step_runs());
+    assert!(
+        steps.pauses_input(),
+        "a checkpoint holds the unit's input back"
+    );
+
+    end_expiry.send(()).assured("the expiry waits to end");
+    let first = timeout(WAIT, steps.next_done())
+        .await
+        .assured("the expiry that ended is reported at once");
+    assert!(
+        matches!(first, Some(StepDone::Stopped(_))),
+        "the step that ended first is reported first"
+    );
+    assert!(
+        steps.unit_step_runs() && !steps.branch_step_runs(),
+        "only the lane whose step ended frees"
+    );
+
+    end_checkpoint
+        .send(())
+        .assured("the checkpoint waits to end");
+    let second = timeout(WAIT, steps.next_done())
+        .await
+        .assured("the checkpoint that ended is reported at once");
+    assert!(
+        matches!(second, Some(StepDone::Checkpointed(_))),
+        "the checkpoint is reported once it ends"
+    );
+    assert!(steps.is_idle(), "every lane frees once its step reported");
+}
+
+#[nervix_primitives::test]
+async fn a_reset_step_holds_back_only_the_input_its_scope_reaches() {
+    let alpha = string_branch_key("tenant", "alpha");
+    let beta = string_branch_key("tenant", "beta");
+    let scope = WasmStateResetScope::Branch(
+        alpha
+            .as_ref()
+            .assured("the fixture key is present")
+            .fingerprint(),
+    );
+    let mut steps = UnitSteps::new();
+    steps.start_unit_step(StepReach::Reset(scope), endless_step());
+
+    assert!(
+        steps.holds_back(&alpha),
+        "a reset holds back the input of the branch it resets"
+    );
+    assert!(
+        !steps.holds_back(&beta),
+        "a reset leaves the input of every other branch flowing"
+    );
+    assert!(!steps.pauses_input(), "a reset pauses no other input");
+    assert!(
+        !steps.visits_whole_unit(),
+        "a reset is not a visit of every branch"
+    );
+}
+
+/// An expiry stops the branch it selected as a step. While the branch stops, input for it waits for
+/// the step and never reaches the stopping branch, and input for a branch the expiry left keeps
+/// reaching that branch. Once the step ends, its outcome removes the expired branch.
+#[nervix_primitives::test]
+async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let domain_clock = runtime
+        .bind_domain_clock(&domain)
+        .assured("the fixture installs a running unpaced clock");
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let template = tenant_junction(None);
+    let alpha = string_branch_key("tenant", "alpha");
+    let beta = string_branch_key("tenant", "beta");
+    let HeldBranch {
+        task: alpha_task,
+        took: mut alpha_took,
+        told_to_stop: alpha_told_to_stop,
+        may_end: alpha_may_end,
+    } = held_branch();
+    let HeldBranch {
+        task: beta_task,
+        took: mut beta_took,
+        ..
+    } = held_branch();
+    let mut instances = ProcessorBranches::new();
+    drop(instances.insert_restored(
+        alpha.clone(),
+        long_ago(),
+        1,
+        ProcessorBranchSlot::Live(alpha_task),
+    ));
+    drop(instances.insert_restored(
+        beta.clone(),
+        just_now(),
+        2,
+        ProcessorBranchSlot::Live(beta_task),
+    ));
+    let mut steps = UnitSteps::new();
+
+    begin_expiry(
+        &context,
+        &template,
+        scan_time(),
+        Duration::from_secs(60),
+        &mut instances,
+        &mut steps,
+    );
+    assert!(steps.branch_step_runs(), "the expiry stops alpha as a step");
+    timeout(WAIT, alpha_told_to_stop)
+        .await
+        .assured("the step tells alpha to stop at once")
+        .assured("alpha reports being told to stop");
+
+    let dispatch = ProcessorNodeDispatchContext {
+        runtime_handle: &runtime,
+        domain: &domain,
+        template: &template,
+        domain_clock: &domain_clock,
+    };
+    let input = batch_for(&runtime, &domain, &beta);
+    let dispatched = dispatch_processor_node_input_beside_builds(
+        &dispatch,
+        &mut instances,
+        input.relay,
+        input.batch,
+        input.work,
+    )
+    .await;
+    assert!(
+        matches!(dispatched, DispatchedInput::Done),
+        "beta's batch reaches beta while alpha stops"
+    );
+    let took = timeout(WAIT, beta_took.recv())
+        .await
+        .assured("beta takes its batch at once")
+        .assured("beta keeps running");
+    assert_eq!(took.key, beta, "beta takes its own batch");
+
+    let input = batch_for(&runtime, &domain, &alpha);
+    let DispatchedInput::Changing(held) = dispatch_processor_node_input_beside_builds(
+        &dispatch,
+        &mut instances,
+        input.relay,
+        input.batch,
+        input.work,
+    )
+    .await
+    else {
+        panic!("alpha's batch waits for the step stopping alpha");
+    };
+    assert_eq!(
+        held.batch.key, alpha,
+        "the batch handed back is alpha's own"
+    );
+
+    alpha_may_end.send(()).assured("alpha waits to end");
+    let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
+        .await
+        .assured("the step ends once alpha has ended")
+    else {
+        panic!("an expiry reports the branches it stopped");
+    };
+    finish_branch_stops(&context, &template, &mut instances, stopped);
+    assert!(
+        !instances.contains_key(&alpha),
+        "the expired branch leaves once it has stopped"
+    );
+    assert!(
+        instances.get(&beta).assured("beta stays").live().is_some(),
+        "the branch the expiry left keeps running"
+    );
+    assert!(
+        alpha_took.recv().await.is_none(),
+        "alpha ended without taking the batch held for it"
+    );
+}
+
+/// An expiry passes over a branch another step is changing and a branch a running reset reaches,
+/// and stops only the idle branch neither holds.
+#[nervix_primitives::test]
+async fn an_expiry_passes_over_the_branches_other_steps_hold() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let template = tenant_junction(None);
+    let changing = string_branch_key("tenant", "alpha");
+    let resetting = string_branch_key("tenant", "beta");
+    let idle = string_branch_key("tenant", "gamma");
+    let resetting_branch = held_branch();
+    let HeldBranch {
+        task: idle_task,
+        may_end: idle_may_end,
+        ..
+    } = held_branch();
+    let mut instances = ProcessorBranches::new();
+    drop(instances.insert_restored(
+        changing.clone(),
+        long_ago(),
+        1,
+        ProcessorBranchSlot::Changing,
+    ));
+    drop(instances.insert_restored(
+        resetting.clone(),
+        long_ago(),
+        2,
+        ProcessorBranchSlot::Live(resetting_branch.task),
+    ));
+    drop(instances.insert_restored(
+        idle.clone(),
+        long_ago(),
+        3,
+        ProcessorBranchSlot::Live(idle_task),
+    ));
+    let mut steps = UnitSteps::new();
+    steps.start_unit_step(
+        StepReach::Reset(WasmStateResetScope::Branch(
+            resetting
+                .as_ref()
+                .assured("the fixture key is present")
+                .fingerprint(),
+        )),
+        endless_step(),
+    );
+
+    begin_expiry(
+        &context,
+        &template,
+        scan_time(),
+        Duration::from_secs(60),
+        &mut instances,
+        &mut steps,
+    );
+    assert!(
+        instances
+            .get(&idle)
+            .assured("the idle branch stays until it has stopped")
+            .is_changing(),
+        "the expiry stops the idle branch no other step holds"
+    );
+    assert!(
+        instances
+            .get(&resetting)
+            .assured("the reset's branch stays")
+            .live()
+            .is_some(),
+        "the expiry passes over the branch the running reset reaches"
+    );
+    assert!(
+        instances
+            .get(&changing)
+            .assured("the changing branch stays")
+            .is_changing(),
+        "the expiry passes over the branch another step changes"
+    );
+
+    idle_may_end
+        .send(())
+        .assured("the idle branch waits to end");
+    let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
+        .await
+        .assured("the expiry ends once its branch has ended")
+    else {
+        panic!("an expiry reports the branches it stopped");
+    };
+    assert_eq!(stopped.branches.len(), 1, "the expiry stopped one branch");
+    finish_branch_stops(&context, &template, &mut instances, stopped);
+    assert!(!instances.contains_key(&idle), "the idle branch expired");
+}
+
+/// A unit counts no branch a step is changing toward its branch limit, and an eviction to the limit
+/// stops the least recently active branches no step holds.
+#[nervix_primitives::test]
+async fn an_eviction_counts_and_stops_no_branch_a_step_holds() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let template = tenant_junction(NonZeroUsize::new(2));
+    let changing = string_branch_key("tenant", "alpha");
+    let oldest = string_branch_key("tenant", "beta");
+    let newest = string_branch_key("tenant", "gamma");
+    let HeldBranch {
+        task: oldest_task,
+        may_end: oldest_may_end,
+        ..
+    } = held_branch();
+    let newest_branch = held_branch();
+    let mut instances = ProcessorBranches::new();
+    drop(instances.insert_restored(
+        changing.clone(),
+        long_ago(),
+        1,
+        ProcessorBranchSlot::Changing,
+    ));
+    drop(instances.insert_restored(
+        oldest.clone(),
+        long_ago(),
+        2,
+        ProcessorBranchSlot::Live(oldest_task),
+    ));
+    assert!(
+        !over_branch_limit(&template, &instances),
+        "a branch a step changes does not count toward the limit"
+    );
+    drop(instances.insert_restored(
+        newest.clone(),
+        just_now(),
+        3,
+        ProcessorBranchSlot::Live(newest_branch.task),
+    ));
+    assert!(
+        !over_branch_limit(&template, &instances),
+        "two running branches fill a limit of two"
+    );
+    let extra = string_branch_key("tenant", "delta");
+    let extra_branch = held_branch();
+    drop(instances.insert_restored(
+        extra.clone(),
+        scan_time(),
+        4,
+        ProcessorBranchSlot::Live(extra_branch.task),
+    ));
+    assert!(
+        over_branch_limit(&template, &instances),
+        "a third running branch takes the unit over its limit"
+    );
+
+    let mut steps = UnitSteps::new();
+    let max_branches = NonZeroUsize::new(2).assured("two is not zero");
+    assert!(
+        begin_eviction(
+            &context,
+            &template,
+            max_branches,
+            &mut instances,
+            &mut steps
+        ),
+        "a unit over its limit starts an eviction"
+    );
+    assert!(
+        steps.pauses_input(),
+        "an eviction holds the unit's input back until it ends"
+    );
+    assert!(
+        instances
+            .get(&oldest)
+            .assured("the evicted branch stays until it has stopped")
+            .is_changing(),
+        "the least recently active running branch is evicted"
+    );
+    assert!(
+        !over_branch_limit(&template, &instances),
+        "the branch an eviction stops no longer counts"
+    );
+
+    oldest_may_end
+        .send(())
+        .assured("the evicted branch waits to end");
+    let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
+        .await
+        .assured("the eviction ends once its branch has ended")
+    else {
+        panic!("an eviction reports the branches it stopped");
+    };
+    finish_branch_stops(&context, &template, &mut instances, stopped);
+    assert!(!instances.contains_key(&oldest), "the evicted branch left");
+    assert!(instances.contains_key(&newest) && instances.contains_key(&extra));
+}
+
+#[cfg(feature = "shuttle")]
+mod shuttle_checks {
+    use super::*;
+
+    /// The loop hands a branch an expiry stops to the expiry's step and goes on dispatching input
+    /// while the step stops that branch. Whenever the branch ends relative to that input, it takes
+    /// nothing once the step began, its sibling takes its own batch, the batch for the stopping
+    /// branch is handed back to wait for the step, and the step's outcome removes the branch once
+    /// it has ended.
+    #[test]
+    fn shuttle_a_branch_handed_to_a_step_takes_no_input_while_its_sibling_does() {
+        nervix_model_harness::shuttle::check_interleavings(|| {
+            shuttle::future::block_on(async {
+                let runtime = Runtime::default();
+                let domain = domain("default");
+                install_unpaced_test_domain(&runtime, &domain);
+                let domain_clock = runtime
+                    .bind_domain_clock(&domain)
+                    .assured("the fixture installs a running unpaced clock");
+                let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+                let template = tenant_junction(None);
+                let alpha = string_branch_key("tenant", "alpha");
+                let beta = string_branch_key("tenant", "beta");
+                let HeldBranch {
+                    task: alpha_task,
+                    took: mut alpha_took,
+                    told_to_stop: _alpha_told_to_stop,
+                    may_end: alpha_may_end,
+                } = held_branch();
+                let HeldBranch {
+                    task: beta_task,
+                    took: mut beta_took,
+                    told_to_stop: _beta_told_to_stop,
+                    may_end: _beta_may_end,
+                } = held_branch();
+                let mut instances = ProcessorBranches::new();
+                drop(instances.insert_restored(
+                    alpha.clone(),
+                    long_ago(),
+                    1,
+                    ProcessorBranchSlot::Live(alpha_task),
+                ));
+                drop(instances.insert_restored(
+                    beta.clone(),
+                    just_now(),
+                    2,
+                    ProcessorBranchSlot::Live(beta_task),
+                ));
+                let mut steps = UnitSteps::new();
+                begin_expiry(
+                    &context,
+                    &template,
+                    scan_time(),
+                    Duration::from_secs(60),
+                    &mut instances,
+                    &mut steps,
+                );
+                // Alpha may end at any point relative to the loop's dispatches.
+                let ending = nervix_primitives::task::spawn(async move {
+                    alpha_may_end
+                        .send(())
+                        .means_peer_left("a stopped test branch that already ended");
+                });
+
+                let dispatch = ProcessorNodeDispatchContext {
+                    runtime_handle: &runtime,
+                    domain: &domain,
+                    template: &template,
+                    domain_clock: &domain_clock,
+                };
+                let input = batch_for(&runtime, &domain, &beta);
+                let dispatched = dispatch_processor_node_input_beside_builds(
+                    &dispatch,
+                    &mut instances,
+                    input.relay,
+                    input.batch,
+                    input.work,
+                )
+                .await;
+                assert!(
+                    matches!(dispatched, DispatchedInput::Done),
+                    "beta's batch reaches beta while alpha stops"
+                );
+                let input = batch_for(&runtime, &domain, &alpha);
+                let DispatchedInput::Changing(held) = dispatch_processor_node_input_beside_builds(
+                    &dispatch,
+                    &mut instances,
+                    input.relay,
+                    input.batch,
+                    input.work,
+                )
+                .await
+                else {
+                    panic!("alpha's batch waits for the step stopping alpha");
+                };
+                let took = beta_took
+                    .recv()
+                    .await
+                    .assured("beta keeps running and takes its batch");
+                assert_eq!(took.key, beta, "beta takes its own batch");
+
+                ending
+                    .await
+                    .assured("a panicking check task fails its Shuttle execution");
+                let Some(StepDone::Stopped(stopped)) = steps.next_done().await else {
+                    panic!("an expiry reports the branches it stopped");
+                };
+                assert_eq!(stopped.branches.len(), 1, "the expiry stopped alpha alone");
+                finish_branch_stops(&context, &template, &mut instances, stopped);
+                assert!(
+                    !instances.contains_key(&alpha),
+                    "alpha leaves once it has stopped"
+                );
+                assert!(
+                    alpha_took.recv().await.is_none(),
+                    "alpha ended without taking the batch held for it"
+                );
+                assert_eq!(held.batch.key, alpha, "the held batch is alpha's own");
+            });
+        });
+    }
+
+    /// The supervisor waits for its steps in a select beside its other events, and drops that wait
+    /// whenever another event wins. Whenever each step ends relative to those events, every step a
+    /// unit started is reported exactly once, by the lane it ran in, and the unit is idle only once
+    /// both have reported.
+    #[test]
+    fn shuttle_a_steps_outcome_survives_every_dropped_wait_and_is_reported_once() {
+        nervix_model_harness::shuttle::check_interleavings(|| {
+            shuttle::future::block_on(async {
+                let mut steps = UnitSteps::new();
+                let (response, _checkpoint_answer) = oneshot::channel();
+                steps.start_unit_step(StepReach::WholeUnit, async move {
+                    nervix_primitives::task::consume_budget().await;
+                    StepDone::Checkpointed(Checkpointed {
+                        response,
+                        visited: Ok(()),
+                    })
+                });
+                steps.start_branch_step(StepReach::Branches, async {
+                    StepDone::Stopped(Stopped {
+                        cause: LeaveCause::Expired,
+                        branches: Vec::new(),
+                    })
+                });
+                let (events, mut event_rx) = mpsc::channel::<()>(1);
+                let sender = nervix_primitives::task::spawn(async move {
+                    for _ in 0..3 {
+                        if events.send(()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                let mut checkpointed = 0_u32;
+                let mut stopped = 0_u32;
+                while !steps.is_idle() {
+                    nervix_primitives::task::consume_budget().await;
+                    nervix_primitives::select! {
+                        done = steps.next_done() => match done {
+                            Some(StepDone::Checkpointed(_)) => {
+                                assert!(
+                                    !steps.unit_step_runs(),
+                                    "the checkpoint's lane frees as it reports"
+                                );
+                                checkpointed += 1;
+                            }
+                            Some(StepDone::Stopped(_)) => {
+                                assert!(
+                                    !steps.branch_step_runs(),
+                                    "the expiry's lane frees as it reports"
+                                );
+                                stopped += 1;
+                            }
+                            Some(_) | None => panic!("only the two started steps end"),
+                        },
+                        event = event_rx.recv() => drop(event),
+                    }
+                }
+                assert_eq!(
+                    (checkpointed, stopped),
+                    (1, 1),
+                    "each step is reported exactly once"
+                );
+                drop(event_rx);
+                sender
+                    .await
+                    .assured("a panicking check task fails its Shuttle execution");
+            });
+        });
+    }
+}
