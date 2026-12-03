@@ -340,12 +340,15 @@ outcomes. The host owns pool sharing, lease lifetimes and startup retries. A fai
 pool keeps its typed cause in the emitter's initialization report. See
 [Database Client Connection Pools](database-client-pools.md) for the operator-facing behavior.
 
-A lease is held for exactly as long as its emitter can use the client. If the driver needs help
-reaching the declared minimum, its connector supplies the maintenance work with its validated
-interval. The host starts that work once per shared client and cancels it on final release, before
-letting the task's resource mounts go. A client that cannot open gives its interest back and leaves
-nothing leased. The emitter's initialization reports the connector's own typed failure beneath
-`failed to open client '<name>'`. A later acquisition can open it again.
+The host registers an emitter's interest before waiting for the pool to open. A cancelled startup
+or a failed open releases that emitter's interest. An open failure keeps the connector's typed
+cause beneath `failed to open client '<name>'`, and a waiting or later emitter can attempt the open
+again. Each starting or running emitter keeps its own interest. The last release checks the count
+and removes the slot in one registry update, so an emitter that has already joined keeps the pool.
+
+If the driver needs help reaching the declared minimum, its connector supplies the maintenance
+work with its validated interval. The host starts that work once per shared client and cancels it
+when the last emitter leaves. The maintenance task keeps its resource mounts until it ends.
 
 ### Host test fixtures
 
