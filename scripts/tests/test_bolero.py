@@ -529,6 +529,7 @@ class InventoryTests(unittest.TestCase):
             "prometheus-sample-encoding",
             "prometheus-query-plan",
             "prometheus-refused-queries",
+            "mongodb-command-outcomes",
             "mongodb-write-answers",
             "mongodb-bson-mapping",
             "websocket-signaling-protobuf-values",
