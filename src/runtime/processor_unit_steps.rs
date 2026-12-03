@@ -367,6 +367,13 @@ pub(super) async fn stop_branches(
 }
 
 /// Starts a checkpoint's visit of every branch of the unit as a step.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "explicit checkpoint cadence captures the branch generation"
+    )
+)]
 pub(super) fn start_checkpoint(
     processor: &ModelName,
     instances: &ProcessorBranches,

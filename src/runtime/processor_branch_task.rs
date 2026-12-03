@@ -611,16 +611,12 @@ pub(super) async fn run_processor_node_runtime(
             && pending_build.is_none()
             && !steps.branch_step_runs()
             && !steps.visits_whole_unit()
-            && nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "an eviction to the branch limit starts once for the branches the limit leaves out",
-                begin_eviction(
-                    &restore_context,
-                    &template,
-                    max_branches,
-                    &mut instances,
-                    &mut steps
-                )
+            && begin_eviction(
+                &restore_context,
+                &template,
+                max_branches,
+                &mut instances,
+                &mut steps,
             )
         {
             if let Some(moves) = moves.as_mut() {
@@ -641,17 +637,13 @@ pub(super) async fn run_processor_node_runtime(
             && Instant::now() >= next_expiration_scan
         {
             if let Some(branch_ttl) = template.branch_ttl {
-                nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "an expiry scan starts once per scan interval for the branches it finds idle",
-                    begin_expiry(
-                        &restore_context,
-                        &template,
-                        now,
-                        branch_ttl,
-                        &mut instances,
-                        &mut steps
-                    )
+                begin_expiry(
+                    &restore_context,
+                    &template,
+                    now,
+                    branch_ttl,
+                    &mut instances,
+                    &mut steps,
                 );
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&instances);
@@ -1633,32 +1625,32 @@ enum UnitItem {
 
 /// Waits until the restore attempt in progress no longer waits for capacity; pending while no
 /// attempt is in progress.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "the processor task builds the branch lifetimes it restores while their opening \
-                  waits for capacity"
-    )
-)]
 async fn until_restore_progresses(attempt: &mut Option<ProcessorBranchRestoreAttempt>) {
     match attempt {
-        Some(attempt) => attempt.until_no_longer_waiting().await,
+        Some(attempt) => {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the processor task builds the branch lifetimes it restores while their opening \
+                 waits for capacity",
+                attempt.until_no_longer_waiting()
+            )
+            .await;
+        }
         None => std::future::pending().await,
     }
 }
 
 /// The end of the build a key's first batch waits for; pending while no build waits.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        lifecycle,
-        reason = "a key's first batch waits for the build of its branch once"
-    )
-)]
 async fn until_built(pending: &mut Option<PendingBranchBuild>) -> Option<NewBranchBuild> {
     match pending {
-        Some(pending) => pending.ended().await,
+        Some(pending) => {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a key's first batch waits for the build of its branch once",
+                pending.ended()
+            )
+            .await
+        }
         None => std::future::pending().await,
     }
 }
