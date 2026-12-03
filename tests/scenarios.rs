@@ -41014,7 +41014,7 @@ async fn run_dependency_lifecycle_helper(scope: String) -> SuiteOutcome {
     let mut starts = Vec::with_capacity(DEPENDENCY_LIFECYCLE_CONTAINERS);
     for index in 0..DEPENDENCY_LIFECYCLE_CONTAINERS {
         let container_scope = format!("{scope}-{index}");
-        starts.push(tokio::spawn(async move {
+        starts.push(nervix_primitives::task::spawn(async move {
             let mut environment =
                 DependencyEnvironment::new(container_scope, ContainerMode::Ephemeral);
             environment
