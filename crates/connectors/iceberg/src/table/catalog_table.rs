@@ -1,4 +1,4 @@
-//! The catalog table an Iceberg emitter opens, and what a catalog that does not hold it lacks.
+//! The catalog table an Iceberg emitter loads, and what a catalog that does not hold it lacks.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -6,10 +6,14 @@
 //!   catalog that holds no namespace of that name, or no table of that name in a namespace it
 //!   holds, as the missing external entity an operator provisions. Any other catalog failure leaves
 //!   the emitter uninitialized, with the catalog's error beneath.
-//! - **Depends on.** The `iceberg` crate's catalog interface and errors, the connector contract's
-//!   open failures, the vocabulary's catalog names, and `error-stack`.
+//! - **Depends on.** The `iceberg` crate's catalog interface, identifiers and errors, the connector
+//!   contract's open failures, the vocabulary's connector name and catalog names, `error-stack`,
+//!   `meticulous` and `thiserror`.
 //! - **Must not know.** Staging, commits, acknowledgements, host scheduling or the policy that
 //!   retries transport acquisition.
+//!
+//! The emitter's first resume loads the table, and so does every resume after one that failed,
+//! until a resume succeeds.
 //!
 //! Nervix creates nothing in a catalog. A REST catalog answers the load of a table whose namespace
 //! does not exist exactly as it answers the load of a table that does not exist, with
