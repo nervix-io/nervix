@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a branch
-//!   a step is changing, and of the branches an expiry or an eviction selects or passes over.
+//! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a
+//!   branch a step is changing, and of the branches an expiry or an eviction selects or passes
+//!   over.
 //! - **Depends on.** The production step owner, the processor dispatch path and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -20,7 +21,6 @@ use nervix_primitives::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
-use nervix_recovery::{Discarded as _, NoReceiver as _};
 
 use super::*;
 use crate::{
@@ -68,18 +68,9 @@ fn held_branch() -> HeldBranch {
     let task = nervix_primitives::task::spawn(async move {
         loop {
             nervix_primitives::task::consume_budget().await;
+            // Commands come before input, as a branch task serves them.
             nervix_primitives::select! {
-                input = input_rx.recv() => {
-                    let Some(input) = input else {
-                        return;
-                    };
-                    let ProcessorBranchInput { batch, work, .. } = input;
-                    drop(work);
-                    took_tx
-                        .send(batch)
-                        .await
-                        .means_peer_left("test observer of a branch's input");
-                }
+                biased;
                 command = command_rx.recv() => {
                     let Some(command) = command else {
                         return;
@@ -94,6 +85,17 @@ fn held_branch() -> HeldBranch {
                         "a stopped test branch ends once the test lets it or no longer holds it",
                     );
                     return;
+                }
+                input = input_rx.recv() => {
+                    let Some(input) = input else {
+                        return;
+                    };
+                    let ProcessorBranchInput { batch, work, .. } = input;
+                    drop(work);
+                    took_tx
+                        .send(batch)
+                        .await
+                        .means_peer_left("test observer of a branch's input");
                 }
             }
         }
@@ -701,9 +703,13 @@ mod shuttle_checks {
                 });
                 let mut checkpointed = 0_u32;
                 let mut stopped = 0_u32;
+                // The loop stops waiting for events once their sender has gone, so it never spins
+                // on a closed channel while a step still has to run.
+                let mut events_open = true;
                 while !steps.is_idle() {
                     nervix_primitives::task::consume_budget().await;
                     nervix_primitives::select! {
+                        biased;
                         done = steps.next_done() => match done {
                             Some(StepDone::Checkpointed(_)) => {
                                 assert!(
@@ -721,7 +727,7 @@ mod shuttle_checks {
                             }
                             Some(_) | None => panic!("only the two started steps end"),
                         },
-                        event = event_rx.recv() => drop(event),
+                        event = event_rx.recv(), if events_open => events_open = event.is_some(),
                     }
                 }
                 assert_eq!(

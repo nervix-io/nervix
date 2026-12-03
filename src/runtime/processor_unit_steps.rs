@@ -250,7 +250,10 @@ impl UnitSteps {
     /// itself.
     pub(super) async fn next_done(&mut self) -> Option<StepDone> {
         let Self { unit, branches } = self;
+        // Each lane reports its step once, so a fixed order starves neither and draws no random
+        // choice.
         let (lane, ended) = nervix_primitives::select! {
+            biased;
             ended = RunningStep::ended(unit) => (Lane::Unit, ended),
             ended = RunningStep::ended(branches) => (Lane::Branches, ended),
         };
