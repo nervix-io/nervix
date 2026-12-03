@@ -1083,8 +1083,9 @@ and Nervix does not subdivide such a batch to look for a member to blame; use a 
 `MAX MESSAGES`, or no batching, where per-record attribution matters.
 
 One payload is one publish. Its confirmation delivers every member, and a destination's rejection
-of it rejects every member with one shared error reference. `ACK PARALLEL MAX <n>` therefore counts
-payloads, not records. `nervix_messages_total` keeps counting source records.
+of it rejects every member with one shared error reference, unless the emitter divides it, as an
+OTEL emitter divides an Export request of several records its receiver refused as a whole.
+`ACK PARALLEL MAX <n>` therefore counts payloads, not records. `nervix_messages_total` keeps counting source records.
 
 A payload whose outcome the emitter did not learn — the destination failed, stopped answering, or
 its confirmation timed out — is retained exactly as it was written. The retry, or a force flush or
@@ -3293,6 +3294,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
@@ -3341,6 +3343,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
@@ -3390,6 +3393,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB are refused. |
@@ -3549,17 +3553,29 @@ already answered, never sends them again, and never regroups the kept records wi
 arrived later. A receiver therefore sees a duplicate only as a repeat of a request it may already
 hold.
 
-Connection failures, timeouts, lost responses, HTTP `429` and `5xx`, gRPC `RESOURCE_EXHAUSTED`, and
-the gRPC codes the OTLP specification lists as retryable — `CANCELLED`, `DEADLINE_EXCEEDED`,
+Connection failures, timeouts, lost responses, HTTP `429` and `5xx`, and the gRPC codes the OTLP
+specification lets a client retry — `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`,
 `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and `DATA_LOSS` — retry with backpressure.
 `Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. Bad IDs, enum strings,
 severity values, numeric ranges, or histogram shapes reject only the affected record through the
-error arms. HTTP `400` and gRPC `INVALID_ARGUMENT` reject every record in that request without
-retry, with one shared error reference. Any other HTTP status or gRPC code the receiver answers with
-means the endpoint cannot accept the export as configured: Nervix does not retry it, and the
-emitter's unresolved records follow the error arms as errors of the `publish` operation. HTTP
-`413 Payload Too Large` is such an answer, so a request the receiver finds too large is neither
-retried nor divided further; declare `BATCH` with a `MAX SIZE` within the receiver's limit. OTLP
+error arms.
+
+HTTP `400` and gRPC `INVALID_ARGUMENT` refuse what the request carries. A request of one record
+rejects it: the record follows the error arms as a `refused` error of the `publish` operation, with
+the status as `error.external_code`. The receiver's answer to a request of several records names
+none of them, so Nervix sends the records again one at a time, at once and ahead of the requests
+after it, each with the request's resource, scope and observed timestamp. Only a record the
+receiver refuses on its own is rejected; the others are delivered.
+
+HTTP `401`, `403` and `404`, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND` and
+`UNIMPLEMENTED`, and any other status that is neither a server error nor named above refuse the
+client as it is configured. Nervix keeps the records and does not hand them to the error arms:
+`DESCRIBE EMITTER` reports `misconfigured:` with the status, and each retry waits the retry
+policy's `MAX`, until the receiver takes the request or `GIVE UP AFTER` passes. HTTP
+`413 Payload Too Large` for a request of one record rejects that record as `destination_limit`. For
+a request of several records it is such a misconfiguration, and its reason names the emitter's
+`BATCH MAX SIZE`: declare `BATCH` with a `MAX SIZE` the receiver takes. gRPC has no such status; a
+gRPC receiver answers an oversized message with `RESOURCE_EXHAUSTED`, which retries. OTLP
 `partial_success` cannot be retried safely: Nervix acknowledges every record and logs a warning, so
 records rejected by the receiver in that response are lost.
 For a local conversion failure, the rejected record identifies its `otel.<key>` field and gives a

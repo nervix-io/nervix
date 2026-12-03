@@ -240,6 +240,11 @@ pub(in crate::runtime) enum EmitterRuntimeError {
         batch_index: usize,
         violation: RowPreparationViolation,
     },
+    #[error("emitter connector broke its division of record {record}: {violation}")]
+    RowRequestDivision {
+        record: usize,
+        violation: RowRequestDivisionViolation,
+    },
     #[error("fault injector failed emitter publish")]
     FaultInjected,
     #[error("emitter shutdown while stalled")]
@@ -313,6 +318,7 @@ impl EmitterRuntimeError {
             | Self::UnknownEmitterRecord { .. }
             | Self::EmitterRecordAnsweredTwice { .. }
             | Self::RowPreparation { .. }
+            | Self::RowRequestDivision { .. }
             | Self::InvalidConnectorConfig
             | Self::InitializeConnector
             | Self::CloseConnector
@@ -392,6 +398,7 @@ impl EmitterRuntimeError {
             | Self::UnknownEmitterRecord { .. }
             | Self::EmitterRecordAnsweredTwice { .. }
             | Self::RowPreparation { .. }
+            | Self::RowRequestDivision { .. }
             | Self::FlushTiming
             | Self::RetryTiming
             | Self::BuildPublishBatch

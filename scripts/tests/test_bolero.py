@@ -533,6 +533,8 @@ class InventoryTests(unittest.TestCase):
             "websocket-signaling-protobuf-malformed",
             "websocket-signaling-plans",
             "otel-hex-ids",
+            "otel-status-outcomes",
+            "otel-request-division",
             "models-header-pairs",
             "models-otel-mappings",
             "console-label-drafts",

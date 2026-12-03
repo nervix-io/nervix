@@ -2631,10 +2631,15 @@ undoes the documents the server applied, so the retry carries only the rest. An 
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
-retries, whatever code tonic reports for it. An answered status other than `INVALID_ARGUMENT`,
-`RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
-failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
-`misconfigured:` line.
+retries, whatever code tonic reports for it. An answered status, over either OTLP transport, takes
+the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
+nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
+the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
+EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
+record with the status as its code, a `destination_limit` one for `413`. A refusal of a request of
+several records names none of them, so the emitter divides the request into one request for each
+record, and only a record the receiver refuses alone is rejected; a `413` for several records is
+instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
 
 The Sentry emitter classifies an answer that did not take its envelope once, where its status still
 has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity

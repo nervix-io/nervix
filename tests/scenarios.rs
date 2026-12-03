@@ -2997,6 +2997,12 @@ enum OtlpAnswer {
     /// HTTP `403`, or gRPC `PERMISSION_DENIED`: the receiver refuses this client as it is
     /// configured, which no retry of the same request changes until the receiver is repaired.
     Forbidden,
+    /// HTTP `401`, or gRPC `UNAUTHENTICATED`: the receiver refuses the client's credentials, which
+    /// no retry of the same request changes until they are repaired.
+    Unauthenticated,
+    /// HTTP `413`, or gRPC `RESOURCE_EXHAUSTED`, which a gRPC server answers a message larger than
+    /// it reads with: the request is larger than the receiver takes.
+    TooLarge,
     /// The receiver reads the whole request, then closes the connection without answering.
     LoseResponse,
     /// The receiver reads the whole request, then answers nothing until the client gives up.
@@ -3012,13 +3018,16 @@ impl FromStr for OtlpAnswer {
             "reject" => Ok(Self::Reject),
             "unavailable" => Ok(Self::Unavailable),
             "forbidden" => Ok(Self::Forbidden),
+            "unauthenticated" => Ok(Self::Unauthenticated),
+            "too large" => Ok(Self::TooLarge),
             "lose response" => Ok(Self::LoseResponse),
             "hold response" => Ok(Self::HoldResponse),
             other => match other.strip_prefix("slow down ") {
                 Some(wait) => Self::slow_down(wait),
                 None => Err(format!(
                     "unknown OTLP receiver answer '{other}'; expected accept, reject, \
-                     unavailable, slow down <wait>, forbidden, lose response, or hold response"
+                     unavailable, slow down <wait>, forbidden, unauthenticated, too large, lose \
+                     response, or hold response"
                 )),
             },
         }
@@ -3049,6 +3058,8 @@ impl OtlpAnswer {
                 format!("respond 503; header Retry-After: {}", wait.as_secs())
             }
             Self::Forbidden => "respond 403".to_string(),
+            Self::Unauthenticated => "respond 401".to_string(),
+            Self::TooLarge => "respond 413".to_string(),
             Self::LoseResponse => "lose response".to_string(),
             Self::HoldResponse => "hold response".to_string(),
         };
@@ -3068,6 +3079,8 @@ impl OtlpAnswer {
                 wait,
             },
             Self::Forbidden => GrpcAnswer::Status(tonic::Code::PermissionDenied),
+            Self::Unauthenticated => GrpcAnswer::Status(tonic::Code::Unauthenticated),
+            Self::TooLarge => GrpcAnswer::Status(tonic::Code::ResourceExhausted),
             Self::LoseResponse => GrpcAnswer::LoseResponse,
             Self::HoldResponse => GrpcAnswer::HoldResponse,
         }
@@ -3237,7 +3250,8 @@ async fn given_otlp_receiver_is_running(world: &mut ScenarioWorld, name: String,
 
 /// Each line is one answer, taken by the next Export request in order: `accept`, `reject`,
 /// `unavailable`, `slow down <wait>` with a wait of whole seconds such as `1h`, `forbidden`,
-/// `lose response`, or `hold response`. Requests beyond the script are accepted.
+/// `unauthenticated`, `too large`, `lose response`, or `hold response`. Requests beyond the script
+/// are accepted.
 #[given(expr = "OTLP receiver {string} answers with")]
 async fn given_otlp_receiver_answers_with(
     world: &mut ScenarioWorld,
@@ -3434,6 +3448,122 @@ async fn then_otlp_receiver_captured_these_log_export_requests(
     assert_eq!(
         received, expected,
         "OTLP receiver '{name}' captured other log export requests:\n{listing}"
+    );
+}
+
+/// Decodes every captured request as the logs, traces or metrics Export request its path names and
+/// compares how many records each carries, in order, with one docstring line per request: its log
+/// records, its spans, or the data points of its one metric. Every request must carry exactly one
+/// resource and one scope.
+#[then(expr = "OTLP receiver {string} captured export requests carrying these numbers of records")]
+async fn then_otlp_receiver_captured_export_requests_carrying_record_counts(
+    world: &mut ScenarioWorld,
+    name: String,
+    #[step] step: &Step,
+) {
+    use opentelemetry_proto::tonic::{
+        collector::{
+            logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+            trace::v1::ExportTraceServiceRequest,
+        },
+        metrics::v1::metric,
+    };
+    use otel_prost::Message as _;
+
+    let mut expected = Vec::new();
+    for line in docstring(step)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        match line.parse::<usize>() {
+            Ok(records) => expected.push(records),
+            Err(error) => panic!("'{line}' is not a number of records: {error}"),
+        }
+    }
+    let captured = captured_exports(world, &name);
+    let mut listing = String::new();
+    for export in &captured {
+        listing.push_str(&format!("{export}\n---\n"));
+    }
+    let mut received = Vec::with_capacity(captured.len());
+    for (index, export) in captured.iter().enumerate() {
+        let position = index + 1;
+        let protobuf = export.protobuf();
+        let not_one = |what: &str, count: usize| -> String {
+            format!("OTLP receiver '{name}' request {position} carries {count} {what}, not one")
+        };
+        let records = match export.path() {
+            "/v1/logs" | "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => {
+                let request =
+                    ExportLogsServiceRequest::decode(protobuf.as_slice()).unwrap_or_else(|error| {
+                        panic!(
+                            "OTLP receiver '{name}' request {position} is not a logs Export \
+                             request: {error}\n{export}"
+                        )
+                    });
+                let [resource] = request.resource_logs.as_slice() else {
+                    panic!("{}", not_one("resources", request.resource_logs.len()));
+                };
+                let [scope] = resource.scope_logs.as_slice() else {
+                    panic!("{}", not_one("scopes", resource.scope_logs.len()));
+                };
+                scope.log_records.len()
+            }
+            "/v1/traces" | "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => {
+                let request = ExportTraceServiceRequest::decode(protobuf.as_slice())
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "OTLP receiver '{name}' request {position} is not a traces Export \
+                             request: {error}\n{export}"
+                        )
+                    });
+                let [resource] = request.resource_spans.as_slice() else {
+                    panic!("{}", not_one("resources", request.resource_spans.len()));
+                };
+                let [scope] = resource.scope_spans.as_slice() else {
+                    panic!("{}", not_one("scopes", resource.scope_spans.len()));
+                };
+                scope.spans.len()
+            }
+            "/v1/metrics" | "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => {
+                let request = ExportMetricsServiceRequest::decode(protobuf.as_slice())
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "OTLP receiver '{name}' request {position} is not a metrics Export \
+                             request: {error}\n{export}"
+                        )
+                    });
+                let [resource] = request.resource_metrics.as_slice() else {
+                    panic!("{}", not_one("resources", request.resource_metrics.len()));
+                };
+                let [scope] = resource.scope_metrics.as_slice() else {
+                    panic!("{}", not_one("scopes", resource.scope_metrics.len()));
+                };
+                let [metric] = scope.metrics.as_slice() else {
+                    panic!("{}", not_one("metrics", scope.metrics.len()));
+                };
+                match &metric.data {
+                    Some(metric::Data::Gauge(gauge)) => gauge.data_points.len(),
+                    Some(metric::Data::Sum(sum)) => sum.data_points.len(),
+                    Some(metric::Data::Histogram(histogram)) => histogram.data_points.len(),
+                    other => panic!(
+                        "OTLP receiver '{name}' request {position} carries metric data an OTEL \
+                         emitter does not write: {other:?}"
+                    ),
+                }
+            }
+            other => panic!(
+                "OTLP receiver '{name}' request {position} went to {other}, which is no OTLP \
+                 Export request:\n{export}"
+            ),
+        };
+        received.push(records);
+    }
+    assert_eq!(
+        received, expected,
+        "OTLP receiver '{name}' captured export requests carrying other numbers of \
+         records:\n{listing}"
     );
 }
 
