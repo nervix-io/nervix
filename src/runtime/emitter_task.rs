@@ -26,11 +26,8 @@
 
 use error_stack::{AttachmentKind, FrameKind, ResultExt as _};
 use nervix_connector::{
-    EmitterBoundedExecution, EmitterEventReporter, EmitterFinish, EmitterFinishError,
-    EmitterGeneralErrorHandler, EmitterHost, EmitterNameResolution, EmitterOutwardTls,
-    EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterStagingDirectory,
-    EmitterTaskEnd, EmitterTransientErrorStatus, EntityVerificationError, HostServiceError,
-    MissingExternalEntity, OutwardTlsPolicy, PooledClient, PooledClientLease,
+    EmitterFinish, EmitterFinishError, EmitterHost, EntityVerificationError, HostServiceError,
+    MissingExternalEntity, PooledClient, PooledClientLease,
     physical_time::{PhysicalDeadline, actual_utc_now},
 };
 use nervix_models::{DiscardedWorkKind, ExternalErrorCode};
@@ -55,6 +52,8 @@ const EMITTER_COMMAND_CAPACITY: usize = 4;
 #[path = "emitter_branch_retention.rs"]
 pub(super) mod branch_retention;
 use branch_retention::EmitterBranchRetention;
+
+mod host_services;
 
 pub(in crate::runtime) struct EmitterTask;
 
@@ -617,204 +616,6 @@ impl EmitterConnectorContext {
                     "failed to parse emitter flush policy"
                 );
                 None
-            }
-        }
-    }
-}
-
-impl EmitterRecordAcknowledgementServices for AckSet {
-    fn acknowledge(&self) {
-        self.ack_success();
-    }
-
-    fn keep_alive(&self) {
-        self.ack_alive();
-    }
-
-    fn reject(&self, reason: String) {
-        self.no_ack(reason);
-    }
-
-    fn is_empty(&self) -> bool {
-        AckSet::is_empty(self)
-    }
-}
-
-impl EmitterConnectorContext {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(recurring, reason = "the retained client publishes its own retry")
-    )]
-    fn record_connector_retry(
-        &self,
-        reason: String,
-        retry_after: Duration,
-        kind: EmitterRetryKind,
-    ) {
-        self.status.fail_connector(
-            reason,
-            Some(EmitterRetryStatus {
-                kind,
-                reconnect: RuntimeReconnectStatus {
-                    backoff: retry_after,
-                    retry_at: Instant::now() + retry_after,
-                },
-                give_up_at: None,
-            }),
-        );
-    }
-}
-
-impl EmitterTransientErrorStatus for EmitterConnectorContext {
-    fn record_transient_error(&self, reason: String, retry_after: Duration) {
-        self.record_connector_retry(reason, retry_after, EmitterRetryKind::Infrastructure);
-    }
-
-    fn record_misconfiguration(
-        &self,
-        reason: String,
-        retry_after: Duration,
-    ) -> error_stack::Result<(), HostServiceError> {
-        self.record_connector_retry(reason, retry_after, EmitterRetryKind::Misconfigured);
-        self.interactions
-            .begin_open()
-            .finish(EmitterOpenOutcome::Misconfigured);
-        Ok(())
-    }
-
-    fn clear_transient_error(&self) {
-        self.status.clear_connector();
-    }
-}
-
-impl nervix_connector::EmitterReadiness for EmitterConnectorContext {
-    fn mark_ready(&self) {
-        self.readiness.store(true, Ordering::Relaxed);
-    }
-
-    fn mark_unready(&self) {
-        self.readiness.store(false, Ordering::Relaxed);
-    }
-}
-
-impl EmitterEventReporter for EmitterConnectorContext {
-    fn report_error(&self, message: String) {
-        self.runtime.events().report_error(format!(
-            "emitter error for emitter '{}' in domain '{}': {message}",
-            self.emitter.as_str(),
-            self.domain.as_str(),
-        ));
-    }
-}
-
-impl EmitterStagingDirectory for EmitterConnectorContext {
-    fn staging_directory(&self) -> PathBuf {
-        self.runtime.temp_dir().to_path_buf()
-    }
-}
-
-impl nervix_connector::ConnectorEventProvider for EmitterConnectorContext {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "connector construction borrows its retained interaction children"
-        )
-    )]
-    fn event_counter(
-        &self,
-        event: nervix_models::ConnectorEvent,
-    ) -> error_stack::Result<
-        nervix_connector::ConnectorEventCounter,
-        nervix_connector::UndeclaredConnectorEvent,
-    > {
-        self.interactions.event_counter(event)
-    }
-}
-
-impl nervix_connector::EmitterPayloadObserver for EmitterConnectorContext {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "records native measurements through the retained metric handle"
-        )
-    )]
-    fn record_prepared_payload(&self, measurement: nervix_connector::EmitterPayloadMeasurement) {
-        self.interactions.record_payload(
-            measurement.source_messages,
-            measurement.encoded_bytes,
-            measurement.prepared_bytes,
-        );
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "records native subdivisions without resolving labels"
-        )
-    )]
-    fn record_payload_subdivisions(&self, subdivisions: u64) {
-        self.interactions.record_splits(subdivisions);
-    }
-}
-
-impl EmitterBoundedExecution for EmitterConnectorContext {
-    fn executor(&self) -> Executor {
-        self.runtime.executor().clone()
-    }
-}
-
-impl EmitterNameResolution for EmitterConnectorContext {
-    fn dns(&self) -> Option<DnsResolver> {
-        self.runtime.dns().cloned()
-    }
-}
-
-impl EmitterOutwardTls for EmitterConnectorContext {
-    fn tls_policy(&self) -> OutwardTlsPolicy {
-        self.runtime.outward_tls().clone()
-    }
-}
-
-impl EmitterTaskEnd for EmitterConnectorContext {
-    fn cancellation(&self) -> CancellationToken {
-        self.task_end.clone()
-    }
-}
-
-impl EmitterGeneralErrorHandler for EmitterConnectorContext {
-    fn handle_general_error(
-        &self,
-        acks: &EmitterRecordAcknowledgements,
-        class: MessageErrorClass,
-        reason: String,
-    ) {
-        match self.general_error_policy {
-            GeneralErrorPolicy::Ignore => acks.acknowledge(),
-            GeneralErrorPolicy::Log => {
-                let report = format!(
-                    "emitter '{}' general error in domain '{}': {}",
-                    self.emitter.as_str(),
-                    self.domain.as_str(),
-                    reason
-                );
-                self.runtime.events().report_node_error(
-                    report.clone(),
-                    ReportedError {
-                        class,
-                        node: NodeRef::new(ModelKind::Emitter, self.emitter.clone()),
-                    },
-                );
-                warn!(
-                    domain = self.domain.as_str(),
-                    emitter = self.emitter.as_str(),
-                    error_class = class.as_str(),
-                    reason = %reason,
-                    "runtime node handled general error"
-                );
-                acks.reject(report);
             }
         }
     }
