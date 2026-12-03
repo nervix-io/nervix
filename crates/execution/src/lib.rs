@@ -100,7 +100,10 @@ pub use crate::{
     blocking_capacity::{BlockingCapacity, ConnectorBlockingPermits},
     cancellation::{Cancellation, Cancelled},
     capacity_waits::CapacityWaits,
-    executor::{ADMISSION_TOKEN_BYTES, ExecutionFailure, Executor, ExecutorSnapshot},
+    executor::{
+        ADMISSION_TOKEN_BYTES, DeferredBlockingCleanup, ExecutionFailure, Executor,
+        ExecutorSnapshot,
+    },
     growing::Attempt,
     limits::{
         CpuClass, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,

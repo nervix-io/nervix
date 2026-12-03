@@ -23,10 +23,6 @@
 //! - **Must not know.** Models or Plexus, how a name is looked up, the cadence the host publishes
 //!   on or what it makes of a failed write, how a host shows or measures a wait, relays, branches,
 //!   schedules, registry state, placement, or another connector implementation.
-//!
-//! Current boundary violation: the client's last handle deletes its private
-//! identity file with a synchronous file deletion on the asynchronous task that lets it go, where
-//! the node's bounded executor owns blocking work.
 
 #![cfg_attr(
     nervix_lint,
@@ -93,10 +89,12 @@ use nervix_models::{
     MongoDbCollectionName, Timestamp,
 };
 use nervix_primitives::{sync::Arc, time::Instant};
-use tempfile::NamedTempFile;
 use tracing::{debug, trace};
 
-use crate::{offline_config::MongoDbClientConfiguration, tls_identity::PreparedMongoDbClient};
+use crate::{
+    offline_config::MongoDbClientConfiguration,
+    tls_identity::{MongoDbIdentity, PreparedMongoDbClient},
+};
 
 const MONGODB: &str = "mongodb";
 const COLLECTION: &str = "collection";
@@ -139,9 +137,9 @@ pub struct MongoDbClient(Arc<MongoDbClientInner>);
 
 struct MongoDbClientInner {
     driver: DriverClient,
-    /// Every client handle retains this client's private combined identity file; its final drop
-    /// removes the file together with the native client.
-    _identity: Option<NamedTempFile>,
+    /// Every handle retains the private combined identity. The final drop releases it for
+    /// removal through the node's executor.
+    _identity: Option<MongoDbIdentity>,
 }
 
 /// The node's shared client is the pooled client of a MongoDB `CLIENT`, which the host opens once

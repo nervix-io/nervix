@@ -3727,10 +3727,12 @@ options, and refuses explicit files with `tls=false`. Runtime preparation stream
 parts into a private combined PEM as an ordinary blocking call through the node's bounded executor,
 preserving typed I/O causes. Native client construction is another such call: the driver
 synchronously reads TLS files and parses PEM there, before its asynchronous validation ping. Each
-job is charged before it runs, the construction for its prepared envelope; driver-owned TLS,
-client and pool allocations retain their driver contract. The shared client owns that file
-through its last clone; its final drop deletes the file synchronously, on the asynchronous task
-that drops it.
+job is charged before it runs, the construction for its prepared envelope. Driver-owned TLS,
+client and pool allocations retain their driver contract. The shared client owns the file
+through its last clone. The final drop releases it for an ordinary blocking deletion through the
+executor. The connector registers the cleanup before writing the file, so a failed or cancelled
+open also gives it back to the executor. Terminal node teardown waits for these cleanups after
+stopping the graph tasks and before closing the executor.
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
@@ -4617,9 +4619,7 @@ scheduled, so a capped hint reads shorter there.
   `connectTimeoutMS` ends, server selection, which its `serverSelectionTimeoutMS` ends, and the
   handshake, a pool wait, collection verification and a write, which have no overall command
   deadline. MongoDB can recreate a collection dropped after verification when it accepts an insert
-  or upsert. Where the connector still departs from the contract, the client's last handle deletes its
-  identity file with a synchronous file deletion on the asynchronous task that lets it go, rather
-  than through the [node's bounded executor](#blocking-work-and-the-nodes-executor).
+  or upsert.
   [MongoDB emission](./emitters.md#mongodb) defines the public behavior.
 - **Redis Pub/Sub.** `REDIS PUBSUB` is an ingestor and an emitter in one crate. They share the owner
   that opens every connection of a client, which [DNS for Redis](#dns-for-redis) describes, and no

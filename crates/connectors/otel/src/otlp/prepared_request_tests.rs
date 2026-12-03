@@ -9,6 +9,7 @@ use nervix_connector::{
     RowRequestOutcomeParts,
 };
 use nervix_models::{ConnectorOutcome, ExternalErrorCode, RejectedErrorClass};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
 use otel_tonic::Code as GrpcCode;
 use reqwest::StatusCode;
 
@@ -294,6 +295,12 @@ async fn preparation_halves_a_candidate_above_max_size_and_refuses_an_oversized_
         refused.error.operation,
         nervix_models::MessageErrorOperation::Encode
     );
+    assert!(
+        refused
+            .error
+            .message
+            .starts_with("OTEL export request of one row")
+    );
     let limit = pair_size - 1;
     assert!(
         refused
@@ -330,6 +337,97 @@ async fn preparation_refuses_a_record_whose_values_are_invalid_and_carries_the_r
         refused.error.class,
         nervix_models::RejectedErrorClass::Validation
     );
+    let fields: Vec<_> = refused.error.fields.iter().map(FieldPath::as_str).collect();
+    assert_eq!(fields, ["otel.body"]);
+}
+
+#[nervix_primitives::test]
+async fn numeric_metrics_require_a_start_time_only_for_delta_sums() {
+    let time: ArrayRef = StdArc::new(TimestampNanosecondArray::from(vec![10, 20]));
+    let start_time: ArrayRef = StdArc::new(TimestampNanosecondArray::from(vec![Some(5), None]));
+    let values: ArrayRef = StdArc::new(Int64Array::from(vec![3, 7]));
+    let batch = RecordBatch::try_from_iter([
+        ("time", time),
+        ("start_time", start_time),
+        ("value", values),
+    ])
+    .assured("each mapped column has two rows");
+    let value_columns = [
+        ("time".to_owned(), 0),
+        ("start_time".to_owned(), 1),
+        ("value".to_owned(), 2),
+    ]
+    .into_iter()
+    .collect();
+    let mapped = OtelMappedBatch {
+        batch: &batch,
+        value_columns: &value_columns,
+        attributes: &[],
+        attribute_offset: batch.num_columns(),
+    };
+    let carrier = MappedEmitterCarrier {
+        batch_index: 3,
+        batch: &batch,
+        selected_rows: &[0, 1],
+        occurred_at: Timestamp::from_unix_nanos(42),
+        acknowledgements: None,
+    };
+    for aggregation in [
+        None,
+        Some(OtelAggregationTemporality::Cumulative),
+        Some(OtelAggregationTemporality::Delta),
+    ] {
+        let kind = match aggregation {
+            None => OtelMetricKind::Gauge,
+            Some(temporality) => OtelMetricKind::Sum {
+                monotonic: true,
+                temporality,
+            },
+        };
+        let mut positions = Vec::new();
+        let mut rejected = Vec::new();
+        let metric = OtelMetric {
+            kind,
+            ..entity_metric()
+        };
+        let exported = mapped
+            .metric(&metric, &carrier, &mut positions, &mut rejected)
+            .await;
+        let points = match (aggregation, exported.data) {
+            (None, Some(metric::Data::Gauge(gauge))) => gauge.data_points,
+            (Some(temporality), Some(metric::Data::Sum(sum))) => {
+                let expected = match temporality {
+                    OtelAggregationTemporality::Cumulative => AggregationTemporality::Cumulative,
+                    OtelAggregationTemporality::Delta => AggregationTemporality::Delta,
+                };
+                assert_eq!(sum.aggregation_temporality, i32::from(expected));
+                assert!(sum.is_monotonic);
+                sum.data_points
+            }
+            other => panic!("unexpected metric data for the selected aggregation: {other:?}"),
+        };
+        assert_eq!(points[0].time_unix_nano, 10);
+        assert_eq!(points[0].start_time_unix_nano, 5);
+        assert_eq!(points[0].value, Some(number_data_point::Value::AsInt(3)));
+        if aggregation == Some(OtelAggregationTemporality::Delta) {
+            assert_eq!(points.len(), 1);
+            assert_eq!(positions, [position(0)]);
+            let [refused] = rejected.as_slice() else {
+                panic!("only the point without a start time is refused");
+            };
+            assert_eq!(refused.id, position(1));
+            assert_eq!(refused.error.class, RejectedErrorClass::Validation);
+            let fields: Vec<_> = refused.error.fields.iter().map(FieldPath::as_str).collect();
+            assert_eq!(fields, ["otel.start_time"]);
+        } else {
+            assert!(rejected.is_empty());
+            assert_eq!(positions, [position(0), position(1)]);
+            assert_eq!(points.len(), 2);
+            assert_eq!(points[1].time_unix_nano, 20);
+            assert_eq!(points[1].start_time_unix_nano, 0);
+            assert_eq!(points[1].value, Some(number_data_point::Value::AsInt(7)));
+        }
+    }
 }
 
 /// One HTTP request the test receiver read.
