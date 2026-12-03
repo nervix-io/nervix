@@ -114,6 +114,15 @@ impl KafkaMockBroker {
             .map_err(io::Error::other)
     }
 
+    /// Advertises Produce versions the mock supports during a leader outage. Call before clients
+    /// connect, so they negotiate a version the fixture can serve while its topic has no leader.
+    pub(crate) fn support_leader_outages(&self) -> io::Result<()> {
+        // The mock's current-leader response field in Produce v10 assumes it has a leader.
+        self.cluster()?
+            .apiversion(RDKafkaApiKey::Produce, Some(0), Some(9))
+            .map_err(io::Error::other)
+    }
+
     /// Leaves `topic` without a leader until it regains one. A producer keeps what it holds for the
     /// topic meanwhile, and the broker's other topics go on.
     pub(crate) fn lose_leader(&self, topic: &str) -> io::Result<()> {

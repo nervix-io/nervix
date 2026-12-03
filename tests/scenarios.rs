@@ -30692,6 +30692,16 @@ fn given_mock_kafka_broker_holds_answers(world: &mut ScenarioWorld) {
         .assured("the mock broker holds its answers");
 }
 
+#[given("the mock Kafka broker supports a temporary leader outage")]
+fn given_mock_kafka_broker_supports_a_leader_outage(world: &mut ScenarioWorld) {
+    world
+        .kafka_mock_broker
+        .as_ref()
+        .assured("the scenario starts its mock broker before configuring a leader outage")
+        .support_leader_outages()
+        .assured("the mock broker supports the fixture's Produce versions");
+}
+
 #[when("the mock Kafka broker releases its answers")]
 fn when_mock_kafka_broker_releases_answers(world: &mut ScenarioWorld) {
     world

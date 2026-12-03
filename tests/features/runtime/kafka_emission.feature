@@ -864,6 +864,7 @@ Feature: Kafka emission
   @emitter_finish_threads
   Scenario: Kafka emitters whose stop waits for their broker hold up nothing else on their node
     Given a mock Kafka broker serves topic "waiting_out_{{test_id}}"
+    And the mock Kafka broker supports a temporary leader outage
     And the mock Kafka broker also serves topic "flowing_out_{{test_id}}"
     And mock Kafka topic "flowing_out_{{test_id}}" is observed
     And a nervix-server process is started with these command-line options
