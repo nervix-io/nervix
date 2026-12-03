@@ -22,11 +22,11 @@
 )]
 
 use error_stack::ResultExt as _;
-use futures_util::future::Either;
 use nervix_interconnect::{RelayGrantRefusal, RelaySendProgress, TransportError};
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
+    relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
     remote_ack_owner::RecordStorage,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
@@ -194,6 +194,8 @@ pub(crate) enum RemoteRelayDecodeError {
     MetadataCount { metadata: usize, rows: usize },
     #[error("remote ack count {acks} does not match batch row count {rows}")]
     AckCount { acks: usize, rows: usize },
+    #[error("the routed message position cannot address all {rows} batch rows")]
+    MessageSpan { rows: u64 },
     #[error("subscription fanout payload must not carry remote ack registrations")]
     SubscriptionAcks,
     #[error("failed to decode the remote branch key")]
@@ -1081,7 +1083,7 @@ impl RemoteDispatcher {
                     ack_timing: timing,
                     decoded_bytes,
                     delivery,
-                    kind: RelayPayloadKind::SubscriptionFanout,
+                    route: RelayPayloadRoute::SubscriptionFanout,
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,
@@ -1462,8 +1464,8 @@ impl Runtime {
             .pause_remote_relay_admission_if_armed(&payload.domain, branch.as_deref())
             .await;
         let mut admitted = false;
-        let result = match payload.kind {
-            RelayPayloadKind::Routed => {
+        let result = match payload.route {
+            RelayPayloadRoute::Routed(_) => {
                 self.handle_remote_stream_payload_with_admission(
                     payload,
                     false,
@@ -1476,7 +1478,7 @@ impl Runtime {
                 )
                 .await
             }
-            RelayPayloadKind::SubscriptionFanout => {
+            RelayPayloadRoute::SubscriptionFanout => {
                 self.handle_remote_subscription_payload_with_admission(
                     payload,
                     routing,
@@ -1488,7 +1490,7 @@ impl Runtime {
                 )
                 .await
             }
-            RelayPayloadKind::Ingress => {
+            RelayPayloadRoute::Ingress => {
                 self.handle_remote_stream_payload_with_admission(
                     payload,
                     true,
@@ -1763,6 +1765,20 @@ impl Runtime {
                 &remote.relay,
             )));
         }
+        let span = match remote.route {
+            RelayPayloadRoute::Routed(first) => {
+                let rows = decoded.batch.batch().num_rows().arch_into();
+                let span = first
+                    .span(rows)
+                    .ok_or_else(|| Report::new(RemoteRelayDecodeError::MessageSpan { rows }))
+                    .change_context(RuntimeError::decode_remote_relay(
+                        &remote.domain,
+                        &remote.relay,
+                    ))?;
+                Some(span)
+            }
+            RelayPayloadRoute::Ingress | RelayPayloadRoute::SubscriptionFanout => None,
+        };
         let mut watches = Vec::with_capacity(watch_count);
         let mut acks = Vec::with_capacity(remote.acks.len());
         for registration in remote.acks {
@@ -1788,7 +1804,7 @@ impl Runtime {
                 remote.ack_timing,
             );
         }
-        let batch = RelayRecordBatch::from_runtime_batch(
+        let mut batch = RelayRecordBatch::from_runtime_batch(
             schema,
             decoded.key,
             decoded.batch,
@@ -1807,32 +1823,17 @@ impl Runtime {
         // acknowledging admission releases that owner's dispatch permit, so a cluster drain
         // cannot see the batch missing from both nodes. Owner ingress still waits for its gate
         // before entering the owner buffer.
-        let dispatch = if owner_ingress {
-            Either::Left(self.ingest_stream_boundary_message(
-                &remote.domain,
-                &remote.relay,
-                &services,
-                &batch,
-            ))
+        let routed = if owner_ingress {
+            None
         } else {
-            Either::Right(services.inject_remote_message(remote.unit, &batch))
+            Some(services.begin_routed_admission(remote.unit))
         };
-        let dispatch = async {
-            let dispatch = dispatch.await;
-            if dispatch.is_ok() {
-                for ack in batch.acks.iter() {
-                    ack.ack_success();
-                }
-                return Ok(());
-            }
-            for ack in batch.acks.iter() {
-                ack.no_ack("failed to dispatch remote relay message through local runtime");
-            }
-            Err(Report::new(RuntimeError::DispatchRemoteRelay {
-                domain: remote.domain.clone(),
-                relay: remote.relay.clone(),
-            }))
-        };
+        if let Some(span) = span {
+            // A peer can observe admission through a status request before its ACK. Publish the
+            // hold before either path can tell the sender it may release its copy.
+            batch.relay_hold =
+                RelayHeldMessages::admit_routed(services.fanout.held_messages(), span);
+        }
         if let Some(admission) = admission {
             if admission.transport.admit() == RelayAdmissionDecision::Cancelled {
                 return Ok(());
@@ -1844,9 +1845,27 @@ impl Runtime {
                 .fault_injection
                 .pause_remote_relay_dispatch_if_armed(&remote.domain)
                 .await;
-            return dispatch.await;
         }
-        dispatch.await
+        let dispatch = if owner_ingress {
+            self.ingest_stream_boundary_message(&remote.domain, &remote.relay, &services, &batch)
+                .await
+        } else {
+            services.dispatch_routed_message(remote.unit, &batch).await
+        };
+        drop(routed);
+        if dispatch.is_ok() {
+            for ack in &batch.acks {
+                ack.ack_success();
+            }
+            return Ok(());
+        }
+        for ack in &batch.acks {
+            ack.no_ack("failed to dispatch remote relay message through local runtime");
+        }
+        Err(Report::new(RuntimeError::DispatchRemoteRelay {
+            domain: remote.domain,
+            relay: remote.relay,
+        }))
     }
 
     async fn handle_remote_subscription_payload_with_admission(

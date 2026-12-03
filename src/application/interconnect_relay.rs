@@ -60,7 +60,7 @@ impl InterconnectRelayChannel {
         };
         Self {
             peer_node_id: message.peer_node_id.clone(),
-            kind: message.payload.kind,
+            kind: message.payload.route.kind(),
             domain: message.payload.domain.clone(),
             relay: message.payload.relay.clone(),
             branch,
@@ -320,7 +320,9 @@ mod tests {
                 channel_incarnation: [1; 16],
                 sequence: 0,
             },
-            kind: nervix_interconnect::RelayPayloadKind::Routed,
+            route: nervix_interconnect::RelayPayloadRoute::Routed(
+                nervix_interconnect::RelayMessagePosition::new([1; 16], 0),
+            ),
             domain: DomainName::parse("default").expect("valid domain"),
             relay: named("incoming"),
             unit: nervix_models::Unit::SINGLE,

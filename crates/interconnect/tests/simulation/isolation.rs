@@ -783,7 +783,9 @@ impl PeerHost {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: 0,
             delivery,
-            kind: RelayPayloadKind::Routed,
+            route: nervix_interconnect::RelayPayloadRoute::Routed(
+                nervix_interconnect::RelayMessagePosition::new([1; 16], 0),
+            ),
             domain: DomainName::parse("simulated").assured("fixture domain is valid"),
             relay: RelayName::parse("records").assured("fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,

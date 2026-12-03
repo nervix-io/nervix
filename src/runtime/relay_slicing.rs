@@ -10,6 +10,7 @@
     nervix::layer(data_plane, reason = "owns bounded relay re-slicing")
 )]
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{RelayPayload, RelaySliceCursor};
@@ -145,7 +146,10 @@ impl RemoteDispatcher {
                         ack_timing: payload.ack_timing,
                         delivery,
                         decoded_bytes: decoded,
-                        kind: payload.kind,
+                        route: payload
+                            .route
+                            .at_offset(cursor.admitted_rows().arch_into())
+                            .verified("the original relay position covers the whole batch"),
                         domain: payload.domain.clone(),
                         relay: payload.relay.clone(),
                         unit: payload.unit,

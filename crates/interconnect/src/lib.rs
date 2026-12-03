@@ -40,7 +40,9 @@ pub mod backup;
 mod capability_publication;
 pub mod domain_stop;
 pub mod entity_drop;
+mod relay_message_span;
 mod relay_slicing;
+pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 #[doc(hidden)]
 pub use relay_slicing::RelaySliceCursor;
 mod connection;
@@ -264,7 +266,7 @@ pub struct RelayPayload {
     /// Logical decoded bytes measured by the canonical runtime batch owner.
     pub decoded_bytes: u64,
     pub delivery: RelayDelivery,
-    pub kind: RelayPayloadKind,
+    pub route: RelayPayloadRoute,
     pub domain: DomainName,
     pub relay: RelayName,
     /// The unit of `relay` this payload is addressed to: the partition its key lands in for a relay
@@ -403,6 +405,33 @@ pub enum RelayPayloadKind {
     Routed,
     SubscriptionFanout,
     Ingress,
+}
+
+/// Where a relay payload goes, with the original message position for runtime fan-out.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RelayPayloadRoute {
+    Routed(#[rkyv(with = rkyv::with::AsBox)] RelayMessagePosition),
+    SubscriptionFanout,
+    Ingress,
+}
+
+impl RelayPayloadRoute {
+    /// The per-destination delivery channel class. Positions within a batch share this channel.
+    pub const fn kind(self) -> RelayPayloadKind {
+        match self {
+            Self::Routed(_) => RelayPayloadKind::Routed,
+            Self::SubscriptionFanout => RelayPayloadKind::SubscriptionFanout,
+            Self::Ingress => RelayPayloadKind::Ingress,
+        }
+    }
+
+    /// Preserve the original positions when the peer's receive bound splits a batch.
+    pub fn at_offset(self, rows: u64) -> Option<Self> {
+        match self {
+            Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
+            Self::SubscriptionFanout | Self::Ingress => Some(self),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
