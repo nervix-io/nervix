@@ -20,21 +20,21 @@ fn classify(
     declared: &[ExternalOutcomeDeclaration],
     code: Option<RDKafkaErrorCode>,
 ) -> ConnectorOutcome {
-    code.and_then(|code| code.name())
-        .and_then(|name| {
-            ExternalOutcomeDeclaration::outcome_of(declared, ExternalResponseCode::Code(&name))
-        })
+    let Some(code) = code else {
+        return ConnectorOutcome::Transient;
+    };
+    let Some(name) = code.name() else {
+        return ConnectorOutcome::Transient;
+    };
+    ExternalOutcomeDeclaration::outcome_of(declared, ExternalResponseCode::Code(&name))
         .unwrap_or(ConnectorOutcome::Transient)
 }
 
 pub(super) fn emitter_outcome(code: Option<RDKafkaErrorCode>) -> ConnectorOutcome {
-    classify(
-        KafkaTopicEmitter::KIND
-            .capabilities()
-            .external_code
-            .map_or(&[], |declaration| declaration.outcomes),
-        code,
-    )
+    let Some(declaration) = KafkaTopicEmitter::KIND.capabilities().external_code else {
+        return ConnectorOutcome::Transient;
+    };
+    classify(declaration.outcomes, code)
 }
 
 pub(super) fn ingestor_outcome(code: Option<RDKafkaErrorCode>) -> ConnectorOutcome {
