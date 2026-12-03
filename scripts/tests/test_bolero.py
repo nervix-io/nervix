@@ -523,6 +523,7 @@ class InventoryTests(unittest.TestCase):
             "mqtt-publish-properties",
             "mqtt-publish-metadata",
             "postgres-insert-measures",
+            "postgres-sqlstate-outcomes",
             "mysql-insert-measures",
             "prometheus-sample-encoding",
             "prometheus-query-plan",
