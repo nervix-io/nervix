@@ -93,14 +93,13 @@ The pools of a MongoDB client are its driver's own, one for each server, inside 
 client the node opens for the named client and lends to its local emitters. The node opens that
 client for the first local emitter that starts, before that emitter opens, with the client's
 rendered configuration and mounted files: it prepares the private identity file a client's
-`tls_cert_file` and `tls_key_file` become, builds the driver's client with `POOL SIZE` as the
-bounds of each server's pool, and asks the deployment for one `ping`, so opening the client
-contacts MongoDB whatever `MIN` is. An emitter keeps the client it
-was lent for as long as it runs, its retries included, and opens none of its own. If the client
-cannot open, `DESCRIBE EMITTER` reports the client and the cause of the startup failure, and the
-host tries again for a transient failure, such as a deployment that does not answer the `ping`,
-under the emitter's `RETRY POLICY`. [MongoDB](emitters.md#mongodb) describes the client's address,
-database and TLS files.
+`tls_cert_file` and `tls_key_file` become, builds the driver's client with `POOL SIZE` as the bounds
+of each server's pool, and asks the deployment for one `ping`, so opening the client contacts
+MongoDB whatever `MIN` is. An emitter keeps the client it was lent for as long as it runs, its
+retries included, and opens none of its own. If the client cannot open, `DESCRIBE EMITTER` reports
+the client and the cause of the startup failure, and the host tries again for a transient failure,
+such as a deployment that does not answer the `ping`, under the emitter's `RETRY POLICY`.
+[MongoDB](emitters.md#mongodb) describes the client's address, database and TLS files.
 
 ## Borrowing and waiting
 
