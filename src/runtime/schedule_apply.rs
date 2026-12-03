@@ -1577,18 +1577,17 @@ impl Runtime {
                         kind: ModelKind::Emitter,
                         identifier: ModelName::from(emitter),
                     };
-                    let mut instance_commands = Vec::new();
+                    let mut instance_policies = Vec::new();
                     if let Some(execution) = self.inner.executions.get(domain) {
                         for (owner, task) in &execution.emitter_tasks {
                             if owner.node == entity {
-                                instance_commands.push(task.commands.clone());
+                                instance_policies.push(task.flush_policy.clone());
                             }
                         }
                     }
-                    for commands in instance_commands {
+                    for flush_policy in instance_policies {
                         nervix_primitives::task::consume_budget().await;
-                        ScheduledEmitterTask::reconfigure_via(&commands, policy.clone())
-                            .await
+                        ScheduledEmitterTask::publish_flush_policy(&flush_policy, policy.clone())
                             .change_context_lazy(|| ExecutionBuildError::ReconfigureEmitterFlush {
                                 emitter: emitter.clone(),
                             })

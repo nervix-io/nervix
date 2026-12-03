@@ -1518,6 +1518,14 @@ presents no client certificate, so the client declares neither a proxy nor a cli
 The SQS-specific declaration tests, generated grammar conformance and one-/three-node public
 declaration scenarios qualify these facts together.
 
+The SQS ingestor and emitter open from plans containing the queue name and the rendered client
+configuration. The emitter's plan also carries the send shape. Each instance builds its SDK
+client through the shared SQS builder at open, using the node resolver from its host handle.
+Its first resume looks up the queue before it receives or sends a message. An unreachable service
+leaves the same instance to retry on its policy, and an ordinary publish failure keeps the emitter's
+client and resolved queue URL. The emitter host evaluates the planned `FIFO GROUP` for each record
+and passes the value to the connector with the record.
+
 `NATS SUBJECT` holds both directions to one subject rule: at most 1,024 UTF-8 bytes of
 `.`-separated tokens, none empty, without whitespace or control characters, kept exactly as
 written. A subscription may write `*` for one token and `>` for every remaining token, each only
@@ -3688,11 +3696,13 @@ resolved database before opening the emitter.
 The MongoDB client accepts paired `tls_cert_file`/`tls_key_file` entries. Its offline configuration
 owner merges explicit CA and identity paths into native URL TLS options without losing other
 options, and refuses explicit files with `tls=false`. Runtime preparation streams the identity
-parts into a private combined PEM on the bounded filesystem executor, preserving typed I/O causes.
-Native client construction runs on that executor too: the driver synchronously reads TLS files
-and parses PEM there, before its asynchronous validation ping. The admitted job charges its
-prepared envelope; driver-owned TLS, client and pool allocations retain their driver contract.
-The shared client owns that file through its last clone; its final drop deletes the file.
+parts into a private combined PEM as an ordinary blocking call through the node's bounded executor,
+preserving typed I/O causes. Native client construction is another such call: the driver
+synchronously reads TLS files and parses PEM there, before its asynchronous validation ping. Each
+job is charged before it runs, the construction for its prepared envelope; driver-owned TLS,
+client and pool allocations retain their driver contract. The shared client owns that file
+through its last clone; its final drop deletes the file synchronously, on the asynchronous task
+that drops it.
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
@@ -3728,7 +3738,17 @@ appends wrote and that a refused append leaves the file as before, and
 `iceberg-staged-file-encoding` that rows read back from a staging file count the same Parquet bytes
 the encoded data file holds.
 
-OTEL is a row request emitter, which the host hands one carrier per preparation. Without `BATCH` it
+The OpenTelemetry (OTEL) logs, traces and metrics emitters each open through `open(plan, host)`.
+The server's composition root turns the validated configuration into a typed plan for each
+entity. The plan carries the resolved client entries, the mapped Arrow schema, the ordered signal
+and attribute fields, resource attributes, instrumentation scope and optional batch limits. The
+metrics plan also carries its metric declaration. The shared row-request host applies the compiled
+projection and hands the connector mapped rows. The connector converts them to OpenTelemetry
+Protocol (OTLP) records, encodes requests and interprets the collector's replies. When an emitter
+resumes after a failed publish, it keeps the HTTP client or lazy gRPC channel it opened with. The
+host keeps the requests that still need an answer.
+
+The host hands OTEL one carrier per preparation. Without `BATCH` the connector
 prepares the successfully mapped rows of the carrier as one Export request. With `BATCH`, its typed
 plan passes the emitter's limits to the connector, which divides the successful positions by the
 same rule, measuring the exact uncompressed protobuf Export request, including resource and scope,
@@ -4474,6 +4494,85 @@ scheduled, so a capped hint reads shorter there.
   available, and hands the lease to the emitter through its handle, as the
   [pooled-client service](#the-pooled-client-service) describes.
   [Database client pools](./database-client-pools.md) defines the bounds.
+- **MongoDB collection.** `MONGODB COLLECTION` is an emitter; the crate has no ingestor. It
+  implements `EmitterConnector` and `RowEmitter`, and the composition root asserts at compile time
+  that its `KIND` is the vocabulary's collection entity. Its plan carries configuration only: its
+  client's resolved entries in their order, the collection, its conflict action and its `BATCH`
+  limits. The composition root converts the statement's conflict action to the connector's own,
+  and leases the node's shared client of the emitter's `MONGODB` client before the emitter opens,
+  as the [pooled-client service](#the-pooled-client-service) describes. The emitter declares the
+  three services its code reaches: the lease on that client, which it takes in `open`, the host's
+  measures of each write it prepares and of each write it halves, and the node's executor, which
+  the shared client opens through. It declares neither the resolver nor the outward TLS policy:
+  the MongoDB driver resolves the hosts it connects to itself, as [Residual
+  Resolution](./name-resolution.md#residual-resolution) lists, and builds its own TLS
+  configuration, one of the driver-owned gaps of the [outward TLS
+  policy](./cryptography.md#outward-tls-policy).
+
+  The crate's `MongoDbClient` is the pooled client of a `MONGODB` client. Its `open` reads the
+  client's entries with the check the server runs before the client is committed, the crate's
+  network-free `validate_client_configuration`. The check admits an `addr` of explicit seeds only,
+  never one that needs a lookup, refuses `minPoolSize` and `maxPoolSize`, which `POOL SIZE` owns,
+  resolves the one database the client writes into, and merges the client's CA and identity files
+  into the driver's TLS options without reading them. `open` then writes the private combined
+  identity file a certificate and its key become, builds the driver's client with `POOL SIZE` as
+  the bounds of each server's pool, and asks the deployment for one `ping`. Writing the identity
+  file and the driver's constructor, which reads and parses the TLS files, are ordinary blocking
+  calls through the node's executor, each charged before it runs. Entries the check refuses, and
+  TLS files the driver's constructor cannot use, fail the open as
+  `EmitterOpenError::InvalidConfiguration`, which the host does not try again. A failure to write
+  the identity file, to run on the executor or to have the `ping` answered fails it beneath
+  `EmitterOpenError::Initialize`, which the host retries on the emitter's `RETRY POLICY`. The
+  client keeps the identity file for as long as any handle of it lives.
+
+  The emitter's `open` takes the lease from its handle, and an emitter whose host leased it no
+  client fails beneath `EmitterOpenError::Initialize`, naming the lease. It reads the client's
+  entries once more for the database and checks the collection's complete namespace in it,
+  refusing either as `InvalidConfiguration`. It makes no lookup and no connection. The emitter
+  keeps its lease for as long as it lives and holds no connection of its own: the driver checks one
+  out of the shared client's pools for each command, and opens and replaces connections itself. It
+  therefore keeps the contract's defaults for `resume`, `suspend`, `close`, `needs_resume` and
+  `verify_entity`: it is ready as soon as it opens, a deployment it cannot reach shows as failed
+  writes, and a failed write leaves it ready for the next. `finish` answers that it holds nothing,
+  because MongoDB answers every write before its publish returns.
+
+  A write maps each carrier's columns to BSON once, then looks the collection up by name in the
+  client's database, among the collections the client's user is authorized for. A lookup that
+  finds nothing fails the write beneath `EmitterWriteError::Publish` and leaves every row
+  unresolved. The write encodes each row's document in `VALUES` order and rejects alone a row with
+  a value BSON cannot hold or a document above MongoDB's 16 MiB document limit, while field names
+  no BSON document can hold fail the whole write beneath `EmitterWriteError::Misconfigured`. It
+  divides the documents into unordered inserts, or under `ON CONFLICT` into unordered bulk writes
+  of upserts, under the emitter's `BATCH` limits, and measures each as the BSON it carries: an
+  insert's documents with the `_id` the driver adds, an upsert's filter and update documents. A row
+  whose own measure exceeds `MAX SIZE` is rejected alone, and each prepared write and each halving
+  is recorded with the host. While the driver's checkout for the lookup or a write is pending, the
+  emitter publishes its wait through the lease, as the pooled-client service describes. MongoDB
+  answers for every document of an unordered write, even one that failed: a document it applied
+  is delivered, one it refused with code 121, 10334 or 11000 is rejected, and every other one stays
+  unresolved, whether or not the write's write concern failed. A write that leaves a document
+  unresolved, whose write concern failed or that got no answer fails beneath
+  `EmitterWriteError::Publish`, naming the server's code where it gave one, and the publish sends
+  none of its remaining commands. The connector sends nothing again itself: the driver may send a
+  command again, as the entity's driver limits declare, and the host's retry policy sends what a
+  write left unresolved.
+
+  The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
+  `BATCH` with no protocol maximum, no headers, a `VALUES` body of BSON values, the `COLLECTION`
+  locator with its name rule and the optional `ON CONFLICT` choices, MongoDB's decimal error codes
+  as its external codes with no outcomes of its own, one buffer, the pool's connections, bounded by
+  `POOL SIZE MAX`, and three waits: a connection's name resolution, TCP and TLS, which the driver's
+  `connectTimeoutMS` ends, server selection, which its `serverSelectionTimeoutMS` ends, and the
+  handshake, a pool wait, the collection lookup and a write, which nothing ends. Where it still
+  departs from the contract: a write looks its collection up itself rather than through
+  `verify_entity` after a ready resume, and a missing collection fails that write with a printable
+  reason rather than the typed `MissingExternalEntity` that would name the collection, so the host
+  shows it as a transient error and retries it on the ordinary backoff. Because the lookup and the
+  write are separate commands, a collection dropped between them is created again by the write, as
+  MongoDB creates a missing collection on its first insert. The client's last handle deletes its
+  identity file with a synchronous file deletion on the asynchronous task that lets it go, rather
+  than through the [node's bounded executor](#blocking-work-and-the-nodes-executor).
+  [MongoDB emission](./emitters.md#mongodb) defines the public behavior.
 - **Redis Pub/Sub.** `REDIS PUBSUB` is an ingestor and an emitter in one crate. They share the owner
   that opens every connection of a client, which [DNS for Redis](#dns-for-redis) describes, and no
   connection. Each plan carries configuration only: the ingestor's is its client's resolved entries
@@ -4983,7 +5082,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads mapped column types from `pg_attribute` before an insert. | Read access on the catalog query. |
-| `MONGODB COLLECTION` | The emitter asks for the authorized collection with the configured name before publishing. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
+| `MONGODB COLLECTION` | No separate check: every write first asks for the authorized collection with the configured name, and a write that finds none fails before it sends a document. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |

@@ -1,7 +1,15 @@
+//! Checks of the TLS options a MongoDB client's driver receives and of the private identity file
+//! it reads, through the production configuration and client owners.
+//!
 //! Layer: test harness.
-//! - **Owns.** TLS option preservation, private identity preparation and shared client lifetime evidence.
-//! - **Depends on.** The production MongoDB configuration and client owners.
-//! - **Must not know.** Cluster state, resources or graph execution.
+//! - **Owns.** The driver's TLS options a client's files leave in place or replace, the refusals of
+//!   files beside `tls=false` and of an incomplete identity, the identity file's lifetime across
+//!   the shared client's handles, the causes a failed preparation or a refused CA file keep, and
+//!   the executor the client's construction runs on.
+//! - **Depends on.** The production MongoDB configuration and client owners, the connector
+//!   contract's pooled-client host, the node's executor, vocabulary values, the `mongodb` driver's
+//!   TLS options, `meticulous`, `rcgen` for a self-signed identity and `tempfile`'s directories.
+//! - **Must not know.** Cluster state, resources, a reachable server or graph execution.
 
 #![cfg_attr(
     nervix_lint,

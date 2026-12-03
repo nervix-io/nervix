@@ -1635,6 +1635,7 @@ pub(super) async fn finish_rejected_records(
 )]
 mod tests {
     use nervix_connector::{EmitterRecordId, ParsedRetryPolicy};
+    use nervix_connector_fake::{FakeEmitter, PublishAnswer, PublishScript, Rows};
 
     mod interaction_metrics;
 
@@ -1680,6 +1681,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
             discard: super::emitter_supervision::emitter_discard_channel().0,
@@ -1722,11 +1724,8 @@ mod tests {
         }
     }
 
-    /// Use the production mapped-row adapter for the fixture's staged connector.
-    fn staging_emitter(
-        cadence: Duration,
-        size_boundary: u64,
-        commit_failure: Option<EmitterWriteError>,
+    fn mapped_emitter(
+        publisher: FakeEmitter<Rows>,
     ) -> super::super::emitter_values::MappedRowEmitter {
         let emitter = crate::runtime::test_fixtures::named("staging");
         let values = [nervix_models::EmitterValueMapping {
@@ -1751,16 +1750,21 @@ mod tests {
             },
         )
         .assured("the fixture's input field is available to the mapping");
-        let mut publisher = nervix_connector_fake::FakeEmitter::<nervix_connector_fake::Rows>::new(
-            nervix_connector_fake::PublishScript::Repeat(
-                nervix_connector_fake::PublishAnswer::ConfirmAll,
-            ),
-        )
-        .staging(cadence, size_boundary);
+        super::super::emitter_values::MappedRowEmitter::new(Box::new(publisher), projection)
+    }
+
+    /// Use the production mapped-row adapter for the fixture's staged connector.
+    fn staging_emitter(
+        cadence: Duration,
+        size_boundary: u64,
+        commit_failure: Option<EmitterWriteError>,
+    ) -> super::super::emitter_values::MappedRowEmitter {
+        let mut publisher = FakeEmitter::new(PublishScript::Repeat(PublishAnswer::ConfirmAll))
+            .staging(cadence, size_boundary);
         if let Some(error) = commit_failure {
             publisher.commit_errors.push_back(Report::new(error));
         }
-        super::super::emitter_values::MappedRowEmitter::new(Box::new(publisher), projection)
+        mapped_emitter(publisher)
     }
 
     /// A buffer that releases every batch the moment it takes it, so the write that stages a batch
@@ -1792,6 +1796,87 @@ mod tests {
                 emitter_error_message(failure.error())
             ),
         }
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_force_flush_retry_keeps_its_records_while_the_next_policy_is_published() {
+        use super::super::emitter_task::pending_emitter_flush_policy;
+
+        let context = emitter_context();
+        let mut events = context.runtime.events().subscribe();
+        let initial = FlushPolicy::Each {
+            interval: "1h".into(),
+            max_batch_size: "1MiB".into(),
+        };
+        let next = FlushPolicy::Each {
+            interval: "1h".into(),
+            max_batch_size: "1B".into(),
+        };
+        let (flush_policy, mut updates) = watch::channel(initial.clone());
+        let mut buffer = EmitterBatchBuffer::default();
+        buffer
+            .reconfigure(&context, &initial)
+            .expect("the clock is installed");
+        let batch = |value| {
+            EmitterPublishBatch::from_batch(
+                input_batch_with(value, 0, AckSet::empty()),
+                Timestamp::from_unix_nanos(1),
+            )
+        };
+        assert!(!buffer.push(&context, batch(1)).expect("the first row fits"));
+
+        let mut connector =
+            EmitterConnectorState::opened(Box::new(mapped_emitter(FakeEmitter::new([
+                PublishAnswer::Fail,
+                PublishAnswer::ConfirmAll,
+            ]))));
+        let fault_injection = ConfiguredFaultInjection::default();
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (_stop, mut stop_rx) = watch::channel(None);
+        let mut backoff = RuntimeReconnectBackoff::default();
+        let mut give_up = EmitterGiveUp::new(None);
+        let mut control = EmitterPublishControl {
+            fault_injection: &fault_injection,
+            shutdown_rx: &mut shutdown_rx,
+            stop_rx: &mut stop_rx,
+            backoff: &mut backoff,
+            give_up: &mut give_up,
+        };
+        {
+            let mut flush = std::pin::pin!(connector.flush_all(
+                "scripted",
+                &context,
+                &mut control,
+                &mut buffer,
+                EmitterPublishAttemptKind::Initial,
+            ));
+            nervix_primitives::select! {
+                _ = flush.as_mut() => panic!("the first attempt leaves the force flush retrying"),
+                event = events.recv() => {
+                    let RuntimeEvent::Error(error) = event.expect("the refusal is reported");
+                    assert!(error.message.contains("failed to flush"));
+                }
+            }
+            ScheduledEmitterTask::publish_flush_policy(&flush_policy, next.clone())
+                .expect("the running emitter accepts a policy during the retry");
+            let report = flush
+                .await
+                .expect("the retry succeeded")
+                .expect("one row was sent");
+            assert_eq!(report.messages, 1);
+        }
+
+        assert!(buffer.is_empty(), "the force flush settled the row once");
+        let policy = pending_emitter_flush_policy(&mut updates).expect("the new policy is visible");
+        assert_eq!(policy, next);
+        buffer
+            .reconfigure(&context, &policy)
+            .expect("the clock is installed");
+        assert!(
+            buffer
+                .push(&context, batch(2))
+                .expect("the next row uses the new size bound")
+        );
     }
 
     #[nervix_primitives::test]
