@@ -1519,12 +1519,19 @@ The SQS-specific declaration tests, generated grammar conformance and one-/three
 declaration scenarios qualify these facts together.
 
 The SQS ingestor and emitter open from plans containing the queue name and the rendered client
-configuration. The emitter's plan also carries the send shape. Each instance builds its SDK
-client through the shared SQS builder at open, using the node resolver from its host handle.
-Its first resume looks up the queue before it receives or sends a message. An unreachable service
-leaves the same instance to retry on its policy, and an ordinary publish failure keeps the emitter's
-client and resolved queue URL. The emitter host evaluates the planned `FIFO GROUP` for each record
-and passes the value to the connector with the record.
+configuration. The emitter's plan also carries the send shape. At open, each instance builds its
+own SDK client through the shared builder, using the node resolver from its host handle. The first
+request to SQS is the queue lookup at resume. The instance must resolve the existing queue's URL
+before it can receive or send messages, and it keeps that URL once the lookup succeeds. If the
+service is unreachable, the host retries on the entity's policy using the same instance. An
+ordinary publish failure keeps the emitter's client and resolved URL. See
+[DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) for the connection and deadline contract.
+
+The host owns intake and retry scheduling. On emission it evaluates the planned `FIFO GROUP`,
+message attributes and envelope values and passes them with the record. The emitter validates
+those values against SQS limits, sends the selected request shape and reports per-record outcomes.
+The ingestor keeps the receipt handle SQS assigns to each received message. It uses that handle to
+delete an acknowledged message or to make a rejected message visible again.
 
 `NATS SUBJECT` holds both directions to one subject rule: at most 1,024 UTF-8 bytes of
 `.`-separated tokens, none empty, without whitespace or control characters, kept exactly as
@@ -2455,7 +2462,7 @@ in one of these ways:
 | `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure found after gathering is retained and reported on the next read, after the gathered deliveries reach the host. |
 | `NATS STREAM` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. Its pull request stays outstanding, so a delivery that reaches the instance's inbox afterwards waits there for the next read, which sends no new pull request until that one has brought what it asked for or ended. A transport failure found after gathering is retained and reported on the next read. |
 | `NATS SUBJECT`, `REDIS PUBSUB`, `ZEROMQ PULL`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER` | Reads one message at a time and takes nothing until that read returns, so it ends at once while it waits. |
-| `SQS QUEUE` | Sends no further `ReceiveMessage`, but never abandons the one in flight: the service takes the messages it answers with off the queue, so the read waits for that answer, which the receive's long poll of at most one second bounds, and returns what it brought with every message an `ACK PARALLEL` batch had already gathered. A service that has not answered within 10 seconds of the cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, ends the read with a typed read failure, and a message it was returning stays invisible until its visibility timeout. A failure found after gathering, a receive that fails or a message without a receipt handle, is retained and reported on the next read, after the gathered messages reach the host. |
+| `SQS QUEUE` | Sends no further `ReceiveMessage`. SQS hides the messages it returns from other receives until their visibility timeout ends, so the ingestor waits for the receive already in flight and returns its messages with every message the `ACK PARALLEL` batch had already gathered. The receive asks for a long poll of at most one second. If SQS does not answer within 10 seconds of cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, the read ends with a typed failure and a message SQS was returning stays invisible until its visibility timeout. A failure found after gathering, such as a failed receive or a message without a receipt handle, is reported on the next read, after the gathered messages reach the host. |
 
 An MQTT read takes its publishes from its connection's read-ahead, which the connection's driver
 task fills while it polls the client's event loop; see
