@@ -24,6 +24,14 @@ fn ack_mode_default_is_attached() {
 }
 
 #[test]
+fn connector_diagnostics_name_the_client_consumer_entity() {
+    assert_eq!(
+        AlterEmitterError::ClientUnsupported.to_string(),
+        "CLIENT CONSUMER emitters do not name an external client"
+    );
+}
+
+#[test]
 fn emitter_alter_applies_operations_in_order_and_is_atomic() {
     let mut emitter = CreateEmitter {
         labels: Default::default(),

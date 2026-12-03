@@ -4,9 +4,8 @@ Feature: Work no caller waits on waits for a place in a full worker class
   accepted, which no caller waits to be answered about, waits for a place on its class's workers
   like every other job: relay slices and subscription deliveries on the data workers, checkpoints,
   state captures, partition moves and the compilation of a committed change on the bulk workers,
-  and checkpoint and resource files on the filesystem workers. Each scenario brings that work up
-  to its full class, sees a job of the class wait for a place, releases the class and sees the
-  work complete once.
+  and checkpoint and resource files that wait for Bulk memory. Each scenario holds the capacity
+  the job needs, then releases it and sees the work complete once.
 
   # A batch the receiving node's relay bound cannot take whole is sent again as slices, and every
   # slice is encoded again on the sending node's data workers. Slicing exists only between nodes.
@@ -317,12 +316,11 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 3            |
 
   # A materialized relay's checkpoint writer seals its rows into snapshot staging files and
-  # publishes them to the owner's state store, on the filesystem workers, at each snapshot interval
-  # its state changed in. The node's own maintenance also waits in a full filesystem class, so the
-  # checkpoint is held before it seals, and the job it adds once let go is the one that must wait.
+  # publishes them to the owner's state store when its state changes. Hold Bulk memory before
+  # releasing its seal pause, so the filesystem work cannot acquire its working set yet.
   # A restarted node reads the rows back.
   @full_queue_checkpoint_files
-  Scenario Outline: A relay's checkpoint waits for filesystem places and a restarted <cluster_size> node cluster reads its rows back
+  Scenario Outline: A relay's checkpoint waits for Bulk memory and a restarted <cluster_size> node cluster reads its rows back
     Given runtime replication is configured with replica count 0 and snapshot interval "200ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -363,11 +361,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       {"tenant":"beta","tier":"silver"}
       """
     Then the checkpoint of relay "profiles" reaches its pause
-    When filesystem storage execution is saturated on every node
-    Then within "30s" a filesystem storage job waits for a place on node "{{relay_owner}}"
-    When the checkpoint of relay "profiles" is released from its pause
-    Then within "30s" another filesystem storage job waits for a place on node "{{relay_owner}}"
-    When filesystem storage execution is released on every node
+    When bulk memory on every node keeps only "0" bytes free
+    And the checkpoint of relay "profiles" is released from its pause
+    Then within "30s" every node reserves only the bulk memory the scenario holds
+    When bulk memory on every node is released
     Then within "30s" node "node-1" eventually reports materialized state for relay "profiles" containing
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"silver"}}
@@ -791,12 +788,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            |
       | 3            |
 
-  # Every job of a node's resource store waits for a place on the filesystem workers: the
-  # installation of an upload on the node that receives it, and on three nodes its replication to
-  # each peer, which the upload waits for. The node's own maintenance also waits in a full
-  # filesystem class, so the upload must add a waiting job of its own.
+  # The resource store reserves Bulk memory for chunks as they arrive. An upload remains pending
+  # while that memory is held, then installs one copy on every node.
   @full_queue_resource_store
-  Scenario Outline: A resource upload waits for filesystem places and is installed once on every node of a <cluster_size> node cluster
+  Scenario Outline: A resource upload waits for Bulk memory and is installed once on every node of a <cluster_size> node cluster
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And node "node-1" has resource directory "proto_dir" containing
@@ -815,12 +810,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
     Then the current leader node is saved as placeholder "leader"
     Given client "uploader" is connected to the leader node
     When client "uploader" selects domain "{{domain}}"
-    And filesystem storage execution is saturated on every node
-    Then within "30s" a filesystem storage job waits for a place on node "{{leader}}"
-    When client "uploader" begins uploading resource "proto" from "{{proto_dir}}" with identity "full-store" in the background
-    Then within "30s" another filesystem storage job waits for a place on node "{{leader}}"
-    And the background Plexus execution is still running after "1s"
-    When filesystem storage execution is released on every node
+    And bulk memory on every node keeps only "0" bytes free
+    And client "uploader" begins uploading resource "proto" from "{{proto_dir}}" with identity "full-store" in the background
+    Then the background Plexus execution is still running after "1s"
+    When bulk memory on every node is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on node "node-1"
       """

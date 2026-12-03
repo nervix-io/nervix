@@ -3,19 +3,16 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** Each node's registered executor and what a scenario holds in it: occupied CPU and
-//!   storage workers and held memory of any class.
+//! - **Owns.** Each node's registered executor, the CPU workers a scenario occupies and the
+//!   memory it holds.
 //! - **Depends on.** The bounded executor's admission and snapshot API, typed node names, and the
 //!   primitive boundary's tasks, atomics and blocking channels.
 //! - **Must not know.** Which product work runs on the executor, how a node sizes its classes, or
 //!   connector and runtime behavior.
 
 use ahash::HashMap;
-use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{
-    Cancellation, ExecutionError, Executor, MemoryClass, Reservation, WorkerClassName,
-};
+use nervix_execution::{CpuClass, Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::{
     Arc,
@@ -30,7 +27,7 @@ use super::FaultInjection;
 /// scenario releases it; nothing is ever sent.
 #[derive(Debug)]
 struct HeldWorker {
-    class: WorkerClassName,
+    class: CpuClass,
     _release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
 }
 
@@ -65,14 +62,8 @@ impl FaultInjection {
         );
     }
 
-    /// Fill every worker of `class`, a CPU or storage class, on `node_id` and return once every
-    /// occupying job is running.
-    pub async fn occupy_execution(
-        &self,
-        node_id: &ClusterNodeName,
-        class: impl Into<WorkerClassName>,
-    ) {
-        let class = class.into();
+    /// Fill every CPU worker of `class` on `node_id` and return once every occupying job is running.
+    pub async fn occupy_execution(&self, node_id: &ClusterNodeName, class: CpuClass) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
             None => panic!("node '{node_id}' has not registered its executor"),
@@ -80,7 +71,7 @@ impl FaultInjection {
         let executor = node.executor.clone();
         let holders = node.holders.clone();
         drop(node);
-        let workers = executor.snapshot().worker_class(class).workers;
+        let workers = executor.snapshot().cpu_class(class).workers;
         let started = Arc::new(AtomicUsize::new(0));
         for _ in 0..workers {
             let reservation = executor
@@ -96,11 +87,8 @@ impl FaultInjection {
             let executor = executor.clone();
             let started = started.clone();
             nervix_primitives::task::spawn(async move {
-                Self::run_holding(
-                    &executor,
-                    class,
-                    reservation,
-                    move |_charge, _cancellation| {
+                executor
+                    .run_cpu(class, reservation, move |_charge, _cancellation| {
                         started.fetch_add(1, Ordering::AcqRel);
                         // Park until the scenario drops the holder so occupancy consumes no
                         // CPU. Nothing is ever sent, so the disconnect is the wake-up rather
@@ -108,33 +96,17 @@ impl FaultInjection {
                         held.recv().discarded(
                             "dropping the holder is how the scenario releases this worker",
                         );
-                    },
-                )
-                .await
-                .discarded(
-                    "this job exists to hold a worker until the scenario releases it; its outcome \
-                     is not what the scenario reads",
-                );
+                    })
+                    .await
+                    .discarded(
+                        "this job exists to hold a worker until the scenario releases it; its \
+                         outcome is not what the scenario reads",
+                    );
             });
         }
         while started.load(Ordering::Acquire) < workers {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
-        }
-    }
-
-    /// Run `job` on `class`'s workers. A scenario submits exactly as many holding jobs as the
-    /// class has free workers, so they take free ones at once and never count among the jobs
-    /// waiting for a worker.
-    async fn run_holding<T: Send + 'static>(
-        executor: &Executor,
-        class: WorkerClassName,
-        reservation: Reservation,
-        job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
-    ) -> Result<T, Report<ExecutionError>> {
-        match class {
-            WorkerClassName::Cpu(class) => executor.run_cpu(class, reservation, job).await,
-            WorkerClassName::Storage(class) => executor.run_storage(class, reservation, job).await,
         }
     }
 
@@ -150,12 +122,7 @@ impl FaultInjection {
 
     /// Release the workers of `class` a scenario occupied on `node_id`, keeping its holds of every
     /// other class. The jobs waiting for them then take the freed workers in the order they asked.
-    pub fn release_execution_class(
-        &self,
-        node_id: &ClusterNodeName,
-        class: impl Into<WorkerClassName>,
-    ) {
-        let class = class.into();
+    pub fn release_execution_class(&self, node_id: &ClusterNodeName, class: CpuClass) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
             None => panic!("node '{node_id}' has not registered its executor"),

@@ -154,12 +154,12 @@ async fn combined_identity_lives_until_the_last_shared_client_is_dropped() {
             0o600
         );
     }
-    let before = executor.snapshot().filesystem_storage.admitted;
+    let before = executor.ordinary_blocking().submitted;
     let client = MongoDbClient::from_prepared(prepared, &executor)
         .await
         .assured("driver accepts the prepared identity");
     assert_eq!(
-        executor.snapshot().filesystem_storage.admitted,
+        executor.ordinary_blocking().submitted,
         before + 1,
         "the native constructor reads and parses TLS files on the filesystem executor"
     );
@@ -241,7 +241,7 @@ async fn native_tls_file_refusal_retains_its_driver_cause_after_worker_admission
         nervix_connector::EmitterOpenError::InvalidConfiguration { .. }
     ));
     assert_eq!(
-        executor.snapshot().filesystem_storage.admitted,
+        executor.ordinary_blocking().submitted,
         1,
         "CA-only native construction also runs on the filesystem executor"
     );
@@ -274,7 +274,7 @@ async fn the_client_a_host_opens_runs_its_construction_on_the_executor_the_host_
         nervix_connector::EmitterOpenError::InvalidConfiguration { .. }
     ));
     assert_eq!(
-        executor.snapshot().filesystem_storage.admitted,
+        executor.ordinary_blocking().submitted,
         1,
         "the pooled client takes the node's bounded executor from the handle it is opened with"
     );

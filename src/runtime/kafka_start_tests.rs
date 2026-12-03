@@ -21,6 +21,34 @@ use crate::runtime::state_replication::{
     OwnershipHandoffActivation, OwnershipHandoffActivationAuthorization,
 };
 
+#[test]
+fn connector_diagnostics_name_kafka_start_failures() {
+    for (error, expected) in [
+        (
+            KafkaStartError::Frozen,
+            "the KAFKA intake unit is frozen for ownership capture",
+        ),
+        (
+            KafkaStartError::IdentityExhausted,
+            "the KAFKA start candidate identity space is exhausted",
+        ),
+        (
+            KafkaStartError::Bounds,
+            "the KAFKA start candidate exceeds the admitted allocation range",
+        ),
+        (
+            KafkaStartError::OfferEnded,
+            "the selected KAFKA start candidate is no longer offered",
+        ),
+        (
+            KafkaStartError::Reply,
+            "the KAFKA start reply does not identify a current canonical cut",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
 struct Fixture {
     runtime: Runtime,
     states: Vec<KafkaOffsetStateOriginator>,

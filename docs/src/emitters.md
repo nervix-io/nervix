@@ -2440,10 +2440,9 @@ renders the same identity for the emitter as for that ingestor's first instance.
 identity unique to this connection on the broker, including across domains and ingestors.
 
 The emitter authenticates with the client's `username` and `password` where it declares them.
-When the broker refuses the login, `DESCRIBE EMITTER` shows `misconfigured` and the broker's reason,
-such as ``Connection refused, return code: `BadUserNamePassword` ``. The emitter retries at the
-maximum delay of its retry policy. A busy or unavailable broker uses the ordinary retry schedule.
-The [MQTT client keys](ingestors.md#mqtt) describe every key a client declares.
+[MQTT broker refusals](#mqtt-broker-refusals) below says what a refused login and every other
+refusal of the broker do. The [MQTT client keys](ingestors.md#mqtt) describe every key a client
+declares.
 
 Every `CONNECT` asks the broker for the client's `keep_alive_ms`, 60 seconds when omitted, unless
 the broker supplies a Server Keep Alive in `CONNACK`; a broker-supplied zero disables it. The
@@ -2467,12 +2466,6 @@ Use the complete mode bodies from the declaration below: every mode has a retry 
 acknowledged modes also require `ACK TIMEOUT`.
 `SESSION` is written only on an ingestor; the emitter derives it from QoS. The ingest-side
 combination of `NO ACK` with QoS 1 or 2 is not an emitter pairing.
-
-For QoS 1 and 2, a broker that answers `Not authorized` leaves the record pending while the emitter
-shows `misconfigured` and retries at the policy's maximum delay. When a configured `GIVE UP AFTER`
-ends that retry, the error carries the broker's original reason code as `error.external_code`.
-`Topic name invalid` and `Payload format invalid` reject the particular record. `Quota exceeded`, a
-session reset and a full driver request queue leave the work eligible for ordinary retry.
 
 <!-- connector-matrix:emit-mqtt-topic:start -->
 ```plexus,ignore
@@ -2516,6 +2509,31 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 
 See the [MQTT TOPIC capability and mirror reference](connector-capabilities.md#mqtt-topic-emit).
 <!-- connector-matrix:emit-mqtt-topic:end -->
+
+#### MQTT broker refusals
+
+A broker answers every `CONNECT` with a `CONNACK`, a QoS 1 publish with a `PUBACK`, and a QoS 2
+publish with a `PUBREC` and then a `PUBCOMP`. Each can refuse with an MQTT 5 reason code. The
+emitter classifies the answers it declares, which also supply the **External outcomes** row above
+and in the [MQTT TOPIC emit table](connector-capabilities.md#mqtt-topic-emit). That row writes a
+publish answer as its reason code alone, so the table below gives each code with the name
+`DESCRIBE EMITTER` shows. Any other refusal, and every failure without an answer from the broker,
+is transient. The broker answers no QoS 0 publish, so only the rows of the connection and of the
+client's request queue apply at `QOS 0`.
+
+| What the emitter met | Outcome | What the emitter does |
+| --- | --- | --- |
+| A `CONNACK` that refuses the client's setup: `ProtocolError` (130), `UnsupportedProtocolVersion` (132), `ClientIdentifierNotValid` (133), `BadUserNamePassword` (134), `NotAuthorized` (135), `Banned` (138) or `BadAuthenticationMethod` (140) | Misconfigured | Keeps its records, shows the refusal on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as ``Connection refused, return code: `BadUserNamePassword` ``, and connects again after its `RETRY POLICY`'s `MAX`, from the first refusal |
+| A `PUBACK` or `PUBREC` with `NotAuthorized` (135) | Misconfigured | Keeps the record pending, shows the answer on its `misconfigured:` line, such as `mqtt publish failed: v5 puback returned non-success reason: NotAuthorized`, and publishes it again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A `PUBACK` or `PUBREC` with `TopicNameInvalid` (144) or `PayloadFormatInvalid` (153) | Record rejection | Rejects that record through the error arms, as a `refused` error of the `publish` operation with the code as `error.external_code`, such as `144`, and keeps publishing the write's other records |
+| A `CONNACK` that refuses for now: `ServerUnavailable` (136), `ServerBusy` (137), `QuotaExceeded` (151) or `ConnectionRateExceeded` (159) | Transient | Keeps its records, shows the refusal on its `transient error:` line and connects again on its `RETRY POLICY`'s backoff |
+| A `PUBACK` or `PUBREC` with `QuotaExceeded` (151), or a publish the client fails because the broker resumed no session after a reconnect (`SessionReset`) | Transient | Keeps the record pending and publishes it again on its `RETRY POLICY`'s backoff |
+| A record the client does not take because its request queue is full (`RequestChannelFull`), at any QoS | Transient | The same |
+| Any other refusal, such as a `PUBACK` with `UnspecifiedError` (128) or a `PUBCOMP` with `PacketIdentifierNotFound` (146); an answer that misses `ACK TIMEOUT`; a connection that cannot be opened or is lost | Transient | The same |
+
+When a configured `GIVE UP AFTER` ends the retry of a pending record, its error carries the reason
+code of the broker's last answer as `error.external_code`, such as `135`, and none when that last
+attempt ended without one.
 
 #### MQTT topics, properties and user properties
 
@@ -4125,6 +4143,10 @@ before any document is sent: every row stays unresolved and is written again on 
 as the emitter's [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle) until the collection exists. The lookup and the write are
 separate commands, so a collection dropped between them can be created again by the write, as
 MongoDB creates a missing collection on its first insert.
+
+If an emitter must wait for a connection for either command, `DESCRIBE EMITTER` shows `WAITING`
+and names the shared client. When the driver hands over a connection, the wait clears even if the
+command is still running. See [Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
 
 Every write is unordered, and MongoDB's answer to a write says what became of its documents even
 when the write fails, so no separate isolation pass is needed. A document the server applied is

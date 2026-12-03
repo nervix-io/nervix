@@ -55,8 +55,9 @@ separate budgets even when their addresses match, and clients in different domai
 
 A pool is materialized only when the node has a local user that needs pooled operations.
 Registering a client, or replicating its definition to a node with no local user, opens no
-connections. Removing one user preserves the pool for the others; removing the last one closes it
-and releases its resource mounts.
+connections. When startup is cancelled while a writer waits for the pool to open, the writer gives
+up its claim. Other writers keep their own claims while starting or running. When the last writer
+leaves, Nervix closes the pool and releases its resource mounts.
 
 Placement therefore decides how many pools exist. A client with `POOL SIZE MIN 2 MAX 8` and local
 users on three nodes maintains six connections cluster-wide and may reach 24. The bounds are not a
@@ -109,8 +110,11 @@ status: WAITING
 detail: waiting for a connection from client 'postgres_main' for 3s
 ```
 
-A MongoDB write waits for a connection inside its driver, which reports no waiting state, so
-`DESCRIBE EMITTER` never shows that wait as `WAITING`.
+MongoDB emitters report `WAITING` while the driver's checkout for a collection lookup, insert or
+bulk write remains pending. A checkout can wait briefly even when the pool has spare capacity.
+The status clears when the checkout succeeds, fails or is cancelled. Time spent selecting a server
+or waiting for the reply to a command is outside this measurement. Completed waits contribute to
+`nervix_emitter_pool_waits_total` and `nervix_emitter_pool_wait_seconds_total` for that emitter.
 
 An acquisition timeout, an inability to connect, or the loss of a connection is an infrastructure
 failure instead, and follows the emitter's existing retry policy and general-error reporting.

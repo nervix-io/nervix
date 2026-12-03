@@ -242,7 +242,6 @@ impl CapturedInferencer {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::StorageClass;
     use ubyte::ByteUnit;
 
     use super::*;
@@ -275,8 +274,7 @@ mod tests {
             .assured("the test's chunk fits");
         let bits: [u32; 5] = [0, 0x8000_0000, 0x7fc0_1234, 0x7f80_0000, 0xff80_0000];
         let output = executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_, cancellation| {
                     let captured = CapturedInferencer {

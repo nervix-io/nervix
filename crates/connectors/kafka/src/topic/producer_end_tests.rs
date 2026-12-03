@@ -45,7 +45,9 @@ use super::{
         emitter_config, emitter_on, record, small_payload, stored_records,
     },
 };
-use crate::topic::retirement_tests::{BusyConnectorWorker, single_connector_worker};
+use crate::topic::retirement_tests::{
+    BusyConnectorWorker, connector_workers_reach, single_connector_worker,
+};
 
 /// The `ACK TIMEOUT` of a test that expects its broker to answer.
 const ANSWERED: Duration = Duration::from_secs(30);
@@ -494,8 +496,8 @@ async fn a_record_its_broker_refuses_for_good_ends_the_trial_of_its_producer() {
     assert_eq!(stored_records(&cluster), 1);
 }
 
-/// An emitter has one producer at a time. A resume lets the ended one go and waits until a
-/// connector worker destroyed it, and one the host stops waiting for is carried on by the next.
+/// An emitter has one producer at a time. A resume waits for the ended producer's blocking
+/// retirement. The next resume continues that wait if the host stops the first one.
 #[nervix_primitives::test]
 async fn a_resume_opens_another_producer_once_the_ended_one_is_destroyed() {
     let cluster = cluster(1, 1);
@@ -514,7 +516,7 @@ async fn a_resume_opens_another_producer_once_the_ended_one_is_destroyed() {
         .into_parts();
     assert!(refused.infrastructure_error.is_some());
     let busy = BusyConnectorWorker::fill(&executor).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     {
         let mut resuming = emitter.resume();
@@ -522,7 +524,7 @@ async fn a_resume_opens_another_producer_once_the_ended_one_is_destroyed() {
             poll_fn(|context| Poll::Ready(Pin::new(&mut resuming).poll(context))).await;
         assert!(
             first_poll.is_pending(),
-            "the ended producer waits for a connector worker to destroy it"
+            "the ended producer's retirement waits for a connector permit"
         );
     }
     assert!(emitter.needs_resume(), "no producer is opened meanwhile");
@@ -545,11 +547,14 @@ async fn a_resume_opens_another_producer_once_the_ended_one_is_destroyed() {
     busy.release().await;
     resume(&mut emitter).await;
 
-    assert_eq!(
-        executor.snapshot().connector_storage.completed,
-        before.completed + 3,
-        "the two jobs of the busy worker ended, and the ended producer's destruction"
-    );
+    let completed = before.completed + 3;
+    connector_workers_reach(
+        &executor,
+        "both fixture operations and the producer's retirement have finished",
+        |calls| calls.completed >= completed,
+    )
+    .await;
+    assert_eq!(executor.connector_blocking().completed, completed);
     let charge = u64::try_from(std::mem::size_of::<KafkaProducer>())
         .assured("a producer handle's size fits in u64");
     assert_eq!(
@@ -604,7 +609,7 @@ async fn a_resume_keeps_an_ended_producer_until_the_records_it_sent_are_answered
         .into_parts();
     assert_eq!(taken.delivered, vec![EmitterRecordId::new(1)]);
     producer_ended(&mut emitter).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     let resumed = timeout(ANSWERED, emitter.resume())
         .await
@@ -634,8 +639,8 @@ async fn a_resume_keeps_an_ended_producer_until_the_records_it_sent_are_answered
         "{described}"
     );
     assert_eq!(
-        executor.snapshot().connector_storage.admitted,
-        before.admitted,
+        executor.connector_blocking().submitted,
+        before.submitted,
         "the ended producer is kept"
     );
     drop(hold.release);

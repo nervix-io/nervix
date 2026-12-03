@@ -144,7 +144,7 @@ mod tests {
         EntrypointTestDomain, emitter_context, input_schema, named,
     };
 
-    fn plan(connector: EmitterConnectorPlan) -> EmitterStartPlan {
+    pub(super) fn plan(connector: EmitterConnectorPlan) -> EmitterStartPlan {
         EmitterStartPlan {
             label: connector.kind().connector().keyword().to_ascii_lowercase(),
             retry_policy: ParsedRetryPolicy {
@@ -156,7 +156,7 @@ mod tests {
         }
     }
 
-    fn client(entries: &[(&str, &str)]) -> EmitterClientSpec {
+    pub(super) fn client(entries: &[(&str, &str)]) -> EmitterClientSpec {
         EmitterClientSpec {
             name: named("collector"),
             config: ResolvedClientConfig {

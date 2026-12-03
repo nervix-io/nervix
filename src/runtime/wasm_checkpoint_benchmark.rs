@@ -7,7 +7,7 @@ use std::path::Path;
 
 use fjall::Database;
 use meticulous::ResultExt as _;
-use nervix_execution::{Executor, MemoryClass, StorageClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     DomainName, FieldName, ModelKind, ModelName, SchemaFingerprint, SettingDefinition as _,
     WasmStateGeneration,
@@ -121,13 +121,9 @@ impl WasmCheckpointBenchmark {
                 .await
                 .assured("a benchmark write is admitted by an idle executor");
             self.executor
-                .run_storage(
-                    StorageClass::Filesystem,
-                    reservation,
-                    move |_charge, _cancellation| {
-                        store.persist_latest_snapshot(&placement, saved.revision(), saved.bytes())
-                    },
-                )
+                .run_blocking(reservation, move |_charge, _cancellation| {
+                    store.persist_latest_snapshot(&placement, saved.revision(), saved.bytes())
+                })
                 .await
                 .assured("a benchmark storage job runs to completion")
                 .assured("a benchmark write reaches its fresh store");

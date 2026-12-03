@@ -696,7 +696,7 @@ mod tests {
             })
         ));
         assert!(!format!("{error:#}").contains(path));
-        assert_eq!(executor.snapshot().filesystem_storage.admitted, 1);
+        assert_eq!(executor.ordinary_blocking().submitted, 1);
         drop(held);
         assert_eq!(executor.memory(MemoryClass::Credentials).reserved_bytes, 0);
     }
@@ -752,7 +752,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(executor.snapshot().filesystem_storage.admitted, 1);
+        assert_eq!(executor.ordinary_blocking().submitted, 1);
         drop(held);
         assert_eq!(executor.memory(MemoryClass::Credentials).reserved_bytes, 0);
     }
