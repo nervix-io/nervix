@@ -4671,7 +4671,7 @@ manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-postgres"
 random_iterations = 256
-source = "crates/connectors/postgres/src/table/mod.rs"
+source = "crates/connectors/postgres/src/table/tests.rs"
 test = "table::tests::bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes"
 test_target = "lib"
 
