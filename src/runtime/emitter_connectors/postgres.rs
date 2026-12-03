@@ -67,6 +67,7 @@ impl PostgresTableEmitterPlan {
         };
         PostgresTableEmitterConfig {
             table: self.table.clone(),
+            columns: self.mapping.columns.clone(),
             conflict_action,
             batch: self.batch,
         }

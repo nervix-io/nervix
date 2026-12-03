@@ -64,6 +64,7 @@ fn every_declared_number_stands_in_one_answer_space() {
                 );
             }
             ExternalResponseCode::Code(name) => assert_eq!(name, WEBSOCKETS_TLS_FAILURE),
+            ExternalResponseCode::Class(class) => panic!("no answer names a class: {class}"),
             ExternalResponseCode::Text(text) => panic!("no driver reports text: {text}"),
         }
     }

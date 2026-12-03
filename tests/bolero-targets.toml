@@ -4726,13 +4726,28 @@ corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_mea
 domain_version = 1
 features = []
 id = "postgres-insert-measures"
-invariant = "An insert of any run of a write's generated text columns, NULLs, quotes and multi-byte characters included, measures exactly its statement text and the text arrays the driver encodes for that run, and never less than the Bind message carrying those arrays."
+invariant = "An insert of any run of a write's generated text columns, NULLs, quotes and multi-byte characters included, measures exactly its statement text, the table, column names and column types its check binds, and the text arrays the driver encodes for that run, and never less than the Bind message carrying those parameters and arrays."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-postgres"
 random_iterations = 256
-source = "crates/connectors/postgres/src/table/mod.rs"
+source = "crates/connectors/postgres/src/table/tests.rs"
 test = "table::tests::bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_every_sqlstate_reaches_its_declared_outcome_through_a_failed_insert/corpus"
+domain_version = 1
+features = []
+id = "postgres-sqlstate-outcomes"
+invariant = "Every code the Postgres emitter's SQLSTATE table names, a code of each declared class built from any three characters and any other five-character code reach the outcome the table's first matching row declares, transient where none does, through the emitter's handling of a failed insert: only a refused row is isolated, only a refused setup fails the write as a misconfiguration, the write keeps the SQLSTATE as its external code, and no row of the table is hidden behind an earlier one."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-postgres"
+random_iterations = 256
+source = "crates/connectors/postgres/src/table/tests.rs"
+test = "table::tests::bolero_every_sqlstate_reaches_its_declared_outcome_through_a_failed_insert"
 test_target = "lib"
 
 [[target]]
