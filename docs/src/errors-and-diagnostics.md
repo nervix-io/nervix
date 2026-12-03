@@ -2667,7 +2667,11 @@ for good receives a `refused` `publish` error with the server's code, a document
 delivered, and every other document stays unresolved. A write concern the deployment could not
 satisfy is an infrastructure failure the host retries, named with the server's code, such as
 `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and it never
-undoes the documents the server applied, so the retry carries only the rest. An OTLP receiver's
+undoes the documents the server applied, so the retry carries only the rest. MongoDB command
+codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection and makes
+the writer check it before more work is sent. The typed driver cause keeps the external code
+when MongoDB supplied one. Operator diagnostics omit the driver's free-form response text.
+An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
