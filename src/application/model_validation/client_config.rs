@@ -362,7 +362,7 @@ mod tests {
         assert_eq!(
             client_validation_message(&report).as_deref(),
             Some(
-                "invalid client 'metrics' in domain 'sales': invalid Prometheus client config key \
+                "invalid client 'metrics' in domain 'sales': invalid PROMETHEUS client config key \
                  'addr'"
             )
         );

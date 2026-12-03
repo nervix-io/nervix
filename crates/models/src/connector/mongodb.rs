@@ -240,10 +240,14 @@ impl EmitterEntityBody for MongoDbCollectionEmitter {
     )
 )]
 pub enum MongoDbConflictError {
-    #[error("MongoDB ON CONFLICT target column '{column}' is not mapped in VALUES")]
+    #[error(
+        "{connector} ON CONFLICT target column '{column}' is not mapped in VALUES",
+        connector = ConnectorKind::MongoDb
+    )]
     UnmappedTarget { column: String },
     #[error(
-        "MongoDB ON CONFLICT DO UPDATE requires at least one non-conflict VALUES field to update"
+        "{connector} ON CONFLICT DO UPDATE requires at least one non-conflict VALUES field to update",
+        connector = ConnectorKind::MongoDb
     )]
     NothingToUpdate,
 }

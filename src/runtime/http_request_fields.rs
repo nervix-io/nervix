@@ -23,8 +23,8 @@
 
 use error_stack::ResultExt as _;
 use nervix_models::{
-    HeaderValues, HttpApplicationHeaders, HttpBodyMode, HttpHeaderName, HttpHeaderValue,
-    HttpMethod, HttpOrigin, HttpRequestFieldError, HttpTarget,
+    EmitterEntityModel, HeaderValues, HttpApplicationHeaders, HttpBodyMode, HttpHeaderName,
+    HttpHeaderValue, HttpMethod, HttpOrigin, HttpRequestEmitter, HttpRequestFieldError, HttpTarget,
 };
 use nervix_vm::SideError as VmSideError;
 
@@ -70,13 +70,25 @@ const FIRST_HEADER_POSITION: usize = 2;
 /// cannot be read or reported, which fails the whole batch rather than one record.
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum HttpRequestFieldsError {
-    #[error("HTTP emitter '{emitter}' request fields cannot record where they fail")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields cannot record where they fail",
+        kind = HttpRequestEmitter::KIND
+    )]
     Sites { emitter: EmitterName },
-    #[error("HTTP emitter '{emitter}' request fields cannot bind the materialized state they read")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields cannot bind the materialized state they read",
+        kind = HttpRequestEmitter::KIND
+    )]
     MaterializedState { emitter: EmitterName },
-    #[error("HTTP emitter '{emitter}' request fields cannot bind the lookups they call")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields cannot bind the lookups they call",
+        kind = HttpRequestEmitter::KIND
+    )]
     Lookups { emitter: EmitterName },
-    #[error("HTTP emitter '{emitter}' request fields do not compile")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields do not compile",
+        kind = HttpRequestEmitter::KIND
+    )]
     Compile { emitter: EmitterName },
     #[error("the request program did not evaluate STRING method and path columns")]
     FieldColumns,
@@ -945,6 +957,39 @@ mod tests {
 
     use super::*;
     use crate::runtime::test_fixtures::{construction, expression, named, test_schema};
+
+    #[test]
+    fn connector_diagnostics_name_the_http_request_emitter() {
+        for (error, expected) in [
+            (
+                HttpRequestFieldsError::Sites {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields cannot record where they fail",
+            ),
+            (
+                HttpRequestFieldsError::MaterializedState {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields cannot bind the materialized state \
+                 they read",
+            ),
+            (
+                HttpRequestFieldsError::Lookups {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields cannot bind the lookups they call",
+            ),
+            (
+                HttpRequestFieldsError::Compile {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields do not compile",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 
     struct Row<'a> {
         id: &'a str,

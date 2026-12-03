@@ -2386,6 +2386,10 @@ test-dns *args:
 test-connectors *args:
     cargo test --package 'nervix-connector*' --lib -- {{ args }}
 
+# Exercise the pinned ClickHouse driver and the connector's live-server checks.
+test-clickhouse *args:
+    cargo test --package nervix-connector-clickhouse --all-targets -- {{ args }}
+
 # Run the MySQL declaration consumers, statement builder and binding owners without a server.
 test-mysql *args:
     cargo test --package nervix-connector-mysql --lib -- {{ args }}
