@@ -499,7 +499,10 @@ pub enum AlterEmitterError {
     CannotDropLastInput,
     #[error("emitter encoding is not configured")]
     EncodeNotConfigured,
-    #[error("CLIENT CONSUMER emitters do not name an external client")]
+    #[error(
+        "{kind} emitters do not name an external client",
+        kind = <crate::ClientConsumerEmitter as crate::EmitterEntityModel>::KIND
+    )]
     ClientUnsupported,
     #[error("{entity} emitters select an absent body with SET TO ... WITHOUT BODY")]
     BodySelectionRequired { entity: crate::EmitterEntityKind },
