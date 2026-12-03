@@ -3018,20 +3018,20 @@ any of them, and each other partition registers with the next message routed to 
 unavailable partition does not hold the others back.
 
 The Kafka emitter keeps the producer its first resume created for as long as it takes records.
-librdkafka connects to its brokers again by itself, so a later resume has nothing to acquire: after
-a broker restart, a lost connection or a failed publish the emitter publishes through the same
-producer, which keeps the identity its brokers know, such as the producer id of an idempotent one. A
-publish that fails meanwhile is retried as any other, and a broker that comes back answers the
-retry.
+librdkafka reconnects to its brokers on its own. After a broker restart, a lost connection or a
+failed publish, the emitter reuses the producer and its identity, such as its idempotent producer
+ID. Before publishing starts or resumes, verification asks for the topic's metadata with
+automatic creation disabled. A missing topic or a refused login becomes a configuration
+diagnostic. The host's retry policy paces the next attempt.
 
 librdkafka can end an idempotent producer for good, with a fatal error it keeps for that producer.
 Every place it ends a producer in belongs to idempotence or to a transaction, which Nervix never
 begins, so no other producer ends this way. An ended producer takes no record, gives back the ones
 it queued and answers the ones it already sent. The emitter then needs a resume, and a publish that
 fails meanwhile fails under `KafkaProducerEnded`, which keeps the driver's own failure beneath it
-and the code the broker ended the producer with. The emitter describes it with librdkafka's reason:
-`EmitterWriteError::Misconfigured` where the broker refuses the client
-(`CLUSTER_AUTHORIZATION_FAILED`), and `EmitterWriteError::Publish` otherwise.
+and the code the broker ended the producer with. The same Kafka outcome table classifies its cause.
+A setup refusal such as `CLUSTER_AUTHORIZATION_FAILED` becomes `EmitterWriteError::Misconfigured`.
+Other causes of producer termination become `EmitterWriteError::Publish`.
 
 The resume opens another producer from the preparation the emitter keeps. It first lets the ended
 one go, once the broker answered every record the ended one sent. Until then it fails under
