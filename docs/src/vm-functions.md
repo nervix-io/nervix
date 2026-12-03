@@ -827,9 +827,11 @@ input while waiting, and passes backpressure towards its source. The owner ends 
 teardown under its existing lifecycle deadline. Logical timers due meanwhile are applied in order
 afterwards.
 
-Request programs, including statement constants and session subscription predicates, retain
-immediate typed `RuntimeError::ExecutionNotAdmitted` refusal when they need a worker and its queue
-is full. A waiting accepted job takes a freed place ahead of a later request. An admitted job's
+Request programs, including statement constants and session subscription predicates, wait for a
+worker or a permit the same way, within their own limit (a statement's deadline, a request's
+lifetime); `RuntimeError::ExecutionNotAdmitted` answers one only when the executor admits no more
+work or its charge is larger than its whole memory class. Workers and permits go to the jobs that
+asked first, so a waiting accepted job takes a freed place ahead of a later request. An admitted job's
 panic still returns `RuntimeError::ExecutionPanicked`; actual cancellation and evaluation failures
 keep the planned step's existing handling.
 
