@@ -295,6 +295,118 @@ Feature: MongoDB emission
       """
     When 5 JSON messages with user id 42 are rapidly published to "MQTT" input "mongodb_batch_in_{{test_id}}"
     Then the MongoDB collection eventually contains 5 documents across at least 3 inserts of at most 2 documents
+    When 2 JSON messages with user id 43 are rapidly published to "MQTT" input "mongodb_batch_in_{{test_id}}"
+    Then the MongoDB collection eventually contains 7 documents across at least 4 inserts of at most 2 documents
+    And MongoDB recorded exactly 1 lookup of the collection
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @mongodb_collection_verification
+  Scenario Outline: A missing MongoDB collection is named before the first write
+    Given MongoDB is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
+        'addr' = '{{mongodb_addr}}',
+        'database' = 'nervix'
+      };
+      CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'missing_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { "mongodb_user_id" = input.seq } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+      """
+      misconfigured: collection 'missing_{{test_id}}' does not exist
+      """
+    Given MongoDB collection "missing_{{test_id}}" exists
+    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+      """
+      status: OK
+      """
+    And within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @mongodb_collection_verification
+  Scenario Outline: A read-only MongoDB user is reported as misconfigured when it tries to write
+    Given MongoDB is running
+    And MongoDB collection "read_only_{{test_id}}" exists
+    And MongoDB has a read-only client "reader_{{test_id}}"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR events_in
+        FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
+        'addr' = '{{mongodb_read_only_addr}}',
+        'database' = 'nervix'
+      };
+      CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'read_only_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { "mongodb_user_id" = input.seq } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And client "publisher" is connected to the leader node
+    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "seq I64"
+    And producer "events" submits batch "held" with rows
+      | seq |
+      | 1   |
+    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+      """
+      misconfigured: MongoDB insert_many request failed: server code 13
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @mongodb_collection_verification
+  Scenario Outline: A refused MongoDB login is reported as misconfigured before the first write
+    Given MongoDB is running
+    And MongoDB collection "private_{{test_id}}" exists
+    And MongoDB has a read-only client "reader_{{test_id}}"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
+        'addr' = '{{mongodb_bad_password_addr}}',
+        'database' = 'nervix'
+      };
+      CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'private_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { "mongodb_user_id" = input.seq } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+      """
+      misconfigured: failed to open client 'db'
+      """
 
     Examples:
       | cluster_size |

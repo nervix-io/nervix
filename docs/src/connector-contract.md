@@ -4573,8 +4573,10 @@ scheduled, so a capped hint reads shorter there.
   TLS files the driver's constructor cannot use, fail the open as
   `EmitterOpenError::InvalidConfiguration`, which the host does not try again. A failure to write
   the identity file, to run on the executor or to have the `ping` answered fails it beneath
-  `EmitterOpenError::Initialize`, which the host retries on the emitter's `RETRY POLICY`. The
-  client keeps the identity file for as long as any handle of it lives.
+  `EmitterOpenError::Initialize`, which the host retries on the emitter's `RETRY POLICY`. A
+  ping that reaches an authentication or authorization refusal instead fails beneath
+  `EmitterOpenError::DestinationMisconfigured`. The client keeps the identity file for as long
+  as any handle of it lives.
 
   The emitter's `open` takes the lease from its handle, and an emitter whose host leased it no
   client fails beneath `EmitterOpenError::Initialize`, naming the lease. It reads the client's
@@ -4582,15 +4584,15 @@ scheduled, so a capped hint reads shorter there.
   refusing either as `InvalidConfiguration`. It makes no lookup and no connection. The emitter
   keeps its lease for as long as it lives and holds no connection of its own: the driver checks one
   out of the shared client's pools for each command, and opens and replaces connections itself. It
-  therefore keeps the contract's defaults for `resume`, `suspend`, `close`, `needs_resume` and
-  `verify_entity`: it is ready as soon as it opens, a deployment it cannot reach shows as failed
-  writes, and a failed write leaves it ready for the next. `finish` answers that it holds nothing,
-  because MongoDB answers every write before its publish returns.
+  therefore keeps the contract's defaults for `resume`, `suspend`, `close` and `needs_resume`.
+  `verify_entity` checks the configured name among the collections visible to the client.
+  An empty answer or command code 26 reports the missing collection by name. A refused lookup
+  is a misconfiguration. An unanswered lookup remains transient. A successful lookup is retained
+  until a write answers with command code 26, which invalidates it before the next attempt.
+  `finish` answers that it holds nothing, because each publish awaits the driver's write result.
 
-  A write maps each carrier's columns to BSON once, then looks the collection up by name in the
-  client's database, among the collections the client's user is authorized for. A lookup that
-  finds nothing fails the write beneath `EmitterWriteError::Publish` and leaves every row
-  unresolved. The write encodes each row's document in `VALUES` order and rejects alone a row with
+  A write maps each carrier's columns to BSON once and goes directly to MongoDB. It encodes each
+  row's document in `VALUES` order and rejects alone a row with
   a value BSON cannot hold or a document above MongoDB's 16 MiB document limit, while field names
   no BSON document can hold fail the whole write beneath `EmitterWriteError::Misconfigured`. It
   divides the documents into unordered inserts, or under `ON CONFLICT` into unordered bulk writes
@@ -4601,26 +4603,21 @@ scheduled, so a capped hint reads shorter there.
   emitter publishes its wait through the lease, as the pooled-client service describes. MongoDB
   answers for every document of an unordered write, even one that failed: a document it applied
   is delivered, one it refused with code 121, 10334 or 11000 is rejected, and every other one stays
-  unresolved, whether or not the write's write concern failed. A write that leaves a document
-  unresolved, whose write concern failed or that got no answer fails beneath
-  `EmitterWriteError::Publish`, naming the server's code where it gave one, and the publish sends
-  none of its remaining commands. The connector sends nothing again itself: the driver may send a
-  command again, as the entity's driver limits declare, and the host's retry policy sends what a
-  write left unresolved.
+  unresolved, whether or not the write's write concern failed. Command codes 13, 18 and 26
+  fail the request as misconfigured. A write-concern, topology or network failure stays transient.
+  The report retains the typed transport cause and the external code where the server gave one.
+  A failed request stops the rest of the publish. The driver may send a command again as the
+  entity's driver limits declare, and the host's retry policy sends what a write left unresolved.
 
   The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
   `BATCH` with no protocol maximum, no headers, a `VALUES` body of BSON values, the `COLLECTION`
   locator with its name rule and the optional `ON CONFLICT` choices, MongoDB's decimal error codes
-  as its external codes with no outcomes of its own, one buffer, the pool's connections, bounded by
+  with their declared outcomes, one buffer, the pool's connections, bounded by
   `POOL SIZE MAX`, and three waits: a connection's name resolution, TCP and TLS, which the driver's
   `connectTimeoutMS` ends, server selection, which its `serverSelectionTimeoutMS` ends, and the
-  handshake, a pool wait, the collection lookup and a write, which nothing ends. Where it still
-  departs from the contract: a write looks its collection up itself rather than through
-  `verify_entity` after a ready resume, and a missing collection fails that write with a printable
-  reason rather than the typed `MissingExternalEntity` that would name the collection, so the host
-  shows it as a transient error and retries it on the ordinary backoff. Because the lookup and the
-  write are separate commands, a collection dropped between them is created again by the write, as
-  MongoDB creates a missing collection on its first insert.
+  handshake, a pool wait, collection verification and a write, which have no overall command
+  deadline. MongoDB can recreate a collection dropped after verification when it accepts an insert
+  or upsert.
   [MongoDB emission](./emitters.md#mongodb) defines the public behavior.
 - **Redis Pub/Sub.** `REDIS PUBSUB` is an ingestor and an emitter in one crate. They share the owner
   that opens every connection of a client, which [DNS for Redis](#dns-for-redis) describes, and no
@@ -5133,7 +5130,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
-| `MONGODB COLLECTION` | No separate check: every write first asks for the authorized collection with the configured name, and a write that finds none fails before it sends a document. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
+| `MONGODB COLLECTION` | The emitter checks for the authorized collection at startup and checks again if a write answers with `NamespaceNotFound`. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
