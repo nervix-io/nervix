@@ -23,7 +23,7 @@ use nervix_backup::{
     ArchiveReadError, BackupManifest, SectionContent, SectionEntry, SectionReader, SectionVisitor,
     read_archive, read_manifest_header,
 };
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{CancellableRead, RestoreRefusal};
@@ -74,19 +74,15 @@ pub(super) async fn reserve_metadata(
         .await
         .change_context(RestoreRefusal::Unreadable)?;
     let manifest_length = executor
-        .run_storage(
-            StorageClass::Filesystem,
-            header_charge,
-            move |_charge, cancellation| {
-                let mut file = CancellableRead {
-                    inner: std::fs::File::open(header_artifact.path())
-                        .map_err(Report::new)
-                        .change_context(ArchiveReadError::Read)?,
-                    cancellation,
-                };
-                read_manifest_header(&mut file).map(|header| header.length())
-            },
-        )
+        .run_blocking(header_charge, move |_charge, cancellation| {
+            let mut file = CancellableRead {
+                inner: std::fs::File::open(header_artifact.path())
+                    .map_err(Report::new)
+                    .change_context(ArchiveReadError::Read)?,
+                cancellation,
+            };
+            read_manifest_header(&mut file).map(|header| header.length())
+        })
         .await
         .change_context(RestoreRefusal::Unreadable)?
         .change_context(RestoreRefusal::InvalidArchive)?;
@@ -103,11 +99,9 @@ pub(super) async fn reserve_metadata(
         .await
         .change_context(RestoreRefusal::MetadataAdmission)?;
     let bytes = executor
-        .run_storage(
-            StorageClass::Filesystem,
-            charge,
-            move |_charge, cancellation| measured_metadata(artifact.path(), cancellation),
-        )
+        .run_blocking(charge, move |_charge, cancellation| {
+            measured_metadata(artifact.path(), cancellation)
+        })
         .await
         .change_context(RestoreRefusal::Unreadable)?
         .change_context(RestoreRefusal::InvalidArchive)?;

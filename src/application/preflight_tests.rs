@@ -62,7 +62,7 @@ async fn refusal(
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
     };
-    let Err(refusal) = preflight.run().await else {
+    let Err(refusal) = preflight.run(None).await else {
         panic!("the preflight must refuse this node");
     };
     refusal
@@ -176,7 +176,7 @@ async fn a_quota_beyond_the_database_volume_refuses_the_node_naming_the_setting(
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
     }
-    .run()
+    .run(None)
     .await
     .assured("local preflight measures the volume without interpreting local resource seeds");
     let parameters = settings
@@ -228,7 +228,7 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
     }
-    .run()
+    .run(None)
     .await
     .assured("a node with default settings on a scratch directory passes its preflight");
 
@@ -304,7 +304,7 @@ async fn the_selected_policy_must_leave_this_node_time_for_its_health_probes() {
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
     }
-    .run()
+    .run(None)
     .await
     .assured("a node with default settings on a scratch directory passes its preflight");
     let node = nervix_models::ClusterNodeName::parse("node-3").assured("fixture name");

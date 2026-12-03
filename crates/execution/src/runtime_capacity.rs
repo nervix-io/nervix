@@ -15,20 +15,17 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use error_stack::Report;
-use meticulous::OptionExt as _;
-#[cfg(not(feature = "shuttle"))]
-use meticulous::ResultExt as _;
+use error_stack::{Report, ResultExt as _};
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
 use thiserror::Error;
 use ubyte::ByteUnit;
 
-use crate::WorkerCounts;
+use crate::{BlockingCapacity, BlockingRuntime, WorkerCounts};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeThreadOverrides {
     pub worker_threads: Option<NonZeroUsize>,
-    pub max_blocking_threads: Option<NonZeroUsize>,
     pub thread_stack_size: Option<ByteUnit>,
 }
 
@@ -37,7 +34,6 @@ impl RuntimeThreadOverrides {
     pub fn validate(&self) -> Result<(), Report<RuntimeThreadError>> {
         let context = RuntimeThreadContext {
             cpu_count: NonZeroUsize::MIN,
-            executor_workers: NonZeroUsize::MIN,
             memory: None,
         };
         let stack = self
@@ -46,7 +42,7 @@ impl RuntimeThreadOverrides {
         RuntimeThreadStackSize::validate(&stack, &context)?;
         RuntimeThreadSettings::validate_totals(
             self.worker_threads.unwrap_or(NonZeroUsize::MIN),
-            self.max_blocking_threads.unwrap_or(NonZeroUsize::MIN),
+            NonZeroUsize::MIN,
             stack,
         )
     }
@@ -64,10 +60,8 @@ pub enum RuntimeThreadError {
     ThreadTotal,
     #[error("the runtime threads and their stack sizes have no addressable total")]
     StackTotal,
-    #[error("the executor worker capacities do not add up to an addressable total")]
-    WorkerTotal,
-    #[error("runtime-max-blocking-threads ({threads}) cannot hold the {required} executor workers")]
-    BlockingCapacity { threads: usize, required: usize },
+    #[error("the native runtime cannot represent its derived blocking capacity")]
+    BlockingCapacity,
     #[error("runtime-thread-stack-size ({bytes}) must be positive and addressable")]
     StackSize { bytes: ByteUnit },
     #[error("runtime-thread-stack-size ({bytes}) exceeds node memory ({memory})")]
@@ -76,14 +70,12 @@ pub enum RuntimeThreadError {
 
 pub struct RuntimeThreadContext {
     cpu_count: NonZeroUsize,
-    executor_workers: NonZeroUsize,
     memory: Option<NonZeroU64>,
 }
 
 impl RuntimeThreadContext {
     fn new(
         cpus: Option<NonZeroU64>,
-        workers: WorkerCounts,
         memory: Option<NonZeroU64>,
     ) -> Result<Self, Report<RuntimeThreadError>> {
         let cpu_count = match cpus {
@@ -94,27 +86,7 @@ impl RuntimeThreadContext {
             .verified("a positive count stays positive"),
             None => NonZeroUsize::MIN,
         };
-        let mut count = 0usize;
-        for workers in [
-            workers.control_cpu,
-            workers.credentials_cpu,
-            workers.data_cpu,
-            workers.extension_cpu,
-            workers.bulk_cpu,
-            workers.consensus_storage,
-            workers.filesystem_storage,
-            *workers.connector_storage.value(),
-        ] {
-            count = count
-                .checked_add(workers.get())
-                .ok_or_else(|| Report::new(RuntimeThreadError::WorkerTotal))?;
-        }
-        Ok(Self {
-            cpu_count,
-            executor_workers: NonZeroUsize::new(count)
-                .verified("every executor has a control worker"),
-            memory,
-        })
+        Ok(Self { cpu_count, memory })
     }
 }
 
@@ -141,38 +113,11 @@ impl SettingDefinition for RuntimeWorkerThreads {
     }
 }
 
-pub struct RuntimeMaxBlockingThreads;
-impl SettingDefinition for RuntimeMaxBlockingThreads {
-    type Class = NodeCapabilities;
-    type Value = NonZeroUsize;
-    type Context = RuntimeThreadContext;
-    type Error = RuntimeThreadError;
-    const NAME: &'static str = "runtime-max-blocking-threads";
-    const DERIVATION: Option<&'static str> = Some(
-        "all admitted executor workers, retaining at least the runtime's 512-thread allowance for \
-         registered external and standard I/O work",
-    );
-    fn default_value(context: &Self::Context) -> Self::Value {
-        NonZeroUsize::new(context.executor_workers.get().max(512))
-            .verified("the positive executor count bounds this maximum")
-    }
-    fn validate(value: &Self::Value, context: &Self::Context) -> Result<(), Report<Self::Error>> {
-        if value.get() < context.executor_workers.get() {
-            return Err(Report::new(RuntimeThreadError::BlockingCapacity {
-                threads: value.get(),
-                required: context.executor_workers.get(),
-            }));
-        }
-        Ok(())
-    }
-}
-
 pub struct RuntimeThreadStackSize;
 impl RuntimeThreadStackSize {
     pub fn default_bytes() -> ByteUnit {
         <Self as SettingDefinition>::default_value(&RuntimeThreadContext {
             cpu_count: NonZeroUsize::MIN,
-            executor_workers: NonZeroUsize::MIN,
             memory: None,
         })
     }
@@ -208,7 +153,7 @@ impl SettingDefinition for RuntimeThreadStackSize {
 /// ```
 /// use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
 /// let settings = RuntimeThreadSettings::resolve(
-///     RuntimeThreadOverrides::default(), None, ExecutionConfig::default().workers, None,
+///     RuntimeThreadOverrides::default(), None, ExecutionConfig::default().workers, None, None,
 /// ).expect("the declared defaults fit");
 /// assert_eq!(settings.worker_threads().get(), 1);
 /// ```
@@ -219,14 +164,14 @@ impl SettingDefinition for RuntimeThreadStackSize {
 /// ```compile_fail
 /// use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
 /// let mut settings = RuntimeThreadSettings::resolve(
-///     RuntimeThreadOverrides::default(), None, ExecutionConfig::default().workers, None,
+///     RuntimeThreadOverrides::default(), None, ExecutionConfig::default().workers, None, None,
 /// ).expect("the declared defaults fit");
 /// settings.worker_threads = settings.worker_threads;
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeThreadSettings {
     worker_threads: Setting<RuntimeWorkerThreads>,
-    max_blocking_threads: Setting<RuntimeMaxBlockingThreads>,
+    blocking: BlockingCapacity,
     thread_stack_size: Setting<RuntimeThreadStackSize>,
 }
 
@@ -234,29 +179,48 @@ impl RuntimeThreadSettings {
     pub fn worker_threads(&self) -> NonZeroUsize {
         *self.worker_threads.value()
     }
-    pub fn max_blocking_threads(&self) -> NonZeroUsize {
-        *self.max_blocking_threads.value()
+    pub fn blocking_capacity(&self) -> BlockingCapacity {
+        self.blocking
     }
     pub fn thread_stack_size(&self) -> ByteUnit {
         *self.thread_stack_size.value()
+    }
+
+    pub fn start_protected_blocking(&self) -> Result<BlockingRuntime, Report<RuntimeThreadError>> {
+        BlockingRuntime::new(self.blocking, self.stack_bytes(), false)
+            .change_context(RuntimeThreadError::StartRuntime)
+    }
+
+    /// A node hosted on a caller-owned async runtime supplies both blocking pools itself.
+    pub fn start_embedded_blocking(&self) -> Result<BlockingRuntime, Report<RuntimeThreadError>> {
+        BlockingRuntime::new(self.blocking, self.stack_bytes(), true)
+            .change_context(RuntimeThreadError::StartRuntime)
+    }
+
+    fn stack_bytes(&self) -> usize {
+        usize::try_from(self.thread_stack_size.value().as_u64())
+            .verified("the setting validated addressability")
     }
 
     pub fn resolve(
         overrides: RuntimeThreadOverrides,
         cpus: Option<NonZeroU64>,
         workers: WorkerCounts,
+        connector_blocking_permits: Option<NonZeroUsize>,
         memory: Option<NonZeroU64>,
     ) -> Result<Self, Report<RuntimeThreadError>> {
         overrides.validate()?;
-        let context = RuntimeThreadContext::new(cpus, workers, memory)?;
+        let context = RuntimeThreadContext::new(cpus, memory)?;
+        let blocking = BlockingCapacity::resolve(workers, connector_blocking_permits)
+            .change_context(RuntimeThreadError::BlockingCapacity)?;
         let settings = Self {
             worker_threads: Setting::resolve(overrides.worker_threads, &context)?,
-            max_blocking_threads: Setting::resolve(overrides.max_blocking_threads, &context)?,
+            blocking,
             thread_stack_size: Setting::resolve(overrides.thread_stack_size, &context)?,
         };
         Self::validate_totals(
             *settings.worker_threads.value(),
-            *settings.max_blocking_threads.value(),
+            settings.blocking.threads(),
             *settings.thread_stack_size.value(),
         )?;
         Ok(settings)
@@ -285,11 +249,8 @@ impl RuntimeThreadSettings {
     ) -> error_stack::Result<nervix_primitives::runtime::Runtime, RuntimeThreadError> {
         nervix_primitives::runtime::Builder::new_multi_thread()
             .worker_threads(self.worker_threads.value().get())
-            .max_blocking_threads(self.max_blocking_threads.value().get())
-            .thread_stack_size(
-                usize::try_from(self.thread_stack_size.value().as_u64())
-                    .verified("the setting validated addressability"),
-            )
+            .max_blocking_threads(self.blocking.shared_threads().get())
+            .thread_stack_size(self.stack_bytes())
             .enable_all()
             .build()
             .map_err(|error| Report::new(error).change_context(RuntimeThreadError::StartRuntime))
@@ -315,44 +276,18 @@ mod tests {
             },
             NonZeroU64::new(8),
             workers(),
+            None,
             NonZeroU64::new(ByteUnit::Gibibyte(1).as_u64()),
         )
         .expect("the runtime settings fit the node");
-        assert_eq!(settings.max_blocking_threads.value().get(), 512);
+        assert_eq!(settings.blocking_capacity().threads().get(), 512);
         assert_eq!(*settings.thread_stack_size.value(), ByteUnit::Mebibyte(8));
         let runtime = settings.build().expect("the bounded test runtime starts");
         assert_eq!(runtime.metrics().num_workers(), 3);
     }
 
     #[test]
-    fn blocking_capacity_cannot_hide_an_admitted_executor_worker() {
-        let error = RuntimeThreadSettings::resolve(
-            RuntimeThreadOverrides {
-                max_blocking_threads: NonZeroUsize::new(1),
-                ..Default::default()
-            },
-            NonZeroU64::new(8),
-            workers(),
-            None,
-        )
-        .expect_err("one thread cannot back all admitted workers");
-        assert!(matches!(
-            error.current_context(),
-            RuntimeThreadError::BlockingCapacity { .. }
-        ));
-    }
-    #[test]
-    fn runtime_overrides_refuse_unaddressable_counts_before_host_detection() {
-        let error = RuntimeThreadOverrides {
-            max_blocking_threads: NonZeroUsize::new(usize::MAX),
-            ..Default::default()
-        }
-        .validate()
-        .expect_err("one worker cannot be added to usize::MAX");
-        assert!(matches!(
-            error.current_context(),
-            RuntimeThreadError::ThreadTotal
-        ));
+    fn raw_stack_size_is_validated_before_host_detection() {
         let error = RuntimeThreadOverrides {
             thread_stack_size: Some(ByteUnit::Byte(0)),
             ..Default::default()
@@ -375,6 +310,7 @@ mod tests {
             NonZeroU64::new(8),
             workers(),
             None,
+            None,
         )
         .expect_err("an explicit worker count must fit the CPU claim");
         assert!(matches!(
@@ -395,6 +331,7 @@ mod tests {
             },
             NonZeroU64::new(8),
             workers(),
+            None,
             NonZeroU64::new(ByteUnit::Gibibyte(1).as_u64()),
         )
         .expect_err("an individual stack cannot exceed node memory");
@@ -411,6 +348,7 @@ mod tests {
             },
             NonZeroU64::new(8),
             workers(),
+            None,
             None,
         )
         .expect_err("all potential stacks must have an addressable total");

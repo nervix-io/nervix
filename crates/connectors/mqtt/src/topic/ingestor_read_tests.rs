@@ -607,7 +607,7 @@ async fn a_connection_the_broker_closes_fails_the_read_and_is_dropped() {
     };
     assert!(matches!(
         error.current_context(),
-        IngestorError::Read { connector: "mqtt" }
+        IngestorError::Read { connector: "MQTT" }
     ));
     assert!(matches!(
         error.downcast_ref::<MqttTopicIngestorError>(),
@@ -981,7 +981,7 @@ async fn an_acknowledgement_after_its_connection_ended_fails_and_drops_the_conne
     };
     assert!(matches!(
         error.current_context(),
-        IngestorError::Acknowledge { connector: "mqtt" }
+        IngestorError::Acknowledge { connector: "MQTT" }
     ));
     assert!(
         error.frames().any(|frame| matches!(
@@ -999,7 +999,7 @@ async fn an_acknowledgement_after_its_connection_ended_fails_and_drops_the_conne
     };
     assert!(matches!(
         rejected.current_context(),
-        IngestorError::Reject { connector: "mqtt" }
+        IngestorError::Reject { connector: "MQTT" }
     ));
 }
 
@@ -1355,9 +1355,7 @@ async fn a_connack_without_shared_subscription_support_refuses_the_ingestor_conn
     ));
     assert_eq!(
         MqttTopicIngestorError::report_resume(error).current_context(),
-        &IngestorError::Misconfigured {
-            connector: super::MQTT
-        }
+        &IngestorError::Misconfigured { connector: "MQTT" }
     );
 }
 
@@ -1383,9 +1381,7 @@ async fn a_refused_subscription_cannot_become_ready_from_a_retained_session() {
     let error = result.expect_err("the broker explicitly refused the subscription");
     assert_eq!(
         error.current_context(),
-        &IngestorError::Misconfigured {
-            connector: super::MQTT
-        }
+        &IngestorError::Misconfigured { connector: "MQTT" }
     );
     assert!(matches!(
         error.downcast_ref::<MqttTopicIngestorError>(),

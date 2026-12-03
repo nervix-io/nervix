@@ -10,17 +10,11 @@
 use std::{error::Error, future::Future, io, time::Duration};
 
 use futures_util::FutureExt as _;
-use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
+use nervix_execution::{Executor, MemoryClass, OrderedConsensusIo};
 use openraft::storage::{RaftLogStorage as _, RaftLogStorageExt as _};
 
 use super::{FilledConsensusStorage, Harness, TestResult};
 use crate::storage::{StorageCharge, StoreInner};
-
-/// An executor whose single consensus worker, once filled, keeps a storage job waiting after the
-/// store has admitted its working set.
-fn executor_with_one_consensus_worker() -> Result<Executor, Box<dyn Error>> {
-    Ok(Executor::new(ExecutionConfig::default())?)
-}
 
 /// A harness whose log holds, at index 1, a command larger than the management working set.
 async fn harness_with_large_first_entry(executor: &Executor) -> Result<Harness, Box<dyn Error>> {
@@ -68,9 +62,10 @@ fn storage_charges(executor: &Executor) -> Result<u64, Box<dyn Error>> {
 /// charge is in place while the job waits behind the filled worker.
 async fn charge_while_queued<T>(
     executor: &Executor,
+    lane: &OrderedConsensusIo,
     read: impl Future<Output = io::Result<T>>,
 ) -> Result<(u64, T), Box<dyn Error>> {
-    let filled = FilledConsensusStorage::fill(executor).await;
+    let filled = FilledConsensusStorage::fill(executor, lane).await;
     let before = storage_charges(executor)?;
     let mut read = std::pin::pin!(read);
     assert!(
@@ -92,12 +87,14 @@ async fn charge_while_queued<T>(
 /// that entry, with the store's Commands working set every read of a log entry reserves.
 #[nervix_primitives::test]
 async fn the_log_state_read_is_charged_for_the_last_entry_it_reads() -> TestResult {
-    let executor = executor_with_one_consensus_worker()?;
+    let executor = Executor::default();
     let mut harness = harness_with_large_first_entry(&executor).await?;
     let stored = stored_entry_bytes(&harness, 1)?;
     assert!(stored > StorageCharge::Management.working_bytes(&executor)?);
 
-    let (charge, state) = charge_while_queued(&executor, harness.store.get_log_state()).await?;
+    let lane = harness.store.inner.io.clone();
+    let (charge, state) =
+        charge_while_queued(&executor, &lane, harness.store.get_log_state()).await?;
 
     assert!(
         charge >= stored,
@@ -114,7 +111,7 @@ async fn the_log_state_read_is_charged_for_the_last_entry_it_reads() -> TestResu
 /// with the store's Commands working set, and still finds the same boundary.
 #[nervix_primitives::test]
 async fn the_retention_scan_is_charged_for_each_covered_entry_it_reads() -> TestResult {
-    let executor = executor_with_one_consensus_worker()?;
+    let executor = Executor::default();
     let mut harness = harness_with_large_first_entry(&executor).await?;
     harness
         .store
@@ -129,6 +126,7 @@ async fn the_retention_scan_is_charged_for_each_covered_entry_it_reads() -> Test
     // Keeping two covered entries puts the boundary at the large first entry, so the scan reads it.
     let (charge, boundary) = charge_while_queued(
         &executor,
+        &harness.store.inner.io,
         harness.store.covered_retention_boundary(3, 2, u64::MAX),
     )
     .await?;

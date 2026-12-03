@@ -328,8 +328,14 @@ it, and hands the lease over in the emitter's handle. `EmitterHost::pool::<K>()`
 the emitter's wait from the moment the pool does not answer at once until the checkout is
 answered, fails or is abandoned, and `begin_wait` publishes a wait a connector bounds itself. A
 checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows the wait, and its
-duration is recorded in the emitter's pool-wait family when it ends. The MongoDB driver pools per
-server inside its client, so its emitter takes the client from its lease and publishes no wait.
+duration is recorded in the emitter's pool-wait family when it ends.
+
+The MongoDB driver owns a pool per server inside the shared client. It reports checkout start,
+success and failure synchronously to the operation requesting the connection. The emitter scopes
+these callbacks to each collection lookup, insert and bulk write, and calls `begin_wait` when the
+operation yields with a checkout outstanding. The wait guard is dropped on success, failure or
+cancellation. The scope attributes the wait to the borrowing emitter even when several emitters
+share the same client. The driver still owns its checkout queue and connection limits.
 
 The Postgres table emitter uses this service. The server leases the named client's `PostgresPool`
 and builds the connector's typed plan with its table name, conflict action and batch limits before
@@ -340,12 +346,15 @@ outcomes. The host owns pool sharing, lease lifetimes and startup retries. A fai
 pool keeps its typed cause in the emitter's initialization report. See
 [Database Client Connection Pools](database-client-pools.md) for the operator-facing behavior.
 
-A lease is held for exactly as long as its emitter can use the client. If the driver needs help
-reaching the declared minimum, its connector supplies the maintenance work with its validated
-interval. The host starts that work once per shared client and cancels it on final release, before
-letting the task's resource mounts go. A client that cannot open gives its interest back and leaves
-nothing leased. The emitter's initialization reports the connector's own typed failure beneath
-`failed to open client '<name>'`. A later acquisition can open it again.
+The host registers an emitter's interest before waiting for the pool to open. A cancelled startup
+or a failed open releases that emitter's interest. An open failure keeps the connector's typed
+cause beneath `failed to open client '<name>'`, and a waiting or later emitter can attempt the open
+again. Each starting or running emitter keeps its own interest. The last release checks the count
+and removes the slot in one registry update, so an emitter that has already joined keeps the pool.
+
+If the driver needs help reaching the declared minimum, its connector supplies the maintenance
+work with its validated interval. The host starts that work once per shared client and cancels it
+when the last emitter leaves. The maintenance task keeps its resource mounts until it ends.
 
 ### Host test fixtures
 
@@ -847,7 +856,7 @@ the next command connection on, without the pool being reopened; a connection th
 unchanged shares the configuration of the one before it, which lets a server resume its session. A
 part of the store that cannot be read, or a certificate in it that is no trust anchor, is logged as a
 warning when it is first found and leaves the rest trusted. The files and the store are read on the
-filesystem storage workers of the node's bounded executor, never on an asynchronous worker. While
+node's executor through ordinary blocking I/O, never on an asynchronous worker. While
 every one of them is busy, an ingestor's `open` waits for one, and a command connection waits for one
 within its `connect_timeout_ms`. No connection is opened with the driver's `#insecure` address
 fragment, which the network-free address check accepts: the owner refuses it when a connection is
@@ -934,6 +943,12 @@ dials a name's answers under its dual-stack policy, described in [Dialling The
 Answers](./name-resolution.md#dialling-the-answers), and applies the URL's port or its scheme's
 default. The required positive `timeout_ms` bounds the send and the response of an insert, and the
 connection and its lookup run inside that response wait.
+
+Nervix pins the ClickHouse driver to a revision of its
+[maintained fork](https://github.com/nervix-io/clickhouse-rs). The fork lets a query attach named,
+temporary tables in the same request, using either encoded bytes or a byte stream for each table.
+It uses Reqwest's multipart encoder for query parameters and table uploads. The configured Hyper
+client sends the request and streams the result through the driver's existing cursors.
 
 An SQS ingestor and an SQS emitter build their client the same way, from the keys the client
 declares, and install a Smithy HTTP client whose connector resolves through the node resolver with
@@ -1033,29 +1048,28 @@ and the host of a pooled client or a partition inspector as `PooledClientHost::e
 `PartitionInspectorHost::executor`, the same node-owned handle. The connector chooses the storage
 or CPU class of its work and the memory it charges; the executor admits that work beside the rest
 of the node's, and a refusal is the connector's own typed failure. The Iceberg emitter appends to and reads its
-Arrow IPC staging files on the filesystem storage workers. A staging write the node cannot take now
+Arrow IPC staging files through ordinary blocking I/O. A staging write the node cannot take now
 fails the publish, which the host retries as it retries any other. A commit charges the bulk memory
 class for every staged byte it reads back before it reads them, or the whole class for a single
 staged batch larger than the class, and takes that charge only when the class has room now, because
 a place in the class's queue would take every byte the class frees and hold the node's other bulk
 work behind the commit. A refusal fails the commit, which keeps its staged rows and
-acknowledgements while the host retries it. The read itself waits for a place among the filesystem
-workers instead of being refused, because nothing could present again the rows the emitter already
+acknowledgements while the host retries it. The read itself waits for a blocking thread instead of being refused, because nothing could present again the rows the emitter already
 accepted.
 
 No driver call that parks its thread runs on an asynchronous worker. A connector runs such a call
-in the executor's storage class with a declared deadline as its bound, or leaves it to a thread its
-driver has anyway. Kafka ingestor control calls use the connector storage class: metadata,
+through the executor's connector semaphore with a declared deadline, or leaves it to a thread its
+driver already owns. Kafka ingestor control calls take a node-wide connector permit. Metadata,
 watermark and timestamp lookups, seeks and assignments run off the async workers, and so does the
 destruction of a consumer or a producer, as [Kafka client retirement](#kafka-client-retirement)
 describes.
 
-Network control calls have their own bounded connector storage admission, separate from filesystem
-and consensus storage. A broker that does not answer therefore cannot consume those classes'
-worker permits. Kafka metadata, watermark, timestamp and seek operations take their control-call
+Network control calls wait for a connector permit in arrival order. A broker that does not answer
+cannot take the protected consensus capacity or every shared I/O thread. Kafka metadata, watermark,
+timestamp and seek operations take their control-call
 budget from the effective native `socket.timeout.ms`, including its driver default. The budget
 includes admission and the consumer's serialized control-operation turn. A cancelled running call
-keeps its worker and that turn until the driver returns, so a later assignment or seek cannot
+keeps its permit and that turn until the driver returns, so a later assignment or seek cannot
 overtake it. Group commits have their separate one-in-flight owner; a failed commit does not
 prevent attempting unsubscribe.
 Consumer-group commits retain one admitted job per ingestor instance until the coordinator answers,
@@ -1064,9 +1078,8 @@ refusals remain transient ingestor failures; they never reject a record as inval
 
 librdkafka's producer flush parks its thread until every record was answered, so the producer's own
 polling thread makes it, as [Finishing an emitter](#finishing-an-emitter) describes: a finish takes
-no connector worker, which another broker's unanswered control call or commit can hold for longer
-than a finish has, and no thread of the runtime's blocking pool, which every executor class shares.
-The producer's destruction is a connector storage job like a consumer's. No connector is an owner of
+no connector permit or runtime blocking thread. The producer's destruction uses a connector permit
+like a consumer's. No connector is an owner of
 the blocking pool, and the boundary check rejects connector code that names it. [Blocking work
 outside the executor](./execution-primitives.md#blocking-work-outside-the-executor) lists the owners
 there are.
@@ -1101,11 +1114,11 @@ ingestor's instances fails; an inspector goes when its watch ends; a control job
 its caller is cancelled, and a job the connector queue refuses lets its handle go unrun; and a
 consumer-group commit can be answered after its ingestor is gone. An emitter goes when its emitter's
 task ends after the emitter's finish, when a swap or `ALTER` replaces it, or when composing its
-emitter fails after the emitter started, and lets its producer go when a resume opens another in
-place of one librdkafka ended; a finish its caller stopped waiting for holds no handle of its own.
-Whichever of them lets the last handle go hands the client to its retirement and carries on
-at once, on an async worker or a connector worker alike. The retirement destroys the client in one
-connector storage job. Busy workers hold that job until one frees instead of refusing it, because
+emitter fails after the emitter started, and lets its producer go when a resume replaces one that
+librdkafka ended. A finish its caller stopped waiting for holds no handle of its own. Whichever of
+them lets the last handle go hands the client to its retirement and carries on at once, on an async
+worker or a blocking thread alike. The retirement destroys the client in one blocking job with a
+connector permit. A full semaphore holds that job until a permit frees, because
 nothing could present the client again, and the job runs under a commands charge the client took
 before it was created, so retiring a client asks the node for nothing it could refuse. A client that
 cannot take that charge is not created: the ingestor's open or the inspector's start fails with the
@@ -1124,12 +1137,11 @@ update, using the current admitted state. An emitter initialization failure insi
 running host remains owned by that host's declared retry policy. Neither path requires a fresh
 configuration command.
 
-A joined consumer whose coordinator does not answer holds a connector worker for those five
+A joined consumer whose coordinator does not answer holds a connector permit for those five
 seconds, and a producer holds one for its polling thread's last poll and up to half a second of
 flushing. A broker that stops answering while its clients retire therefore delays the node's other
-Kafka control calls queued behind them, never its async workers. The `connector_storage` class's
-`nervix_execution_jobs_running` and `nervix_execution_jobs_waiting` count retirements with the other
-Kafka jobs. Node shutdown does not wait for a retirement: the process's runtime finishes or
+Kafka control calls only once all connector permits are occupied. Node shutdown does not wait for
+a retirement. The process's runtime finishes or
 performs it as it stops after terminal teardown, as
 [Terminal Teardown](./shutdown.md#terminal-teardown) describes.
 
@@ -1335,8 +1347,8 @@ not disable verification or silently fall back when unavailable.
 
 The server composition root extends the existing changed-model binding boundary before standalone
 mutation or transaction commit. It renders mount templates using the resource resolver and checks
-the rendered schema and Nervix-owned file paths on an admitted filesystem worker, charged to command memory.
-A full command memory class or busy filesystem workers hold the inspection back, during request
+the rendered schema and Nervix-owned file paths on the blocking runtime, charged to command memory.
+A full command memory class or busy blocking threads hold the inspection back during request
 preflight exactly as when a model step applies under an accepted transaction or restore; lack of
 room has not judged the configuration. The service task's existing shutdown cancellation ends the
 wait. A charge larger than the whole
@@ -1519,7 +1531,7 @@ The maintained [NATS driver fork](https://github.com/nervix-io/nats.rs) parses c
 borrowed JWT and seed sections without enabling its signing backend. Parsing preserves LF/CRLF,
 trimmed lines, either section order, explanatory text and an end marker at EOF, without allocating
 or caching a regular expression. Public-key encoding allocates only its returned string.
-The connector reads a mounted credentials file through the node's filesystem workers. Its immutable mounted length is charged to
+The connector reads a mounted credentials file through ordinary blocking I/O. Its immutable mounted length is charged to
 credentials memory before allocation or reading, and that charge stays until the temporary bytes
 are cleared. Cancellation is checked before and after the bounded file read. Admission or execution
 refusal judges no credential and remains a retryable initialization failure, distinct from invalid
@@ -3114,7 +3126,7 @@ batch they came from rather than copying it, and a retained payload keeps it wit
 emitter that writes no envelope carries nothing beside its batches or in its payloads.
 
 Kafka discovers the destination partition count only for `PARTITION FROM BRANCH`, through
-the same producer and one charged connector-storage job per publish attempt. Executor admission
+the same producer and one charged blocking job with a connector permit per publish attempt. Executor admission
 and the native metadata wait share the effective native `socket.timeout.ms` budget. Cancellation
 is checked before and after the bounded driver call. Admission, timeout and metadata failures
 remain retryable publish failures; no record was rejected or handed over. Queue retries within
@@ -3947,7 +3959,7 @@ scheduled, so a capped hint reads shorter there.
   long as the group has no reachable coordinator, so the ingestor waits for an answer at most thirty
   seconds and then fails the acknowledgement the same way. Such a commit stays in flight until
   librdkafka answers it, and the ingestor's next commit waits for it first, so an instance never
-  holds more than one connector storage job on commits. Cancelling an awaiting caller retains
+  holds more than one blocking job with a connector permit on commits. Cancelling an awaiting caller retains
   that same job. In `MODE NO ACK` the driver commits on its
   own cadence, and suspending or closing the ingestor commits what it delivered since.
   A rejection seeks each rejected partition the consumer is still assigned back to its earliest
@@ -4135,7 +4147,7 @@ scheduled, so a capped hint reads shorter there.
   `otel-hex-ids` property compares all bytes and acceptance with an independent per-digit scalar
   decoder for trace, span and parent-span keys, including lowercase, uppercase, mixed case,
   arbitrary UTF-8 text and the exact key and reason of every refusal.
-- **Iceberg emitter.** It stages Arrow data locally on the node's filesystem storage workers, prepares
+- **Iceberg emitter.** It stages Arrow data locally through ordinary blocking I/O on the node, prepares
   data files, and publishes a catalog update once its `COMMIT EACH` cadence, which the host measures
   from staging, ends or its staged rows reach the maximum commit size. Open loads the declared
   table from the REST catalog. A REST catalog answers a missing namespace and a missing table alike,

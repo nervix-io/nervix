@@ -201,8 +201,7 @@ mod partition_transition;
 mod placement_groups;
 mod preflight;
 pub use nervix_execution::{
-    RuntimeMaxBlockingThreads, RuntimeThreadOverrides, RuntimeThreadSettings,
-    RuntimeThreadStackSize, RuntimeWorkerThreads,
+    RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
 mod process;
 pub use process::run_cli;
@@ -315,12 +314,13 @@ pub struct Application {
 
 impl Application {
     pub async fn run(self) -> Result<(), Report<AppError>> {
-        self.run_with_tracing(None).await
+        self.run_with_tracing(None, None).await
     }
 
     async fn run_with_tracing(
         self,
         tracing: Option<&TracingGuard>,
+        protected_blocking: Option<nervix_execution::BlockingRuntime>,
     ) -> Result<(), Report<AppError>> {
         let addr = self.identity.addr;
         let grpc_mode = self.identity.grpc_transport.mode();
@@ -448,7 +448,7 @@ impl Application {
             cpu_detection: self.cpu_detection,
             detection: &self.detection,
         }
-        .run()
+        .run(protected_blocking)
         .instrument(tracing::info_span!("startup_preflight", node_id = %node_id))
         .await;
         let PreflightOutcome {

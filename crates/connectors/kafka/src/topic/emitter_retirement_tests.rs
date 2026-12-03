@@ -113,7 +113,7 @@ async fn an_emitter_dropped_before_it_publishes_destroys_its_producer_on_a_conne
     let cluster = cluster(1, 1);
     let executor = Executor::default();
     let emitter = emitter_on(&cluster, &[], BrokerPublishingMode::NoAck, executor.clone()).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(emitter);
 
@@ -121,7 +121,7 @@ async fn an_emitter_dropped_before_it_publishes_destroys_its_producer_on_a_conne
         &executor,
         "the unused emitter's producer is destroyed by a connector job",
         |workers| {
-            workers.admitted == before.admitted + 1 && workers.completed == before.completed + 1
+            workers.submitted == before.submitted + 1 && workers.completed == before.completed + 1
         },
     )
     .await;
@@ -152,7 +152,7 @@ async fn a_finished_emitter_its_host_drops_destroys_its_producer_on_a_connector_
         .await
         .assured("a producer whose records were all answered has nothing to send");
     assert_eq!(finished, EmitterFinish::NothingHeld);
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(emitter);
 
@@ -160,7 +160,7 @@ async fn a_finished_emitter_its_host_drops_destroys_its_producer_on_a_connector_
         &executor,
         "the finished emitter's producer is destroyed by a connector job",
         |workers| {
-            workers.admitted == before.admitted + 1 && workers.completed == before.completed + 1
+            workers.submitted == before.submitted + 1 && workers.completed == before.completed + 1
         },
     )
     .await;
@@ -175,7 +175,7 @@ async fn an_emitter_dropped_while_its_broker_holds_its_records_destroys_its_prod
     let executor = Executor::default();
     let mut emitter = connected_emitter(&cluster, &executor).await;
     send_held_records(&cluster, &mut emitter).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(emitter);
 
@@ -183,7 +183,7 @@ async fn an_emitter_dropped_while_its_broker_holds_its_records_destroys_its_prod
         &executor,
         "the producer holding unanswered records is destroyed by a connector job",
         |workers| {
-            workers.admitted == before.admitted + 1 && workers.completed == before.completed + 1
+            workers.submitted == before.submitted + 1 && workers.completed == before.completed + 1
         },
     )
     .await;
@@ -199,7 +199,7 @@ async fn an_emitter_dropped_after_its_host_stopped_waiting_for_its_finish_destro
     let executor = Executor::default();
     let mut emitter = connected_emitter(&cluster, &executor).await;
     send_held_records(&cluster, &mut emitter).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
     let mut finishing = Box::pin(emitter.finish(Instant::now() + HELD_ROUND_TRIP));
     let first_poll = poll_fn(|context| Poll::Ready(finishing.as_mut().poll(context))).await;
     assert!(
@@ -214,7 +214,7 @@ async fn an_emitter_dropped_after_its_host_stopped_waiting_for_its_finish_destro
         &executor,
         "the producer holding unanswered records is destroyed by a connector job",
         |workers| {
-            workers.admitted == before.admitted + 1 && workers.completed == before.completed + 1
+            workers.submitted == before.submitted + 1 && workers.completed == before.completed + 1
         },
     )
     .await;
@@ -257,7 +257,7 @@ async fn a_destruction_that_waits_for_the_polling_thread_waits_on_a_connector_wo
         .await
         .assured("the polling thread serves the probe record's delivery report in time")
         .assured("the hold tells the test the thread it holds");
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
     let watched = executor.clone();
     let release = hold.release;
     let (watching, has_started) = oneshot::channel();
@@ -266,7 +266,7 @@ async fn a_destruction_that_waits_for_the_polling_thread_waits_on_a_connector_wo
             .send(())
             .assured("the test awaits the watchdog before it drops the emitter");
         let waited_on_a_worker = connector_workers_reached(&watched, |workers| {
-            workers.admitted == before.admitted + 1 && workers.running == before.running + 1
+            workers.submitted == before.submitted + 1 && workers.active == before.active + 1
         })
         .await;
         drop(release);
@@ -286,7 +286,7 @@ async fn a_destruction_that_waits_for_the_polling_thread_waits_on_a_connector_wo
     connector_workers_reach(
         &executor,
         "the destruction ends once the polling thread is let go",
-        |workers| workers.completed == before.completed + 1 && workers.running == before.running,
+        |workers| workers.completed == before.completed + 1 && workers.active == before.active,
     )
     .await;
 }
@@ -299,7 +299,7 @@ async fn a_producer_destruction_waits_for_the_busy_connector_worker() {
     let executor = single_connector_worker();
     let emitter = emitter_on(&cluster, &[], BrokerPublishingMode::NoAck, executor.clone()).await;
     let full = BusyConnectorWorker::fill(&executor).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(emitter);
     full.release().await;
@@ -308,7 +308,7 @@ async fn a_producer_destruction_waits_for_the_busy_connector_worker() {
         &executor,
         "the producer is destroyed by a connector job once the worker frees",
         |workers| {
-            workers.admitted == before.admitted + 1 && workers.completed == before.completed + 3
+            workers.submitted == before.submitted + 1 && workers.completed == before.completed + 3
         },
     )
     .await;
@@ -349,7 +349,7 @@ async fn a_producer_holds_the_charge_of_its_retirement_from_its_creation() {
     let charge = u64::try_from(std::mem::size_of::<KafkaProducer>())
         .assured("a producer handle's size fits in u64");
     assert_eq!(executor.snapshot().commands_memory.reserved_bytes, charge);
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(emitter);
 

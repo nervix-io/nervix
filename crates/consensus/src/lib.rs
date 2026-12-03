@@ -3172,25 +3172,22 @@ impl Consensus {
             .await
             .map_err(io::Error::other)?;
         executor
-            .run_storage(
-                nervix_execution::StorageClass::Consensus,
-                reservation,
-                move |_, _| {
-                    Database::builder(path)
-                        .cache_size(capacity.cache_bytes)
-                        .max_journaling_size(capacity.journal_bytes)
-                        .worker_threads(
-                            usize::try_from(capacity.workers.get())
-                                .assured("validated database workers fit the node"),
-                        )
-                        .max_cached_files(Some(
-                            usize::try_from(capacity.max_open_files.get())
-                                .assured("validated open-file limits fit this platform"),
-                        ))
-                        .open()
-                        .map_err(io::Error::other)
-                },
-            )
+            .ordered_consensus_io()
+            .run(reservation, move |_, _| {
+                Database::builder(path)
+                    .cache_size(capacity.cache_bytes)
+                    .max_journaling_size(capacity.journal_bytes)
+                    .worker_threads(
+                        usize::try_from(capacity.workers.get())
+                            .assured("validated database workers fit the node"),
+                    )
+                    .max_cached_files(Some(
+                        usize::try_from(capacity.max_open_files.get())
+                            .assured("validated open-file limits fit this platform"),
+                    ))
+                    .open()
+                    .map_err(io::Error::other)
+            })
             .await
             .map_err(io::Error::other)?
     }
