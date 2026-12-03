@@ -63,6 +63,12 @@ users on three nodes maintains six connections cluster-wide and may reach 24. Th
 cluster-wide database quota, and capacity planning must also account for separately named clients
 and other applications using the same database.
 
+Before a Postgres emitter starts, the node's shared pool service gives it a lease on its named
+client's pool. The lease keeps the pool available while the emitter runs, including between
+writes and during retries. Each insert checks out a connection from that pool when it needs one.
+If the pool cannot open, `DESCRIBE EMITTER` reports the client and the cause of the startup failure.
+The host tries again for a transient failure under the emitter's `RETRY POLICY`.
+
 A Redis pool is opened by the node and lent to the client's emitters; a Pub/Sub ingestor of the
 client borrows nothing from it. The node opens the pool for the first local emitter that starts,
 before that emitter opens, with the client's rendered configuration and mounted files, and
@@ -193,7 +199,7 @@ driver leaves out:
 | Client type | The driver's own minimum | What Nervix adds |
 | --- | --- | --- |
 | `POSTGRES` | Counts every connection the driver holds, idle or checked out. The driver opens it with the pool and replaces a connection it closes at a lifetime or after a failure when the pool would otherwise fall below it. | Nothing. |
-| `MYSQL` | A retention floor only: the driver keeps up to that many idle connections once they are returned, and never opens one to reach it. | Once a second a maintenance task checks connections out of the pool one at a time, holding each, until the pool's established connections, the ones emitters hold included, reach `MIN`, and then returns them. The pool hands over its idle connections first and opens one for each checkout it has none idle for, so the task opens exactly the missing ones. |
+| `MYSQL` | A retention floor only: the driver keeps up to that many idle connections once they are returned, and never opens one to reach it. | The shared pool service runs one maintenance task per pool when `MIN` is positive. Each pass checks connections out one at a time, holding each, until the pool's established connections, the ones emitters hold included, reach `MIN`, and then returns them. The pool hands over its idle connections first and opens one for each checkout it has none idle for, so the task opens exactly the missing ones. |
 | `MONGODB` | Counts every application connection to a server, available, being established or checked out. The driver populates each ready server's pool up to it in the background. | Nothing. |
 | `REDIS` | Counts idle connections only, so every checkout would make the driver open another beside the connection in use, up to `MAX`. Nervix does not use it. | Opening the pool establishes `MIN` command connections. Whenever the pool closes one, Nervix counts the connections still established, the ones publishers hold included, and has the pool open the missing ones. |
 
@@ -209,7 +215,7 @@ waits `pool_maintenance_interval_ms` before its first pass and after each comple
 default is one second. Establishment can take longer: each checkout keeps its own acquire budget,
 rather than one deadline for the complete pass. A failed checkout ends its pass, which returns the
 connections it held; the next pass tries again after the configured interval. An emitter that
-finds no idle connection still opens one for itself. With `MIN 0` the keeper requests no connections.
+finds no idle connection still opens one for itself.
 
 ## Connection lifetimes
 

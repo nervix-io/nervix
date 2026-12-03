@@ -610,6 +610,10 @@ leptos = { version = "0.8.19", features = ["csr"] }
 # so no ordinary dependency graph contains it.
 libc = "0.2.191"
 loom = "0.7.2"
+# The LZ4 block codec the `clickhouse` driver compresses its insert bodies with, at the driver's own
+# version and features so that naming it builds nothing new. Only the ClickHouse connector's
+# scripted server takes it, to read an insert body as the server does.
+lz4_flex = { version = "0.14.0", default-features = false, features = ["std"] }
 magnus = { version = "0.9.1", default-features = false, features = [
   "rb-sys",
   "io",

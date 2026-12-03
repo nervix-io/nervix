@@ -38,10 +38,18 @@ impl EmitterComposition for ClickHouseTableEmitterPlan {
         _unit: &EmitterUnit<'_>,
         _input: &MappedRows,
     ) -> EmitterStartResult<ClickHouseTableEmitterConfig> {
-        Ok(ClickHouseTableEmitterConfig {
+        Ok(self.connector_config())
+    }
+}
+
+impl ClickHouseTableEmitterPlan {
+    /// The plan the connector opens with: the client's entries in their order, the table and the
+    /// `BATCH` limits every insert keeps to.
+    pub(super) fn connector_config(&self) -> ClickHouseTableEmitterConfig {
+        ClickHouseTableEmitterConfig {
             config: self.client.config.entries.clone(),
             table: self.table.clone(),
             batch: self.batch,
-        })
+        }
     }
 }

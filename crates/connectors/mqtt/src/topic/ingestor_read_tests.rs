@@ -21,7 +21,7 @@ use nervix_primitives::{
     sync::mpsc,
     time::{Instant, sleep, timeout},
 };
-use rumqttc::{Publish, QoS};
+use rumqttc::{Publish, QoS, SubscribeReasonCode};
 
 use super::{
     GatherPublishOutcome, MqttReadAheadSettings, MqttSessionRetirement, MqttTopicIngestor,
@@ -1202,7 +1202,8 @@ async fn cancelled_subscription_setup_keeps_a_replacement_refusal() {
     let error = result.expect_err("a cancelled wait cannot turn the refused subscription ready");
     assert!(matches!(
         error.downcast_ref::<MqttTopicIngestorError>(),
-        Some(MqttTopicIngestorError::SubscriptionRefused)
+        Some(MqttTopicIngestorError::SubscriptionRefused { reasons })
+            if reasons == &[SubscribeReasonCode::NotAuthorized]
     ));
     assert!(ingestor.needs_resume());
 }
@@ -1332,6 +1333,35 @@ async fn an_accepted_retained_subscription_delivers_its_queued_publish() {
 }
 
 #[nervix_primitives::test]
+async fn a_connack_without_shared_subscription_support_refuses_the_ingestor_connection() {
+    let fixture = DnsFixture::start().await;
+    let broker = ScriptedBroker::start().await;
+    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
+    let mut connection = plan
+        .client(0, &fixture.dns)
+        .assured("the test client opens");
+    let (result, _peer) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(
+            connection.connect(),
+            broker.accept_without_shared_subscriptions()
+        )
+    })
+    .await
+    .assured("the broker answers the connection attempt");
+    let error = result.expect_err("the broker cannot accept the ingestor's shared subscription");
+    assert!(matches!(
+        error.current_context(),
+        MqttTopicIngestorError::SharedSubscriptionsNotSupported
+    ));
+    assert_eq!(
+        MqttTopicIngestorError::report_resume(error).current_context(),
+        &IngestorError::Misconfigured {
+            connector: super::MQTT
+        }
+    );
+}
+
+#[nervix_primitives::test]
 async fn a_refused_subscription_cannot_become_ready_from_a_retained_session() {
     let fixture = DnsFixture::start().await;
     let host = resolving_host(&fixture);
@@ -1351,9 +1381,16 @@ async fn a_refused_subscription_cannot_become_ready_from_a_retained_session() {
     .await
     .assured("the scripted broker answers the subscription within the observation budget");
     let error = result.expect_err("the broker explicitly refused the subscription");
+    assert_eq!(
+        error.current_context(),
+        &IngestorError::Misconfigured {
+            connector: super::MQTT
+        }
+    );
     assert!(matches!(
         error.downcast_ref::<MqttTopicIngestorError>(),
-        Some(MqttTopicIngestorError::SubscriptionRefused)
+        Some(MqttTopicIngestorError::SubscriptionRefused { reasons })
+            if reasons == &[SubscribeReasonCode::NotAuthorized]
     ));
     drop(connection);
 
@@ -1404,7 +1441,8 @@ async fn a_refused_subscription_retires_before_a_new_grant() {
     let error = result.expect_err("the broker explicitly refused the subscription");
     assert!(matches!(
         error.downcast_ref::<MqttTopicIngestorError>(),
-        Some(MqttTopicIngestorError::SubscriptionRefused)
+        Some(MqttTopicIngestorError::SubscriptionRefused { reasons })
+            if reasons == &[SubscribeReasonCode::NotAuthorized]
     ));
     drop(connection);
     ingestor

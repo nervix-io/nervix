@@ -7176,6 +7176,7 @@ dependencies = [
  "futures-util",
  "hyper-rustls",
  "hyper-util",
+ "lz4_flex 0.14.0",
  "meticulous",
  "nervix-columnar-json",
  "nervix-connector",

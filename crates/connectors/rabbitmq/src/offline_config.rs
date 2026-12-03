@@ -26,7 +26,7 @@ use crate::address::RabbitMqAddress;
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::RabbitMq.keyword())
+    let address = client_config_value(config, "addr", ConnectorKind::RabbitMq)
         .change_context(OfflineClientConfigError::key("addr"))?;
     RabbitMqAddress::parse(&address).change_context(OfflineClientConfigError::key("addr"))?;
     Ok(())

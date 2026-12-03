@@ -1736,7 +1736,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Kafka broker error, by librdkafka's name: upper-case words joined by underscores, as rd_kafka_err2name names the code the broker answered with; for example `MSG_SIZE_TOO_LARGE` |
 | Buffers | PARTITION FROM BRANCH native topic metadata response: driver default, receive.message.max.bytes 100000000; when full, fails the publish for the host to retry<br>records the producer queues under ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, holds back what fills it<br>records the producer queues under NO ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | PARTITION FROM BRANCH topic metadata, including connector executor admission: driver default, socket.timeout.ms, 60 s; maximum 300 s<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>librdkafka ends an idempotent producer for good once it can no longer keep its promise, such as when the broker lost records it had confirmed or does not let the client write idempotently. The emitter opens another producer at its next attempt. Idempotence holds within one producer: under ACK a record the ended one sent without an answer can be stored twice; under NO ACK the records it queued are lost, and the first record through the next one waits for the broker's answer.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-emit).
@@ -1815,14 +1815,39 @@ flight, and a producer whose configuration disagrees fails to start.
 a time on each broker connection. `ACK SEQUENTIAL` has one record in flight per instance, so no
 resend reorders it. Which of these to use is the client's choice, and Nervix changes none of them.
 
-An emitter instance creates one producer and keeps it. librdkafka connects to its brokers again by
-itself, so after a broker restart or a lost connection the emitter goes on with the same producer,
-and an idempotent one keeps the producer id its broker gave it. While no broker answers, the emitter
-keeps its records under `ACK` and tries again on its `RETRY POLICY`; under `NO ACK` they wait in the
-producer for up to `delivery.timeout.ms`. librdkafka can also end an idempotent producer for good,
-for example when the broker grants it no idempotent writes or lost records it had confirmed. The
-emitter then keeps its records and reports librdkafka's fatal error on each attempt, until `STOP`
-and `START` open another producer.
+An emitter instance has one producer at a time and keeps it. librdkafka connects to its brokers
+again by itself, so after a broker restart or a lost connection the emitter goes on with the same
+producer, and an idempotent one keeps the producer id its broker gave it. While no broker answers,
+the emitter keeps its records under `ACK` and tries again on its `RETRY POLICY`; under `NO ACK` they
+wait in the producer for up to `delivery.timeout.ms`.
+
+librdkafka can end an idempotent producer for good, once it can no longer promise that the broker
+stores each record once and in order. That is so when the broker answers a record out of sequence or
+no longer knows the producer's id, as after it lost records it had confirmed, and when it does not
+let the client write idempotently at all. Only a client whose `CONFIG` sets
+`enable.idempotence=true`, or a key that implies it, has such a producer. An ended producer takes no
+record any more, so the emitter destroys it and opens another one at its next attempt. It recovers
+by itself once the broker does, without `STOP` and `START`. Until an attempt succeeds,
+`DESCRIBE EMITTER` shows librdkafka's reason, as the transient error or, while the broker refuses
+the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`, where every attempt waits the retry
+policy's `MAX`. A record the emitter gives up meanwhile names the broker's code, such as
+`OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
+
+The broker gives the new producer an id of its own, so it takes the new producer's records whatever
+it holds against the ended one, and it cannot tell that one of them is a record the ended producer
+sent before. What idempotence promises therefore holds within one producer:
+
+- Under `ACK`, the records the ended producer got no confirmation for stay unresolved, and the
+  emitter sends them again through the new one, in order and before later records. A record that the
+  broker had stored although its answer did not arrive is then stored twice, as after any attempt
+  that ends without that answer, and its second copy can follow records stored after the first.
+- Under `NO ACK`, the emitter keeps no copy of a record the producer took. The records the ended
+  producer still queued, and any it had sent that the broker then refuses, are lost, as every record
+  librdkafka gives up is. The emitter keeps the ended producer until the broker answered the ones it
+  had sent, so destroying it cuts none off, and meanwhile reports how many it waits for. The first
+  record through the new producer is published as under `ACK SEQUENTIAL`: the emitter keeps it until
+  the broker answers, whatever `linger.ms` says, and hands over the rest only then. A broker that
+  refuses every new producer therefore costs no record the emitter publishes meanwhile.
 
 The producer keeps librdkafka's topic auto-creation default. A broker that permits it can create a
 missing topic during producer metadata discovery, before the first record is written. Nervix's
@@ -2414,11 +2439,11 @@ as instance 0 of it, so a `client_id` that names `{{instance}}` for a multi-inst
 renders the same identity for the emitter as for that ingestor's first instance. Choose an explicit
 identity unique to this connection on the broker, including across domains and ingestors.
 
-The emitter authenticates with the client's `username` and `password` where it declares them. A
-broker that refuses the connection, such as for missing or wrong credentials, refuses every
-publish until it accepts one: `DESCRIBE EMITTER` shows the broker's reason, such as
-``Connection refused, return code: `BadUserNamePassword` ``, and the emitter connects again on its
-retry policy. The [MQTT client keys](ingestors.md#mqtt) describe every key a client declares.
+The emitter authenticates with the client's `username` and `password` where it declares them.
+When the broker refuses the login, `DESCRIBE EMITTER` shows `misconfigured` and the broker's reason,
+such as ``Connection refused, return code: `BadUserNamePassword` ``. The emitter retries at the
+maximum delay of its retry policy. A busy or unavailable broker uses the ordinary retry schedule.
+The [MQTT client keys](ingestors.md#mqtt) describe every key a client declares.
 
 Every `CONNECT` asks the broker for the client's `keep_alive_ms`, 60 seconds when omitted, unless
 the broker supplies a Server Keep Alive in `CONNACK`; a broker-supplied zero disables it. The
@@ -2442,6 +2467,12 @@ Use the complete mode bodies from the declaration below: every mode has a retry 
 acknowledged modes also require `ACK TIMEOUT`.
 `SESSION` is written only on an ingestor; the emitter derives it from QoS. The ingest-side
 combination of `NO ACK` with QoS 1 or 2 is not an emitter pairing.
+
+For QoS 1 and 2, a broker that answers `Not authorized` leaves the record pending while the emitter
+shows `misconfigured` and retries at the policy's maximum delay. When a configured `GIVE UP AFTER`
+ends that retry, the error carries the broker's original reason code as `error.external_code`.
+`Topic name invalid` and `Payload format invalid` reject the particular record. `Quota exceeded`, a
+session reset and a full driver request queue leave the work eligible for ordinary retry.
 
 <!-- connector-matrix:emit-mqtt-topic:start -->
 ```plexus,ignore
@@ -2477,6 +2508,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | RETAIN |
 | PROPERTIES keys and exact types | content_type: STRING<br>message_expiry: U32<br>response_topic: STRING<br>correlation_data: BYTES |
 | External code (`error.external_code`) | MQTT 5 reason code: a decimal number, the reason code byte of the broker's PUBACK, PUBREC or PUBCOMP; for example `135` |
+| External outcomes | `CONNACK ProtocolError`: misconfigured<br>`CONNACK UnsupportedProtocolVersion`: misconfigured<br>`CONNACK ClientIdentifierNotValid`: misconfigured<br>`CONNACK BadUserNamePassword`: misconfigured<br>`CONNACK NotAuthorized`: misconfigured<br>`CONNACK ServerUnavailable`: transient<br>`CONNACK ServerBusy`: transient<br>`CONNACK Banned`: misconfigured<br>`CONNACK BadAuthenticationMethod`: misconfigured<br>`CONNACK QuotaExceeded`: transient<br>`CONNACK ConnectionRateExceeded`: transient<br>`135`: misconfigured<br>`144`: record rejection<br>`151`: transient<br>`153`: record rejection<br>`SessionReset`: transient<br>`RequestChannelFull`: transient |
 | Buffers | publishes queued for the driver: set by 1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL; when full, fails the publish for the host to retry |
 | Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>answers to QOS 1 and 2 publishes: `ACK TIMEOUT`<br>writes to the connection: unbounded<br>a silent connection: client key `keep_alive_ms`; two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 s when omitted |
 | Driver limits | Packets above the broker's maximum packet size are rejected.<br>QOS 0 connects a clean session; QOS 1 and 2 connect a persistent one with the maximum Session Expiry Interval, and SESSION is not an emitter option: a publisher without acknowledgement needs no session, and an acknowledged one always keeps it.<br>At QOS 1 and 2 the client sends again by itself, after each reconnect whose CONNACK resumes its session, every publish the broker has not acknowledged, and at QOS 2 the PUBREL of every publish the broker answered with PUBREC. A CONNACK that resumes no session makes it fail them instead, for RETRY POLICY to retry their records. At QOS 0 it sends nothing again.<br>The client keeps a QOS 1 or 2 publish until the broker answers it, also after ACK TIMEOUT has ended the emitter's wait, so the broker can receive that record twice: the kept publish, answered late or sent again, and the new publish RETRY POLICY sends. At QOS 1 the broker also delivers again a publish it acknowledged when the connection lost that PUBACK; at QOS 2 the broker delivers a publish sent again under its packet identifier once.<br>A new client is refused while the broker keeps a session under its identity, since it holds no state to resume it with. |

@@ -5705,6 +5705,11 @@ test-chaos-correctness-harness:
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
 
+# Run the correlator-comparison option checks, its fixture generator, its expected pairs and its
+# verdict over the reported comparison failures without the other external harness checks.
+test-chaos-correlator-comparison:
+    exec bash scripts/chaos/tests/correlator-comparison-self-test.sh
+
 # Run the graceful-stop option checks, its fixture generator and its STOP answer verdict without the
 # other external harness checks.
 test-chaos-graceful-stop:

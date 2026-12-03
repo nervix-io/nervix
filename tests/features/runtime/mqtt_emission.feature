@@ -471,7 +471,7 @@ Feature: MQTT emission
       | 3            |
 
   @mqtt_publish_refusal
-  Scenario Outline: A publish the MQTT broker refuses reaches the error arms with the broker's reason code
+  Scenario Outline: An unauthorized MQTT publish is misconfigured and keeps the broker code when it gives up
     Given MQTT is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -510,7 +510,7 @@ Feature: MQTT emission
       };
       CREATE MQTT TOPIC EMITTER refused FROM events
         TO mqtt_main TOPIC 'refused_{{test_id}}' <qos>
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s GIVE UP AFTER 10s
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
@@ -529,14 +529,31 @@ Feature: MQTT emission
       """
       [{"seq":1}]
       """
-    Then within "30s" the relay subscription receives payloads containing all fragments
+    Then within "30s" DESCRIBE EMITTER "refused" on the leader node contains
       """
-      "seq":1 | "error_code":"refused" | "operation":"publish" | "external_code":"135"
+      misconfigured: mqtt publish failed: v5 pub<answer> returned non-success reason: NotAuthorized
+      """
+    And within "30s" DESCRIBE EMITTER "refused" on the leader node contains
+      """
+      reconnect backoff: 1s
+      """
+    And the last command output owner is saved as placeholder "mqtt_refusal_owner"
+    And node "{{mqtt_refusal_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually reaches at least 2
+      """
+      emitter="refused"
+      connector="MQTT"
+      entity="TOPIC"
+      operation="publish"
+      outcome="misconfigured"
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1 | "error_code":"unavailable" | "operation":"publish" | "external_code":"135"
       """
 
     Examples:
-      | cluster_size | qos   | mode                               |
-      | 1            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     |
-      | 3            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     |
-      | 1            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
-      | 3            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
+      | cluster_size | qos   | mode                               | answer |
+      | 1            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     | ack    |
+      | 3            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     | ack    |
+      | 1            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | rec    |
+      | 3            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | rec    |

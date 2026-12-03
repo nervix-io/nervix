@@ -46,7 +46,7 @@ pub(super) fn table_body<'src>()
             .then_ignore(kw(Identifier::Mode))
             .then(mode())
             .then_ignore(kw(Identifier::Values))
-            .then(clickhouse_values())
+            .then(value_mappings())
             .then(mysql_conflict_action())
             .try_map(
                 |((((client, table), mode), values), conflict_action), span| {

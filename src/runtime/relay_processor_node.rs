@@ -1454,14 +1454,15 @@ impl RelayProcessorNode {
                             Ok(Some(pair)) => correlations.push(pair),
                             Ok(None) => {}
                             Err(failure) => {
-                                branch.runtime.handle_internal_processor_error_for_acks(
-                                    &branch.domain,
-                                    self.kind,
-                                    &self.processor,
-                                    &self.general_error_policy,
-                                    failure.acks.iter(),
-                                    &failure.error,
-                                );
+                                failure
+                                    .report(CorrelatorComparisonContext {
+                                        branch: &*branch,
+                                        node_kind: self.kind,
+                                        processor: &self.processor,
+                                        general_error_policy: &self.general_error_policy,
+                                        execution_now,
+                                    })
+                                    .await;
                             }
                         }
                     }
@@ -1524,13 +1525,12 @@ impl RelayProcessorNode {
                             return;
                         }
                     };
+                    // A pair's acknowledgement is the two records' own shares, which its routes
+                    // resolve: nothing else holds them once the pair is made.
                     let mut pair_acks = correlations
-                        .iter()
+                        .into_iter()
                         .map(|(left, right)| {
-                            AckSet::merged([
-                                left.message.acks.attached(),
-                                right.message.acks.attached(),
-                            ])
+                            AckSet::merged([left.message.acks, right.message.acks])
                         })
                         .collect::<Vec<_>>();
                     for (output_index, output_program) in output_programs.into_iter().enumerate() {

@@ -272,7 +272,7 @@ struct ReadBack {
 }
 
 /// How many records partition 0 of the test topic stores, read from its watermarks.
-fn stored_records(cluster: &MockCluster<'static, DefaultProducerContext>) -> i64 {
+pub(super) fn stored_records(cluster: &MockCluster<'static, DefaultProducerContext>) -> i64 {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", cluster.bootstrap_servers())
         .create()
