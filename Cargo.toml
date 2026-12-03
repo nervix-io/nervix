@@ -528,7 +528,7 @@ clap = "4.6.0"
 clap_complete = "4.6.0"
 # The maintained fork uploads external tables with a query. Query 07 tracks returning to a
 # released driver once the support lands upstream.
-clickhouse = { git = "https://github.com/nervix-io/clickhouse-rs.git", rev = "b31185dfac025735ffc312954b96ed4f421fd7d9", default-features = true }
+clickhouse = { git = "https://github.com/nervix-io/clickhouse-rs.git", rev = "06d856a1cc7b87fb3d6faac4fdc3378f3caf22e4", default-features = true }
 combine = { version = "4.6.8", features = ["tokio"] }
 concurrent-queue = "2.5.0"
 console_error_panic_hook = "0.1"

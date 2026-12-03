@@ -2235,7 +2235,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 [[package]]
 name = "clickhouse"
 version = "0.15.3"
-source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=06d856a1cc7b87fb3d6faac4fdc3378f3caf22e4#06d856a1cc7b87fb3d6faac4fdc3378f3caf22e4"
 dependencies = [
  "bnum 0.13.0",
  "bstr",
@@ -2267,7 +2267,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-macros"
 version = "0.3.0"
-source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=06d856a1cc7b87fb3d6faac4fdc3378f3caf22e4#06d856a1cc7b87fb3d6faac4fdc3378f3caf22e4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2278,7 +2278,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-types"
 version = "0.1.4"
-source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=06d856a1cc7b87fb3d6faac4fdc3378f3caf22e4#06d856a1cc7b87fb3d6faac4fdc3378f3caf22e4"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
