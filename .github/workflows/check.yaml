@@ -173,9 +173,18 @@ jobs:
       # which git 2.44 added. GitHub's runner image takes the current git from this PPA too.
       - name: Install the current git
         run: |
+          set -euo pipefail
           sudo add-apt-repository --yes --no-update ppa:git-core/ppa
-          sudo apt-get update --allow-releaseinfo-change
-          sudo apt-get install --yes --no-install-recommends git
+          # apt-get update can succeed after a PPA 503; require the Git feature the tests use.
+          for delay in 0 10 30 60 120 300; do
+            sleep "${delay}"
+            if sudo apt-get -o Acquire::ForceIPv4=true update --allow-releaseinfo-change \
+              && sudo apt-get -o Acquire::ForceIPv4=true install --yes --no-install-recommends git \
+              && git --no-lazy-fetch --version; then
+              break
+            fi
+          done
+          git --no-lazy-fetch --version
 
       - name: Install apt deps and current GitHub CLI
         run: |
@@ -1903,9 +1912,18 @@ jobs:
       # which git 2.44 added. GitHub's runner image takes the current git from this PPA too.
       - name: Install the current git
         run: |
+          set -euo pipefail
           sudo add-apt-repository --yes --no-update ppa:git-core/ppa
-          sudo apt-get update --allow-releaseinfo-change
-          sudo apt-get install --yes --no-install-recommends git
+          # apt-get update can succeed after a PPA 503; require the Git feature the tests use.
+          for delay in 0 10 30 60 120 300; do
+            sleep "${delay}"
+            if sudo apt-get -o Acquire::ForceIPv4=true update --allow-releaseinfo-change \
+              && sudo apt-get -o Acquire::ForceIPv4=true install --yes --no-install-recommends git \
+              && git --no-lazy-fetch --version; then
+              break
+            fi
+          done
+          git --no-lazy-fetch --version
 
       # The runner diagnostics tests that `extra-runners` runs execute sysbench and fio, which Boat's
       # base image lacks. The diagnostics action installs them too, but each of its steps runs only
