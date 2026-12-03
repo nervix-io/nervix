@@ -1172,10 +1172,9 @@ Feature: Kafka emission
       | 1            |
       | 3            |
 
-  # The producer delivered its one record under ACK, so it holds nothing when its emitter is dropped
-  # and the finish returns at once. Destroying it while the broker holds every answer still runs as
-  # one job on a connector worker of the emitter's owner, which no Kafka ingestor shares here,
-  # while an HTTP ingestor goes on delivering.
+  # Topic verification uses one connector call. After its one acknowledged record, the producer is
+  # empty and the finish returns at once. Destroying the producer while the broker holds its answers
+  # adds one connector call on the emitter's owner. The HTTP ingestor continues delivering.
   @kafka_producer_retirement
   Scenario Outline: A Kafka emitter dropped on <cluster_size> nodes retires its producer on a connector worker while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_out_{{test_id}}"
@@ -1223,7 +1222,7 @@ Feature: Kafka emission
       """
       messages_total sent relay=retired_events physical_node={{kafka_owner}} total=1
       """
-    And within "30s" node "{{kafka_owner}}" sees exactly 0 connector calls submitted
+    And within "30s" node "{{kafka_owner}}" sees exactly 1 connector calls submitted
     Given the mock Kafka broker holds every answer
     When these Plexus statements are executed on the leader node
       """
@@ -1237,7 +1236,7 @@ Feature: Kafka emission
       """
       "seq":42
       """
-    And within "120s" node "{{kafka_owner}}" sees at least 1 connector calls completed
+    And within "120s" node "{{kafka_owner}}" sees exactly 2 connector calls completed
     When the mock Kafka broker releases its answers
     Then within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls waiting
     And within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls running
