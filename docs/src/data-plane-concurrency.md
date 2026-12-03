@@ -1641,23 +1641,23 @@ tests and the public relocated-generator contention scenario exercise this progr
 these async admission waits remain outside Deloxide's tracked locks.
 
 A generator task retains at most one decoded remote source generation, including its metadata and
-column admission charges. Optional retention first reserves the complete charge from the
-independent `state_read_cache` pool, whose capacity equals the relay pool's, then returns the
-snapshot's `state_read` charges. Both read pools have independent relay-sized capacity and are
-counted in the executor memory total. Decoded snapshots use `state_read` through installation or
-evaluation and dispatch, leaving relay admission available for the work that completes the read. A full
-cache pool returns the current complete read without caching or waiting for retention space;
-its transient state-read admission ends with that read. Each occurrence describes the currently selected owner again. Reuse
-requires the same owner, placement and complete sealed envelope: length, digest, revision, fence
-and branch generation. A revision alone cannot identify contents after restart or restore. A
-changed envelope drops the retained generation before replacement admission. Local routing,
-failed reads, paused domain time, a closed source gate and ending intake release that view. The
-cache is task-local and volatile; it adds no shared map, lock, waiter or publication protocol.
-An outstanding read shares the immutable snapshot and keeps its admission until that read ends;
-clearing the cache releases the cache's reference without revoking an admitted read.
-The public remote-generator regression and full-value authenticated transport test cover reuse
-and replacement. Deloxide reaches the existing sealing locks, but does not observe the task-local
-cache or async transport waits.
+column admission charges. Optional retention first reserves the complete charge from the independent
+`state_read_cache` pool, whose capacity equals the relay pool's, then returns the snapshot's
+`state_read` charges. Both read pools have independent relay-sized capacity and are counted in the
+executor memory total. Decoded snapshots use `state_read` until a state is built from them, or
+through evaluation and dispatch, leaving relay admission available for the work that completes the
+read. A full cache pool returns the current complete read without caching or waiting for retention
+space; its transient state-read admission ends with that read. Each occurrence describes the
+currently selected owner again. Reuse requires the same owner, placement and complete sealed
+envelope: length, digest, revision, fence and branch generation. A revision alone cannot identify
+contents after restart or restore. A changed envelope drops the retained generation before
+replacement admission. Local routing, failed reads, paused domain time, a closed source gate and
+ending intake release that view. The cache is task-local and volatile; it adds no shared map, lock,
+waiter or publication protocol. An outstanding read shares the immutable snapshot and keeps its
+admission until that read ends; clearing the cache releases the cache's reference without revoking
+an admitted read. The public remote-generator regression and full-value authenticated transport test
+cover reuse and replacement. Deloxide reaches the existing sealing locks, but does not observe the
+task-local cache or async transport waits.
 
 Kafka offset catch-up checks the revision before retaining or encoding a checkpoint. Its table
 retains the optional explicit-start generation. First initialization publishes its
@@ -3957,6 +3957,7 @@ A family of names means each member runs independently through the recipe.
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
 | Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
+| Restores beside each other (`src/runtime/window_state/restore_tests.rs` and `src/runtime/state_replication/unit_restore_tests.rs`) | `shuttle_windows_restored_beside_each_other_all_end` restores three windows, and `shuttle_relays_prepared_beside_each_other_all_end` prepares two relays of two units each, in a state-read class that holds one window or one unit. Whichever takes room first, every window and every unit restores whole and every charge is returned: no restore waits for room of the class while it holds part of it. The first check fails under a window that takes each section's share as it opens the section, and the second under a prepared unit that keeps the room it was opened in. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
 | Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
 | Client emitter budget (`src/runtime/client_emitter_shuttle_tests.rs`) | `shuttle_competing_consumer_grants_never_exceed_the_node_budget`, `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` and `shuttle_publish_cancellation_and_ack_race_release_one_reservation` keep grants within the node budget and release each retained delivery and reservation once. `shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns` races a release against a reservation that finds the budget full: the reservation registers for the change before it reads the budget, so the release wakes it and it takes the bytes. |

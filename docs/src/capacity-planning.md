@@ -148,7 +148,8 @@ that room for half its delivery's dispatch timeout and is then answered with a c
 sender so refused, and a sender whose own budget has no room to store the acknowledgements of the
 rows it sends, hold their delivery back and wait as well; see
 [Held Deliveries](./interconnect.md#held-deliveries). The derived ceilings follow node memory; explicit settings retain the operator's exact bounds.
-Decoded materialized snapshots use the independent `state_read` pool; optional source retention
+Decoded materialized snapshots and the windows a node reopens use the independent `state_read` pool,
+which [holds at least the largest of them](sizing.md#what-memory-sizes); optional source retention
 uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
 transfers its admission to the cache before returning its active-read charges. A full cache
 leaves the current read uncached, without waiting for retention space. Both active and retained

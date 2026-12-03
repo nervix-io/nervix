@@ -183,7 +183,8 @@ pub(super) struct MaterializedRelayStateAssignment {
 }
 
 impl ReplicatedMaterializedRelayState {
-    /// Build this state from a snapshot that has already been opened, or empty when there is none.
+    /// Build this state from a snapshot that has already been opened. The rows become the state's,
+    /// and the memory they were opened in goes back to its class.
     ///
     /// A restored state adopts the revision and branch lifecycle its snapshot was captured at, so
     /// it continues that history instead of starting a new one beside it.
@@ -191,12 +192,9 @@ impl ReplicatedMaterializedRelayState {
         inspection_instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
-        restored: Option<RestoredMaterializedSnapshot>,
+        restored: RestoredMaterializedSnapshot,
     ) -> Self {
         let state = Self::new(inspection_instance, placement, schema);
-        let Some(restored) = restored else {
-            return state;
-        };
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -1066,7 +1064,7 @@ mod tests {
             1,
             test_placement("state"),
             schema,
-            Some(restored),
+            restored,
         ));
         let local = ClusterNodeName::parse("replica").assured("node is valid");
         let installer = ReplicatedMaterializedRelayState::bind(
@@ -1294,10 +1292,7 @@ mod tests {
         .await
         .assured("the sealed generation should open");
         let restored = Arc::new(ReplicatedMaterializedRelayState::restored(
-            1,
-            placement,
-            schema,
-            Some(restored),
+            1, placement, schema, restored,
         ));
         let read = ReplicatedMaterializedRelayState::read(&restored);
 

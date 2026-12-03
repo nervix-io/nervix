@@ -25,7 +25,9 @@ use arrow_array::{TimestampNanosecondArray, UInt32Array, builder::StringBuilder}
 use arrow_schema::{FieldRef, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
+};
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 use nervix_primitives::sync::{Arc, StdArc};
 
@@ -43,8 +45,8 @@ use super::{
     published_generation::Generation,
     window_state::{
         AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
-        WindowPublishedSnapshot, WindowSnapshotLifetime, WindowSnapshotSchemas,
-        decode_window_processor_layout, layout::WindowCheckpointLayout,
+        WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotLifetime,
+        WindowSnapshotSchemas, decode_window_processor_layout, layout::WindowCheckpointLayout,
     },
     window_state_charge::WindowStateCharge,
 };

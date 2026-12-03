@@ -261,6 +261,14 @@ impl ExecutionNode {
             .collect()
     }
 
+    /// Whether `node` places the state of `unit`: it executes the unit or keeps a replica of it.
+    pub(crate) fn unit_is_placed_on(&self, unit: Unit, node: &ClusterNodeName) -> bool {
+        let Some(scheduled) = self.units.get(&unit) else {
+            return false;
+        };
+        scheduled.is_assigned_to(node) || self.unit_executes_on(unit, node)
+    }
+
     /// Where each unit's owner executes, for every unit a cluster node owns.
     pub(crate) fn unit_execution_nodes(&self) -> BTreeMap<Unit, ClusterNodeName> {
         let mut owners = BTreeMap::new();
