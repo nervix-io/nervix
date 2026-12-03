@@ -315,17 +315,15 @@ enum CommandFailure {
 }
 
 impl CommandFailure {
-    fn from_driver(driver: &DriverError) -> Option<Self> {
-        let mut cause: &(dyn std::error::Error + 'static) = driver;
+    fn from_driver(mut driver: &DriverError) -> Option<Self> {
         loop {
-            if let Some(driver) = cause.downcast_ref::<DriverError>() {
-                match driver.kind.as_ref() {
-                    ErrorKind::Command(answer) => return Some(Self::Code(answer.code)),
-                    ErrorKind::Authentication { .. } => return Some(Self::Authentication),
-                    _ => {}
-                }
+            match driver.kind.as_ref() {
+                ErrorKind::Command(answer) => return Some(Self::Code(answer.code)),
+                ErrorKind::Authentication { .. } => return Some(Self::Authentication),
+                _ => {}
             }
-            cause = cause.source()?;
+            // The driver's stored source is another driver error. Its trait method erases the type.
+            driver = driver.source()?.downcast_ref::<DriverError>()?;
         }
     }
 
