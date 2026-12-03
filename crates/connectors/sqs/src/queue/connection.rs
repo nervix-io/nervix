@@ -1,13 +1,10 @@
-//! The one client an SQS client's ingestors and emitters reach the service through, and what a
-//! request that failed on the way reports.
+//! Shared construction of the SDK clients used by SQS queue ingestors and emitters.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Reading the keys an SQS client declares into the one SDK client both directions
-//!   build: its endpoint, region and static credentials, the `timeout_ms` that bounds each request,
-//!   the TLS trust of its connections, and the node resolver each new connection resolves the
-//!   endpoint host through. Also checking a CA file before Smithy reads it, and the description,
-//!   and the typed lookup and deadline failures, of a request that failed.
+//! - **Owns.** Reading the declared endpoint, region, credentials, request deadline and TLS trust
+//!   into the SDK client, including checking its CA file. Installing the node resolver for new
+//!   connections and reporting request failures with typed lookup and deadline causes.
 //! - **Depends on.** The node resolver, the connector contract's client keys, deadlines and TLS
 //!   failures, rustls's certificate parser, the AWS SDK's configuration loader and its Smithy HTTP
 //!   client, and the SDK's request errors.
@@ -17,10 +14,11 @@
 //!
 //! The client is the Smithy HTTP client the SDK itself builds, with the node resolver installed as
 //! its connector's `ResolveDns` hook: one connector, and so one connection pool, for each timeout
-//! setting, TLS with AWS-LC, and a new lookup for each new connection. It takes no proxy, from the
-//! environment or anywhere else, because an SQS client declares none. The SDK signs a request for
-//! the configured endpoint before the connector resolves its host, so the signature, the `Host`
-//! header and the certificate check all name that host, whichever address accepted the connection.
+//! setting, TLS with AWS-LC, and a new lookup for each new connection. Both trust modes connect
+//! directly and ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase
+//! forms. The SDK signs a request for the configured endpoint before the connector resolves its
+//! host, so the signature, the `Host` header and the certificate check all name that host,
+//! whichever address accepted the connection.
 //!
 //! # Attempts and deadlines
 //!

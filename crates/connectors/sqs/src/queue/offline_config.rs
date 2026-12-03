@@ -1,9 +1,10 @@
 //! Network-free validation of the configuration the host is preparing to commit.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The SQS client's offline configuration refusal, with its complete typed cause.
-//! - **Depends on.** The connector contract, configuration entries and the SQS client both
-//!   directions build.
+//! - **Owns.** Reporting an invalid SQS client key with its typed cause before the host commits
+//!   the configuration.
+//! - **Depends on.** The connector contract, configuration entries and the shared SQS client
+//!   configuration parser.
 //! - **Must not know.** Models, transaction admission, resource resolution or runtime execution.
 
 #![cfg_attr(
