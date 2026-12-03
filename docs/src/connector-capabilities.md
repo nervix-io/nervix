@@ -815,6 +815,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |  |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |  |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |  |
 | Buffers | the export request of a publish without BATCH: unbounded |  |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |  |
 | Driver limits | gRPC responses above 4 MiB are refused. |  |
@@ -843,6 +844,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |  |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |  |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |  |
 | Buffers | the export request of a publish without BATCH: unbounded |  |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |  |
 | Driver limits | gRPC responses above 4 MiB are refused. |  |
@@ -871,6 +873,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |  |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |  |
+| External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |  |
 | Buffers | the export request of a publish without BATCH: unbounded |  |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |  |
 | Driver limits | gRPC responses above 4 MiB are refused. |  |
@@ -923,6 +926,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |  |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |  |
 | External code (`error.external_code`) | SQLSTATE: five characters, as PostgreSQL documents them; for example `23505` |  |
+| External outcomes | `3D000`: misconfigured<br>`3F000`: misconfigured<br>`42501`: misconfigured<br>`42P01`: misconfigured<br>`42703`: misconfigured<br>`class 21`: record rejection<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 28`: misconfigured<br>`class 08`: transient<br>`class 40`: transient<br>`class 53`: transient<br>`class 57`: transient |  |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |  |
 | Network waits | a pool checkout: the wait for the pool, name resolution, connection, TLS, authentication and the borrow test: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |  |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |  |

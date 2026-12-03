@@ -393,6 +393,14 @@ schedule application that fences it) and replaces no routing generation, so no c
 destination that stays is interrupted, and a fan-out that already holds a withdrawn destination's
 channel delivers there and is answered as above.
 
+Each relay fan-out on a node owns one atomic publication of the message ranges it holds. The
+live table has one entry per admitted physical batch, bounded by the existing relay buffers and
+admitted deliveries. Copies in local consumer queues share that entry, which the last holder
+releases. The receiver publishes its range before it makes admission visible to the sender, so
+the sender can release its copy. During a `DROP` that removes the relay, departing consumers
+publish the returned ranges before releasing their holds. Relay destruction closes the live
+table and takes the returned ranges, so the report includes every batch captured by either step.
+
 Channel gates serialize encode, sequence assignment and dispatch for that channel only. Gate waits
 select cancellation, and transport admission retains its existing physical deadline. They do not
 serialize unrelated branches or peers. A subscription snapshot selects only live advertised peers,
@@ -929,6 +937,10 @@ policy per instance. The command completes when it publishes the policy, even du
 publish or force flush. An idle emitter wakes on a change and re-arms its cadence for buffered
 records. An emitter that was processing input reads the latest policy before buffering that input.
 The publish already underway keeps its records, prepared payloads and retry state.
+
+A materialized relay unit captures a row for release in its state task. The task serving the
+release request encodes that row on the bulk workers and asks the state task to confirm it before
+answering. The state task keeps applying input and handling requests while the encoding waits.
 
 New owners serve the two planes from separate tasks. A processor unit still serves both from one
 supervisor loop, which dispatches the unit's input to its branches and handles every
@@ -2037,6 +2049,11 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    lifecycle as a released slot, and answers with the key's lifetime and the descriptor of each
    checkpoint. Batches the branch held for `REQUIRED WAIT` are refused, since their
    acknowledgements cannot move between nodes. A materialized holder answers with the key's row.
+   The request encodes a captured row outside the holder's state loop. Before sending the encoded
+   row, the state task checks the current row. If the partition expired, evicted or forgot the row, the
+   request finds it absent. If the row or its origin has changed, the request encodes the current
+   capture. The holder refreshes the row's retention when it confirms the release. Stopping the
+   state task or retiring its transition ends its outstanding encoding waits.
 3. A processor claimant fetches each checkpoint through `FetchStateCheckpoint` on the bulk pool,
    writes it under its own placement as the placement's newest revision, and builds the branch as
    a restored lifetime with the holder's incarnation. The build reopens the branch's retained state
@@ -3078,8 +3095,10 @@ build records one diagnostic selection in its evidence whichever selection runs 
 runs in every selection unless the inventory names the selections that run it. Each selection runs
 the Postgres and MongoDB pool wait scenarios in a dedicated invocation. Two emitters share one
 connection. The queued emitter's status shows the wait, and its metrics record how long it lasted.
-The MongoDB scenarios reach the filesystem executor's tracked admission and drain fences. The pool
-registry, driver checkouts and database locks are outside the detector's tracked surface.
+The MongoDB scenarios reach the blocking dispatch's tracked queued-work lock in
+`crates/execution/src/blocking.rs` when the node constructs the shared client's native driver as an
+ordinary blocking call. The pool registry, driver checkouts and database locks are outside the
+detector's tracked surface.
 
 The stress selection runs every probe, conformance check and owner test of the active-only
 selection, its `stress-scenarios` invocation of the one- and three-node lifecycle scenarios tagged
@@ -3359,12 +3378,14 @@ observations and transport waits remain outside Deloxide; the public outcomes an
 state-machine regressions cover the retention decision. No synchronization protocol or memory
 ordering changes at this boundary.
 
-The MongoDB client-identity workloads reach the filesystem executor's tracked class-queue fences
-while preparing a private combined PEM and constructing native TLS on one- and three-node
-clusters. Active, order-analysis and lifecycle-stress selections use the real mutual-TLS server,
-require an identity-equipped client to write, and require its CA-only control to fail. Both
-callbacks run outside the queue fence; driver-internal locks, certificate I/O and network waits
-remain outside Deloxide's observation. All four diagnostic lanes apply to these lifecycle jobs;
+The MongoDB client-identity workloads prepare a private combined PEM and construct native TLS as
+two ordinary blocking calls on one- and three-node clusters. Each call reaches the blocking
+dispatch's tracked queued-work lock in `crates/execution/src/blocking.rs`, under which the queued
+job is taken exactly once: by a blocking thread, or back by a caller that stops waiting. Active,
+order-analysis and lifecycle-stress selections use the real mutual-TLS server, require an
+identity-equipped client to write, and require its CA-only control to fail. Both callbacks run
+after that lock is released; driver-internal locks, certificate I/O and network waits remain
+outside Deloxide's observation. All four diagnostic lanes apply to these lifecycle jobs;
 restore stress retains its existing selection. The jobs add no synchronization or memory-ordering
 protocol of their own, so they add no Shuttle or Loom model.
 

@@ -2383,6 +2383,11 @@ report. The route may inspect the eligible original input, its captured material
 snapshot, and an all-optional `partial_output` of construction completed before failure. An error
 handler whose own construction fails does not recursively invoke itself.
 
+A failed window result counts as one error with operation `window`. The output route's own rules
+see it first. They receive no original input row because the calculation used several readings.
+A reading refused before it enters the window produces its own error. An oversized reading is
+a `limit` error and a failed aggregate argument is an `evaluation` error.
+
 Every error has one of eleven classes, a fixed tree that users cannot extend. `MessageErrorClass`
 in the vocabulary is that tree, `MessageErrorClass::group` names the half a class belongs to,
 beneath the root `ANY`, and `MessageErrorClass::refines` names the class a class beneath another
@@ -2408,6 +2413,8 @@ What each failure gets:
 | Failure | Class |
 | --- | --- |
 | An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| A window result's calculation fails, for example by dividing by zero | `evaluation` |
+| Nervix cannot build the output row or batch of a window result | `internal` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
@@ -2661,10 +2668,15 @@ undoes the documents the server applied, so the retry carries only the rest. An 
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
-retries, whatever code tonic reports for it. An answered status other than `INVALID_ARGUMENT`,
-`RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
-failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
-`misconfigured:` line.
+retries, whatever code tonic reports for it. An answered status, over either OTLP transport, takes
+the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
+nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
+the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
+EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
+record with the status as its code, a `destination_limit` one for `413`. A refusal of a request of
+several records names none of them, so the emitter divides the request into one request for each
+record, and only a record the receiver refuses alone is rejected; a `413` for several records is
+instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
 
 The Sentry emitter classifies an answer that did not take its envelope once, where its status still
 has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity

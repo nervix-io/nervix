@@ -135,6 +135,9 @@ mod tests {
                         ExternalResponseCode::Number(number) => {
                             panic!("Redis does not use numeric error codes: {number}");
                         }
+                        ExternalResponseCode::Class(class) => {
+                            panic!("Redis declares no class of error codes: {class}");
+                        }
                     };
                     assert_eq!(classify(declared, &reply), rule.outcome, "{reply}");
                     if rule.outcome == ConnectorOutcome::RecordRejection {

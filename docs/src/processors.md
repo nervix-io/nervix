@@ -485,6 +485,13 @@ types, null handling, numerical behavior, errors, and sensitivity, and
 [Approximate Sketches](filter-map-functions.md#approximate-sketches) owns the accuracy, memory, and
 expiry of the sketch aggregates.
 
+If a calculation fails, the [error rules](#message-errors) on that output route decide how to handle
+the failed result. A window result combines several readings, so its rules have no single `input`
+row to read or refuse. Nervix still sends the other results and advances by the declared `STEP`.
+For a width of two readings and a step of one, a failed result for the first pair still leaves the
+second reading available to pair with the third. The failure does not ask the source to resend its
+readings.
+
 Use `COLLECT_VEC` for a variable-length sequence and `COLLECT_ARRAY` for a fixed axis. The
 [collection contracts](filter-map-functions.md#window-aggregates) give their argument, width and
 result types. Choose a new window processor when a different count width changes the result

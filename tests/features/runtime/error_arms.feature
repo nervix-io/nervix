@@ -1075,6 +1075,236 @@ Feature: Error arms
       | 1            |
       | 3            |
 
+  @error_arms @window_result_error
+  Scenario Outline: A failed window calculation keeps the branch's readings for the next result
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (tenant STRING, value I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA total_result (total I64);
+      CREATE SCHEMA ratio_result (ratio I64);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (tenant STRING, value INTEGER);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY totals SCHEMA total_result PARAMETRIZED BY by_tenant;
+      CREATE RELAY ratios SCHEMA ratio_result PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge window-result-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT acknowledged ON edge PATH '/ack';
+      CREATE HTTP ENDPOINT unacknowledged ON edge PATH '/no-ack';
+      CREATE HTTP ENDPOINT INGESTOR ack_readings
+        FROM acknowledged MODE ACK MAX 8 ACK TIMEOUT 1m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR no_ack_readings
+        FROM unacknowledged MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR rolling_readings FROM readings
+        WIDTH 2 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
+        TO ratios SET ratio = 100 / SUM(input.value)
+          ON EVALUATION ERROR RETHROW
+        TO totals SET total = SUM(input.value);
+      CREATE SUBSCRIPTION watch_totals TO totals;
+      CREATE SUBSCRIPTION watch_ratios TO ratios;
+      START;
+      """
+    And client "reader" is connected to node "node-1"
+    When endpoint request "alpha first" is posted on node "node-1" host "window-result-{{test_id}}.example.com" path "/ack"
+      """
+      {"tenant":"alpha","value":-5}
+      """
+    And endpoint request "beta first" is posted on node "node-1" host "window-result-{{test_id}}.example.com" path "/ack"
+      """
+      {"tenant":"beta","value":10}
+      """
+    Then within "30s" client "reader" sees window "rolling_readings" hold 2 rows
+    When endpoint request "alpha second" is posted on node "node-1" host "window-result-{{test_id}}.example.com" path "/ack"
+      """
+      {"tenant":"alpha","value":5}
+      """
+    And endpoint request "beta second" is posted on node "node-1" host "window-result-{{test_id}}.example.com" path "/ack"
+      """
+      {"tenant":"beta","value":10}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "total":0
+      key={"tenant":"beta"} | "total":20
+      key={"tenant":"beta"} | "ratio":5
+      """
+    When http payload is posted to node "node-1" with host "window-result-{{test_id}}.example.com" path "/no-ack"
+      """
+      {"tenant":"alpha","value":15}
+      """
+    And http payload is posted to node "node-1" with host "window-result-{{test_id}}.example.com" path "/no-ack"
+      """
+      {"tenant":"beta","value":15}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "total":20
+      key={"tenant":"alpha"} | "ratio":5
+      key={"tenant":"beta"} | "total":25
+      key={"tenant":"beta"} | "ratio":4
+      """
+    And endpoint request "alpha first" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "alpha second" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "beta first" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "beta second" answers HTTP 200 with "completed" cause "none"
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 1 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="window_processor"
+      node="rolling_readings"
+      class="evaluation"
+      operation="window"
+      """
+    And the active session observes no server error containing "'rolling_readings'" within "1s"
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @error_arms @window_result_error
+  Scenario Outline: A failed window result is reported <policy> without losing the next result
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (value I64);
+      CREATE SCHEMA ratio_result (total I64, ratio I64);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (value INTEGER);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY ratios SCHEMA ratio_result UNPARAMETRIZED;
+      CREATE VHOST edge window-result-report-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR source
+        FROM intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR ratio_window FROM readings
+        WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
+        TO ratios SET total = SUM(input.value), ratio = 100 / SUM(input.value)
+          <arm>;
+      CREATE SUBSCRIPTION watch_ratios TO ratios;
+      START;
+      """
+    And client "reader" is connected to node "node-1"
+    When http payload is posted to node "node-1" with host "window-result-report-{{test_id}}.example.com" path "/readings"
+      """
+      {"value":-5}
+      """
+    And http payload is posted to node "node-1" with host "window-result-report-{{test_id}}.example.com" path "/readings"
+      """
+      {"value":5}
+      """
+    Then within "10s" the active session observes a server error containing
+      """
+      window_processor 'ratio_window' message error in domain '{{domain}}'
+      """
+    And the last server error reports the class "evaluation" of the window_processor "ratio_window"
+    When http payload is posted to node "node-1" with host "window-result-report-{{test_id}}.example.com" path "/readings"
+      """
+      {"value":15}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "ratio":5
+      """
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 1 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="window_processor"
+      node="ratio_window"
+      class="evaluation"
+      operation="window"
+      """
+    And the active session observes no server error containing "'ratio_window'" within "1s"
+
+    Examples:
+      | cluster_size | policy                                     | arm                                                                                     |
+      | 1            | by LOG when the earlier total is available | ON EVALUATION ERROR WHERE partial_output.total = 0 LOG RETHROW ON EVALUATION ERROR DROP |
+      | 3            | when no rule matches                       | ON LIMIT ERROR DROP                                                                     |
+
+  @error_arms @window_admission
+  Scenario Outline: A failed window argument refuses only the reading that raised it
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (value I64);
+      CREATE SCHEMA result (adjusted_total I64);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (value INTEGER);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY results SCHEMA result UNPARAMETRIZED;
+      CREATE VHOST edge window-arg-error-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR source
+        FROM intake MODE ACK MAX 8 ACK TIMEOUT 1m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE WINDOW PROCESSOR adjusted_window FROM readings
+        WIDTH 2 MESSAGES STEP 2 MESSAGES UNPARAMETRIZED
+        TO results SET adjusted_total = SUM(120 / input.value);
+      CREATE SUBSCRIPTION watch_results TO results;
+      START;
+      """
+    And client "reader" is connected to node "node-1"
+    When endpoint request "first valid reading" is posted on node "node-1" host "window-arg-error-{{test_id}}.example.com" path "/readings"
+      """
+      {"value":10}
+      """
+    Then within "30s" client "reader" sees window "adjusted_window" hold 1 rows
+    When endpoint request "zero reading" is posted on node "node-1" host "window-arg-error-{{test_id}}.example.com" path "/readings"
+      """
+      {"value":0}
+      """
+    Then endpoint request "zero reading" answers HTTP 503 with "processing_failed" cause "rejected"
+    And within "10s" the active session observes a server error containing
+      """
+      window processor 'adjusted_window' aggregate input failed
+      """
+    And the last server error reports the class "evaluation" of the window_processor "adjusted_window"
+    And within "30s" client "reader" sees window "adjusted_window" hold 1 rows
+    When endpoint request "second valid reading" is posted on node "node-1" host "window-arg-error-{{test_id}}.example.com" path "/readings"
+      """
+      {"value":30}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "adjusted_total":16
+      """
+    And endpoint request "first valid reading" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "second valid reading" answers HTTP 200 with "completed" cause "none"
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 1 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="window_processor"
+      node="adjusted_window"
+      class="evaluation"
+      operation="window"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # A generator has no input row either; its arms read the state it generates from. It generates on
   # its own cadence, so the scenario moves one branch from one handling to the next.
   @error_arms

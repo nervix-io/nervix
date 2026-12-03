@@ -12,7 +12,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use arch_into::ArchInto as _;
 use meticulous::OptionExt as _;
@@ -69,6 +69,30 @@ pub(super) trait PayloadObservation: Sized {
 pub(super) enum InvalidPayloadAnswer {
     Unknown { record: usize },
     Repeated { record: usize },
+}
+
+/// One part of a retained payload the role divides: how many of the payload's members it carries,
+/// following the members of the parts before it, and what every attempt uses for it.
+pub(super) struct PayloadPart<Content> {
+    pub(super) members: NonZeroUsize,
+    pub(super) content: Content,
+}
+
+/// Why a division of a payload an attempt handed over breaks its contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InvalidPayloadDivision {
+    /// The division names a record the attempt did not hand over.
+    Unknown { record: usize },
+    /// It divides the payload into fewer than two parts, so no part carries fewer members.
+    TooFewParts { parts: usize },
+    /// Its parts do not carry the payload's `divided` members, each once.
+    Members { divided: usize },
+}
+
+/// A division of the payload an attempt handed over as one record, checked against that payload.
+pub(super) struct CheckedDivision<Content> {
+    first_member: MemberPosition,
+    parts: Vec<PayloadPart<Content>>,
 }
 
 /// Tracks which payloads have an answer in one attempt, before any retained payload changes.
@@ -375,6 +399,80 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         Some(payload)
     }
 
+    /// Checks `parts` as the division of the payload the attempt `written` handed over as `record`:
+    /// at least two parts that, run by run and in order, carry every member of the payload once.
+    pub(super) fn check_division(
+        &self,
+        written: &WrittenPayloads<Work>,
+        record: usize,
+        parts: Vec<PayloadPart<Content>>,
+    ) -> Result<CheckedDivision<Content>, InvalidPayloadDivision> {
+        let Some(first_member) = written.first_members.get(record) else {
+            return Err(InvalidPayloadDivision::Unknown { record });
+        };
+        let payload = self.retained.get(first_member).verified(
+            "the write was built from the retained payloads, and an unanswered payload stays \
+             retained",
+        );
+        if parts.len() < 2 {
+            return Err(InvalidPayloadDivision::TooFewParts { parts: parts.len() });
+        }
+        let divided = payload.members.len();
+        let mut remaining = divided;
+        for part in &parts {
+            let Some(left) = remaining.checked_sub(part.members.get()) else {
+                return Err(InvalidPayloadDivision::Members { divided });
+            };
+            remaining = left;
+        }
+        if remaining != 0 {
+            return Err(InvalidPayloadDivision::Members { divided });
+        }
+        Ok(CheckedDivision {
+            first_member: *first_member,
+            parts,
+        })
+    }
+
+    /// Replaces the payload `division` was checked against with its parts. Each part keeps the
+    /// payload's execution time and carries its run of the payload's members, which stay prepared,
+    /// so the parts take the payload's place in packing order, ahead of every payload packed after
+    /// it.
+    pub(super) fn divide(&mut self, division: CheckedDivision<Content>) {
+        let CheckedDivision {
+            first_member,
+            parts,
+        } = division;
+        let payload = self.retained.remove(&first_member).verified(
+            "a division is checked against a retained payload and applied before the store \
+             changes again",
+        );
+        if let Some(work) = &mut self.observations {
+            payload.observe_released(work);
+        }
+        let PreparedPayload {
+            members,
+            occurred_at,
+            ..
+        } = payload;
+        let mut members = members.into_iter();
+        for PayloadPart {
+            members: count,
+            content,
+        } in parts
+        {
+            let part = PreparedPayload {
+                members: members.by_ref().take(count.get()).collect(),
+                occurred_at,
+                content,
+            };
+            if let Some(work) = &mut self.observations {
+                part.observe_retained(work);
+            }
+            self.retained.insert(part.first_member(), part);
+        }
+    }
+
     /// Removes one answered payload, yielding the members that answer covers.
     pub(super) fn take_answered(
         &mut self,
@@ -398,6 +496,13 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
 impl<Work> WrittenPayloads<Work> {
     pub(super) fn record_count(&self) -> usize {
         self.first_members.len()
+    }
+
+    /// The records of this write before `record`, which are all a write that ended by dividing
+    /// `record` answers for.
+    pub(super) fn before(mut self, record: usize) -> Self {
+        self.first_members.truncate(record);
+        self
     }
 }
 

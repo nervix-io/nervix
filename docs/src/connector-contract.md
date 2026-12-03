@@ -1429,11 +1429,19 @@ value it cannot read for an option it knows, such as `port`, and ignores an opti
 know, logging a warning that names it. The driver fills what the URL leaves out from the node's
 environment, its `PG*` variables and password file, and under `verify-full` trusts its bundled
 `webpki-roots` set together with the certificates in `tls_ca_file`; the connector applies the
-client's TLS files over the URL's own `sslrootcert`, `sslcert` and `sslkey`. Every run of rows the
-host hands it starts with one catalog query for the mapped columns' declared types, and an insert
-is refused for its rows only for a SQLSTATE of class 21, 22 or 23; every other answer leaves the
-rows unresolved for the host to retry. Its table declaration admits one or two nonempty, case-preserving
-identifier parts, which the connector quotes separately in the insert and its catalog lookup. Its
+client's TLS files over the URL's own `sslrootcert`, `sslcert` and `sslkey`. Its `verify_entity`
+reads the table and the declared type of every mapped column, and the connector keeps those types
+until an answer says the table changed. Each insert binds the types it casts to, and reads the
+columns' types again within the same statement: it stores its rows only while they still match, and
+answers with the types it read, so a write stays one statement and a column whose type changed is
+written with its new type from the next insert on. The entity's declared SQLSTATE table classifies
+every answer: classes `21`, `22` and `23` refuse the insert's rows, a refused login (class `28`), a
+missing database, schema, table or column (`3D000`, `3F000`, `42P01`, `42703`) and a missing
+privilege (`42501`) are misconfigurations, and every other answer leaves the rows unresolved for the
+host to retry. An undefined table, schema, column or type, and a cast its column no longer takes
+(`42804`), make the next attempt verify the table again. Its table declaration admits one or two
+nonempty, case-preserving identifier parts, which the connector quotes separately in the insert and
+the table's lookup. Its
 declared batch maximum is the largest protocol message the server reads, the same bound the
 statement divider keeps every insert within, and its conflict rule is the vocabulary's, which the
 grammar applies at `CREATE`. The pool reads `pool_acquire_timeout_ms`, `pool_idle_timeout_ms`,
@@ -1519,12 +1527,19 @@ The SQS-specific declaration tests, generated grammar conformance and one-/three
 declaration scenarios qualify these facts together.
 
 The SQS ingestor and emitter open from plans containing the queue name and the rendered client
-configuration. The emitter's plan also carries the send shape. Each instance builds its SDK
-client through the shared SQS builder at open, using the node resolver from its host handle.
-Its first resume looks up the queue before it receives or sends a message. An unreachable service
-leaves the same instance to retry on its policy, and an ordinary publish failure keeps the emitter's
-client and resolved queue URL. The emitter host evaluates the planned `FIFO GROUP` for each record
-and passes the value to the connector with the record.
+configuration. The emitter's plan also carries the send shape. At open, each instance builds its
+own SDK client through the shared builder, using the node resolver from its host handle. The first
+request to SQS is the queue lookup at resume. The instance must resolve the existing queue's URL
+before it can receive or send messages, and it keeps that URL once the lookup succeeds. If the
+service is unreachable, the host retries on the entity's policy using the same instance. An
+ordinary publish failure keeps the emitter's client and resolved URL. See
+[DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) for the connection and deadline contract.
+
+The host owns intake and retry scheduling. On emission it evaluates the planned `FIFO GROUP`,
+message attributes and envelope values and passes them with the record. The emitter validates
+those values against SQS limits, sends the selected request shape and reports per-record outcomes.
+The ingestor keeps the receipt handle SQS assigns to each received message. It uses that handle to
+delete an acknowledged message or to make a rejected message visible again.
 
 `NATS SUBJECT` holds both directions to one subject rule: at most 1,024 UTF-8 bytes of
 `.`-separated tokens, none empty, without whitespace or control characters, kept exactly as
@@ -2455,7 +2470,7 @@ in one of these ways:
 | `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure found after gathering is retained and reported on the next read, after the gathered deliveries reach the host. |
 | `NATS STREAM` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. Its pull request stays outstanding, so a delivery that reaches the instance's inbox afterwards waits there for the next read, which sends no new pull request until that one has brought what it asked for or ended. A transport failure found after gathering is retained and reported on the next read. |
 | `NATS SUBJECT`, `REDIS PUBSUB`, `ZEROMQ PULL`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER` | Reads one message at a time and takes nothing until that read returns, so it ends at once while it waits. |
-| `SQS QUEUE` | Sends no further `ReceiveMessage`, but never abandons the one in flight: the service takes the messages it answers with off the queue, so the read waits for that answer, which the receive's long poll of at most one second bounds, and returns what it brought with every message an `ACK PARALLEL` batch had already gathered. A service that has not answered within 10 seconds of the cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, ends the read with a typed read failure, and a message it was returning stays invisible until its visibility timeout. A failure found after gathering, a receive that fails or a message without a receipt handle, is retained and reported on the next read, after the gathered messages reach the host. |
+| `SQS QUEUE` | Sends no further `ReceiveMessage`. SQS hides the messages it returns from other receives until their visibility timeout ends, so the ingestor waits for the receive already in flight and returns its messages with every message the `ACK PARALLEL` batch had already gathered. The receive asks for a long poll of at most one second. If SQS does not answer within 10 seconds of cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, the read ends with a typed failure and a message SQS was returning stays invisible until its visibility timeout. A failure found after gathering, such as a failed receive or a message without a receipt handle, is reported on the next read, after the gathered messages reach the host. |
 
 An MQTT read takes its publishes from its connection's read-ahead, which the connection's driver
 task fills while it polls the client's event loop; see
@@ -3211,7 +3226,20 @@ exactly one request or refused, every request must carry a row, and every member
 members of the requests before it in source order, so the retained requests are sent in the order
 the connector prepared them. A preparation that breaks any of these fails the attempt without a
 retry and retains nothing, because the same connector would prepare the same rows the same way
-again. The host applies the answers to the corresponding ACK roots and error arms. They are all it
+again. Every request a row request emitter is handed carries how many rows it holds. When the
+outside system refuses a request of several rows as a whole, in an answer that names none of them,
+the connector may divide the request instead of rejecting it: it prepares each part once from the
+request's own bytes, every part carrying a run of the request's rows in their order, and the
+division ends the write. The host checks a division before it applies any answer of the write: it
+must name a request the write handed over, have at least two parts, and its parts must carry that
+request's rows once each, so every part holds fewer rows than the request did and divisions end.
+A division that breaks any of these fails the attempt without a retry and resolves nothing. The
+host then applies the answers for the requests before the divided one, replaces the divided
+request in its buffer with its parts, each keeping the request's execution time, and sends the
+parts, followed by the requests the write left after them, at once in its next write; those
+requests were not sent, which is no failure. A part is then retained and answered like any request,
+so its rows are never mapped or prepared again, and a part whose outcome is unknown is sent again
+byte for byte. The host applies the answers to the corresponding ACK roots and error arms. They are all it
 knows of a delivery: a record is delivered once the connector answers that it is, whatever the
 connector and its driver waited for, and a stop counts as undelivered every record the emitter holds
 that is neither delivered nor rejected. The emitter task owns its buffer, maximum batch size, flush
@@ -3779,25 +3807,43 @@ attempt, and the gRPC client compresses a message itself. Over gRPC the connecto
 bytes through a pass-through codec rather than re-encoding a message.
 
 The host hands the retained requests to the connector in the order they were prepared, ahead of any
-request prepared after them. An accepted request delivers every row it carries, a request the
-receiver refuses rejects every row it carries with one shared error reference, and neither is sent
+request prepared after them. An accepted request delivers every row it carries and is not sent
 again. A request whose outcome the connector did not learn stays retained with its bytes and rows,
 and so does every request after it in that write. The next attempt, whether a retry, a force flush
 or a drain, sends it byte for byte, observed timestamps included, through whichever connector the
 emitter holds by then; the host resumes the retained OTEL connector after a failed publish, and the
-retained request lives with the buffer. Its rows are never mapped, converted or regrouped again.
-A receiver's `partial_success` still acknowledges the whole request with a warning, because OTLP
-does not identify the rejected members.
+retained request lives with the buffer. Its rows are never mapped or converted again. A receiver's
+`partial_success` still acknowledges the whole request with a warning, because OTLP does not
+identify the rejected members.
 
 An OTLP/gRPC export whose receiver never answered is retried: tonic reports a request timeout, a
 connection lost before the answer, or an answer it cannot read as a status carrying the local
-failure as its source, which no status a receiver sends has. An answered status is classified by
-its code: `INVALID_ARGUMENT` refuses the request, `RESOURCE_EXHAUSTED` and the codes the OTLP
-specification lists as retryable — `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`,
-`UNAVAILABLE` and `DATA_LOSS` — are retried with the receiver's `RetryInfo` as their back-off
-hint, and any other code fails the attempt as a configuration the endpoint cannot accept. OTLP/HTTP
-retries a connection failure, a timeout, a lost response, and HTTP `429` or `5xx`, with the
-response's `Retry-After` as their back-off hint, refuses on `400`, and fails on any other status.
+failure as its source, which no status a receiver sends has. OTLP/HTTP likewise retries a
+connection failure, a timeout and a lost response. An answered status, the decimal gRPC status code
+or the three-digit HTTP status, is classified in one place by the outcome the OTEL emitters declare
+for it in `OTEL_EXPORT_STATUS_CODES`, which the capability matrix renders as their `External
+outcomes`: `400` and `INVALID_ARGUMENT` refuse what the request carries, and so does `413`, which
+says the request is larger than the receiver takes; `401`, `403`, `404`, `UNAUTHENTICATED`,
+`PERMISSION_DENIED`, `NOT_FOUND` and `UNIMPLEMENTED` are misconfigurations; `429` and the gRPC
+codes the OTLP specification lets a client retry — `CANCELLED`, `DEADLINE_EXCEEDED`,
+`RESOURCE_EXHAUSTED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and `DATA_LOSS` — are transient,
+with the answer's `RetryInfo` or `Retry-After` as their back-off hint. A status the declaration
+names nowhere is transient when it is an HTTP `5xx` and otherwise a misconfiguration, because the
+OTLP specification forbids sending it again unchanged. A transient answer or a misconfiguration
+ends the write and leaves the request, and every request after it, unanswered, keeping the status as
+`error.external_code` for a later give-up.
+
+A refusal of a request that carries one record rejects that record, as `destination_limit` for a
+`413` and `refused` otherwise, and the write goes on. A refusal of a request of several records names
+none of them. For `413` the emitter's requests are larger than the receiver takes, a
+misconfiguration whose reason names the emitter's `BATCH MAX SIZE`, or asks for `BATCH` when the
+emitter declares none. Any other refusal divides the request as a row request emitter may: the
+connector decodes the request's exact bytes once and encodes one Export request for each record it
+carries, in their order, each with the request's resource and scope and its record exactly as the
+request carried it, observed timestamp included. The host sends the parts at once, ahead of the
+requests after the divided one, so the receiver's answer to each part settles only its record: a
+record the receiver refuses alone is rejected, and the others are delivered. The division prepares
+no payload of its own, so payload preparation totals count the request once.
 
 An HTTP emitter's request fields are the host's, not the connector's. When the emitter admits a
 batch, the host evaluates one compiled program over each record's original input, its finalized
@@ -5028,9 +5074,11 @@ affected work.
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
 reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
-SQLSTATE or a Prometheus `errorType`, the name an entity gives a failure that carries no code, such
-as a WebSocket client's `TLS failure`, or identified text where a driver provides only text, as AMQP
-does for a message above RabbitMQ's `max_message_size`. The capability matrix projects these
+a SQLSTATE or a Prometheus `errorType`, a class of named codes that every code beginning with it
+belongs to, such as SQLSTATE class `23`, which a code the entity declares on its own row precedes,
+the name an entity gives a failure that carries no code, such as a WebSocket client's
+`TLS failure`, or identified text where a driver provides only text, as AMQP does for a message
+above RabbitMQ's `max_message_size`. The capability matrix projects these
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
@@ -5085,7 +5133,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `RABBITMQ EXCHANGE` | The emitter checks the exchange with a passive declaration. | On RabbitMQ 4.3.1 and later, any of `configure`, `write` or `read` on the exchange. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
 | `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
-| `POSTGRES TABLE` | The emitter reads mapped column types from `pg_attribute` before an insert. | Read access on the catalog query. |
+| `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | No separate check: every write first asks for the authorized collection with the configured name, and a write that finds none fails before it sends a document. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |

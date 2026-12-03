@@ -2,7 +2,8 @@
 //!
 //! - **Owns.** One shared plaintext pool and one shared certificate-verified TLS pool per environment,
 //!   the connections they establish once and keep, the separate connections table-lock controllers
-//!   open, and closing both pools before the database container stops.
+//!   open, the statement statistics extension scenarios read, and closing both pools before the
+//!   database container stops.
 //! - **Depends on.** The environment's published endpoints and TLS material, SQLx, and primitives.
 //! - **Must not know.** Scenario admission, product client declarations, or emitter behavior.
 
@@ -46,6 +47,10 @@ impl fmt::Debug for PostgresClients {
 impl PostgresClients {
     pub(super) async fn open(endpoints: &DependencyEndpoints) -> io::Result<Self> {
         let plaintext = Self::connect(endpoints, false).await?;
+        if let Err(error) = Self::track_statements(&plaintext).await {
+            plaintext.close().await;
+            return Err(error);
+        }
         let tls = match Self::connect(endpoints, true).await {
             Ok(tls) => tls,
             Err(error) => {
@@ -73,6 +78,18 @@ impl PostgresClients {
             .connect_with(options)
             .await
             .map_err(io::Error::other)
+    }
+
+    /// Makes the statement statistics the server collects for its preloaded `pg_stat_statements`
+    /// readable, so a scenario can count the statements a role of its own ran. The environment
+    /// opens its clients once, before any scenario connects, so nothing creates the extension
+    /// concurrently.
+    async fn track_statements(plaintext: &PgPool) -> io::Result<()> {
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+            .execute(plaintext)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(())
     }
 
     /// Every connection is established while the environment opens the pool, and no idle or

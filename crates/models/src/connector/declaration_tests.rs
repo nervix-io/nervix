@@ -77,6 +77,54 @@ fn external_outcomes_match_borrowed_codes_and_declared_text_fragments() {
     }
 }
 
+/// A declared class covers every code that begins with it, a code declared before its class
+/// decides first, and a class names nothing but the codes of that class.
+#[test]
+fn a_declared_class_covers_the_codes_it_begins_and_yields_to_a_code_declared_first() {
+    let declaration = ExternalCodeDeclaration {
+        space: "fixture SQLSTATE",
+        form: "five characters",
+        example: "23505",
+        outcomes: &[
+            ExternalOutcomeDeclaration {
+                answer: ExternalResponseCode::Code("23P01"),
+                outcome: ConnectorOutcome::Misconfiguration,
+            },
+            ExternalOutcomeDeclaration {
+                answer: ExternalResponseCode::Class("23"),
+                outcome: ConnectorOutcome::RecordRejection,
+            },
+        ],
+    };
+    for code in ["23000", "23505", "23514"] {
+        let code = String::from(code);
+        assert_eq!(
+            declaration.outcome_of(ExternalResponseCode::Code(&code)),
+            Some(ConnectorOutcome::RecordRejection),
+            "{code}"
+        );
+    }
+    let first = String::from("23P01");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Code(&first)),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    for answer in ["22023", "2", "3"] {
+        let answer = String::from(answer);
+        assert_eq!(
+            declaration.outcome_of(ExternalResponseCode::Code(&answer)),
+            None,
+            "{answer}"
+        );
+    }
+    let text = String::from("23505");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Text(&text)),
+        None
+    );
+    assert_eq!(ExternalResponseCode::Class("23").to_string(), "class 23");
+}
+
 #[test]
 fn a_property_value_has_exactly_the_schema_type_its_property_type_names() {
     let expected = [
