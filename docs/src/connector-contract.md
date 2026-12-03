@@ -938,6 +938,12 @@ Answers](./name-resolution.md#dialling-the-answers), and applies the URL's port 
 default. The required positive `timeout_ms` bounds the send and the response of an insert, and the
 connection and its lookup run inside that response wait.
 
+Nervix pins the ClickHouse driver to a revision of its
+[maintained fork](https://github.com/nervix-io/clickhouse-rs). The fork lets a query attach named,
+temporary tables in the same request, using either encoded bytes or a byte stream for each table.
+It uses Reqwest's multipart encoder for query parameters and table uploads. The configured Hyper
+client sends the request and streams the result through the driver's existing cursors.
+
 An SQS ingestor and an SQS emitter build their client the same way, from the keys the client
 declares, and install a Smithy HTTP client whose connector resolves through the node resolver with
 Smithy's public `build_with_resolver`: AWS-LC, the platform's native roots without `tls_ca_file` or
