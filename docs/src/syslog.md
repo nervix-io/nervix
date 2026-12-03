@@ -369,9 +369,9 @@ A failure of the listener's own socket is that node's ingestor transient error, 
   again, and are delivered then. New connections are refused in between;
 - a failed UDP receive closes the socket, losing the datagrams its kernel buffer held.
 
-The listener binds again on the host's reconnect cadence: 250 ms after the first failure, doubling
-after each further one up to 30 seconds. A successful bind alone neither clears the failure nor
-resets the delay; the next frame the listener delivers does. A failure on one node does not stop
+The listener binds again on its [retry cadence](ingestors.md#retry-cadence), the node's reconnect
+policy. A successful bind alone neither clears the failure nor resets the wait; the next frame the
+listener delivers does. A failure on one node does not stop
 listeners on other nodes.
 
 A malformed message body is a codec decode failure and skips only that frame. A failed connection
@@ -397,6 +397,11 @@ Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYS
 `syslog_codec` is an encode-capable codec for the relay's schema. The codec may use any supported
 wire format; the transport does not require the predefined `SYSLOG` wire schema. The statement
 that binds the client refuses listener-only keys, as [Client](#client) describes.
+
+The emitter reads its client's transport, deadlines and TLS files when it opens, before it dials its
+server. A configuration it cannot open with, such as a key file that holds no key, never stops its
+domain from starting: `DESCRIBE EMITTER` shows the emitter with `status: ERROR` and the reason, as it
+does for every other emitter. Replace the client to repair it.
 
 Header invocations are not supported. Every emitter still requires its normal flush policy and
 general error policy, and may write error arms. Branch identity collapses only after successful
@@ -461,6 +466,6 @@ payload values.
 | TCP/TLS intake queue | The node's `syslog-intake-queue-capacity` frames, shared by a listener's connections; a full queue holds the connections back |
 | TLS handshake of an accepted connection | `connect_timeout_ms`, default 30 seconds |
 | Accepted connection sending nothing | `idle_timeout_ms`; unbounded when omitted |
-| Listener rebind after a socket failure | 250 ms after the first failure, doubling up to 30 seconds |
+| Listener rebind after a socket failure | The ingestor's [retry cadence](ingestors.md#retry-cadence), the node's reconnect policy: 250 ms after the first failure, doubling up to 30 seconds by default |
 | Opening an emitter's sender, name resolution and TLS included | `connect_timeout_ms`, default 30 seconds |
 | Emitter frame write | `timeout_ms`; unbounded when omitted |

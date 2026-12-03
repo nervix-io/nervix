@@ -1,12 +1,18 @@
-//! NATS ingestor transport.
+//! The `NATS SUBJECT` ingestor: a queue subscription to Core NATS, and how every NATS ingestor's
+//! client connects.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The core NATS connection and queue subscription each ingestor instance reads
-//!   through, the end of that subscription when the connection is lost, and
-//!   each message's borrowed headers, subject and reply metadata.
-//! - **Depends on.** The connector contract, typed client configuration entries, `error-stack`,
-//!   the node executor, the boundary's channels and `async-nats`.
+//! - **Owns.** How a NATS ingestor's client connects, for the `NATS SUBJECT` and the `NATS STREAM`
+//!   ingestor alike: it reports its connection's loss to the instance instead of reconnecting in
+//!   the background. The queue subscription each `NATS SUBJECT` instance reads through, its end
+//!   when the connection is lost, after every message the client received before the loss, and
+//!   each message's borrowed headers, subject and reply metadata, which a `NATS STREAM` delivery
+//!   reads through too.
+//! - **Depends on.** The connector contract's broker ingestor and its host handle, through which an
+//!   instance takes the node's bounded executor; the crate's client connection options; typed
+//!   client configuration entries and vocabulary names; `error-stack`; `futures-util`'s streams;
+//!   the primitives boundary's channels; and `async-nats`.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
@@ -311,16 +317,22 @@ impl IngestorConnector for NatsSubjectIngestor {
 
     type Plan = NatsSubjectIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            executor: host.executor(),
-            subscription: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Ok(Self {
+                plan,
+                executor: host.executor(),
+                subscription: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -487,7 +499,7 @@ mod tests {
             max_messages: NonZeroUsize::MIN,
             batch_timeout: None,
         };
-        let mut ingestor = NatsSubjectIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsSubjectIngestor::open(plan, &host, 0)
             .await
             .expect("opening a NATS ingestor does not connect");
         ingestor
@@ -560,7 +572,7 @@ mod tests {
             max_messages: NonZeroUsize::MIN,
             batch_timeout: None,
         };
-        let mut ingestor = NatsSubjectIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsSubjectIngestor::open(plan, &host, 0)
             .await
             .expect("opening a NATS ingestor does not connect");
         assert!(
@@ -684,7 +696,7 @@ mod tests {
             })
         ));
         assert!(!format!("{error:#}").contains(path));
-        assert_eq!(executor.snapshot().filesystem_storage.admitted, 1);
+        assert_eq!(executor.ordinary_blocking().submitted, 1);
         drop(held);
         assert_eq!(executor.memory(MemoryClass::Credentials).reserved_bytes, 0);
     }
@@ -716,7 +728,7 @@ mod tests {
             NatsQueueGroupName::try_from("members".to_string()).expect("a valid queue group"),
         );
         let host = FakeIngestorHost::on(executor.clone()).host();
-        let mut ingestor = NatsSubjectIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsSubjectIngestor::open(plan, &host, 0)
             .await
             .expect("opening a NATS ingestor does not connect");
 
@@ -740,7 +752,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(executor.snapshot().filesystem_storage.admitted, 1);
+        assert_eq!(executor.ordinary_blocking().submitted, 1);
         drop(held);
         assert_eq!(executor.memory(MemoryClass::Credentials).reserved_bytes, 0);
     }

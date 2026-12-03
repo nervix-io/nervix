@@ -53,7 +53,8 @@ total the node checks against it and the capabilities it resolved.
 | Data, extension and bulk CPU workers | `--execution-data-cpu-workers`, `--execution-extension-cpu-workers`, `--execution-bulk-cpu-workers` | The CPUs left after the control and credentials workers, divided among the three |
 | Node and consensus database workers | `--database-workers`, `--raft-database-workers` | The CPU count, at most 4 |
 | Runtime worker threads | `--runtime-worker-threads` | The CPU count |
-| Blocking-thread ceiling | `--runtime-max-blocking-threads` | Every execution worker together, at least 512 |
+| Connector blocking calls | `--execution-connector-blocking-permits` | Half of the derived blocking-thread ceiling |
+| Blocking-thread ceiling | Derived | Twice the largest of 256, all CPU admission plus three, and any explicit connector limit |
 
 The data, extension and bulk classes divide what the control and credentials workers leave as
 evenly as possible, a remainder going to data first and then to extension, and each keeps at least
@@ -63,19 +64,16 @@ still has its own place. A total above that bound refuses the start, naming both
 `the 11 CPU admission places exceed CPU count 8; each of the five independent classes needs at
 least one place`. These counts bound admission; they do not promise an idle core.
 
-The three storage classes do not follow the CPU count. Consensus storage has one worker, and
-filesystem and connector storage two each, through `--execution-consensus-storage-workers`,
-`--execution-filesystem-storage-workers` and `--execution-connector-storage-workers`. A class's
-workers are all it has: a job that finds every one busy waits for one, behind the jobs that asked
-before it, and nothing bounds how many jobs wait.
-
-An explicit `--runtime-worker-threads` cannot exceed the CPU count, and an explicit
-`--runtime-max-blocking-threads` must hold every execution worker. With an unknown CPU count, every
-CPU class has one worker and the database workers and runtime worker threads are one each.
+An explicit `--runtime-worker-threads` cannot exceed the CPU count. With an unknown CPU count,
+every CPU class has one worker and the database workers and runtime worker threads are one each.
+The blocking ceiling sets aside room for the CPU classes and one ordered consensus operation.
+An explicit connector limit changes the ceiling when needed, leaving room for ordinary file
+and database calls alongside the connector calls.
 
 An 8-CPU node therefore runs one control and one credentials worker, two data, two extension and
 two bulk workers; four workers for each database;
-eight runtime worker threads; and a blocking-thread ceiling of 512. A 16-CPU node runs five data,
+eight runtime worker threads, a blocking-thread ceiling of 512 and 256 connector permits by
+default. A 16-CPU node runs five data,
 five extension and four bulk workers.
 
 ## What Memory Sizes
@@ -89,7 +87,7 @@ that fills one cannot take what another class needs.
 | `management` | `--execution-management-memory-bytes` | 1/128 | 272 KiB | 8 MiB | Management messages, licensing exchanges and small storage jobs |
 | `commands` | `--execution-commands-memory-bytes` | 1/32 | 24 MiB | 24 MiB | Consensus commands and replication batches |
 | `relay` | `--execution-relay-memory-bytes` | 1/16 | | 192 MiB | Relay batches being encoded, decoded and delivered |
-| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots |
+| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, and what a state read keeps between pages |
 | `state_read_cache` | `--execution-state-read-cache-memory-bytes` | The relay pool | | The relay pool | Retained materialized source views |
 | `bulk` | `--execution-bulk-memory-bytes` | 1/32 | 32 MiB | 32 MiB | Whole transfers and large reads, such as resource archives and snapshots |
 | `bulk_window` | `--execution-bulk-window-memory-bytes` | 1/64 | 16 MiB | 16 MiB | The receive window of every open bulk stream |

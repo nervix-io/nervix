@@ -2,7 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The one client both directions connect through, producer configuration, topic
+//! - **Owns.** The one client both directions connect through, producer configuration, the one
+//!   producer an emitter keeps and registers again once its broker no longer holds it, topic
 //!   qualification, the consumers of the declared subscription type an ingestor reads through,
 //!   message properties as ingest headers, per-message acknowledgement, record and property
 //!   publication, the event time and delivery time a message carries from its record, the
@@ -52,6 +53,8 @@ impl nervix_connector::EmitterConnector for PulsarTopicEmitter {
 mod message_times_tests;
 #[cfg(test)]
 mod receipt_tests;
+#[cfg(test)]
+mod resume_tests;
 
 use std::future::Future;
 
@@ -63,9 +66,10 @@ pub use connection::{PulsarClientError, PulsarRefusal};
 use error_stack::{Report, ResultExt as _};
 use futures_util::{FutureExt, StreamExt as _, stream::FuturesUnordered};
 pub use ingestor::{
-    PulsarAckReceipts, PulsarMessageProperties, PulsarTopicIngestor, PulsarTopicIngestorError,
-    PulsarTopicIngestorMessage, PulsarTopicIngestorPlan, PulsarTopicIngestorPosition,
-    PulsarTopicIngestorSettings, PulsarUnresolvedRequest,
+    PulsarAckReceipts, PulsarMessageProperties, PulsarOwnedSubscription, PulsarSubscriptionRemoval,
+    PulsarTopicIngestor, PulsarTopicIngestorError, PulsarTopicIngestorMessage,
+    PulsarTopicIngestorPlan, PulsarTopicIngestorPosition, PulsarTopicIngestorSettings,
+    PulsarUnresolvedRequest,
 };
 use message_times::{PulsarMessageTimeError, PulsarMessageTimes};
 use meticulous::OptionExt as _;
@@ -92,7 +96,10 @@ use nervix_primitives::{
 };
 use pulsar::{
     Error as PulsarError, TokioExecutor,
-    error::{ConnectionError as PulsarConnectionError, ProducerError as PulsarProducerError},
+    error::{
+        ConnectionError as PulsarConnectionError, ProducerError as PulsarProducerError,
+        ServiceDiscoveryError as PulsarServiceDiscoveryError,
+    },
     message::proto::{CommandSendReceipt, ServerError as PulsarServerError},
     producer::{Message as PulsarProducerMessage, ProducerOptions, SendFuture as PulsarSendFuture},
     routing_policy::{CustomRoutingPolicy, RoutingPolicy},
@@ -236,15 +243,16 @@ fn server_error_code(error: PulsarServerError) -> Option<ExternalErrorCode> {
 /// The server error the broker answered `error` with, as `error.external_code` holds it, where the
 /// broker answered with one.
 fn answered_server_error(error: &PulsarError) -> Option<ExternalErrorCode> {
-    let connection = match error {
-        PulsarError::Connection(connection)
-        | PulsarError::Producer(PulsarProducerError::Connection(connection)) => connection,
+    let server_error = match error {
+        PulsarError::Connection(PulsarConnectionError::PulsarError(code, _))
+        | PulsarError::Producer(PulsarProducerError::Connection(
+            PulsarConnectionError::PulsarError(code, _),
+        ))
+        // The lookup of the topic that precedes a registration.
+        | PulsarError::ServiceDiscovery(PulsarServiceDiscoveryError::Query(code, _)) => code,
         _ => return None,
     };
-    let PulsarConnectionError::PulsarError(Some(server_error), _) = connection else {
-        return None;
-    };
-    server_error_code(*server_error)
+    server_error.and_then(server_error_code)
 }
 
 /// What a failed send, or a failed receipt for a sent message, means for the record it carried.
@@ -721,13 +729,19 @@ impl PulsarTopicEmitter {
         error.change_context(context).attach_printable(description)
     }
 
+    /// A producer its broker did not take, or a connection that did not open for it.
     fn start_error(error: PulsarError) -> Report<EmitterOpenError> {
         let message = error.to_string();
-        Report::new(error)
-            .change_context(EmitterOpenError::Initialize {
-                connector: PULSAR.keyword(),
-            })
-            .attach_printable(message)
+        // The broker's server error stays with the failure, so a record the emitter gives up on
+        // while its broker refuses the producer names it as `error.external_code`.
+        let code = answered_server_error(&error);
+        let mut failure = Report::new(error).change_context(EmitterOpenError::Initialize {
+            connector: PULSAR.keyword(),
+        });
+        if let Some(code) = code {
+            failure = failure.attach(code);
+        }
+        failure.attach_printable(message)
     }
 
     #[cfg_attr(
@@ -761,10 +775,18 @@ impl EmitterLifecycle for PulsarTopicEmitter {
         Self::KIND
     }
 
+    /// The emitter has no producer yet, or its broker no longer holds the one it has: the
+    /// connection ended, or the broker closed the producer. Nothing is sent meanwhile, because a
+    /// broker answers no message of a producer it does not hold.
     fn needs_resume(&mut self) -> bool {
-        matches!(self.producer, PulsarProducerState::Prepared(_))
+        match &self.producer {
+            PulsarProducerState::Prepared(_) => true,
+            PulsarProducerState::Ready(producer) => !producer.is_registered(),
+        }
     }
 
+    /// The first resume connects and opens the producer. Every later one registers that same
+    /// producer again, so its broker goes on with the producer it knew.
     fn resume(
         &mut self,
     ) -> nervix_connector::EmitterLifecycleStep<'_, nervix_connector::EmitterResume> {
@@ -774,32 +796,41 @@ impl EmitterLifecycle for PulsarTopicEmitter {
             ));
         }
         nervix_connector::EmitterLifecycleStep::run(async move {
-            if let PulsarProducerState::Prepared(prepared) = &self.producer {
-                let PulsarProducerPreparation {
-                    connection,
-                    topic,
-                    policy,
-                } = prepared.as_ref();
-                let resuming = nervix_connector::EmitterLifecycleError::Resume {
-                    connector: PULSAR.keyword(),
-                };
-                let client = connection
-                    .open()
-                    .await
-                    .map_err(Self::client_error)
-                    .change_context(resuming)?;
-                let producer = client
-                    .producer()
-                    .with_topic(topic.clone())
-                    .with_options(ProducerOptions {
-                        routing_policy: Some(policy.clone()),
-                        ..ProducerOptions::default()
-                    })
-                    .build()
-                    .await
-                    .map_err(Self::start_error)
-                    .change_context(resuming)?;
-                self.producer = PulsarProducerState::Ready(producer);
+            let resuming = nervix_connector::EmitterLifecycleError::Resume {
+                connector: PULSAR.keyword(),
+            };
+            match &mut self.producer {
+                PulsarProducerState::Prepared(prepared) => {
+                    let PulsarProducerPreparation {
+                        connection,
+                        topic,
+                        policy,
+                    } = prepared.as_ref();
+                    let client = connection
+                        .open()
+                        .await
+                        .map_err(Self::client_error)
+                        .change_context(resuming)?;
+                    let producer = client
+                        .producer()
+                        .with_topic(topic.clone())
+                        .with_options(ProducerOptions {
+                            routing_policy: Some(policy.clone()),
+                            ..ProducerOptions::default()
+                        })
+                        .build()
+                        .await
+                        .map_err(Self::start_error)
+                        .change_context(resuming)?;
+                    self.producer = PulsarProducerState::Ready(producer);
+                }
+                PulsarProducerState::Ready(producer) => {
+                    producer
+                        .reconnect()
+                        .await
+                        .map_err(Self::start_error)
+                        .change_context(resuming)?;
+                }
             }
             Ok(nervix_connector::EmitterResume::Ready)
         })
@@ -1026,6 +1057,16 @@ mod tests {
             answered.downcast_ref::<ExternalErrorCode>(),
             ExternalErrorCode::new("PersistenceError").as_ref()
         );
+        let refused_lookup = PulsarTopicEmitter::start_error(PulsarError::ServiceDiscovery(
+            PulsarServiceDiscoveryError::Query(
+                Some(PulsarServerError::ServiceNotReady),
+                Some("the topic moves to another broker".to_string()),
+            ),
+        ));
+        assert_eq!(
+            refused_lookup.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("ServiceNotReady").as_ref()
+        );
 
         let unanswered = PulsarTopicEmitter::publish_error(PulsarError::Producer(
             PulsarProducerError::Connection(PulsarConnectionError::Disconnected),
@@ -1052,6 +1093,9 @@ mod tests {
     fn a_lost_connection_or_an_unexplained_refusal_remains_an_infrastructure_failure() {
         assert!(is_infrastructure(PulsarError::Producer(
             PulsarProducerError::Connection(PulsarConnectionError::Disconnected)
+        )));
+        assert!(is_infrastructure(PulsarError::Producer(
+            PulsarProducerError::Connection(PulsarConnectionError::ProducerClosed)
         )));
         assert!(is_infrastructure(server_error(
             PulsarServerError::NotAllowedError,

@@ -72,6 +72,8 @@ pub enum Statement {
     Restore(Restore),
     StartDomain(StartDomain),
     StopDomain(StopDomain),
+    ResolveOperation(crate::ResolveOperation),
+    ShowOperations(crate::ShowOperations),
     Create(CreateStatement<Box<Model<RequestedResourceVersion>>>),
     AlterSchema(AlterSchema),
     AlterWireJsonSchema(AlterWireSchema<JsonType>),
@@ -189,6 +191,8 @@ impl Statement {
             | Self::Restore(_)
             | Self::StartDomain(_)
             | Self::StopDomain(_)
+            | Self::ResolveOperation(_)
+            | Self::ShowOperations(_)
             | Self::DropNode(_)
             | Self::CordonNode(_)
             | Self::UncordonNode(_)
@@ -2637,6 +2641,17 @@ impl<Protocol> std::fmt::Display for EndpointKind<Protocol> {
 pub enum EndpointType {
     Websockets,
     Http,
+}
+
+impl EndpointType {
+    /// The connector whose transport an endpoint of this type serves, which diagnostics name the
+    /// endpoint's requests and messages by.
+    pub const fn connector(self) -> ConnectorKind {
+        match self {
+            Self::Websockets => ConnectorKind::Websockets,
+            Self::Http => ConnectorKind::Http,
+        }
+    }
 }
 
 #[derive(

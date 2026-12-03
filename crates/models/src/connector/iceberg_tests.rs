@@ -223,6 +223,26 @@ fn storage_backend_selection_agrees_with_the_declared_client_reference() {
 }
 
 #[test]
+fn connector_diagnostics_name_the_iceberg_storage_and_catalog() {
+    let backend = IcebergStorageBackend::try_from(ConnectorKind::Kafka)
+        .expect_err("a Kafka client cannot serve as an object store");
+    assert_eq!(
+        backend.to_string(),
+        "KAFKA is not an ICEBERG object-store client"
+    );
+
+    let collision = IcebergPropertyCollision {
+        property: "s3.endpoint".to_owned(),
+        storage_key: "endpoint".to_owned(),
+    };
+    assert_eq!(
+        collision.to_string(),
+        "ICEBERG property 's3.endpoint' is set by the storage client as 'endpoint' and by the \
+         catalog client"
+    );
+}
+
+#[test]
 fn each_backend_accepts_its_object_location_schemes() {
     for (backend, location) in [
         (IcebergStorageBackend::S3, "s3://warehouse/Events"),

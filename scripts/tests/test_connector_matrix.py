@@ -32,6 +32,9 @@ def declarations():
                      "resolver": "not used"},
             "position": "replayable",
             "confirmation": "answered",
+            "external_outcomes": [],
+            "answers": {"class": "classified",
+                        "meaning": "the outcomes the entity declares classify the answers they name"},
             "bounds": {
                 "buffers": [{"holds": "messages prefetched per partition", "bound": "driver default: queued.min.messages 100000; holds the peer back when full"}],
                 "waits": [{"wait": "connection setup", "bound": "driver default: socket.connection.setup.timeout.ms, 30 s"}],
@@ -52,6 +55,8 @@ def declarations():
             "batch": "optional", "batch_maximum": None, "frame_limits": None,
             "body": "ENCODE USING <codec>", "batch_transformation": False,
             "envelope": [], "properties": [], "value_contract": None,
+            "answers": {"class": "classified",
+                        "meaning": "the outcomes the entity declares classify the answers they name"},
             "external_code": {"space": "librdkafka error name",
                               "form": "upper-case words joined by underscores",
                               "example": "MSG_SIZE_TOO_LARGE", "outcomes": []},
@@ -83,13 +88,32 @@ def reasons():
 
 class ConnectorMatrixTests(unittest.TestCase):
     def test_external_outcomes_follow_the_compiled_declaration(self):
-        surface = declarations()
-        surface["emit"][0]["external_code"]["outcomes"] = [
+        outcomes = [
             {"answer": "403", "outcome": "misconfigured"},
             {"answer": "08006", "outcome": "transient"},
         ]
-        text = matrix.render_matrix(surface, reasons())
-        self.assertIn("| External outcomes | `403`: misconfigured<br>`08006`: transient |", text)
+        rendered = "| External outcomes | `403`: misconfigured<br>`08006`: transient |"
+        self.assertNotIn("External outcomes", matrix.render_matrix(declarations(), reasons()))
+
+        emitter = declarations()
+        emitter["emit"][0]["external_code"]["outcomes"] = outcomes
+        self.assertEqual(matrix.render_matrix(emitter, reasons()).count(rendered), 1)
+
+        ingestor = declarations()
+        ingestor["ingest"][0]["external_outcomes"] = outcomes
+        self.assertEqual(matrix.render_matrix(ingestor, reasons()).count(rendered), 1)
+
+    def test_an_entity_whose_peer_answers_nothing_states_it_as_its_external_outcomes(self):
+        meaning = ("the peer answers nothing; every failed send or receive is transient, no answer "
+                   "rejects a record or reports a misconfiguration, and no external entity is verified")
+        rendered = f"| External outcomes | none: {meaning} |"
+        surface = declarations()
+        for side in ("ingest", "emit"):
+            surface[side][0]["answers"] = {"class": "none", "meaning": meaning}
+        surface["emit"][0]["external_code"] = None
+        notes = reasons()
+        notes["KAFKA TOPIC"]["external_code"] = "The peer answers nothing, so no answer carries a code."
+        self.assertEqual(matrix.render_matrix(surface, notes).count(rendered), 2)
 
     def test_the_host_policy_follows_the_declaration(self):
         surface = declarations()

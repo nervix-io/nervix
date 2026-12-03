@@ -125,7 +125,9 @@ impl SessionServiceImpl {
                         .count()
                 }
             };
-            preparations.record_attempt(captured_move.moved, input_checkpoint_count);
+            let moved = captured_move.moved;
+            let fingerprints = scope.fingerprints.of_unit(&moved.entity, moved.unit);
+            preparations.record_attempt(moved, input_checkpoint_count, fingerprints.target);
         }
         let mut preparing = FuturesUnordered::new();
         for CapturedPlannedMove { moved, input } in captured {
@@ -358,7 +360,7 @@ impl SessionServiceImpl {
         let coordination = scope.coordination;
         let operation_id = scope.operation_id;
         let domain = scope.domain;
-        let base_schedule_fingerprint = scope.base_schedule_fingerprint;
+        let base_schedule_fingerprint = scope.fingerprints.of_unit(&moved.entity, moved.unit).base;
         Self::verify_ownership_handoff_node_incarnation(
             &self.available_node_incarnations().await,
             &moved.former_owner,
@@ -375,8 +377,8 @@ impl SessionServiceImpl {
                 .await
                 .map_err(|failure| OwnershipHandoffError::participant(failure.to_string()))?;
             if !scheduled
-                .units
-                .get(&moved.unit)
+                .placement
+                .unit(moved.unit)
                 .is_some_and(|unit| unit.is_primary_on(self.inner.consensus.local_node_id()))
             {
                 return Err(OwnershipHandoffError::participant(format!(

@@ -12,7 +12,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, FieldName, GeneralErrorPolicy, InferencerExecutionMode,
+    CorrelatorMatchPolicy, FieldName, FieldPath, GeneralErrorPolicy, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
     ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
     ResourceName, RouteConstruction, Timestamp,
@@ -29,12 +29,13 @@ use nervix_vm::{
 };
 use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
+use sorted_vec::SortedSet;
 
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
     BranchStateReadError, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
     DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererRow, HeldRowsBudget,
-    PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
     ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
     RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
     WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
@@ -791,11 +792,18 @@ pub(super) struct CompiledReordererProgram {
     pub(super) program: Arc<VmCompiledProgram>,
     pub(super) key_column_offset: usize,
     pub(super) key_count: usize,
+    /// What each `BY` part reports when it cannot be computed for a row.
+    pub(super) part_errors: KeyPartErrors,
 }
 
+/// A correlator's compiled `CORRELATE WHERE`, with what a comparison it cannot compute reports.
 #[derive(Debug, Clone)]
 pub(super) struct CompiledCorrelatorWhereProgram {
+    /// The correlator that compares, which a failed comparison names.
+    pub(super) processor: ModelName,
     pub(super) program: Arc<VmCompiledProgram>,
+    /// The `left` and `right` fields `CORRELATE WHERE` reads, which a failed comparison names.
+    pub(super) fields: SortedSet<FieldPath>,
 }
 
 #[derive(Debug, Clone)]

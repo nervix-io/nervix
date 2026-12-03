@@ -23,11 +23,11 @@ use nervix_connector::{
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
     physical_time::PhysicalDeadline,
 };
-use nervix_models::ConnectorOutcome;
+use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
 
 use super::{
-    emitter_buffer::GiveUpClock, emitter_retry::EmitterGiveUp,
-    emitter_supervision::EmitterConfirmationWaitGuard, *,
+    emitter_retry::EmitterGiveUp, emitter_supervision::EmitterConfirmationWaitGuard,
+    internal_batch::GiveUpClock, *,
 };
 
 pub(super) struct EmitterPublishControl<'a> {
@@ -297,7 +297,8 @@ impl EmitterPublishFailure {
 ///
 /// The composition root pairs every connector with what the host prepares its input with, so the
 /// task neither names an emitter crate nor learns which contract an emitter implements. The task makes one
-/// call per flush, and the connector receives one virtual call per batch, never one per row.
+/// call per flush, and the connector receives one virtual call per batch, never one per row, except
+/// an HTTP emitter's, which receives one per request, since each is an exchange of its own.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,
@@ -331,6 +332,8 @@ pub(super) enum EmitterConnectorState {
     /// backoff, and until then a publish attempt fails as one without a client.
     Unavailable {
         reason: String,
+        /// The outside system's own code, when the failure to open carried one.
+        external_code: Option<ExternalErrorCode>,
         retry_open: Option<EmitterRetryKind>,
     },
 }
@@ -353,6 +356,8 @@ pub(super) struct OpenEmitterConnector {
 
 struct EmitterResumeFailure {
     reason: String,
+    /// The outside system's own code, when the connector attached one to the failure.
+    external_code: Option<ExternalErrorCode>,
     retry_kind: EmitterRetryKind,
     wait: Duration,
 }
@@ -361,6 +366,7 @@ impl EmitterResumeFailure {
     fn from_report(error: &Report<EmitterRuntimeError>) -> Self {
         Self {
             reason: emitter_error_message(error),
+            external_code: super::emitter_retry::emitter_external_code(error),
             retry_kind: EmitterRetryKind::publish(error),
             wait: super::emitter_retry::emitter_resume_wait(error),
         }
@@ -495,6 +501,7 @@ impl EmitterConnectorState {
             biased;
             _ = wait_for_emitter_work_cancel(work_cancel_rx) => Self::Unavailable {
                 reason: "emitter connector initialization canceled while stopping".to_string(),
+                external_code: None,
                 retry_open: None,
             },
             connector = Self::open(plan, context, input_schema, output_schema, codec) => connector,
@@ -549,7 +556,11 @@ impl EmitterConnectorState {
                 };
                 attempt.finish(outcome);
                 let retry_open = (!refuses_configuration).then_some(kind);
-                Self::Unavailable { reason, retry_open }
+                Self::Unavailable {
+                    reason,
+                    external_code: super::emitter_retry::emitter_external_code(&error),
+                    retry_open,
+                }
             }
         }
     }
@@ -629,6 +640,18 @@ impl EmitterConnectorState {
                 .as_ref()
                 .map(|failure| failure.reason.as_str()),
             Self::Unavailable { reason, .. } => Some(reason.as_str()),
+        }
+    }
+
+    /// The outside system's own code for what keeps the connector from publishing, where it gave
+    /// one.
+    pub(super) fn unavailable_code(&self) -> Option<ExternalErrorCode> {
+        match self {
+            Self::Open(open) => open
+                .resume_failure
+                .as_ref()
+                .and_then(|failure| failure.external_code.clone()),
+            Self::Unavailable { external_code, .. } => external_code.clone(),
         }
     }
 
@@ -948,7 +971,7 @@ impl EmitterConnectorState {
                                 control.shutdown_rx,
                                 &acks,
                             ) => waited,
-                            () = EmitterGiveUp::until_run_out(give_up_at) => true,
+                            () = GiveUpClock::until_run_out(give_up_at) => true,
                         }
                     };
                     let waited = await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
@@ -1261,7 +1284,7 @@ impl EmitterConnectorState {
                     control.shutdown_rx,
                     acks,
                 ) => waited,
-                () = EmitterGiveUp::until_run_out(give_up_at) => true,
+                () = GiveUpClock::until_run_out(give_up_at) => true,
             }
         };
         await_until_emitter_stop_deadline(control.stop_rx, retry_wait)
@@ -1354,7 +1377,7 @@ impl OpenEmitterConnector {
         give_up: &mut EmitterGiveUp,
         buffer: &mut EmitterBatchBuffer,
     ) -> bool {
-        if !EmitterGiveUp::has_run_out(self.staged_give_up) {
+        if !self.staged_give_up.has_run_out() {
             return false;
         }
         let acks = self.connector.lifecycle_mut().abandon_staged().await;
@@ -1424,9 +1447,11 @@ impl EmitterConnectorContext {
     /// A test build can stall the emitter after it resolved the first records of a write: the
     /// answers for every later record are lost, as they are from a broker that stops answering
     /// after it accepted them, and the write fails as one whose outcome the emitter never
-    /// learned. Any other build receives the outcome exactly as the emitter reported it.
+    /// learned, naming `connector`, the one that wrote. Any other build receives the outcome
+    /// exactly as the emitter reported it.
     pub(super) fn received_outcome<Id: Copy + Ord>(
         &self,
+        connector: ConnectorKind,
         records: usize,
         outcome: PerRecordOutcome<Id>,
     ) -> PerRecordOutcome<Id> {
@@ -1441,7 +1466,7 @@ impl EmitterConnectorContext {
         else {
             return outcome;
         };
-        stalled_after_resolving(outcome, resolved)
+        stalled_after_resolving(outcome, resolved, connector)
     }
 }
 
@@ -1460,12 +1485,13 @@ impl<Id: Copy> EmitterAnswer<Id> {
     }
 }
 
-/// `outcome` as it arrives from an emitter that stalled after it resolved `resolved` records: the
-/// answers for every record after the first `resolved`, in the order the host handed them over,
-/// never arrive, and the write fails as one whose outcome is unknown.
+/// `outcome` as it arrives from an emitter of `connector` that stalled after it resolved `resolved`
+/// records: the answers for every record after the first `resolved`, in the order the host handed
+/// them over, never arrive, and the write fails as one whose outcome is unknown.
 fn stalled_after_resolving<Id: Copy + Ord>(
     outcome: PerRecordOutcome<Id>,
     resolved: usize,
+    connector: ConnectorKind,
 ) -> PerRecordOutcome<Id> {
     let parts = outcome.into_parts();
     let mut answers = Vec::with_capacity(
@@ -1491,7 +1517,7 @@ fn stalled_after_resolving<Id: Copy + Ord>(
     }
     stalled.fail(
         Report::new(EmitterWriteError::Publish {
-            connector: "stalled",
+            connector: connector.keyword(),
         })
         .attach_printable(format!(
             "fault injector stalled the emitter after it resolved {resolved} records"
@@ -1709,8 +1735,9 @@ mod tests {
         }];
         let mapping = crate::emitter_start_plan::MappedValuesPlan::decide(
             &emitter,
-            "ClickHouse",
-            "clickhouse",
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
             &values,
         )
         .assured("the fixture maps its integer input unchanged");
@@ -1955,7 +1982,7 @@ mod tests {
         ));
         outcome.deliver(EmitterRecordId::new(0));
 
-        let stalled = stalled_after_resolving(outcome, 2).into_parts();
+        let stalled = stalled_after_resolving(outcome, 2, ConnectorKind::Kafka).into_parts();
 
         assert_eq!(stalled.delivered, vec![EmitterRecordId::new(0)]);
         assert_eq!(
@@ -1976,6 +2003,11 @@ mod tests {
             emitter_error_message(&error),
             "fault injector stalled the emitter after it resolved 2 records"
         );
+        // The failure names the connector that wrote, as every publish failure does.
+        assert_eq!(
+            error.downcast_ref::<EmitterWriteError>(),
+            Some(&EmitterWriteError::Publish { connector: "KAFKA" })
+        );
     }
 
     #[test]
@@ -1984,7 +2016,9 @@ mod tests {
         let mut outcome = PerRecordOutcome::<EmitterRecordId>::with_capacity(0);
         outcome.deliver(EmitterRecordId::new(0));
 
-        let received = context.received_outcome(0, outcome).into_parts();
+        let received = context
+            .received_outcome(ConnectorKind::Kafka, 0, outcome)
+            .into_parts();
 
         assert_eq!(received.delivered, vec![EmitterRecordId::new(0)]);
         assert!(received.infrastructure_error.is_none());
@@ -2201,6 +2235,7 @@ mod tests {
         let mut connector = EmitterConnectorState::Unavailable {
             retry_open: None,
             reason: "test emitter intentionally has no client".to_string(),
+            external_code: None,
         };
         let mut buffer = EmitterBatchBuffer::default();
         buffer.set_flush_policy(RuntimeFlushPolicy::Each {

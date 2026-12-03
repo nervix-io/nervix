@@ -20,12 +20,13 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::RecordEnvelope;
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, CodecName, CreateEmitter, EmitterInstances, EmitterName,
-    EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FlushPolicy,
-    GeneralErrorPolicy, HeaderValues, InputCollectPolicy, MaterializedStateDependency, Model,
-    ModelKind, ModelName, NodeRef, PropertyDeclaration, RelayName, ResolvedParametrization,
-    ResolvedParametrizerPartitions, RouteConstruction, ScheduledNodes, SchemaDefinition,
-    SchemaField, SchemaName, Unit, UnitKind, parse_duration_text,
+    AckMode, Assignment, AssignmentTarget, CodecName, ConnectorKind, CreateEmitter,
+    DomainPlacement, EmitterEntityModel, EmitterInstances, EmitterName, EnvelopeClauseForm,
+    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FlushPolicy, GeneralErrorPolicy,
+    HeaderValues, HttpRequestEmitter, InputCollectPolicy, MaterializedStateDependency, Model,
+    ModelKind, ModelName, NodePlacement, NodeRef, PropertyDeclaration, RelayName,
+    ResolvedParametrization, ResolvedParametrizerPartitions, RouteConstruction, ScheduledNodes,
+    SchemaDefinition, SchemaField, SchemaName, Unit, UnitKind, parse_duration_text,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::{
@@ -41,7 +42,6 @@ use crate::{
 };
 
 const HTTP_REQUEST_NAMESPACE: &str = "http_request";
-const ORDERING_GROUP_FIELD: &str = "ordering_group";
 /// The internal namespace an envelope program writes its values into. No field reference a user
 /// writes names it: the program assigns it only through the bare targets this plan synthesizes.
 pub(crate) const ENVELOPE_NAMESPACE: &str = "envelope";
@@ -67,7 +67,10 @@ pub(crate) enum EmitterExecutionPlanError {
         emitter: EmitterName,
         codec: CodecName,
     },
-    #[error("emitter '{emitter}' exports a missing CLIENT output schema '{schema}'")]
+    #[error(
+        "emitter '{emitter}' exports a missing {connector} output schema '{schema}'",
+        connector = ConnectorKind::Client
+    )]
     MissingClientSchema {
         emitter: EmitterName,
         schema: nervix_models::SchemaName,
@@ -88,7 +91,10 @@ pub(crate) enum EmitterExecutionPlanError {
         emitter: EmitterName,
         connector: &'static str,
     },
-    #[error("HTTP emitter '{emitter}' has invalid request fields")]
+    #[error(
+        "{kind} emitter '{emitter}' has invalid request fields",
+        kind = HttpRequestEmitter::KIND
+    )]
     HttpRequest { emitter: EmitterName },
     #[error("emitter '{emitter}' has an invalid ordering group expression")]
     OrderingGroup { emitter: EmitterName },
@@ -123,6 +129,13 @@ pub(crate) enum EmitterOrderingGroupPlan {
         program: SpannedNode<Program>,
         sources: BTreeMap<RelayName, ResolvedParametrization>,
     },
+}
+
+impl EmitterOrderingGroupPlan {
+    /// The one column a group expression writes each row's group into, wherever it is compiled:
+    /// when the registry checks the expression, when this plan lowers it and when the host
+    /// evaluates it.
+    pub(crate) const FIELD: &'static str = "ordering_group";
 }
 
 /// What the value one field of an envelope program computes sets on a record: the routing key its
@@ -389,6 +402,7 @@ impl EmitterExecutionPlan {
     fn decide(
         emitter: &CreateEmitter,
         nodes: &ScheduledNodes,
+        placement: &NodePlacement,
         activation: &DomainActivationPlan,
     ) -> error_stack::Result<Self, EmitterExecutionPlanError> {
         let client = match emitter.connector.client() {
@@ -419,14 +433,7 @@ impl EmitterExecutionPlan {
             schema: input_schema,
             parametrization,
         } = Self::decide_inputs(emitter, activation)?;
-        let scheduled = nodes
-            .get(&NodeRef::new(ModelKind::Emitter, &emitter.name))
-            .ok_or_else(|| {
-                Report::new(EmitterExecutionPlanError::Identity {
-                    emitter: emitter.name.clone(),
-                })
-            })?;
-        let units = Self::decide_units(emitter, scheduled.units.keys(), parametrization)?;
+        let units = Self::decide_units(emitter, placement.units.keys(), parametrization)?;
         let codec = emitter.body.codec().cloned();
         let output_schema = match emitter.connector.as_ref() {
             nervix_models::EmitterEntity::Client(nervix_models::ClientEmitter::Consumer(
@@ -672,7 +679,7 @@ impl EmitterOrderingGroupPlan {
         expression: &Expression,
         input: &arrow_schema::Schema,
     ) -> error_stack::Result<Self, EmitterExecutionPlanError> {
-        let field = FieldName::parse(ORDERING_GROUP_FIELD)
+        let field = FieldName::parse(EmitterOrderingGroupPlan::FIELD)
             .assured("ordering_group is a valid field literal");
         let output = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             field.as_str(),
@@ -868,10 +875,11 @@ pub(crate) struct EmitterExecutionPlans {
 impl EmitterExecutionPlans {
     pub(crate) fn from_scheduled_nodes(
         nodes: &ScheduledNodes,
+        placement: &DomainPlacement,
         activation: &DomainActivationPlan,
     ) -> error_stack::Result<Self, EmitterExecutionPlanError> {
         let mut plans = Self::default();
-        for node in nodes.values() {
+        for (identity, node) in nodes {
             let Model::Emitter(emitter) = node.config.as_ref() else {
                 continue;
             };
@@ -880,7 +888,8 @@ impl EmitterExecutionPlans {
                     emitter: emitter.name.clone(),
                 }));
             }
-            let plan = EmitterExecutionPlan::decide(emitter, nodes, activation)?;
+            let units = placement.of(identity);
+            let plan = EmitterExecutionPlan::decide(emitter, nodes, units, activation)?;
             plans.emitters.insert(emitter.name.clone(), Arc::new(plan));
         }
         Ok(plans)
@@ -916,6 +925,25 @@ mod tests {
         for<'a> <N as TryFrom<&'a str>>::Error: std::fmt::Debug,
     {
         N::try_from(raw).expect("the fixture uses valid names")
+    }
+
+    #[test]
+    fn connector_diagnostics_name_the_http_entity_and_client_output() {
+        assert_eq!(
+            EmitterExecutionPlanError::HttpRequest {
+                emitter: named("output"),
+            }
+            .to_string(),
+            "HTTP REQUEST emitter 'output' has invalid request fields"
+        );
+        assert_eq!(
+            EmitterExecutionPlanError::MissingClientSchema {
+                emitter: named("output"),
+                schema: named("events"),
+            }
+            .to_string(),
+            "emitter 'output' exports a missing CLIENT output schema 'events'"
+        );
     }
 
     fn expression(raw: &str) -> Expression {
@@ -1257,7 +1285,10 @@ mod tests {
             .expect("the group expression should lower")
             .expect("SQS has a group");
         let EmitterOrderingGroupPlan::Expression { program, .. } = group;
-        assert_eq!(program.inner.set[0].0.field, ORDERING_GROUP_FIELD);
+        assert_eq!(
+            program.inner.set[0].0.field,
+            EmitterOrderingGroupPlan::FIELD
+        );
     }
 
     fn zero_mq(body: EmitterBody) -> CreateEmitter {

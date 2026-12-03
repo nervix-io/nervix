@@ -56,7 +56,7 @@ public final class InspectionTests {
                 assertNotNull(licenseInspection);
                 assertNull(licenseInspection.domain()); assertNull(licenseInspection.entityName());
                 assertEquals("LICENSE", licenseInspection.entityKind());
-                assertNull(licenseInspection.rejection()); assertEquals(2, licenseInspection.counts().rows());
+                assertNull(licenseInspection.rejection()); assertEquals(3, licenseInspection.counts().rows());
                 var facts = new HashMap<String, Nervix.FieldType>();
                 try (var licenseUnit = licenseInspection.units().getFirst()) {
                     for (var licenseSection : licenseUnit.sections()) {

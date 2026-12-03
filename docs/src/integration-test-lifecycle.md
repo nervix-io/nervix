@@ -88,7 +88,7 @@ The Kafka consumer-retirement fixture gives its eight local mock-broker clients 
 session and one-second heartbeat. The mock broker's rebalance delay is the session timeout minus
 one second, so staggered joins fit inside the existing sixty-second first-delivery wait. This
 does not change librdkafka's separate five-second LeaveGroup wait. The fixture still holds broker
-answers during retirement, observes occupied connector workers, delivers through the independent
+answers during retirement, observes occupied connector permits, delivers through the independent
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
@@ -517,7 +517,7 @@ dependency faults do not widen a product deadline or replace a readiness observa
 
 The Kafka control-execution scenario uses librdkafka's mock broker to hold replies after a DOMAIN
 ingestor delivered its first record. A codec alteration resumes that ingestor, and the scenario waits
-for a running connector-storage job before sending a record through another HTTP ingestor. The
+for a running connector call on a blocking thread before sending a record through another HTTP ingestor. The
 same oracle runs on one and three nodes. The broker's native round-trip control releases replies
 in the scenario and again during teardown before diagnostics or node drain, including after a
 failed assertion. It does not change a product deadline or use a readiness sleep.
@@ -544,12 +544,12 @@ host's tracked ingestion and lifecycle locks.
 
 The Kafka consumer-retirement scenario holds the same broker's replies before it drops an ingestor
 whose eight instances joined their group, so destroying each consumer waits for its LeaveGroup
-answer. It waits for a running connector-storage job before sending a record through an HTTP
+answer. It waits for a running connector call on a blocking thread before sending a record through an HTTP
 ingestor, then releases the replies and waits for the class's pending and running jobs to return to
 zero. The same oracle runs on one and three nodes.
 
 The Kafka producer-retirement scenario checks that the owner of a Kafka emitter has run no
-connector-storage job, holds the same broker's replies and drops the emitter. It then sends a record
+connector call on a blocking thread, holds the same broker's replies and drops the emitter. It then sends a record
 through an HTTP ingestor and waits for that class's completed jobs on the owner to reach one, the
 producer's destruction, before it releases the replies and waits for the class's pending and running
 jobs to return to zero. The same oracle runs on one and three nodes.
@@ -568,6 +568,16 @@ registration alone also leaves that reply in flight. The forwarder records the c
 on its accepted connection, and an ended connection cannot satisfy the readiness observation.
 A queued producer's `producer_ready=false` reply does not satisfy it either. The thirty-second
 setup wait precedes the fault; it sends no extra record and changes no receipt or drain bound.
+
+The outline of a producer its broker closes unloads the emitter's own topic through the broker's
+admin API. The forwarder records on the accepted connection when the broker's close of a producer
+was flushed to its client, and the scenario posts its next record only then: a record written before
+the client read the close would be one whose outcome nobody knows, which `NO ACK` does not send again.
+The outline of a refused producer bounds its own topic to one producer, pauses and resets the
+forwarder's connections, and lets a producer of the harness take the place on a connection of its
+own, so the broker answers the emitter's registration with `ProducerBusy` until the harness's
+producer leaves. Each outline compares the producer id and name the broker's topic statistics report
+before and after, which a producer opened anew would not keep.
 
 The Pulsar producer-finish outline posts through an acknowledged HTTP endpoint, `MODE ACK MAX
 100 ACK TIMEOUT 60s` with `ON QUIESCE REJECT RETRY AFTER 1s`. Its window holds the fixture's maximum
@@ -1044,7 +1054,14 @@ Python package wheel in the normal target directory. It installs the wheel and t
 runtime into `target/paced-simulation/python` before scenarios start. Every service a scenario depends
 on is a container that `crates/test-environment` starts through testcontainers, which pulls its
 image or, for the mock server that no registry holds, builds it on first use: no recipe or workflow
-prepares or starts one. The NATS authentication fixture starts three independent enforcing
+prepares or starts one. The run starts each service once and keeps the endpoints it publishes in
+one map that every scenario reads, and that map keeps the last address written under a name. A
+variant of a service, such as the Redis instance that refuses a bulk string longer than one MiB or
+the one that requires a password, therefore publishes under endpoints of its own and never under
+the endpoints of the service it varies: a variant that wrote its address under `redis_addr` would
+answer as the ordinary Redis server to every scenario that read that endpoint after it started. A
+scenario that needs a variant reads the variant's own endpoint, such as
+`{{redis_small_bulk_limit_addr}}`. The NATS authentication fixture starts three independent enforcing
 servers: token authorization, a user NKey, and an operator/account JWT chain with an in-memory
 account resolver. Its checked-in identities are public test fixtures without expiration.
 Scenarios mount the credentials file as a resource, authenticate through public Nervix client
@@ -1864,18 +1881,13 @@ The harness keeps these boundaries explicit.
   scenario releases it. Each barrier is one-shot and uses the shared pause owner's reached and
   released observations. The scenario asserts the original execution reference's outcome and a
   dependent command through the public session protocol; it adds no setup delay or request retry.
-- **Restore client inspection capacity.** The public fixture pauses an accepted model batch,
-  arms its domain's observation, fills the registered executor's filesystem workers with parked
-  zero-byte jobs, and fills its queue with retained test jobs. It releases the model barrier and waits for the actual client
-  inspector's storage-admission future to be polled before releasing capacity. A testing-only
-  observation forwards that future's poll unchanged, then publishes through the existing domain
-  pause registry. An immediate refusal has already decided its result; an accepted wait remains
-  pending until release. The public stream must complete, every restore step must apply and the
-  configured client must remain present on one and three nodes. Teardown releases the parked
-  workers and queue holders before clearing command barriers or stopping nodes. The observation
-  injects no validation result or scheduling policy. Async semaphore waits and test worker parking
-  remain outside Deloxide's lock tracking; owner tests separately check Commands memory and
-  cancellation.
+- **Restore client inspection capacity.** The public fixture pauses an accepted model batch and
+  arms a one-shot domain barrier at the client inspector's actual blocking callback. After the
+  model barrier opens, the fixture observes inspection held there and then releases it. The
+  public stream must complete, every restore step must apply and the configured client must
+  remain present on one and three nodes. Teardown releases the callback before clearing command
+  barriers or stopping nodes. The observation injects no validation result. Owner tests separately
+  saturate a fixture runtime's blocking threads and check Commands memory and cancellation.
 - **Restore publication and staging failures.** A durable state publication failure armed for a
   restored domain fails every publication of that domain's restored state, on whichever node
   publishes and after the store has made the publication durable, until the scenario clears it. A
@@ -2046,12 +2058,11 @@ The harness keeps these boundaries explicit.
   not additional product deadlines.
 - **Worker class saturation.** `<class> execution is saturated on every node`, and its form for
   one node, hold every worker of one CPU class (`control`, `credentials`, `data`, `extension`,
-  `bulk`) or storage class (`consensus storage`, `filesystem storage`, `connector storage`), so the
-  next job of that class waits for a worker.
+  `bulk`), so the next job of that class waits for a worker.
   Filling one node's class has a 60-second harness bound: it waits only for the jobs already
   running there to leave their workers. `a <class> job waits for a place on node …` (or
   `on some node`) reads the public waiting gauge, `nervix_execution_jobs_waiting`. A node's own maintenance can already wait
-  in a full class, as the restore staging sweep does in the filesystem class, so
+  in a full CPU class, so
   `another <class> job waits for a place on node …` waits for one more job than the node's last
   waiting step saw. A release names its class and keeps the node's holds of other classes.
   Scenario cleanup releases every class still held on every node before diagnostics and node stop,
@@ -3012,7 +3023,7 @@ would replace it, so the replacement has not happened.
 The consensus fault registration keeps an observer of the node's consensus state while the node
 runs. The node gives it back itself as soon as its consensus has stopped, in its terminal teardown
 or in the release of a start that failed after opening its stores, so its consensus database closes
-on the node's own filesystem storage worker before the node's task ends, whoever asked the node to
+on the node's blocking runtime before the node's task ends, whoever asked the node to
 stop: a step, cleanup, or the node itself, as when the cluster refuses its join. A node whose task
 ended by itself can therefore start again at once in the same process. Every observer a step took
 from the registration keeps the database open as well, until the step drops it. The last drop
@@ -4969,6 +4980,38 @@ Stopping the domain before restarting the broker rules out replay by
 Nervix as the explanation for the surviving message. This broker is separate from the suite's
 shared RabbitMQ service, so the restart cannot disrupt another scenario. The after hook removes it
 explicitly after node teardown, including when the scenario fails before its restart step.
+
+### Scenario-owned Kafka restarts
+
+The Kafka restart outline owns an ephemeral broker through the test environment, on the image the
+shared broker runs and with a small heap. Its container runs a shell that starts the broker process
+again each time it ended, unless a step holds it, so a stopped broker keeps the container, its data
+and its published ports: an emitter keeps the one address its client declares across the restart.
+Stopping sends the process `SIGTERM`, as an operator's restart does, and returns once the process
+ended; starting again returns once the broker answers a client, within the environment's 120-second
+startup budget. The client asks for an idempotent producer, so every record carries the id the
+broker gave the producer, and the broker keeps the producers it knows for a day, across its restarts
+too. The scenario reads them through the broker's own `kafka-transactions.sh describe-producers`,
+before the stop and after the last record: a producer opened anew would stand beside the first. The
+node's `nervix_emitter_opens_total` shows that the host resumed the emitter in between. The scenario
+posts records while the broker is down, reads the emitter's transient error first, and reads what
+the broker stored from the topic's beginning. Each record must be there and no other may; a record
+whose answer did not arrive in time may be there twice, as `ACK` allows. The outline takes two run
+slots for its broker, and the after hook removes the broker after node teardown.
+
+### Scenario-owned Pulsar restarts
+
+The Pulsar restart outline owns an ephemeral standalone broker through the test environment, with the
+small memory settings of the authenticating broker. Its container runs a shell that starts the broker
+process again each time it ended, unless a step holds it, so a stopped broker keeps the container,
+its data and its published ports: an emitter keeps the one address its client declares across the
+restart. Stopping sends the process `SIGTERM`, as an operator's restart does, and returns once the
+process ended; starting again returns once the admin API serves the default namespace within the
+environment's 120-second startup budget. The scenario posts records while the broker is down, reads
+the emitter's transient error first, and reads what the broker stored from a subscription it
+provisioned before the first record. Each record must be there and no other may; a record whose
+receipt the stopping broker did not bring may be there twice, as `ACK` allows. The outline takes two
+run slots for its broker, and the after hook removes the broker after node teardown.
 
 ### NATS authentication selection
 

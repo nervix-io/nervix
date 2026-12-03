@@ -814,6 +814,9 @@ pub enum EmitterOpenError {
     InvalidConfiguration { connector: &'static str },
     #[error("failed to initialize {connector} emitter")]
     Initialize { connector: &'static str },
+    /// The destination refused the connection as configured. A later open can succeed after repair.
+    #[error("the external setup for the {connector} emitter prevents it from opening")]
+    DestinationMisconfigured { connector: &'static str },
     /// Nervix creates nothing in an external system, so an entity an emitter writes to has to exist
     /// before it starts. A connector reports the entity it looked for rather than creating one.
     #[error("{entity}")]
@@ -837,9 +840,9 @@ impl EmitterOpenError {
 
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::InvalidConfiguration { .. } | Self::MissingExternalEntity { .. } => {
-                ConnectorOutcome::Misconfiguration
-            }
+            Self::InvalidConfiguration { .. }
+            | Self::DestinationMisconfigured { .. }
+            | Self::MissingExternalEntity { .. } => ConnectorOutcome::Misconfiguration,
             Self::Initialize { .. } => ConnectorOutcome::Transient,
         }
     }
@@ -1182,7 +1185,8 @@ pub trait RecordEmitter: EmitterLifecycle {
 pub trait HttpRequestEmitter: EmitterLifecycle {
     /// Sends `requests` in the order they are handed over and answers for each of them by its
     /// identity. A request the connector leaves unanswered stays with the host, which sends it
-    /// again unchanged.
+    /// again unchanged. The host hands over one request per publish, so it resolves a request's
+    /// record from the response before it sends the next one.
     async fn publish(
         &mut self,
         requests: Vec<EmitterHttpRequest>,
@@ -1291,7 +1295,7 @@ impl EmitterRecordAcknowledgements {
     }
 }
 
-/// Transient-error status a connector may update while it retains a live client.
+/// Error status a connector may update while it retains a live client.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1302,6 +1306,16 @@ impl EmitterRecordAcknowledgements {
 )]
 pub trait EmitterTransientErrorStatus: Send + Sync + 'static {
     fn record_transient_error(&self, reason: String, retry_after: Duration);
+    /// Publishes a refused connection that requires a change to its configuration.
+    fn record_misconfiguration(
+        &self,
+        _reason: String,
+        _retry_after: Duration,
+    ) -> error_stack::Result<(), HostServiceError> {
+        Err(Report::new(
+            HostServiceError::EmitterMisconfigurationStatusNotProvided,
+        ))
+    }
     fn clear_transient_error(&self);
 }
 
@@ -1557,10 +1571,38 @@ impl EmitterHost {
         nervix_lint,
         nervix::host_service(
             status,
+            reason = "publishes a classified configuration failure of the retained client"
+        )
+    )]
+    pub fn record_misconfiguration(
+        &self,
+        reason: String,
+        retry_after: Duration,
+    ) -> error_stack::Result<(), HostServiceError> {
+        self.inner
+            .services
+            .record_misconfiguration(reason, retry_after)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            status,
             reason = "withdraws the transient status of the instance's retained client"
         )
     )]
     pub fn clear_transient_error(&self) {
+        self.inner.services.clear_transient_error();
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            status,
+            reason = "withdraws the retained client's error after its connection recovers"
+        )
+    )]
+    pub fn clear_connector_error(&self) {
         self.inner.services.clear_transient_error();
     }
 

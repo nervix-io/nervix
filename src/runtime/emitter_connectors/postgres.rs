@@ -11,8 +11,10 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterHost;
-use nervix_connector_postgres::{PostgresPool, PostgresTableEmitter, PostgresTableEmitterConfig};
+use nervix_connector::{EmitterHost, EmitterStartResult};
+use nervix_connector_postgres::{
+    PostgresConflictAction, PostgresPool, PostgresTableEmitter, PostgresTableEmitterConfig,
+};
 
 use super::{
     super::*,
@@ -43,10 +45,29 @@ impl EmitterComposition for PostgresTableEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &MappedRows,
-    ) -> PostgresTableEmitterConfig {
+    ) -> EmitterStartResult<PostgresTableEmitterConfig> {
+        Ok(self.connector_config())
+    }
+}
+
+impl PostgresTableEmitterPlan {
+    pub(super) fn connector_config(&self) -> PostgresTableEmitterConfig {
+        let conflict_action = match &self.conflict_action {
+            nervix_models::PostgresConflictAction::None => PostgresConflictAction::None,
+            nervix_models::PostgresConflictAction::DoNothing { target } => {
+                PostgresConflictAction::DoNothing {
+                    target: target.clone(),
+                }
+            }
+            nervix_models::PostgresConflictAction::DoUpdate { target } => {
+                PostgresConflictAction::DoUpdate {
+                    target: target.clone(),
+                }
+            }
+        };
         PostgresTableEmitterConfig {
             table: self.table.clone(),
-            conflict_action: self.conflict_action.clone(),
+            conflict_action,
             batch: self.batch,
         }
     }

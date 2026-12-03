@@ -11,6 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_connector::{EmitterStartResult, ParsedRetryPolicy};
 use nervix_connector_nats::{
     NatsStreamEmitter, NatsStreamEmitterConfig, NatsSubjectEmitter, NatsSubjectEmitterConfig,
 };
@@ -38,12 +39,12 @@ impl EmitterComposition for NatsSubjectEmitterPlan {
         &self,
         unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
-    ) -> NatsSubjectEmitterConfig {
-        NatsSubjectEmitterConfig {
+    ) -> EmitterStartResult<NatsSubjectEmitterConfig> {
+        Ok(NatsSubjectEmitterConfig {
             config: self.client.config.entries.clone(),
             subject: self.subject.clone(),
             retry_policy: unit.plan.retry_policy,
-        }
+        })
     }
 }
 
@@ -55,13 +56,22 @@ impl EmitterComposition for NatsStreamEmitterPlan {
         &self,
         unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
+    ) -> EmitterStartResult<NatsStreamEmitterConfig> {
+        Ok(self.connector_config(unit.plan.retry_policy))
+    }
+}
+
+impl NatsStreamEmitterPlan {
+    pub(super) fn connector_config(
+        &self,
+        retry_policy: ParsedRetryPolicy,
     ) -> NatsStreamEmitterConfig {
         NatsStreamEmitterConfig {
             config: self.client.config.entries.clone(),
             stream: self.stream.clone(),
             subject: self.subject.clone(),
-            confirmation: self.confirmation,
-            retry_policy: unit.plan.retry_policy,
+            confirmation: self.confirmation.connector_confirmation(),
+            retry_policy,
         }
     }
 }

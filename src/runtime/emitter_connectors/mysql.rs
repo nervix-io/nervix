@@ -11,8 +11,10 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterHost;
-use nervix_connector_mysql::{MySqlPool, MySqlTableEmitter, MySqlTableEmitterConfig};
+use nervix_connector::{EmitterHost, EmitterStartResult};
+use nervix_connector_mysql::{
+    MySqlConflictAction, MySqlPool, MySqlTableEmitter, MySqlTableEmitterConfig,
+};
 
 use super::{
     super::*,
@@ -43,10 +45,21 @@ impl EmitterComposition for MySqlTableEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &MappedRows,
-    ) -> MySqlTableEmitterConfig {
+    ) -> EmitterStartResult<MySqlTableEmitterConfig> {
+        Ok(self.connector_config())
+    }
+}
+
+impl MySqlTableEmitterPlan {
+    pub(super) fn connector_config(&self) -> MySqlTableEmitterConfig {
+        let conflict_action = match self.conflict_action {
+            nervix_models::MySqlConflictAction::None => MySqlConflictAction::None,
+            nervix_models::MySqlConflictAction::DoNothing => MySqlConflictAction::DoNothing,
+            nervix_models::MySqlConflictAction::DoUpdate => MySqlConflictAction::DoUpdate,
+        };
         MySqlTableEmitterConfig {
             table: self.table.clone(),
-            conflict_action: self.conflict_action,
+            conflict_action,
             batch: self.batch,
         }
     }

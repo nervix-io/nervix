@@ -415,6 +415,12 @@ pub struct NatsStreamIngestor {
     pub quiesce: IngestQuiesceMode,
 }
 
+/// The one release budget shared by the inbox drain, negative acknowledgements and final flush.
+const NATS_STREAM_RELEASE_BOUND: WaitBound = WaitBound::Key {
+    key: DeadlineKey::Timeout,
+    omitted: OmittedDeadline::Unbounded,
+};
+
 /// What the connector of a NATS STREAM ingestor holds and how long it waits.
 const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
@@ -447,10 +453,28 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                 "a ping every 60 s; the connection ends after 2 go unanswered",
             ),
         },
+        DeclaredWait {
+            wait: "queueing the inbox drain on a live connection during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
+        DeclaredWait {
+            wait: "taking deliveries until the driver closes the inbox during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
+        DeclaredWait {
+            wait: "queueing negative acknowledgements on a live connection during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
+        DeclaredWait {
+            wait: "flushing the negative acknowledgements to the socket during release",
+            bound: NATS_STREAM_RELEASE_BOUND,
+        },
     ],
     driver_limits: &[
         "A pull request asks for at most the consumer's MaxRequestBatch and waits at most its \
          MaxRequestExpires, where its operator set them.",
+        "The release waits share one timeout_ms if set. Loss of the original connection also ends \
+         the release.",
     ],
 };
 
@@ -488,9 +512,9 @@ impl IngestorDeclaration for NatsStreamIngestor {
             DeclaredDelivery::ACK_SEQUENTIAL,
             DeclaredDelivery::ACK_PARALLEL,
         ],
-        // The stream keeps every message the consumer has not delivered, so a suspended ingestor
-        // loses nothing. An ingestor that buffers or drops while quiesced keeps pulling and
-        // acknowledges each delivery once the host buffered or dropped it.
+        // A suspended ingestor releases its pull. The stream holds undelivered messages within
+        // the operator's retention limits. An ingestor that buffers or drops while quiesced keeps
+        // pulling and acknowledges each delivery once the host buffered or dropped it.
         quiesce: &[
             DeclaredQuiesce::SUSPEND,
             DeclaredQuiesce::BUFFER,

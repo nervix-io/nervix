@@ -23,7 +23,8 @@ header name once: a repeated literal name is refused when the statement is valid
 For outbound WebSockets, read the `WEBSOCKETS CONNECTION` section of Ingestors for literal upgrade
 headers, subprotocol offers, response-header reads, frame metadata and the closed client CONFIG key
 set, including idle deadlines after a delayed host handoff, the trust roots `tls_ca_file` adds to,
-peer Close diagnostics during signaling and how inspection redacts an endpoint. Offer
+peer Close diagnostics during signaling, which refusals and closes are shown as `misconfigured:` and
+how inspection redacts an endpoint. Offer
 subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and expect the peer to
 select one of them: any other answer fails the connection.
 For ClickHouse HTTP connection tuning, client certificates, compression and which insert failures
@@ -45,6 +46,8 @@ owner change. Its acknowledgement section distinguishes QoS 0 overflow, acknowle
 keep-alive during downstream stalls and the refusal of a broker grant below the declared QoS.
 For MQTT retained publication, typed publish properties and user-property headers, read
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
+For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
+emitter before changing the record, the broker settings or the retry policy.
 For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
 [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,
@@ -74,11 +77,16 @@ confirms. Follow its metadata, sorted-header, recovery and shared client section
 For RabbitMQ publication, read [Emitters → RabbitMQ](../../../docs/src/emitters.md#rabbitmq) for
 the queue/default-exchange and named-exchange choices, `MANDATORY`, persistence, exact AMQP
 `PROPERTIES` types and envelope alterations. Do not promise consumer completion from a publisher
-confirm or message durability from routing alone.
+confirm or message durability from routing alone. Provision the queue or the exchange and the user's
+permissions first: while the broker has no such queue or exchange, or refuses the login or the access,
+`DESCRIBE INGESTOR` and `DESCRIBE EMITTER` show it as `misconfigured:`.
 
 For connector-specific event counts, including Redis publishes with no subscribers, read
 [Connector-declared events](../../../docs/src/metrics-and-observability.md#connector-declared-events)
 and the entity's generated capability reference before interpreting delivery.
+For connector calls waiting on a node, read
+[Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
+before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),
@@ -162,6 +170,8 @@ effective policy, capabilities and credential handling, read
 [Licensing Metrics](../../../docs/src/metrics-and-observability.md#licensing-metrics).
 For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
+A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
+which `DESCRIBE LICENSE` shows on every node; a lost connection to the service never removes one.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
@@ -825,11 +835,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   emitter and WebSocket clients take `connect_timeout_ms` and allow 30 seconds without it, while a
   ZeroMQ PULL ingestor reads none of these keys; a RabbitMQ client's deadline also covers the AMQP
   handshake and opening the entity's channel, and its `timeout_ms` bounds the round trip that ends
-  a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write and its flush to the
-  client's socket, which is not a server round trip. A Syslog emitter's client bounds each frame
-  write by `timeout_ms`; a TLS Syslog listener's client bounds each accepted handshake by
-  `connect_timeout_ms`, 30 seconds without it, and a TCP or TLS listener's client may close idle
-  connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
+  a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write through socket flush
+  and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
+  bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
+  handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
+  idle connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
   wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.
@@ -955,6 +965,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
   A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
   contract.
+- End a wait by hand with its id: `CANCEL '<id>';` calls the request off and cuts nothing,
+  `ENFORCE '<id>';` forces it through and cuts unfinished work. Both work from any session and never
+  inside a transaction. The id is the statement's execution reference: it is printed when the
+  statement begins to wait, and `SHOW OPERATIONS;` lists every waiting one with what it waits for.
+  Closing a client or a protocol `CancelRequest` ends only that client's wait, never the operation.
 - Do not promise that an emitter's `NO ACK` survives a stop on every emitter. A `STOP`, a replacement
   or a node shutdown sends what a Kafka producer still queues, awaits the receipts of what a Pulsar
   producer accepted and waits for an MQTT QoS 0 client to send what it holds, all within its
@@ -1050,7 +1065,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   class. The first arm whose class covers the error and whose `WHERE` holds runs, so put a narrower
   arm above a wider one; an arm that can never run is refused. A route needs no arm: what none
   handles is reported and not acknowledged. `DROP` and a completed `SEND TO` acknowledge the row,
-  `RETHROW` returns it to its source without an event or a warning, and only `LOG` reports. Change
+  `RETHROW` returns it to its source without an event or a warning, and only `LOG` reports. Set
+  every required field of the error relay's schema in each `SEND TO ... SET`, because an arm that
+  leaves one unset is refused; an optional field left unset is null. Change
   single arms by the number `DESCRIBE` shows, with `ALTER ROUTE TO <relay> ADD <arm> AT <n>`, `DROP
   ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>`. See [Message
   errors](../../../docs/src/processors.md#message-errors).

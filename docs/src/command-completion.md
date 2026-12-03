@@ -504,6 +504,12 @@ failure. Clients preserve the same reference through redirects, reconnects, and 
 outcomes. An expired reference produces an explicit result and never causes automatic re-execution
 under a new identity.
 
+Ending a caller's wait and ending an operation are two different things. A caller deadline, a closed
+session and the protocol's `CancelRequest` end only the wait for an admitted command. `CANCEL '<id>'`
+ends the waiting operation itself, and `ENFORCE '<id>'` forces it through; both name the operation by
+the execution reference its command was sent under, and act from any session. [Ending A Waiting
+Operation By Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) owns the two commands.
+
 The public behavior is specified in
 [Plexus command completion](https://github.com/nervix-io/nervix/blob/main/docs/specifications/plexus-command-completion.md).
 The corresponding public scenario inventory is maintained in the repository's command-completion

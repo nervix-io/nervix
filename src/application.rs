@@ -157,6 +157,7 @@ mod client_producers;
 mod client_traffic;
 mod cluster_description;
 mod cluster_identity;
+mod cluster_inspection;
 mod cluster_parameters;
 mod cluster_status;
 mod command_execution;
@@ -193,13 +194,14 @@ mod node_records;
 mod node_settings;
 mod observability_http;
 mod observation;
+mod operation;
 mod ownership_handoff;
+mod ownership_hold;
 mod partition_transition;
 mod placement_groups;
 mod preflight;
 pub use nervix_execution::{
-    RuntimeMaxBlockingThreads, RuntimeThreadOverrides, RuntimeThreadSettings,
-    RuntimeThreadStackSize, RuntimeWorkerThreads,
+    RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
 mod process;
 pub use process::run_cli;
@@ -312,12 +314,13 @@ pub struct Application {
 
 impl Application {
     pub async fn run(self) -> Result<(), Report<AppError>> {
-        self.run_with_tracing(None).await
+        self.run_with_tracing(None, None).await
     }
 
     async fn run_with_tracing(
         self,
         tracing: Option<&TracingGuard>,
+        protected_blocking: Option<nervix_execution::BlockingRuntime>,
     ) -> Result<(), Report<AppError>> {
         let addr = self.identity.addr;
         let grpc_mode = self.identity.grpc_transport.mode();
@@ -445,7 +448,7 @@ impl Application {
             cpu_detection: self.cpu_detection,
             detection: &self.detection,
         }
-        .run()
+        .run(protected_blocking)
         .instrument(tracing::info_span!("startup_preflight", node_id = %node_id))
         .await;
         let PreflightOutcome {
@@ -1488,16 +1491,15 @@ impl Application {
                             .collect::<HashSet<_>>();
                         let mut automatic_decision_selected = false;
                         let mut automatic_decision_published = false;
-                        for domain_schedule in current_schedule.domains.values() {
+                        for (domain, scheduled) in &current_schedule.domains {
                             nervix_primitives::task::consume_budget().await;
-                            if active_domains.contains(&domain_schedule.domain)
-                                || committing_domains.contains(&domain_schedule.domain)
-                                || runtime_for_reconcile
-                                    .domain_alter_is_active(&domain_schedule.domain)
+                            if active_domains.contains(domain)
+                                || committing_domains.contains(domain)
+                                || runtime_for_reconcile.domain_alter_is_active(domain)
                             {
                                 continue;
                             }
-                            let mut failover_schedule = domain_schedule.clone();
+                            let mut failover_schedule = scheduled.clone();
                             let failover_moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
                                 &mut failover_schedule,
                                 None,
@@ -1510,7 +1512,7 @@ impl Application {
                             for failover_move in &failover_moves {
                                 if let Some(replica) = failover_move.promoted_replica.as_ref() {
                                     info!(
-                                        domain = domain_schedule.domain.as_str(),
+                                        domain = domain.as_str(),
                                         node = failover_move.label,
                                         promoted_replica = %replica,
                                         "failover promoted live replica to primary"
@@ -1519,7 +1521,7 @@ impl Application {
                                     failover_move.fallback_node.as_ref()
                                 {
                                     warn!(
-                                        domain = domain_schedule.domain.as_str(),
+                                        domain = domain.as_str(),
                                         node = failover_move.label,
                                         %fallback_node,
                                         "failover found no live replica; moving scheduled node without \
@@ -1530,7 +1532,7 @@ impl Application {
                             automatic_decision_selected = true;
                             automatic_decision_published = service_for_reconcile
                                 .publish_automatic_schedule(
-                                    &publication, Some(domain_schedule), failover_schedule, "owner failover",
+                                    &publication, Some(scheduled), failover_schedule, "owner failover",
                                 )
                                 .await;
                             break;
@@ -2092,24 +2094,17 @@ impl Application {
                     let deadline = nervix_primitives::time::Instant::now()
                         .checked_add(Duration::from_millis(request.deadline_millis));
                     let result = match deadline {
-                        Some(deadline) => service
-                            .inner
-                            .runtime
-                            .engage_entity_gate_operation(
-                                &request.coordination,
-                                &request.domain,
-                                &request.relays,
-                                &request.targets,
-                                request.purpose,
-                                EntityGateLease {
-                                    deadline,
-                                    reason: &request.reason,
-                                },
-                            )
-                            .await
-                            .map_err(|error| {
-                                error.current_context().as_remote_failure(subject.clone())
-                            }),
+                        Some(deadline) => {
+                            service
+                                .engage_requested_entity_gate(
+                                    &request,
+                                    EntityGateLease {
+                                        deadline,
+                                        reason: &request.reason,
+                                    },
+                                )
+                                .await
+                        }
                         None => Err(RemoteOperationFailure::failed(
                             subject,
                             "entity gate deadline exceeds the monotonic clock",
@@ -2167,9 +2162,11 @@ impl Application {
                 async move {
                     RemoteEntityGateReleaseResponse {
                         result: service
-                            .inner
-                            .runtime
-                            .release_entity_gate_operation(&request.coordination, &request.domain)
+                            .release_local_entity_gate(
+                                &request.coordination,
+                                &request.domain,
+                                request.settled_at,
+                            )
                             .await
                             .map_err(|error| {
                                 error.current_context().as_remote_failure(
@@ -2321,7 +2318,7 @@ impl Application {
                                 .map_err(|failure| {
                                     OwnershipHandoffError::participant(failure.to_string())
                                 })?;
-                            if !scheduled.unit(request.unit).is_some_and(|unit| {
+                            if !scheduled.placement.unit(request.unit).is_some_and(|unit| {
                                 unit.is_primary_on(service.inner.consensus.local_node_id())
                             }) {
                                 return Err(OwnershipHandoffError::participant(format!(

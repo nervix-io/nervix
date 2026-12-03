@@ -1,14 +1,17 @@
-//! NATS JetStream ingestor transport.
+//! The `NATS STREAM` ingestor: the durable pull consumers of JetStream.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The durable pull consumer each NATS STREAM ingestor instance reads, the check that
-//!   an operator provisioned it as a pull consumer that acknowledges each message explicitly,
-//!   borrowed message headers and demand-driven typed delivery metadata, and the acknowledgement and
-//!   negative acknowledgement of each delivery.
-//! - **Depends on.** The connector contract and the host handle through which an instance takes
-//!   the bounded executor, typed client configuration entries, the crate's NATS client connection,
-//!   `error-stack` and `async-nats`.
+//! - **Owns.** The plan each instance opens from and the client's `timeout_ms` it reads when it
+//!   opens. Looking the stream and the durable consumer up on every resume without ever creating
+//!   either, the check that an operator provisioned a pull consumer that acknowledges each message
+//!   explicitly, and the request limits the consumer sets. Letting the pull go when the instance
+//!   suspends or closes, borrowed message headers and demand-driven typed delivery metadata, and
+//!   settling each delivery on its own through its pull.
+//! - **Depends on.** The connector contract's broker ingestor, deadlines and host handle, through
+//!   which an instance takes the node's bounded executor; the `subject` module's ingestor
+//!   connection and message headers; its `pull`; typed client configuration entries and vocabulary
+//!   names; `error-stack`; the primitives boundary's channels; and `async-nats`' JetStream API.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
@@ -45,10 +48,10 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataFailure,
-    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
-    IngestorResult, IngestorResume, IngestorSettlement,
+    BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMessageMetadata,
+    IngestMetadataFailure, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
+    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, IngestorSettlement,
 };
 use nervix_execution::Executor;
 use nervix_models::{
@@ -163,6 +166,12 @@ pub enum NatsStreamIngestorError {
     Acknowledge,
     #[error("failed to negatively acknowledge a NATS JetStream delivery")]
     NegativelyAcknowledge,
+    #[error("failed to release a NATS JetStream pull")]
+    Release,
+    #[error("failed to drain the inbox of a NATS JetStream pull")]
+    DrainInbox,
+    #[error("failed to flush the negative acknowledgements of a NATS JetStream pull")]
+    FlushRelease,
     #[error("NATS batch timeout exceeds the monotonic clock range")]
     BatchDeadline,
 }
@@ -469,6 +478,7 @@ pub struct NatsStreamIngestor {
     /// The node's bounded executor, taken from the host handle the instance opened with, which
     /// the credential work of every client the instance connects runs on.
     executor: Executor,
+    release_timeout: Option<ConfiguredDeadline>,
     pull: Option<NatsStreamPull>,
 }
 
@@ -482,11 +492,11 @@ impl NatsStreamIngestor {
     }
 
     /// Lets the pull go, returning to the consumer what the client received for it.
-    async fn release(&mut self) {
+    async fn release(&mut self) -> NatsStreamIngestorResult<()> {
         let Some(pull) = self.pull.take() else {
-            return;
+            return Ok(());
         };
-        pull.release().await;
+        pull.release(self.release_timeout).await
     }
 }
 
@@ -497,27 +507,37 @@ impl IngestorConnector for NatsStreamIngestor {
 
     type Plan = NatsStreamIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Ok(Self {
-            plan: plan.clone(),
-            executor: host.executor(),
-            pull: None,
-        })
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let release_timeout = ConfiguredDeadline::timeout(&plan.config)
+                .change_context(IngestorError::Misconfigured { connector: NATS })?;
+            Ok(Self {
+                plan,
+                executor: host.executor(),
+                release_timeout,
+                pull: None,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
         self.pull.is_none()
     }
 
-    /// Suspension lets the pull go: its inbox unsubscribes, so the consumer delivers nothing to the
-    /// instance and the stream keeps every message the consumer has not delivered.
+    /// Suspension lets the pull go. The stream keeps undelivered messages within the operator's
+    /// retention limits.
     async fn suspend(&mut self) -> IngestorResult<()> {
-        self.release().await;
-        Ok(())
+        self.release()
+            .await
+            .change_context(IngestorError::Suspend { connector: NATS })
     }
 
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
@@ -533,8 +553,9 @@ impl IngestorConnector for NatsStreamIngestor {
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
-        self.release().await;
-        Ok(())
+        self.release()
+            .await
+            .change_context(IngestorError::Close { connector: NATS })
     }
 }
 
@@ -720,7 +741,7 @@ mod tests {
         connection.reply(&settlement, "").await;
     }
 
-    async fn opened(plan: &NatsStreamIngestorPlan, host: &IngestorHost) -> NatsStreamIngestor {
+    async fn opened(plan: NatsStreamIngestorPlan, host: &IngestorHost) -> NatsStreamIngestor {
         let mut ingestor = NatsStreamIngestor::open(plan, host, 0)
             .await
             .assured("opening a NATS STREAM ingestor connects nothing");
@@ -774,7 +795,7 @@ mod tests {
             let script = nervix_primitives::task::spawn(async move {
                 answer_lookup(&server, &answer).await;
             });
-            let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+            let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
                 .await
                 .assured("opening a NATS STREAM ingestor connects nothing");
             let error = timeout(OBSERVATION_BOUND, ingestor.resume(&host))
@@ -825,7 +846,7 @@ mod tests {
             let script = nervix_primitives::task::spawn(async move {
                 answer_lookup(&server, &consumer_info(config)).await;
             });
-            let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+            let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
                 .await
                 .assured("opening a NATS STREAM ingestor connects nothing");
             let error = timeout(OBSERVATION_BOUND, ingestor.resume(&host))
@@ -859,7 +880,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
 
         let first = read(&mut ingestor, &host, SEQUENTIAL).await;
         assert_eq!(payloads(&first), vec![b"first".to_vec()]);
@@ -907,7 +928,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let parallel = IngestorBatchRequest {
             max_messages: NonZeroUsize::new(3).assured("a fixed window of three is positive"),
             batch_timeout: Some(OBSERVATION_BOUND),
@@ -950,7 +971,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let parallel = IngestorBatchRequest {
             max_messages: NonZeroUsize::new(3).assured("a fixed window of three is positive"),
             batch_timeout: Some(OBSERVATION_BOUND),
@@ -1012,7 +1033,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let parallel = IngestorBatchRequest {
             max_messages: NonZeroUsize::new(3).assured("a fixed window of three is positive"),
             batch_timeout: Some(Duration::from_millis(50)),
@@ -1050,7 +1071,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let read = timeout(
             OBSERVATION_BOUND,
             ingestor.next_batch(&host, SEQUENTIAL, &IngestorReadCancellation::new()),
@@ -1100,7 +1121,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         // A read whose host cancelled it sends its pull request and then ends at once.
         let cancellation = IngestorReadCancellation::new();
         cancellation.cancel();
@@ -1136,8 +1157,19 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn suspending_returns_a_delivery_the_client_received_to_the_consumer() {
+        suspend_with_a_delivery_waiting(None).await;
+        suspend_with_a_delivery_waiting(Some("30000")).await;
+    }
+
+    async fn suspend_with_a_delivery_waiting(timeout_ms: Option<&str>) {
         let server = ScriptedServer::start().await;
-        let plan = plan(&server.addr());
+        let mut plan = plan(&server.addr());
+        if let Some(timeout_ms) = timeout_ms {
+            plan.config.push(ClientConfigEntry {
+                key: "timeout_ms".to_string(),
+                value: timeout_ms.to_string(),
+            });
+        }
         let (pulled, pull_sent) = oneshot::channel::<()>();
         let (ended, read_ended) = oneshot::channel::<()>();
         let (held, delivery_held) = oneshot::channel::<()>();
@@ -1164,7 +1196,7 @@ mod tests {
             connection
         });
         let host = host();
-        let mut ingestor = opened(&plan, &host).await;
+        let mut ingestor = opened(plan, &host).await;
         let cancellation = IngestorReadCancellation::new();
         let cancelled_once_pulled = async {
             pull_sent.await.assured("the script sees the pull request");
@@ -1206,10 +1238,122 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn releasing_a_pull_reports_the_client_deadline_when_the_server_stops_answering() {
+        let server = ScriptedServer::start().await;
+        let mut plan = plan(&server.addr());
+        plan.config.push(ClientConfigEntry {
+            key: "timeout_ms".to_string(),
+            value: "250".to_string(),
+        });
+        let (pulled, pull_sent) = oneshot::channel();
+        let (released, pull_released) = oneshot::channel();
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            expect_pull(&mut connection, 1).await;
+            pulled.send(()).assured("the test waits for the pull");
+            connection.expect_unsubscribe(&inbox).await;
+            // Keep the socket open without answering the drain's PING.
+            pull_released.await.assured("the test observes the release");
+        });
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        cancel_after_pull(&mut ingestor, &host, pull_sent).await;
+
+        let result = timeout(Duration::from_secs(3), ingestor.suspend())
+            .await
+            .assured("release completes within the client's deadline");
+        let Err(report) = result else {
+            panic!("a stalled release must report its deadline");
+        };
+        assert!(matches!(
+            report.current_context(),
+            IngestorError::Suspend { .. }
+        ));
+        let elapsed = report
+            .downcast_ref::<nervix_connector::DeadlineElapsed>()
+            .assured("release preserves the typed client deadline");
+        assert_eq!(elapsed.key, nervix_models::DeadlineKey::Timeout);
+        assert_eq!(elapsed.bound, Duration::from_millis(250));
+        assert!(ingestor.needs_resume());
+        ingestor
+            .close()
+            .await
+            .assured("the first release already let go of the pull");
+        released
+            .send(())
+            .assured("the script holds its connection open");
+        script.await.assured("the script observes the unsubscribe");
+    }
+
+    #[nervix_primitives::test]
+    async fn releasing_a_pull_stops_on_connection_loss_even_during_reconnect() {
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let (pulled, pull_sent) = oneshot::channel();
+        let (released, pull_released) = oneshot::channel();
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            expect_pull(&mut connection, 1).await;
+            pulled.send(()).assured("the test waits for the pull");
+            connection.expect_unsubscribe(&inbox).await;
+            drop(connection);
+            // Keep listening, but never greet a reconnect while the release is pending.
+            pull_released.await.assured("the test observes the release");
+            drop(server);
+        });
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        cancel_after_pull(&mut ingestor, &host, pull_sent).await;
+
+        let result = timeout(Duration::from_secs(3), ingestor.close())
+            .await
+            .assured("the loss of the pull connection ends release before reconnect");
+        let Err(report) = result else {
+            panic!("the close must report the connection loss");
+        };
+        assert!(matches!(
+            report.current_context(),
+            IngestorError::Close { .. }
+        ));
+        assert!(matches!(
+            report.downcast_ref::<NatsStreamIngestorError>(),
+            Some(NatsStreamIngestorError::ConnectionLost)
+        ));
+        released
+            .send(())
+            .assured("the script has not greeted a reconnect");
+        script.await.assured("the script observes the unsubscribe");
+    }
+
+    async fn cancel_after_pull(
+        ingestor: &mut NatsStreamIngestor,
+        host: &IngestorHost,
+        pull_sent: oneshot::Receiver<()>,
+    ) {
+        let cancellation = IngestorReadCancellation::new();
+        let cancelled_once_pulled = async {
+            pull_sent.await.assured("the script sees the pull request");
+            cancellation.cancel();
+        };
+        let (interrupted, ()) = timeout(
+            OBSERVATION_BOUND,
+            join(
+                ingestor.next_batch(host, SEQUENTIAL, &cancellation),
+                cancelled_once_pulled,
+            ),
+        )
+        .await
+        .assured("the host cancels an outstanding pull within the bound");
+        assert!(
+            matches!(interrupted, Ok(IngestorBatch::Interrupted { gathered }) if gathered.is_empty())
+        );
+    }
+
+    #[nervix_primitives::test]
     async fn an_instance_without_a_pull_reads_nothing_and_settles_nothing() {
         let plan = plan("nats://127.0.0.1:4222");
         let host = host();
-        let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
             .await
             .assured("opening a NATS STREAM ingestor connects nothing");
         let batch = ingestor
@@ -1277,7 +1421,7 @@ mod tests {
             NatsConsumerName::try_from("nervix").assured("a fixed consumer name is valid"),
         );
         let host = FakeIngestorHost::on(executor.clone()).host();
-        let mut ingestor = NatsStreamIngestor::open(&plan, &host, 0)
+        let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
             .await
             .assured("opening a NATS STREAM ingestor connects nothing");
 
@@ -1301,7 +1445,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(executor.snapshot().filesystem_storage.admitted, 1);
+        assert_eq!(executor.ordinary_blocking().submitted, 1);
         drop(held);
         assert_eq!(executor.memory(MemoryClass::Credentials).reserved_bytes, 0);
     }

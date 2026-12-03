@@ -22,8 +22,8 @@ use thiserror::Error;
 
 use crate::{
     AppliedConsensusCommand, CommandExecutionEffect, CommandExecutionState, ConsensusCommand,
-    ConsensusConflict, ConsensusError, DomainPlanningInputs, Observer, Proposer,
-    ReplicatedTransaction, StateMachineChanges, StateMachineData, validate_domain_mutation,
+    ConsensusConflict, ConsensusError, DomainReads, Observer, Proposer, ReplicatedTransaction,
+    StateMachineChanges, StateMachineData, validate_domain_mutation,
 };
 
 #[derive(Debug, Error)]
@@ -79,9 +79,8 @@ impl StateMachineData {
     pub(crate) fn entity_label_sets(&self) -> impl Iterator<Item = &EntityLabels> {
         let models = self
             .schedule
-            .domains
-            .values()
-            .flat_map(|schedule| schedule.nodes.values())
+            .schedules()
+            .flat_map(|(_, schedule)| schedule.nodes.values())
             .map(|node| node.config.labels());
         let domains = self.domains.values().map(|record| &record.labels);
         let users = self.users.values().map(|record| &record.labels);
@@ -201,7 +200,7 @@ fn write_conflict(issue: EntityLabelWriteError) -> AppliedConsensusCommand {
 
 pub(super) fn matches_resource_edit(
     statement: &Statement,
-    inputs: &DomainPlanningInputs,
+    reads: &DomainReads,
     identifier: &ResourceName,
     labels: &EntityLabels,
 ) -> bool {
@@ -215,10 +214,13 @@ pub(super) fn matches_resource_edit(
     if resource != identifier {
         return false;
     }
-    let Some(previous) = inputs.resources().catalog().get(resource) else {
+    let Some(resources) = reads.resources() else {
         return false;
     };
-    let Some(parameters) = inputs.parameters() else {
+    let Some(previous) = resources.catalog().get(resource) else {
+        return false;
+    };
+    let Some(parameters) = reads.parameters() else {
         return false;
     };
     let limits = EntityLabelLimits::from(&parameters.values);
@@ -272,7 +274,7 @@ fn inspect_labels(
         EntityLabelOwner::Model(entity) => {
             let node = state
                 .schedule
-                .domain(&entity.domain)
+                .schedule(&entity.domain)
                 .and_then(|schedule| schedule.nodes.get(&entity.node));
             node.map(|node| node.config.labels())
         }

@@ -91,26 +91,10 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            consensus_storage_workers: if self.entropy.flag() {
+            connector_blocking_permits: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
-            filesystem_storage_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
-            connector_storage_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
+                    usize::try_from(self.entropy.boundary_biased(1..=1024))
+                        .verified("the generated connector count fits usize"),
                 )
             } else {
                 None
@@ -567,14 +551,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            max_blocking_threads: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(16..=512))
-                        .verified("bounded thread count"),
-                )
-            } else {
-                None
-            },
             thread_stack_size: if self.entropy.flag() {
                 Some(ByteUnit::Mebibyte(self.entropy.between(1..=16)))
             } else {
@@ -624,7 +600,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 ingest_group_max_rows: Some(count),
                 ingest_group_idle_flush: Some(unit),
                 unacknowledged_poll_batch: Some(count),
-                ingestor_error_retry: Some(unit),
                 reconnect_initial: Some(unit),
                 reconnect_max: Some(unit),
                 branch_expiration_scan: Some(unit),
@@ -798,6 +773,7 @@ fn bolero_node_settings_survive_their_command_line() {
                 read, settings,
                 "every setting of every group survives its command line"
             );
+            assert_blocking_capacity(&mut generated, read.execution.connector_blocking_permits);
 
             let duration = generated.duration();
             let read_duration = HumanDuration(duration)
@@ -828,4 +804,45 @@ fn bolero_node_settings_survive_their_command_line() {
                 "the node's tags survive their command line"
             );
         });
+}
+
+fn assert_blocking_capacity(
+    generated: &mut GeneratedSettings<'_>,
+    explicit: Option<std::num::NonZeroUsize>,
+) {
+    use std::num::NonZeroU64;
+
+    use nervix_execution::{
+        ExecutionOverrides, ExecutionSettings, RuntimeThreadOverrides, RuntimeThreadSettings,
+    };
+
+    let cpus = NonZeroU64::new(generated.entropy.boundary_biased(5..=1024))
+        .assured("the generated CPU count is positive");
+    let execution = ExecutionSettings::resolve(
+        ExecutionOverrides {
+            connector_blocking_permits: explicit,
+            ..ExecutionOverrides::default()
+        },
+        Some(cpus),
+        None,
+    )
+    .assured("the CPU count and connector limit fit the execution settings");
+    let profile = RuntimeThreadSettings::resolve(
+        RuntimeThreadOverrides::default(),
+        Some(cpus),
+        execution.config().workers,
+        explicit,
+        None,
+    )
+    .assured("this thread total and the default stack are addressable on supported hosts");
+    let blocking = profile.blocking_capacity();
+    let cpu_places = usize::try_from(cpus.get()).assured("the generated CPU count fits usize");
+    let permits = blocking.connector_permits().value().get();
+    let threads = blocking.threads().get();
+    assert_eq!(
+        permits,
+        explicit.map_or(threads / 2, std::num::NonZeroUsize::get)
+    );
+    assert_eq!(threads / 2, 256.max(cpu_places + 3).max(permits));
+    assert!(threads - permits - cpu_places >= 3);
 }

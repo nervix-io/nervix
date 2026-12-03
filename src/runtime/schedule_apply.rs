@@ -491,7 +491,6 @@ impl Runtime {
             }
         };
         let mut relay_states_moved = false;
-        let schedule_fingerprint = revision.ownership_handoff_fingerprint;
         for entity in reassignments {
             nervix_primitives::task::consume_budget().await;
             let Some(desired_node) = Self::scheduled_node(revision, entity) else {
@@ -580,10 +579,9 @@ impl Runtime {
             }
 
             self.activate_prepared_forced_ownership_recovery_state(
-                domain,
+                revision,
                 desired_node,
                 local_node_id,
-                schedule_fingerprint,
                 true,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateForcedRecoveryState {
@@ -591,10 +589,9 @@ impl Runtime {
             })
             .change_context_lazy(build)?;
             self.activate_prepared_ownership_handoff_state(
-                domain,
+                revision,
                 desired_node,
                 local_node_id,
-                schedule_fingerprint,
                 true,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateHandoffState {
@@ -804,6 +801,14 @@ impl Runtime {
                         .change_context(build()));
                 }
             }
+            // The placement binds the domain offsets of every changed unit to its desired roles,
+            // and the binding hands a unit that keeps running here the originator it issues. A
+            // restore binds them back, however many of the units the build reaches.
+            if matches!(state, Some(PlacedNodeState::KafkaDomainOffsets))
+                && !previous_local_units.is_disjoint(&desired_local_units)
+            {
+                journal.step(step).placement().record_kept_offsets_rebound();
+            }
             let placement = self
                 .build_scheduled_node_placement(
                     domain,
@@ -814,6 +819,9 @@ impl Runtime {
                     Some(&changed_units),
                 )
                 .change_context_lazy(build)?;
+            #[cfg(feature = "testing")]
+            self.hold_rebound_entity(domain, entity, local_node_id)
+                .await;
             // The placement's tasks join the execution at once, so whatever fails below leaves
             // them where a restore finds them.
             if let Some(mut execution) = self.inner.executions.get_mut(domain) {
@@ -822,15 +830,6 @@ impl Runtime {
                         .placement_tasks
                         .insert(NodeUnitRef::new(entity.clone(), unit), tasks);
                     journal.step(step).placement().record_installed(unit);
-                }
-            }
-            // A node that keeps executing here keeps its task, while its placement has just
-            // rebound the replicated state it owns to a new assignment generation. A Kafka ingestor
-            // kept this way commits through the originator that generation issued.
-            for (unit, originator) in placement.kafka_offset_states {
-                if previous_local_units.contains(&unit) && desired_local_units.contains(&unit) {
-                    self.reissue_kafka_offset_originator(domain, entity, unit, originator);
-                    journal.step(step).placement().record_reissued_kafka(unit);
                 }
             }
 
@@ -1727,7 +1726,7 @@ impl Runtime {
                     .cloned()
                     .collect::<Vec<_>>();
                 let required_acks = replica_nodes.len();
-                let mut assignment = self
+                let assignment = self
                     .replicated_kafka_offset_state(
                         RuntimeStatePlacement {
                             domain: domain.clone(),
@@ -1756,14 +1755,15 @@ impl Runtime {
                         .push(writer);
                 }
                 if executes_locally {
-                    let originator = assignment.originator.take().ok_or_else(|| {
-                        Report::new(ExecutionBuildError::KafkaOffsetAuthority {
+                    // A unit that runs here already took the originator from the binding itself,
+                    // and one that starts later takes the binding in force then.
+                    if assignment.originator.is_none() {
+                        return Err(Report::new(ExecutionBuildError::KafkaOffsetAuthority {
                             ingestor: IngestorName::from(&node.identifier),
-                        })
-                    })?;
-                    placement.kafka_offset_states.insert(*unit, originator);
+                        }));
+                    }
                 } else {
-                    let installer = assignment.installer.take().ok_or_else(|| {
+                    let installer = assignment.installer.ok_or_else(|| {
                         Report::new(ExecutionBuildError::KafkaOffsetInstaller {
                             ingestor: IngestorName::from(&node.identifier),
                         })

@@ -13,7 +13,9 @@
 use std::collections::BTreeMap;
 
 use meticulous::ResultExt as _;
-use nervix_models::{IngestorName, ModelKind};
+use nervix_connector_websockets::{SignalingPlan, SignalingWire};
+use nervix_jaq::JaqNativeFormat;
+use nervix_models::{IngestorName, ModelKind, SignalingProtocolName};
 use nervix_primitives::sync::Arc;
 
 use super::*;
@@ -250,21 +252,16 @@ fn a_missing_route_is_final_only_once_a_revision_installed_the_table() {
 
 #[test]
 fn a_retained_route_keeps_its_selected_signaling_allocation() {
-    use nervix_models::{SignalingProtocolName, SignalingProtocolOnConnect, SignalingWireFormat};
-
     let protocol = Arc::new(
-        CompiledSignalingProtocol::compile_parts(
-            &SignalingProtocolName::parse("handshake")
+        CompiledSignalingProtocol::compile(SignalingPlan {
+            protocol: SignalingProtocolName::parse("handshake")
                 .assured("the test uses a valid protocol name"),
-            &SignalingWireFormat::Json,
-            &SignalingProtocolOnConnect {
-                accept_data: true,
-                steps: Vec::new(),
-                fail_matchers: Vec::new(),
-                timeout: "5s".to_string(),
-            },
-            None,
-        )
+            wire: SignalingWire::Native(JaqNativeFormat::Json),
+            accept_data: true,
+            steps: Vec::new(),
+            fail_matchers: Vec::new(),
+            timeout: std::time::Duration::from_secs(5),
+        })
         .assured("an empty native signaling protocol compiles"),
     );
     let routes = EndpointIntakeRoutes::<usize>::default();

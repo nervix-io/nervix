@@ -30,7 +30,8 @@ use nervix_backup::{DescribedRuntimeState, DescribedSection, StateField};
 use nervix_execution::{Cancellation, CpuClass, MemoryClass};
 use nervix_models::{
     DomainName, DomainSchedule, Model, ModelKind, ModelName, NodeRef, NodeUnitRef,
-    ParametrizerName, ProcessorOutput, ResolvedParametrization, ScheduledNode, SchemaDefinition,
+    ParametrizerName, PlacedNode, ProcessorOutput, ResolvedParametrization, ScheduledDomain,
+    ScheduledNode, SchemaDefinition,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -346,7 +347,7 @@ impl ArchivedKeyCheck {
 }
 
 impl VerifiedArchive {
-    /// Checks every branch key of archived domain `domain` that `schedule` installs against the
+    /// Checks every branch key of archived domain `domain` that `scheduled` installs against the
     /// parametrization its restored entity declares: each branch lifecycle entry and the branch every
     /// WASM, deduplicator and window descriptor names. State whose entity the schedule does not hold,
     /// or holds under another schema fingerprint, is skipped by installation and is not checked.
@@ -357,7 +358,7 @@ impl VerifiedArchive {
         &self,
         runtime: &Runtime,
         domain: &DomainName,
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
     ) -> Result<(), Report<RestoreRefusal>> {
         // An archive holds each domain once, and a cluster archive at most as many domains as one
         // cluster has, which is what bounds this walk.
@@ -405,25 +406,26 @@ impl VerifiedArchive {
                 DescribedRuntimeState::KafkaOffsets { .. }
                 | DescribedRuntimeState::Materialized { .. } => continue,
             };
-            let Some(node) = schedule.nodes.get(&entity) else {
+            let Some(PlacedNode { node, placement }) = scheduled.node(&entity) else {
                 continue;
             };
             // A branch's partitions place an archived key in the unit the restored count gives it,
             // whichever unit archived it, so every archived unit of such an entity is restored.
             if node.schema_fingerprint != schema
-                || (!node.units.contains_key(&unit) && node.partition_parametrizer().is_none())
+                || (placement.unit(unit).is_none() && node.partition_parametrizer().is_none())
             {
                 continue;
             }
             let declarations = match resolved.entry(NodeUnitRef::new(entity.clone(), unit)) {
                 Entry::Occupied(occupied) => occupied.get().clone(),
                 Entry::Vacant(vacant) => {
-                    let declarations = RestoredParametrizations::of(schedule, &entity)
-                        .change_context_lazy(|| RestoreRefusal::UndeclaredParametrization {
-                            domain: domain.clone(),
-                            kind: entity.kind,
-                            entity: entity.identifier.clone(),
-                        })?;
+                    let declarations =
+                        RestoredParametrizations::of(&scheduled.schedule, &entity)
+                            .change_context_lazy(|| RestoreRefusal::UndeclaredParametrization {
+                                domain: domain.clone(),
+                                kind: entity.kind,
+                                entity: entity.identifier.clone(),
+                            })?;
                     vacant.insert(Arc::new(declarations)).clone()
                 }
             };

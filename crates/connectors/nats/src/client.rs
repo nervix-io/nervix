@@ -1,9 +1,25 @@
-//! Shared NATS connection-options preparation.
+//! The connection options every NATS client connects with.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Declared authentication, TLS and ordered-header retention for every NATS client connection.
-//! - **Depends on.** The connector contract, node executor, vocabulary and the NATS driver.
-//! - **Must not know.** Graph routing, subscriptions, publishing, placement or retry policy.
+//!
+//! - **Owns.** Checking a client's rendered entries against its declared schema, parsing `addr`
+//!   with the driver's own parser, the one authentication the entries name (a `token`, a user
+//!   `nkey_seed` or a mounted `credentials_file`), requiring TLS for a `tls://` address, the CA and
+//!   identity files the driver trusts and presents, and keeping every header pair in wire order.
+//!   Why a client's options could not be prepared.
+//! - **Depends on.** The connector contract's readers of client entries and TLS files, the node's
+//!   bounded executor, the vocabulary's client schema, the authentication and credentials modules
+//!   beneath it, `error-stack`, and `async-nats`' connection options and server address.
+//! - **Must not know.** How a connection is opened or reported lost, subscriptions, publishing,
+//!   placement, or the host's retry policy.
+//!
+//! Current boundary violation: the TLS these options configure is the driver's own. Every TLS
+//! connection the driver opens builds its configuration again, reading the CA and identity files
+//! named here on Tokio's blocking pool and, when the client names no `tls_ca_file`, the platform's
+//! trust store with blocking file I/O on the asynchronous task that connects. The connector
+//! contract gives such work to the node's bounded executor, and outward TLS to the node's committed
+//! policy. The driver also resolves the server's name itself, through Tokio's `lookup_host`, where
+//! the node's resolver owns name resolution.
 
 #![cfg_attr(
     nervix_lint,
@@ -56,7 +72,7 @@ impl NatsClientOptions {
         schema
             .validate_rendered(config)
             .change_context(NatsClientOptionsError::Configuration)?;
-        let address = client_config_value(config, "addr", ConnectorKind::Nats.keyword())
+        let address = client_config_value(config, "addr", ConnectorKind::Nats)
             .change_context(NatsClientOptionsError::Configuration)?;
         let address = address
             .parse::<ServerAddr>()
@@ -212,7 +228,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn credentials_preparation_uses_the_node_filesystem_class_and_releases_its_bytes() {
         let executor = nervix_execution::Executor::default();
-        let before = executor.snapshot().filesystem_storage.admitted;
+        let before = executor.ordinary_blocking().submitted;
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../docker/nats/auth-user.creds"
@@ -226,7 +242,7 @@ mod tests {
         )
         .await
         .expect("valid mounted credentials prepare without connecting");
-        assert_eq!(executor.snapshot().filesystem_storage.admitted, before + 1);
+        assert_eq!(executor.ordinary_blocking().submitted, before + 1);
         assert_eq!(
             executor
                 .memory(nervix_execution::MemoryClass::Credentials)

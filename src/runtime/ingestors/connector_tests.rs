@@ -64,12 +64,14 @@ struct RecordedSettlement {
 
 /// The acknowledgement and connector lifecycle observations the loop recorded, in order.
 #[derive(Default)]
-struct LifecycleObservations {
+pub(super) struct LifecycleObservations {
     acknowledgements: Vec<IngestorAcknowledgementOutcome>,
     settlements: Vec<RecordedSettlement>,
     resumes: Vec<IngestorResumeOutcome>,
     suspends: Vec<IngestorSuspendCause>,
-    transport_failures: Vec<(ConnectorOutcome, Duration)>,
+    pub(super) transport_failures: Vec<(ConnectorOutcome, Duration)>,
+    /// When each of those failures was published, in the same order.
+    pub(super) failures_published_at: Vec<Instant>,
 }
 
 #[derive(Default)]
@@ -80,11 +82,11 @@ struct ReadObservations {
     polls: Vec<(IngestorReadOutcome, Duration)>,
 }
 
-struct FakeHost {
+pub(super) struct FakeHost {
     expected_oversized: usize,
     /// The test retains metric events independently of the fake driver's observations.
     read_observations: Arc<Mutex<ReadObservations>>,
-    lifecycle: Arc<Mutex<LifecycleObservations>>,
+    pub(super) lifecycle: Arc<Mutex<LifecycleObservations>>,
     refused_payload: Option<u8>,
     /// The payload whose intake the ingestor's stop meets while it waits for its allowance.
     stopped_payload: Option<u8>,
@@ -93,16 +95,18 @@ struct FakeHost {
     observations: Arc<Mutex<IngestorLoopObservations>>,
     suspend_intake: bool,
     wake_quiesce: bool,
-    quiesce_change: Option<Arc<Notify>>,
+    pub(super) quiesce_change: Option<Arc<Notify>>,
     wake_suspension: bool,
     active: bool,
+    /// How many reads find the unit's allowance spent before it returns.
+    pub(super) spent_reads: usize,
     /// The node whose handle the loop hands its connector, which records what the connector did
     /// through it.
     connector: nervix_connector_fake::FakeIngestorHost,
 }
 
 impl FakeHost {
-    fn running(observations: Arc<Mutex<IngestorLoopObservations>>) -> Self {
+    pub(super) fn running(observations: Arc<Mutex<IngestorLoopObservations>>) -> Self {
         Self {
             expected_oversized: 0,
             read_observations: Arc::new(Mutex::new(ReadObservations::default())),
@@ -117,6 +121,7 @@ impl FakeHost {
             quiesce_change: None,
             wake_suspension: false,
             active: true,
+            spent_reads: 0,
             connector: nervix_connector_fake::FakeIngestorHost::default(),
         }
     }
@@ -126,6 +131,14 @@ impl FakeHost {
 impl IngestorLoopServices for FakeHost {
     fn connector_host(&self) -> nervix_connector::IngestorHost {
         self.connector.host()
+    }
+
+    fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
+        let Some(remaining) = self.spent_reads.checked_sub(1) else {
+            return IngestorReadBudget::Take(window);
+        };
+        self.spent_reads = remaining;
+        IngestorReadBudget::WaitUntil(Instant::now() + Duration::from_secs(3_600))
     }
 
     fn record_read(&self, outcome: nervix_connector::IngestorReadOutcome) {
@@ -251,10 +264,11 @@ impl IngestorLoopServices for FakeHost {
     }
 
     fn record_transport_failure(&self, error: &Report<IngestorError>, retry_after: Duration) {
-        self.lifecycle
-            .lock()
+        let mut lifecycle = self.lifecycle.lock();
+        lifecycle
             .transport_failures
             .push((error.current_context().outcome(), retry_after));
+        lifecycle.failures_published_at.push(Instant::now());
     }
     fn clear_transient_error(&self) {
         self.observations.lock().transient_clears += 1;
@@ -310,10 +324,6 @@ impl IngestorLoopServices for FakeHost {
 
 #[async_trait]
 impl PacedIngestorLoopServices for FakeHost {
-    fn maximum_retry_delay(&self) -> Duration {
-        Duration::from_secs(1)
-    }
-
     fn record_poll(&self, outcome: nervix_connector::IngestorReadOutcome, elapsed: Duration) {
         self.read_observations.lock().polls.push((outcome, elapsed));
     }
@@ -336,6 +346,30 @@ impl PacedIngestorLoopServices for FakeHost {
         observations.poll_error_hints.push(hint);
         drop(observations);
         self.report_error(reason);
+    }
+}
+
+/// The cadence a paced ingestor of a default node reopens its transport on.
+fn paced_cadence() -> IngestorRetryCadence {
+    cadence_of(crate::runtime::reconnect_backoff::reconnect_policy(
+        nervix_models::DataPlaneSettings::default(),
+    ))
+}
+
+/// The cadence of `policy` on a default node, which doubles each wait and adds no jitter.
+pub(super) fn cadence_of(policy: nervix_connector::ParsedRetryPolicy) -> IngestorRetryCadence {
+    IngestorRetryCadence::new(policy, nervix_connector::RetryBackoffSettings::default())
+}
+
+/// A settlement of the delivery tests, whose wait starts at one millisecond and ends at a second.
+pub(super) fn settlement_of(position_class: PositionClass) -> BatchSettlement {
+    let cadence = cadence_of(nervix_connector::ParsedRetryPolicy {
+        backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_secs(1),
+    });
+    BatchSettlement {
+        position_class,
+        retry: cadence.wait(),
     }
 }
 
@@ -392,7 +426,7 @@ fn retry_policy() -> nervix_connector::ParsedRetryPolicy {
     }
 }
 
-fn empty_ingestor(observations: Arc<Mutex<IngestorLoopObservations>>) -> FakeIngestor {
+pub(super) fn empty_ingestor(observations: Arc<Mutex<IngestorLoopObservations>>) -> FakeIngestor {
     FakeIngestor::empty(observations)
 }
 
@@ -451,7 +485,7 @@ async fn runtime_report_chain_ingestor_lifecycle() {
             &mut ready,
             &mut false,
             &mut shutdown,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            &mut paced_cadence(),
         )
         .await,
         PacedIngestorAction::Restart
@@ -465,7 +499,7 @@ async fn runtime_report_chain_ingestor_lifecycle() {
         },
         NonZeroUsize::MIN,
         shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     )
     .await;
 
@@ -487,7 +521,7 @@ async fn runtime_report_chain_ingestor_lifecycle() {
 /// A cadence whose beats fall every `interval` from the instant it was made, handed out up to
 /// `beats` of them. Beat `n` is due at `n` intervals after the Unix epoch, and waiting for it is
 /// cancel-safe: a dropped wait hands the same beat out again.
-struct BeatCadence {
+pub(super) struct BeatCadence {
     start: Instant,
     interval: Duration,
     next: u32,
@@ -495,7 +529,7 @@ struct BeatCadence {
 }
 
 impl BeatCadence {
-    fn every(interval: Duration, beats: u32) -> Self {
+    pub(super) fn every(interval: Duration, beats: u32) -> Self {
         Self {
             start: Instant::now(),
             interval,
@@ -536,7 +570,7 @@ fn slowed_down_poll(delay: Duration) -> nervix_connector::IngestorResult<Ingesto
     Err(Report::new(IngestorError::Read { connector: "fake" }).attach(hint))
 }
 
-fn empty_poll() -> nervix_connector::IngestorResult<IngestorPoll> {
+pub(super) fn empty_poll() -> nervix_connector::IngestorResult<IngestorPoll> {
     Ok(IngestorPoll {
         messages: Vec::new(),
         undecodable: Vec::new(),
@@ -568,7 +602,7 @@ async fn paced_polls(
         cadence,
         NonZeroUsize::MIN,
         shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     ));
     // Every beat and every deferral has passed by then; the paused clock jumps between them.
     sleep(Duration::from_secs(10) * (beats + 10)).await;
@@ -698,7 +732,7 @@ async fn a_shutdown_ends_a_deferred_polls_wait_at_once() {
         cadence,
         NonZeroUsize::MIN,
         shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     ));
     // At 12 s the 10 s beat's poll is deferred: it waits for the hour the first poll's answer
     // asked for, or for the 20 s beat.
@@ -742,7 +776,7 @@ async fn a_quiesce_change_ends_a_deferred_polls_wait_at_once() {
         cadence,
         NonZeroUsize::MIN,
         shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     ));
     // At 12 s the 10 s beat's poll is deferred. The change wakes only a wait that observes it now.
     sleep(Duration::from_secs(12)).await;
@@ -804,7 +838,7 @@ async fn a_cadence_that_fails_during_a_deferral_ends_the_loop_and_is_reported() 
         StoppingCadence { beats },
         NonZeroUsize::MIN,
         shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     )
     .await;
     assert_eq!(
@@ -857,7 +891,7 @@ async fn runtime_report_chain_ingestor_cadence() {
         FailedCadence,
         NonZeroUsize::MIN,
         shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     )
     .await;
 
@@ -897,17 +931,22 @@ async fn runtime_report_chain_ingestor_resume() {
             &mut ready,
             &mut false,
             &mut shutdown,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            &mut paced_cadence(),
         )
         .await,
         PacedIngestorAction::Restart
     );
-    let observations = observations.lock();
     assert_eq!(
-        observations.poll_errors,
+        host.lifecycle.lock().transport_failures,
+        [(ConnectorOutcome::Transient, Duration::from_millis(250))],
+        "a paced ingestor reopens its transport on the node's reconnect policy"
+    );
+    let observations = observations.lock();
+    assert!(observations.poll_errors.is_empty());
+    assert_eq!(
+        observations.reported_errors,
         ["failed to resume fake ingestor: broker refused the connection"]
     );
-    assert_eq!(observations.reported_errors, observations.poll_errors);
 }
 
 #[nervix_primitives::test(start_paused = true)]
@@ -924,8 +963,11 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
     let (_shutdown_tx, mut shutdown) = watch::channel(false);
     let mut ready = false;
     let mut failed_poll = false;
-    let ordinary_retry = Duration::from_millis(5);
-    let expected_wait = host.maximum_retry_delay();
+    let mut retry = cadence_of(nervix_connector::ParsedRetryPolicy {
+        backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_secs(1),
+    });
+    let expected_wait = Duration::from_secs(1);
     let started_at = Instant::now();
     assert_eq!(
         prepare_paced_ingestor(
@@ -935,7 +977,7 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
             &mut ready,
             &mut failed_poll,
             &mut shutdown,
-            ordinary_retry,
+            &mut retry,
         )
         .await,
         PacedIngestorAction::Restart
@@ -959,13 +1001,56 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
             &mut ready,
             &mut failed_poll,
             &mut shutdown,
-            ordinary_retry,
+            &mut retry,
         )
         .await,
         PacedIngestorAction::Poll
     );
     assert!(ready);
     assert_eq!(observations.lock().transient_clears, 1);
+}
+
+/// An ingestor names the entity it reads, with what refused or interrupted its lookup. Any other
+/// failure reads as its most specific cause.
+#[test]
+fn an_ingestor_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
+    use nervix_connector::{HostServiceError, MissingExternalEntity};
+
+    let resuming = |verification: EntityVerificationError| {
+        Report::new(HostServiceError::DnsNotInstalled)
+            .change_context(verification)
+            .change_context(IngestorError::Resume { connector: "fake" })
+    };
+    let missing = MissingExternalEntity {
+        kind: "topic",
+        name: "orders".to_owned(),
+    };
+    let MissingExternalEntity { kind, name } = missing.clone();
+    for (verification, described) in [
+        (
+            EntityVerificationError::Missing(missing),
+            "topic 'orders' does not exist",
+        ),
+        (
+            EntityVerificationError::Refused {
+                kind,
+                name: name.clone(),
+            },
+            "access to topic 'orders' was refused: the node DNS resolver is not installed",
+        ),
+        (
+            EntityVerificationError::Unavailable { kind, name },
+            "could not verify topic 'orders': the node DNS resolver is not installed",
+        ),
+    ] {
+        assert_eq!(ingestor_failure_reason(&resuming(verification)), described);
+    }
+    let unresolved = Report::new(HostServiceError::DnsNotInstalled)
+        .change_context(IngestorError::Resume { connector: "fake" });
+    assert_eq!(
+        ingestor_failure_reason(&unresolved),
+        "the node DNS resolver is not installed"
+    );
 }
 
 #[nervix_primitives::test]
@@ -981,7 +1066,10 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     let (_shutdown_tx, mut shutdown) = watch::channel(false);
     let mut ready = false;
     let mut failed_poll = false;
-    let ordinary_retry = Duration::from_millis(5);
+    let mut retry = cadence_of(nervix_connector::ParsedRetryPolicy {
+        backoff: Duration::from_millis(5),
+        max_backoff: Duration::from_secs(1),
+    });
 
     let refused = prepare_paced_ingestor(
         &mut connector,
@@ -990,7 +1078,7 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
         &mut ready,
         &mut failed_poll,
         &mut shutdown,
-        ordinary_retry,
+        &mut retry,
     )
     .await;
     assert_eq!(refused, PacedIngestorAction::Restart);
@@ -1016,7 +1104,7 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
         &mut ready,
         &mut failed_poll,
         &mut shutdown,
-        ordinary_retry,
+        &mut retry,
     )
     .await;
     assert_eq!(interrupted, PacedIngestorAction::Restart);
@@ -1024,11 +1112,9 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     assert_eq!(
         host.lifecycle.lock().transport_failures,
         [
-            (
-                ConnectorOutcome::Misconfiguration,
-                host.maximum_retry_delay()
-            ),
-            (ConnectorOutcome::Transient, ordinary_retry),
+            (ConnectorOutcome::Misconfiguration, Duration::from_secs(1)),
+            // The refusal counted as a failure, so the wait after the next one has grown.
+            (ConnectorOutcome::Transient, Duration::from_millis(10)),
         ]
     );
     assert!(
@@ -1039,6 +1125,31 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
             .any(|error| error.contains("could not verify topic 'orders'"))
     );
 
+    topic.set_state(ProvisionedTopicState::Refused);
+    let denied = prepare_paced_ingestor(
+        &mut connector,
+        &mut host,
+        &connector_host,
+        &mut ready,
+        &mut failed_poll,
+        &mut shutdown,
+        &mut retry,
+    )
+    .await;
+    assert_eq!(denied, PacedIngestorAction::Restart);
+    assert!(!ready);
+    assert_eq!(
+        host.lifecycle.lock().transport_failures.last(),
+        Some(&(ConnectorOutcome::Misconfiguration, Duration::from_secs(1)))
+    );
+    assert!(
+        observations
+            .lock()
+            .reported_errors
+            .iter()
+            .any(|error| error.contains("access to topic 'orders' was refused"))
+    );
+
     topic.set_state(ProvisionedTopicState::Available);
     let recovered = prepare_paced_ingestor(
         &mut connector,
@@ -1047,12 +1158,12 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
         &mut ready,
         &mut failed_poll,
         &mut shutdown,
-        ordinary_retry,
+        &mut retry,
     )
     .await;
     assert_eq!(recovered, PacedIngestorAction::Poll);
     assert!(ready);
-    assert_eq!(topic.attempts().checks, 3);
+    assert_eq!(topic.attempts().checks, 4);
     assert_eq!(observations.lock().transient_clears, 1);
 }
 
@@ -1188,7 +1299,7 @@ async fn paced_ingestor_preparation_suspends_a_ready_ingestor_until_quiesce_rele
         &mut ready,
         &mut false,
         &mut shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        &mut paced_cadence(),
     )
     .await;
 
@@ -1225,7 +1336,7 @@ async fn paced_ingestor_preparation_retries_resume_until_the_ingestor_is_ready()
             &mut ready,
             &mut false,
             &mut shutdown,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            &mut paced_cadence(),
         )
         .await,
         PacedIngestorAction::Restart
@@ -1238,7 +1349,7 @@ async fn paced_ingestor_preparation_retries_resume_until_the_ingestor_is_ready()
             &mut ready,
             &mut false,
             &mut shutdown,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            &mut paced_cadence(),
         )
         .await,
         PacedIngestorAction::Restart
@@ -1251,7 +1362,7 @@ async fn paced_ingestor_preparation_retries_resume_until_the_ingestor_is_ready()
             &mut ready,
             &mut false,
             &mut shutdown,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            &mut paced_cadence(),
         )
         .await,
         PacedIngestorAction::Poll
@@ -1265,7 +1376,7 @@ async fn paced_ingestor_preparation_retries_resume_until_the_ingestor_is_ready()
     assert_eq!(observations.ready, 1);
     assert_eq!(observations.unready, 2);
     assert_eq!(observations.transient_clears, 1);
-    assert_eq!(observations.poll_errors.len(), 1);
+    assert!(observations.poll_errors.is_empty());
     assert_eq!(observations.reported_errors.len(), 1);
 }
 
@@ -1286,7 +1397,7 @@ async fn paced_ingestor_preparation_stops_when_the_host_is_inactive() {
             &mut ready,
             &mut false,
             &mut shutdown,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            &mut paced_cadence(),
         )
         .await,
         PacedIngestorAction::Stop
@@ -1312,7 +1423,7 @@ async fn paced_ingestor_preparation_stops_suspended_intake_after_shutdown_closes
             &mut ready,
             &mut false,
             &mut shutdown,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            &mut paced_cadence(),
         )
         .await,
         PacedIngestorAction::Stop
@@ -1508,11 +1619,7 @@ async fn individual_settlement_confirms_successes_and_requeues_only_the_failed_d
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-                max_backoff: Duration::from_secs(1),
-            },
+            settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     assert!(matches!(
@@ -1564,11 +1671,7 @@ async fn individual_settlement_retains_each_unsettled_position_once_after_a_tran
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-                max_backoff: Duration::from_secs(1),
-            },
+            settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     let BatchDisposition::Retry(BatchRetry {
@@ -1630,11 +1733,7 @@ fn shuttle_individual_settlement_preserves_every_delivery_until_its_own_graph_ou
                 .settle(
                     &mut connector,
                     &mut host,
-                    BatchSettlement {
-                        position_class: PositionClass::BrokerRedelivered,
-                        retry_after: Duration::from_millis(1),
-                        max_backoff: Duration::from_secs(1),
-                    },
+                    settlement_of(PositionClass::BrokerRedelivered),
                 )
                 .await;
             assert!(matches!(
@@ -1710,11 +1809,7 @@ async fn individual_settlement_confirms_ready_siblings_while_one_graph_wait_rema
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-                max_backoff: Duration::from_secs(1),
-            },
+            settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     assert!(matches!(
@@ -1774,11 +1869,7 @@ async fn individual_transport_recovery_keeps_admitted_graph_work() {
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-                max_backoff: Duration::from_secs(1),
-            },
+            settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     completion
@@ -1839,11 +1930,7 @@ async fn individual_settlement_leaves_every_delivery_from_a_stopped_intake_on_un
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-                max_backoff: Duration::from_secs(1),
-            },
+            settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     assert!(matches!(result, BatchDisposition::Shutdown));
@@ -1890,11 +1977,7 @@ async fn individual_settlement_requeues_only_the_delivery_the_host_refused() {
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-                max_backoff: Duration::from_secs(1),
-            },
+            settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     assert!(matches!(
@@ -1953,11 +2036,7 @@ async fn individual_settlement_counts_every_unconfirmed_position_when_shutdown_e
             .settle(
                 &mut connector,
                 &mut host,
-                BatchSettlement {
-                    position_class: PositionClass::BrokerRedelivered,
-                    retry_after: Duration::from_millis(1),
-                    max_backoff: Duration::from_secs(1),
-                },
+                settlement_of(PositionClass::BrokerRedelivered),
             )
             .await;
         assert!(matches!(result, BatchDisposition::Shutdown));
@@ -2103,7 +2182,7 @@ async fn paced_reads_record_one_outcome_and_one_duration_for_each_poll_answer() 
             },
             NonZeroUsize::MIN,
             receiver,
-            nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+            paced_cadence(),
         )
         .await;
         let events = events.lock();
@@ -2133,7 +2212,7 @@ async fn ending_an_inflight_paced_poll_records_interruption_once() {
         },
         NonZeroUsize::MIN,
         receiver,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     ));
     assert!(
         running.as_mut().now_or_never().is_none(),
@@ -2473,7 +2552,7 @@ async fn a_quiesce_suspends_only_a_ready_connector_and_is_recorded_once() {
         &mut ready,
         &mut false,
         &mut shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        &mut paced_cadence(),
     )
     .await;
     assert_eq!(action, PacedIngestorAction::Restart);
@@ -2506,7 +2585,7 @@ async fn paced_preparation_records_resume_outcomes_and_a_poll_failure_that_lost_
         &mut ready,
         &mut failed_poll,
         &mut shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        &mut paced_cadence(),
     )
     .await;
     assert_eq!(action, PacedIngestorAction::Restart);
@@ -2517,7 +2596,7 @@ async fn paced_preparation_records_resume_outcomes_and_a_poll_failure_that_lost_
         &mut ready,
         &mut failed_poll,
         &mut shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        &mut paced_cadence(),
     )
     .await;
     assert_eq!(action, PacedIngestorAction::Poll);
@@ -2538,7 +2617,7 @@ async fn paced_preparation_records_resume_outcomes_and_a_poll_failure_that_lost_
         &mut ready,
         &mut failed_poll,
         &mut shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        &mut paced_cadence(),
     )
     .await;
     assert_eq!(action, PacedIngestorAction::Poll);
@@ -2638,7 +2717,7 @@ async fn the_paced_loop_drives_every_resume_and_poll_with_the_handle_its_host_gi
         },
         NonZeroUsize::MIN,
         shutdown,
-        nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
+        paced_cadence(),
     )
     .await;
 

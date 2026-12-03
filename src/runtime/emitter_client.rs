@@ -32,7 +32,7 @@ use nervix_models::{EmitterBatchPolicy, MessageErrorOperation, Timestamp};
 use uuid::Uuid;
 
 use super::{
-    emitter_record_writes::{PreparedContent, PreparedPayload},
+    internal_batch_payloads::{PreparedContent, PreparedPayload},
     *,
 };
 
@@ -49,7 +49,7 @@ impl PreparedContent for ClientPayload {
         self.payload.body.len()
     }
 
-    fn written(&self, _record: EmitterRecordId, _occurred_at: Timestamp) -> Self::Written {
+    fn written(&self, _index: usize, _occurred_at: Timestamp) -> Self::Written {
         self.payload.clone()
     }
 }
@@ -337,6 +337,8 @@ impl EmitterConnector for ClientConsumerConnector {
                 }),
         )
         .await;
+        // A failed delivery names this emitter's connector, as the vocabulary displays it.
+        let connector = self.kind().connector().keyword();
         let mut outcome = PerRecordOutcome::with_capacity(results.len());
         let mut given_up = Vec::new();
         for (id, occurred_at, result) in results {
@@ -357,25 +359,18 @@ impl EmitterConnector for ClientConsumerConnector {
                 Ok(ClientEmitterResult::GivenUp(latest)) => {
                     given_up.push(id);
                     outcome.fail(
-                        Report::new(EmitterWriteError::Publish {
-                            connector: "client",
-                        })
-                        .attach_printable(latest.to_string()),
+                        Report::new(EmitterWriteError::Publish { connector })
+                            .attach_printable(latest.to_string()),
                     );
                 }
                 Ok(ClientEmitterResult::Unconsumed) => outcome.fail(
-                    Report::new(EmitterWriteError::Publish {
-                        connector: "client",
-                    })
-                    .attach_printable(
+                    Report::new(EmitterWriteError::Publish { connector }).attach_printable(
                         "no consumer was attached to take the delivery while its domain stopped",
                     ),
                 ),
                 Err(refusal) => outcome.fail(
-                    Report::new(EmitterWriteError::Publish {
-                        connector: "client",
-                    })
-                    .attach_printable(format!("client delivery unavailable: {refusal:?}")),
+                    Report::new(EmitterWriteError::Publish { connector })
+                        .attach_printable(format!("client delivery unavailable: {refusal:?}")),
                 ),
             }
         }

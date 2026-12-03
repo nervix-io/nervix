@@ -1,8 +1,11 @@
 //! Network-free validation of the configuration the host is preparing to commit.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The driver's offline configuration refusal, with its complete typed cause.
-//! - **Depends on.** The connector contract, configuration entries and this connector's driver.
+//!
+//! - **Owns.** The offline refusal of a Redis client, with its complete typed cause: an address the
+//!   driver cannot read, or a subscription capacity outside the range an ingestor accepts.
+//! - **Depends on.** The connector contract, configuration entries, the vocabulary's connector
+//!   kind, the driver's address parser, and the ingestor's rule for its subscription capacity.
 //! - **Must not know.** Models, transaction admission, resource resolution or runtime execution.
 
 #![cfg_attr(
@@ -24,7 +27,7 @@ use nervix_models::{ClientConfigEntry, ConnectorKind};
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::Redis.keyword())
+    let address = client_config_value(config, "addr", ConnectorKind::Redis)
         .change_context(OfflineClientConfigError::key("addr"))?;
     redis::Client::open(address.as_str()).change_context(OfflineClientConfigError::key("addr"))?;
     if optional_client_config_value(config, "subscription_buffer_messages").is_some() {

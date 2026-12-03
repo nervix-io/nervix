@@ -13,6 +13,13 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+mod broker_publication;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod broker_publication_properties;
 mod clickhouse;
 mod client;
 mod composition;
@@ -24,6 +31,12 @@ mod mqtt;
 mod mysql;
 mod nats;
 mod otel;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "verifies the connector plan conversions")
+)]
+mod plan_properties;
 mod postgres;
 mod pulsar;
 mod rabbitmq;
@@ -72,12 +85,6 @@ impl EmitterConnectorStarter {
         }
     }
 
-    /// Refuses, while the emitter is built, a plan whose connector can already tell that it will
-    /// never open. Every other emitter reports its client when it opens.
-    pub(super) fn check_client_config(plan: &EmitterStartPlan) -> EmitterRuntimeResult<()> {
-        Self::composed(&plan.connector).check()
-    }
-
     /// Opens the connector `plan` names.
     #[cfg_attr(
         nervix_lint,
@@ -122,9 +129,11 @@ impl EmitterConnectorStarter {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_connector::{EmitterOpenError, ParsedRetryPolicy, ResolvedClientConfig};
+    use nervix_connector::{
+        EmitterOpenError, EmitterStartResult, ParsedRetryPolicy, ResolvedClientConfig,
+    };
     use nervix_connector_fake::{EmitterLifecycleOperation, FakeEmitter, Records, Rows};
-    use nervix_models::ClientConfigEntry;
+    use nervix_models::{ClientConfigEntry, ConnectorKind};
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::{
@@ -135,7 +144,7 @@ mod tests {
         EntrypointTestDomain, emitter_context, input_schema, named,
     };
 
-    fn plan(connector: EmitterConnectorPlan) -> EmitterStartPlan {
+    pub(super) fn plan(connector: EmitterConnectorPlan) -> EmitterStartPlan {
         EmitterStartPlan {
             label: connector.kind().connector().keyword().to_ascii_lowercase(),
             retry_policy: ParsedRetryPolicy {
@@ -147,7 +156,7 @@ mod tests {
         }
     }
 
-    fn client(entries: &[(&str, &str)]) -> EmitterClientSpec {
+    pub(super) fn client(entries: &[(&str, &str)]) -> EmitterClientSpec {
         EmitterClientSpec {
             name: named("collector"),
             config: ResolvedClientConfig {
@@ -163,45 +172,41 @@ mod tests {
         }
     }
 
-    /// Syslog reads its transport from its configuration alone, so a configuration it could never
-    /// open is rejected while the emitter is built, and every other emitter reports its client only
-    /// when it opens.
-    #[test]
-    fn only_a_syslog_client_that_could_never_open_is_rejected_before_the_emitter_starts() {
-        let valid = plan(EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(
-            SyslogCollectorEmitterPlan {
-                client: client(&[("protocol", "udp"), ("addr", "127.0.0.1:5514")]),
-                batch: None,
-            },
-        )));
-        assert!(EmitterConnectorStarter::check_client_config(&valid).is_ok());
-
-        let unopenable = plan(EmitterConnectorPlan::Syslog(SyslogEmitterPlan::Collector(
-            SyslogCollectorEmitterPlan {
-                client: client(&[("protocol", "tcp"), ("addr", "missing-port")]),
-                batch: None,
-            },
-        )));
-        let Err(error) = EmitterConnectorStarter::check_client_config(&unopenable) else {
-            panic!("a Syslog address without a port must fail the client check")
+    /// A Sentry client whose DSN names no project makes no plan, so nothing of its connector opens,
+    /// and the host judges it as the connector would: a configuration it never opens again.
+    #[nervix_primitives::test]
+    async fn a_dsn_that_names_no_project_is_refused_before_its_connector_opens() {
+        let unopenable = SentryEventEmitterPlan {
+            client: client(&[
+                ("dsn", "https://private-key@sentry.invalid/"),
+                ("timeout_ms", "1000"),
+            ]),
+            batch: None,
+            platform: nervix_models::SENTRY_DEFAULT_PLATFORM.to_string(),
+        };
+        let Err(error) = open(&unopenable, None).await else {
+            panic!("a DSN that names no project makes no plan");
         };
         assert_eq!(
             *error.current_context(),
-            EmitterRuntimeError::InvalidConnectorConfig
+            EmitterRuntimeError::InitializeConnector
+        );
+        let connector = ConnectorKind::Sentry.keyword();
+        assert_eq!(
+            error.downcast_ref::<EmitterOpenError>(),
+            Some(&EmitterOpenError::InvalidConfiguration { connector })
+        );
+        assert!(
+            crate::runtime::emitter_publishing::EmitterConnectorState::refuses_configuration(
+                &error
+            )
         );
         let reason = emitter_error_message(&error);
+        assert_eq!(reason, format!("invalid {connector} emitter configuration"));
         assert!(
-            reason.contains("addr"),
-            "the rejection names the key the connector refused: {reason}"
+            !format!("{error:#}").contains("private-key"),
+            "a refused DSN is never shown: {error:#}"
         );
-
-        let unchecked = plan(EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(
-            ZeroMqPushEmitterPlan {
-                client: client(&[]),
-                batch: None,
-            },
-        )));
-        assert!(EmitterConnectorStarter::check_client_config(&unchecked).is_ok());
     }
 
     /// A record emitter's start plan whose scripted connector the test keeps the observations of.
@@ -221,11 +226,12 @@ mod tests {
             &self,
             _unit: &EmitterUnit<'_>,
             _input: &EncodedRecords,
-        ) -> FakeEmitter<Records> {
-            self.0
+        ) -> EmitterStartResult<FakeEmitter<Records>> {
+            Ok(self
+                .0
                 .lock()
                 .take()
-                .assured("each test opens its scripted plan once")
+                .assured("each test opens its scripted plan once"))
         }
     }
 
@@ -249,11 +255,12 @@ mod tests {
             &self,
             _unit: &EmitterUnit<'_>,
             _input: &MappedRows,
-        ) -> FakeEmitter<Rows> {
-            self.emitter
+        ) -> EmitterStartResult<FakeEmitter<Rows>> {
+            Ok(self
+                .emitter
                 .lock()
                 .take()
-                .assured("each test opens its scripted plan once")
+                .assured("each test opens its scripted plan once"))
         }
     }
 
@@ -286,8 +293,9 @@ mod tests {
     fn mapping(expression: &str) -> MappedValuesPlan {
         MappedValuesPlan::decide(
             &named("output"),
-            "ClickHouse",
-            "clickhouse",
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
             &[nervix_models::EmitterValueMapping {
                 column: "mapped".to_string(),
                 expression: crate::runtime::test_fixtures::expression(expression),

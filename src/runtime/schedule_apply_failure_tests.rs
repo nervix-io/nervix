@@ -18,10 +18,10 @@ use std::collections::BTreeMap;
 use nervix_models::{
     AckMode, ClusterNodeName, CodecWireFormat, CommandExecutionReference, CreateClientZeroMq,
     CreateCodec, CreateDeduplicator, CreateEmitter, CreateGenerator, CreateReingestor, CreateRelay,
-    CreateSchema, DomainSchedule, EmitterBody, EmitterEntity, ErrorArms, FlushPolicy,
-    GeneralErrorPolicy, MaterializedRelayState, ModelKind, ModelName, NodeParametrization, NodeRef,
+    CreateSchema, EmitterBody, EmitterEntity, ErrorArms, FlushPolicy, GeneralErrorPolicy,
+    MaterializedRelayState, ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule,
     ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization,
-    RetryPolicy, RouteConstruction, RouteParametrization, ScheduledNode, SchemaField, SchemaName,
+    RetryPolicy, RouteConstruction, RouteParametrization, ScheduledDomain, SchemaField, SchemaName,
     WasmStateReset, WasmStateResetReason, WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nervix_primitives::{
@@ -35,7 +35,7 @@ use super::{entity_swap_restore::EntitySwapJournal, *};
 /// One deduplicator between two unparametrized relays of one schema.
 fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
     let event_schema = named::<SchemaName>("event");
-    let schedule = DomainSchedule::new(
+    let schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -83,7 +83,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
         ],
         Vec::new(),
     );
-    ExecutionRevision::from_schedule(&schedule)
+    ExecutionRevision::from_scheduled(&schedule)
         .assured("the deduplicating fixture schedules a complete domain revision")
 }
 
@@ -495,7 +495,7 @@ async fn a_wasm_state_reset_keeps_the_report_of_the_task_that_did_not_apply_it()
     );
 }
 
-fn wasm_reset_nodes(processor: &ModelName) -> Vec<ScheduledNode> {
+fn wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
     let schema = named::<SchemaName>("event");
     vec![
         scheduled_model(nervix_models::Model::Schema(CreateSchema {
@@ -524,7 +524,7 @@ fn wasm_reset_nodes(processor: &ModelName) -> Vec<ScheduledNode> {
             parametrization: RelayParametrization::unparametrized(),
             materialized_state: None,
         })),
-        ScheduledNode::new(
+        NodeSchedule::new(
             nervix_models::Model::WasmProcessor(nervix_models::CreateWasmProcessor {
                 labels: Default::default(),
                 name: named(processor.as_str()),
@@ -551,7 +551,7 @@ fn wasm_reset_nodes(processor: &ModelName) -> Vec<ScheduledNode> {
     ]
 }
 
-fn partitioned_wasm_reset_nodes(processor: &ModelName) -> Vec<ScheduledNode> {
+fn partitioned_wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
     let mut nodes = wasm_reset_nodes(processor);
     let parametrizer = named::<ParametrizerName>("by_value");
     let schema = CreateSchema {
@@ -566,7 +566,7 @@ fn partitioned_wasm_reset_nodes(processor: &ModelName) -> Vec<ScheduledNode> {
     };
     let partitions = nervix_models::ResolvedParametrizerPartitions::Direct(nonzero!(2u16));
     for node in &mut nodes {
-        match node.config.as_mut() {
+        match node.node.config.as_mut() {
             nervix_models::Model::Relay(relay) => {
                 relay.parametrization = RelayParametrization::parametrized_by(parametrizer.clone())
             }
@@ -579,7 +579,7 @@ fn partitioned_wasm_reset_nodes(processor: &ModelName) -> Vec<ScheduledNode> {
         *node = node.clone().with_resolved_parametrization(Some(
             ResolvedParametrization::parametrized(parametrizer.clone(), schema.clone(), partitions),
         ));
-        for assignment in node.units.values_mut() {
+        for assignment in node.placement.units.values_mut() {
             assignment.primary_node = None;
             assignment.assigned_nodes.clear();
         }
@@ -728,7 +728,7 @@ async fn a_flush_change_names_the_emitter_whose_task_did_not_take_it() {
 }
 
 /// The nodes of one emitter, `audit`, that publishes the relay `events` through a ZeroMQ client.
-fn emitting_nodes() -> Vec<ScheduledNode> {
+fn emitting_nodes() -> Vec<NodeSchedule> {
     vec![
         scheduled_model(nervix_models::Model::Schema(CreateSchema {
             labels: Default::default(),
@@ -946,7 +946,7 @@ async fn a_local_emitter_swap_names_the_input_relay_without_a_boundary() {
 }
 
 /// A schema of one `tenant` text field, and an unparametrized relay of it for each name in `relays`.
-fn tenant_schema_and_relays(relays: &[&str]) -> Vec<ScheduledNode> {
+fn tenant_schema_and_relays(relays: &[&str]) -> Vec<NodeSchedule> {
     let mut nodes = vec![scheduled_model(nervix_models::Model::Schema(
         CreateSchema {
             labels: Default::default(),
@@ -973,7 +973,7 @@ fn tenant_schema_and_relays(relays: &[&str]) -> Vec<ScheduledNode> {
 }
 
 /// The nodes of one reingestor, `repartition`, that copies `incoming` into `outgoing`.
-fn reingesting_nodes() -> Vec<ScheduledNode> {
+fn reingesting_nodes() -> Vec<NodeSchedule> {
     let mut nodes = tenant_schema_and_relays(&["incoming", "outgoing"]);
     nodes.push(scheduled_model(nervix_models::Model::Reingestor(
         CreateReingestor {

@@ -30,7 +30,7 @@ use nervix_models::{
     DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, GeneralErrorPolicy,
     IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
     ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
-    RouteParametrization, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -382,6 +382,16 @@ pub(super) async fn attach_loopback_cluster(
     node_id: &ClusterNodeName,
 ) -> ClusterNodeIncarnation {
     let interconnect = crate::application::test_fixtures::test_interconnect("test", node_id).await;
+    attach_loopback_cluster_over(runtime, node_id, interconnect).await
+}
+
+/// [`attach_loopback_cluster`] over `interconnect`, a transport bound under the node's name whose
+/// test keeps what it receives.
+pub(super) async fn attach_loopback_cluster_over(
+    runtime: &super::Runtime,
+    node_id: &ClusterNodeName,
+    interconnect: Transport,
+) -> ClusterNodeIncarnation {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();
@@ -1005,16 +1015,17 @@ pub(super) fn planned_entrypoints_for_test(
     domain: &DomainName,
     models: Vec<nervix_models::Model>,
 ) -> EntrypointPlans {
-    let nodes = models
-        .into_iter()
-        .map(scheduled_model)
-        .map(|node| (node.identity(), node))
-        .collect::<ScheduledNodes>();
-    let activation = DomainActivationPlan::from_scheduled_nodes(domain, &nodes)
+    let nodes = models.into_iter().map(scheduled_model);
+    let ScheduledDomain {
+        schedule,
+        placement,
+    } = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+    let activation = DomainActivationPlan::from_scheduled_nodes(domain, &schedule.nodes)
         .assured("the fixture surfaces resolve");
     EntrypointPlans::from_scheduled_nodes(
         domain,
-        &nodes,
+        &schedule.nodes,
+        &placement,
         &activation,
         &nervix_models::PartitionTopology::default(),
         &BTreeMap::new(),
@@ -1028,7 +1039,7 @@ pub(super) fn planned_entrypoints_for_test(
 /// The decisions a domain build makes for one [`EntrypointTestDomain`].
 pub(super) struct EntrypointTestPlans {
     pub(super) entrypoints: EntrypointPlans,
-    pub(super) nodes: ScheduledNodes,
+    pub(super) scheduled: ScheduledDomain,
 }
 
 pub(super) struct EntrypointTestDomain<'a> {
@@ -1091,7 +1102,7 @@ impl EntrypointTestDomain<'_> {
     ) -> EntrypointTestPlans {
         let fingerprint = SchemaFingerprint::from_digest([1; 32]);
         let mut nodes = vec![
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Schema(CreateSchema {
                     labels: Default::default(),
                     name: named("entrypoint_payload"),
@@ -1099,7 +1110,7 @@ impl EntrypointTestDomain<'_> {
                 }),
                 fingerprint,
             ),
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Schema(CreateSchema {
                     labels: Default::default(),
                     name: named("entrypoint_branch"),
@@ -1107,7 +1118,7 @@ impl EntrypointTestDomain<'_> {
                 }),
                 fingerprint,
             ),
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::WireJsonSchema(nervix_models::CreateJsonWireSchema {
                     labels: Default::default(),
                     name: named("entrypoint_wire"),
@@ -1124,7 +1135,7 @@ impl EntrypointTestDomain<'_> {
                 }),
                 fingerprint,
             ),
-            ScheduledNode::new(
+            NodeSchedule::new(
                 nervix_models::Model::Codec(nervix_models::CreateCodec {
                     labels: Default::default(),
                     name: named("payload_codec"),
@@ -1142,7 +1153,7 @@ impl EntrypointTestDomain<'_> {
                 nervix_models::RelayParametrization::unparametrized()
             } else {
                 let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
-                nodes.push(ScheduledNode::new(
+                nodes.push(NodeSchedule::new(
                     nervix_models::Model::Parametrizer(CreateParametrizer {
                         labels: Default::default(),
                         name: parametrizer.clone(),
@@ -1156,7 +1167,7 @@ impl EntrypointTestDomain<'_> {
                 nervix_models::RelayParametrization::parametrized_by(parametrizer)
             };
             nodes.push(
-                ScheduledNode::new(
+                NodeSchedule::new(
                     nervix_models::Model::Relay(CreateRelay {
                         labels: Default::default(),
                         name: named(relay),
@@ -1171,23 +1182,25 @@ impl EntrypointTestDomain<'_> {
             );
         }
         for model in models {
-            nodes.push(ScheduledNode::new(model, fingerprint));
+            nodes.push(NodeSchedule::new(model, fingerprint));
         }
-        let nodes = nodes
-            .into_iter()
-            .map(|node| (node.identity(), node))
-            .collect::<ScheduledNodes>();
-        let activation = DomainActivationPlan::from_scheduled_nodes(domain, &nodes)
-            .assured("the fixture surfaces resolve");
+        let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+        let activation =
+            DomainActivationPlan::from_scheduled_nodes(domain, &scheduled.schedule.nodes)
+                .assured("the fixture surfaces resolve");
         let entrypoints = EntrypointPlans::from_scheduled_nodes(
             domain,
-            &nodes,
+            &scheduled.schedule.nodes,
+            &scheduled.placement,
             &activation,
             &nervix_models::PartitionTopology::default(),
             &BTreeMap::new(),
         )
         .assured("the fixture entrypoints plan");
-        EntrypointTestPlans { entrypoints, nodes }
+        EntrypointTestPlans {
+            entrypoints,
+            scheduled,
+        }
     }
 
     /// Plans `reingestor` in this domain.
@@ -1243,7 +1256,7 @@ impl EntrypointTestDomain<'_> {
     }
 }
 
-pub(super) fn scheduled_model(model: nervix_models::Model) -> ScheduledNode {
+pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
     let resolved_parametrization = match &model {
         nervix_models::Model::Relay(model) => {
             assert!(
@@ -1278,7 +1291,7 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> ScheduledNode {
         }
         _ => None,
     };
-    ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32]))
+    NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
         .with_resolved_parametrization(resolved_parametrization)
         .placed_on(
             Some(ClusterNodeName::parse("node-1").expect("valid name")),
@@ -1299,7 +1312,7 @@ fn assert_unparametrized_schedule_fixture(
 pub(super) fn install_test_domain_execution(
     runtime: &Runtime,
     domain: &DomainName,
-    nodes: Vec<ScheduledNode>,
+    nodes: Vec<NodeSchedule>,
     routing: DomainRoutingSnapshot,
 ) {
     let (shutdown, _) = watch::channel(false);
@@ -1328,11 +1341,25 @@ pub(super) fn install_test_domain_execution(
     );
 }
 
+/// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
+pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .base(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
+/// What a handoff of the single unit of `node` that commits `scheduled` leaves committed.
+pub(super) fn single_unit_target(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
+    crate::registry::OwnershipFingerprints::of(scheduled)
+        .assured("the fixture schedule has ownership fingerprints")
+        .target(&NodeUnitRef::new(node.clone(), Unit::SINGLE))
+}
+
 pub(super) fn test_execution_revision(
     domain: &DomainName,
-    nodes: Vec<ScheduledNode>,
+    nodes: Vec<NodeSchedule>,
 ) -> Arc<ExecutionRevision> {
-    ExecutionRevision::from_schedule(&DomainSchedule::new(domain.clone(), nodes, Vec::new()))
+    ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
 }
 
@@ -1516,11 +1543,8 @@ pub(crate) fn single_worker_executor() -> Executor {
             data_cpu: one,
             extension_cpu: one,
             bulk_cpu: one,
-            consensus_storage: one,
-            filesystem_storage: one,
-            connector_storage: nervix_execution::ConnectorStorageWorkers::resolve(Some(one))
-                .expect("one worker fits the primitive permit bound"),
         },
+        connector_blocking_permits: Some(one),
         ..nervix_execution::ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")

@@ -14,7 +14,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{ExecutionStepImpactReport, TransactionOperationNumber, TransactionPreviewIdentity};
-use crate::{DomainSchedule, Model, RelayName, ResourceName};
+use crate::{ChangeDependencies, DomainWrites, Model, NodeUnitRef, RelayName, ResourceName};
 
 /// One exact Model transition captured by commit admission.
 #[derive(
@@ -49,7 +49,10 @@ pub struct TransactionEntityGatePlan {
 pub enum TransactionCommitStepKind {
     Models {
         transitions: Vec<TransactionModelTransition>,
-        schedule: Option<Box<DomainSchedule>>,
+        /// What the step writes of the domain's schedule.
+        writes: Box<DomainWrites>,
+        /// What the step depends on besides what it writes.
+        depends_on: ChangeDependencies,
         no_op_operations: Vec<TransactionOperationNumber>,
         model_gate: TransactionEntityGatePlan,
         ownership_gate: TransactionEntityGatePlan,
@@ -66,7 +69,8 @@ pub enum TransactionCommitStepKind {
     ResetWasmState {
         reset: Box<crate::ResetWasmState>,
         request: crate::CommandExecutionReference,
-        schedule: Box<DomainSchedule>,
+        /// The units whose guest state the step resets.
+        units: Vec<NodeUnitRef>,
     },
 }
 

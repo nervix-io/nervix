@@ -35,7 +35,7 @@ use nervix_primitives::{
     time::{clear_triggers, trigger_timeouts},
 };
 use nervix_recovery::Discarded as _;
-use rumqttc::{Publish, QoS};
+use rumqttc::{Publish, QoS, SubscribeReasonCode};
 
 use super::{
     GatherPublishOutcome, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage,
@@ -239,7 +239,9 @@ fn shuttle_cancelled_subscription_setup_retains_its_owned_completion() {
                     finished
                         .await
                         .assured("the completion controller stays present");
-                    Err(Report::new(MqttTopicIngestorError::SubscriptionRefused))
+                    Err(Report::new(MqttTopicIngestorError::SubscriptionRefused {
+                        reasons: vec![SubscribeReasonCode::NotAuthorized],
+                    }))
                 });
                 let finisher = nervix_primitives::task::spawn(async move {
                     finish

@@ -784,7 +784,7 @@ impl WindowCheckpointPieces {
                 .change_context(WindowSnapshotError::Execution)?;
         }
         pieces
-            .concatenate()
+            .concatenate(executor)
             .await
             .change_context(WindowSnapshotError::Execution)
     }

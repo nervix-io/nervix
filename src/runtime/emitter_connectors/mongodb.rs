@@ -11,9 +11,9 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterHost;
+use nervix_connector::{EmitterHost, EmitterStartResult};
 use nervix_connector_mongodb::{
-    MongoDbClient, MongoDbCollectionEmitter, MongoDbCollectionEmitterConfig,
+    MongoDbClient, MongoDbCollectionEmitter, MongoDbCollectionEmitterConfig, MongoDbConflictAction,
 };
 
 use super::{
@@ -45,12 +45,32 @@ impl EmitterComposition for MongoDbCollectionEmitterPlan {
         &self,
         _unit: &EmitterUnit<'_>,
         _input: &MappedRows,
-    ) -> MongoDbCollectionEmitterConfig {
-        MongoDbCollectionEmitterConfig {
+    ) -> EmitterStartResult<MongoDbCollectionEmitterConfig> {
+        Ok(MongoDbCollectionEmitterConfig {
             config: self.client.config.entries.clone(),
             collection: self.collection.clone(),
-            conflict_action: self.conflict_action.clone(),
+            conflict_action: Self::connector_conflict_action(&self.conflict_action),
             batch: self.batch,
+        })
+    }
+}
+
+impl MongoDbCollectionEmitterPlan {
+    pub(super) fn connector_conflict_action(
+        action: &nervix_models::MongoDbConflictAction,
+    ) -> MongoDbConflictAction {
+        match action {
+            nervix_models::MongoDbConflictAction::None => MongoDbConflictAction::None,
+            nervix_models::MongoDbConflictAction::DoNothing { target } => {
+                MongoDbConflictAction::DoNothing {
+                    target: target.clone(),
+                }
+            }
+            nervix_models::MongoDbConflictAction::DoUpdate { target } => {
+                MongoDbConflictAction::DoUpdate {
+                    target: target.clone(),
+                }
+            }
         }
     }
 }

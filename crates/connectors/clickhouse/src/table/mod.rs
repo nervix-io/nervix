@@ -1,16 +1,38 @@
-//! ClickHouse emitter connector.
+//! ClickHouse table emitter.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** ClickHouse client and TLS configuration, the HTTP connector every connection of the
-//!   client is made through, the `JSONEachRow` encoding of each mapped row, the exact body every
-//!   insert carries under the emitter's `BATCH` limits, re-executing a rejected insert one row at a
-//!   time, and insert-error classification.
-//! - **Depends on.** The connector contract, vocabulary values, Arrow arrays, the shared columnar
-//!   JSON writer, `error-stack`, Tokio, the node resolver, and the `clickhouse` driver with its Hyper
-//!   client.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** The plan a ClickHouse table emitter opens from, and reading its client's entries
+//!   once, as it opens, into the one ClickHouse client it inserts through: the address, user,
+//!   password and database, the request timeout of every insert, the TCP keep-alive and pool idle
+//!   intervals, and the HTTP connector every connection of the client is made through, with TLS
+//!   where the client names TLS files. The `JSONEachRow` line of each mapped row, encoded once; the
+//!   exact body each insert carries, measured for the contract's division of a write under the
+//!   emitter's `BATCH` limits; re-executing a refused insert one row at a time; and what
+//!   ClickHouse's answer to an insert means for its rows, keeping none of the answer's text, which
+//!   can quote a row.
+//! - **Depends on.** The connector contract's row emitter, host handle, division of a write into
+//!   requests, deadlines, reading of client entries and shared Rustls client configuration; the
+//!   node's DNS resolver and outward TLS policy and the recorders of prepared payloads, which the
+//!   host handle hands over; vocabulary values; the shared columnar JSON writer, which reads the
+//!   mapped rows' Arrow columns for it; the primitives boundary's cooperative budget and instants;
+//!   and `async-trait`, `bytes`, `error-stack`, `thiserror`, `tracing`, the `clickhouse` driver,
+//!   `hyper-util`'s legacy client and HTTP connector with their Tokio executor and timer, and
+//!   `hyper-rustls`.
+//! - **Must not know.** How a name is looked up or which algorithms a handshake may use, the
+//!   cadence the host publishes on or what it makes of a failed write, runtime batches, relays,
+//!   branches, schedules, registry state, or another connector implementation.
+//!
+//! Current boundary violations:
+//!
+//! - Opening an emitter whose client names TLS files reads them, and the host's trust store, with
+//!   blocking file I/O on the host's asynchronous task. The connector contract gives such work to
+//!   the node's bounded executor.
+//! - Which of ClickHouse's answers refuse a row is this module's own list of exception names, found
+//!   in the answer's text. What an answer means belongs to the outcomes the entity declares in the
+//!   vocabulary, which names ClickHouse's exceptions as its external code space but declares no
+//!   outcome, so a refused login or a missing table is transient here rather than a
+//!   misconfiguration.
 //!
 //! # Connections
 //!
@@ -382,7 +404,7 @@ impl ClickHouseTableEmitter {
                 connector: CLICKHOUSE,
             })
         };
-        let addr = client_config_value(config, "addr", "ClickHouse")
+        let addr = client_config_value(config, "addr", ConnectorKind::ClickHouse)
             .map_err(|error| invalid().attach_printable(error.to_string()))?;
         let request_timeout = ConfiguredDeadline::timeout(config)
             .change_context(EmitterOpenError::InvalidConfiguration {
@@ -657,6 +679,13 @@ impl nervix_connector::EmitterConnector for ClickHouseTableEmitter {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod connection_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod publish_tests;
 
 #[cfg(test)]
 #[cfg_attr(

@@ -1219,7 +1219,7 @@ impl SessionServiceImpl {
         let schedule = self.inner.consensus.current_schedule().await;
         let domain_schedule = schedule.domain(domain)?;
         let scheduled = domain_schedule.scheduled::<CreateRelay>(relay.clone())?;
-        scheduled.node.unit_execution_node(unit).cloned()
+        scheduled.placed.unit_execution_node(unit).cloned()
     }
 
     async fn process_pending_session_commands(
@@ -1306,9 +1306,10 @@ impl SessionServiceImpl {
         relay: &RelayName,
     ) -> error_stack::Result<Option<SubscriptionTarget>, SubscriptionError> {
         let schedule = self.inner.consensus.current_schedule().await;
-        let Some(domain_schedule) = schedule.domain(domain) else {
+        let Some(scheduled) = schedule.domain(domain) else {
             return Ok(None);
         };
+        let domain_schedule = &scheduled.schedule;
         let Some(ScheduledModel {
             config: ack_model,
             node: relay_node,

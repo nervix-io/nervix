@@ -27,6 +27,7 @@ use std::{
     any::Any,
     fmt::Debug,
     future::Future,
+    net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
     time::Duration,
 };
@@ -294,6 +295,9 @@ pub enum IngestorError {
     Suspend { connector: &'static str },
     #[error("failed to resume {connector} ingestor")]
     Resume { connector: &'static str },
+    /// A read found no transport to read from, so the host takes it up again before the next one.
+    #[error("the {connector} ingestor lost its transport and has to take it up again")]
+    ResumeRequired { connector: &'static str },
     #[error("failed to close {connector} ingestor")]
     Close { connector: &'static str },
     /// The external setup prevents this operation. The report retains the typed cause.
@@ -312,6 +316,7 @@ impl IngestorError {
             | Self::Reject { .. }
             | Self::Suspend { .. }
             | Self::Resume { .. }
+            | Self::ResumeRequired { .. }
             | Self::Close { .. } => ConnectorOutcome::Transient,
         }
     }
@@ -342,12 +347,13 @@ pub trait IngestorConnector: Send + Sized + 'static {
             reason = "the host installs one driver before admitting ingestor work"
         )
     )]
-    /// Opens the instance `instance_index` of `plan`, reaching its node only through `host`.
-    async fn open(
-        plan: &Self::Plan,
+    /// Opens the instance `instance_index` from its prepared plan and reaches its node through
+    /// `host`. The connector can move the parts it keeps into the instance.
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         instance_index: u64,
-    ) -> IngestorResult<Self>;
+    ) -> impl Future<Output = IngestorResult<Self>> + Send;
 
     fn needs_resume(&mut self) -> bool {
         false
@@ -957,6 +963,15 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     /// The signaling protocol the host compiled for this ingestor, for an entity that names one,
     /// as the shared value its connector reads.
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)>;
+    /// The address a listener of this node binds for the `configured` one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr;
 }
 
 struct IngestorHostInner {
@@ -1147,6 +1162,27 @@ impl IngestorHost {
                 HostServiceError::SignalingProtocolOfOtherConnector,
             )),
         }
+    }
+
+    /// The address a listener of this node binds for the `configured` one its client declares.
+    ///
+    /// A connector that binds a listener takes it once when it opens and binds it on every resume.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            listener,
+            reason = "hands over the address a listener of this node binds"
+        )
+    )]
+    pub fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr {
+        self.inner.services.listener_bind_addr(configured)
     }
 }
 

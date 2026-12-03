@@ -461,6 +461,30 @@ capture_all_metrics() {
     done
 }
 
+# Sums the series of FAMILY in every metrics-*.txt of DIR, as capture_all_metrics records them,
+# whose labels hold every LABEL pair exactly, or prints absent when no series matches. A label pair
+# is written as Prometheus writes it, name="value", and holds no space.
+metric_series_total() {
+    local dir="$1"
+    local family="$2"
+    shift 2
+    awk -v family="${family}" -v required="$*" '
+        BEGIN { count = split(required, labels, " ") }
+        /^#/ || NF < 2 { next }
+        {
+            brace = index($1, "{")
+            if (brace == 0 || substr($1, 1, brace - 1) != family) { next }
+            series = substr($1, brace)
+            for (i = 1; i <= count; i++) {
+                if (series !~ ("[{,]" labels[i] "[,}]")) { next }
+            }
+            total += $2
+            found += 1
+        }
+        END { if (found == 0) { print "absent" } else { printf "%d\n", total } }
+    ' "${dir}"/metrics-*.txt
+}
+
 # Writes the events of one node container from START_NS through now, read from the run's live
 # recording, to OUTPUT. A recording that does not cover the window is a controller failure.
 node_event_window() {

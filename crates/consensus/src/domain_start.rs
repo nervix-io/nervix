@@ -2,9 +2,9 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The `StartDomain` proposal and its apply: the `START` execution and the mutation
-//!   lease it holds, the restore start gate, the licensing stop gate and the planning inputs the
-//!   start was placed against, all checked in the one applied revision that starts the domain and
-//!   records that revision in the execution; and the read a `START` checks before it places.
+//!   lease it holds, the restore start gate, the licensing stop gate and what the start was placed
+//!   from, all checked in the one applied revision that starts the domain and records that revision
+//!   in the execution; and the read a `START` checks before it places.
 //! - **Depends on.** The applied consensus records, the command execution records and the domain
 //!   lifecycle record.
 //! - **Must not know.** Sessions, node-rule placement, clock authority selection or runtime
@@ -30,8 +30,8 @@ use thiserror::Error;
 
 use crate::{
     AppliedConsensusCommand, CommandExecutionEffect, ConsensusCommand, ConsensusConflict,
-    ConsensusError, DomainPlanningInputs, Observer, Proposer, StateMachineChanges,
-    StateMachineData, restore, validate_domain_mutation, validate_domain_planning_inputs,
+    ConsensusError, DomainPlanningInputs, DomainReads, Observer, Proposer, StateMachineChanges,
+    StateMachineData, restore, validate_domain_mutation,
 };
 
 /// The start a `START` command resolved for its stopped domain.
@@ -66,7 +66,7 @@ impl DomainStartClock {
 }
 
 /// Why consensus refused to start a domain for a `START` command. A refusal of the gates, the
-/// mutation lease or the planning inputs is its own [`ConsensusConflict`].
+/// mutation lease or what the start read is its own [`ConsensusConflict`].
 #[derive(
     Debug,
     Clone,
@@ -115,20 +115,20 @@ impl Observer {
 
 impl Proposer {
     /// Starts the stopped domain of the applying `START` command `reference` with `start`, which
-    /// that command resolved against `inputs`, and records the revision of the start in the
-    /// command's execution. A repeated proposal for a command that already recorded its start
-    /// applies nothing.
+    /// that command resolved from `reads`, and records the revision of the start in the command's
+    /// execution. A repeated proposal for a command that already recorded its start applies
+    /// nothing.
     pub async fn start_domain(
         &self,
         reference: CommandExecutionReference,
-        inputs: DomainPlanningInputs,
+        reads: DomainReads,
         start: DomainStart,
     ) -> Result<(), Report<ConsensusError>> {
         let response = self
             .inner
             .client_write(ConsensusCommand::StartDomain {
                 reference,
-                inputs: Box::new(inputs),
+                reads: Box::new(reads),
                 start: Box::new(start),
             })
             .await?;
@@ -148,15 +148,15 @@ impl StateMachineData {
         }
     }
 
-    /// Applies the start of `inputs`' domain for the `START` command `reference`, at the revision
-    /// of the entry that carries it.
+    /// Applies the start of `reads`' domain for the `START` command `reference`, at the revision of
+    /// the entry that carries it.
     pub(super) fn start_domain(
         &mut self,
         reference: &CommandExecutionReference,
-        inputs: &DomainPlanningInputs,
+        reads: &DomainReads,
         start: &DomainStart,
     ) -> AppliedConsensusCommand {
-        let domain = inputs.domain();
+        let domain = reads.domain();
         let not_a_start = || {
             refused(DomainStartRefusal::NotAStart {
                 reference: reference.clone(),
@@ -195,13 +195,13 @@ impl StateMachineData {
         if let Some(reason) = self.licensing_stop() {
             return AppliedConsensusCommand::conflict(ConsensusConflict::LicensingStop { reason });
         }
-        if let Err(error) = validate_domain_planning_inputs(self, inputs) {
-            return AppliedConsensusCommand::conflict(ConsensusConflict::DomainPlanningInputs {
+        if let Err(error) = self.validate_domain_reads(reads) {
+            return AppliedConsensusCommand::conflict(ConsensusConflict::DomainReads {
                 cause: error.current_context().clone(),
             });
         }
-        // The planning inputs are the current ones, so the captured state is the domain's own.
-        let Some(state) = inputs.state() else {
+        // What the start read is unchanged, so the captured state is the domain's own.
+        let Some(state) = reads.state() else {
             return refused(DomainStartRefusal::MissingDomain {
                 domain: domain.clone(),
             });

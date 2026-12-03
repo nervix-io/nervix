@@ -767,7 +767,7 @@ fn a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered(
         assert!(
             matches!(
                 error.current_context(),
-                MqttTopicIngestorError::SubscriptionRefused
+                MqttTopicIngestorError::SubscriptionRefused { .. }
             ),
             "the refusal, not a lost connection, ends the reads: {error:?}"
         );

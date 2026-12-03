@@ -14,7 +14,8 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainSchedule, Model, ModelKind, WasmStateGenerations,
+    ClusterNodeName, DomainName, Model, ModelKind, NodePlacement, ScheduledDomain, ScheduledUnit,
+    WasmStateGenerations,
 };
 use nonzero_ext::nonzero;
 
@@ -25,6 +26,28 @@ use super::super::{
         named, node_named, placement_group, placement_member, scheduled_node, scheduled_node_on,
     },
 };
+
+/// Where the node at `index` of the domain's Models runs its units.
+fn placement(scheduled: &ScheduledDomain, index: usize) -> &NodePlacement {
+    let (identity, _) = scheduled
+        .schedule
+        .nodes
+        .get_index(index)
+        .expect("the fixture schedules this many nodes");
+    scheduled.placement.of(identity)
+}
+
+/// The one unit of the node at `index` of the domain's Models.
+fn single_unit(scheduled: &ScheduledDomain, index: usize) -> &ScheduledUnit {
+    placement(scheduled, index).single_unit()
+}
+
+/// The node the domain's first hard group runs on.
+fn group_host(scheduled: &ScheduledDomain) -> Option<&ClusterNodeName> {
+    scheduled
+        .placement
+        .group_primary(&scheduled.schedule.placement_groups[0])
+}
 
 #[test]
 fn drop_node_quorum_error_allows_available_current_quorum() {
@@ -66,7 +89,7 @@ fn drop_node_rebuild_uses_only_schedulable_nodes_for_new_assignments() {
 #[test]
 fn move_next_scheduled_node_for_drain_moves_only_one_node_in_canonical_order() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("ingest_notifications", ModelKind::Ingestor, "node-2"),
@@ -74,7 +97,7 @@ fn move_next_scheduled_node_for_drain_moves_only_one_node_in_canonical_order() {
         ],
         Vec::new(),
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node_on("ingest_notifications", ModelKind::Ingestor, "node-1"),
@@ -107,11 +130,11 @@ fn move_next_scheduled_node_for_drain_moves_only_one_node_in_canonical_order() {
         })
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().assigned_nodes,
+        single_unit(&schedule, 0).assigned_nodes,
         vec![named::<ClusterNodeName>("node-2")]
     );
     assert_eq!(
-        schedule.nodes[1].single_unit().assigned_nodes,
+        single_unit(&schedule, 1).assigned_nodes,
         vec![named::<ClusterNodeName>("node-3")]
     );
 }
@@ -119,7 +142,7 @@ fn move_next_scheduled_node_for_drain_moves_only_one_node_in_canonical_order() {
 #[test]
 fn planned_drain_uses_canonical_runtime_node_order() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("zeta", ModelKind::Junction, "node-2"),
@@ -127,7 +150,7 @@ fn planned_drain_uses_canonical_runtime_node_order() {
         ],
         Vec::new(),
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node_on("zeta", ModelKind::Junction, "node-1"),
@@ -156,11 +179,11 @@ fn planned_drain_uses_canonical_runtime_node_order() {
         })
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-2"))
     );
     assert_eq!(
-        schedule.nodes[1].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 1).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-1"))
     );
 }
@@ -170,38 +193,26 @@ fn planned_drain_uses_the_first_member_to_order_placement_groups() {
     let domain = DomainName::parse("payments").expect("valid domain");
     let alpha_members = vec![placement_member("alpha", ModelKind::Junction)];
     let zeta_members = vec![placement_member("zeta", ModelKind::Junction)];
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("zeta", ModelKind::Junction, "node-2"),
             scheduled_node_on("alpha", ModelKind::Junction, "node-2"),
         ],
         vec![
-            placement_group(
-                zeta_members.clone(),
-                &ClusterNodeName::parse("node-2").expect("valid name"),
-            ),
-            placement_group(
-                alpha_members.clone(),
-                &ClusterNodeName::parse("node-2").expect("valid name"),
-            ),
+            placement_group(zeta_members.clone()),
+            placement_group(alpha_members.clone()),
         ],
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node_on("zeta", ModelKind::Junction, "node-1"),
             scheduled_node_on("alpha", ModelKind::Junction, "node-1"),
         ],
         vec![
-            placement_group(
-                zeta_members,
-                &ClusterNodeName::parse("node-1").expect("valid name"),
-            ),
-            placement_group(
-                alpha_members,
-                &ClusterNodeName::parse("node-1").expect("valid name"),
-            ),
+            placement_group(zeta_members),
+            placement_group(alpha_members),
         ],
     );
 
@@ -225,11 +236,11 @@ fn planned_drain_uses_the_first_member_to_order_placement_groups() {
         })
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-2"))
     );
     assert_eq!(
-        schedule.nodes[1].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 1).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-1"))
     );
 }
@@ -237,7 +248,7 @@ fn planned_drain_uses_the_first_member_to_order_placement_groups() {
 #[test]
 fn planned_drain_prefers_policy_target_and_retains_former_owner_as_first_replica() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -251,7 +262,7 @@ fn planned_drain_prefers_policy_target_and_retains_former_owner_as_first_replica
         ],
         Vec::new(),
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -286,11 +297,11 @@ fn planned_drain_prefers_policy_target_and_retains_former_owner_as_first_replica
         })
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-1"))
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().assigned_nodes,
+        single_unit(&schedule, 0).assigned_nodes,
         vec![
             named::<ClusterNodeName>("node-1"),
             named::<ClusterNodeName>("node-2"),
@@ -306,7 +317,7 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
         placement_member("corridor_source", ModelKind::Junction),
         placement_member("corridor_emitter", ModelKind::Junction),
     ];
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node("corridor_source", ModelKind::Junction).placed_on(
@@ -318,12 +329,9 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
                 vec![node_named("node-2"), node_named("node-3")],
             ),
         ],
-        vec![placement_group(
-            members.clone(),
-            &ClusterNodeName::parse("node-2").expect("valid name"),
-        )],
+        vec![placement_group(members.clone())],
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("corridor_source", ModelKind::Junction).placed_on(
@@ -335,10 +343,7 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
                 vec![node_named("node-1"), node_named("node-3")],
             ),
         ],
-        vec![placement_group(
-            members,
-            &ClusterNodeName::parse("node-1").expect("valid name"),
-        )],
+        vec![placement_group(members)],
     );
 
     let moved = SessionServiceImpl::move_next_scheduled_node_for_drain(
@@ -366,16 +371,16 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
     );
     assert!(
         schedule
-            .nodes
-            .values()
-            .all(|node| node.single_unit().primary_node.as_ref()
+            .placement
+            .nodes()
+            .all(|(_, node)| node.single_unit().primary_node.as_ref()
                 == Some(&ClusterNodeName::parse("node-1").expect("valid name")))
     );
     assert_eq!(
-        schedule.placement_groups[0].primary_node.as_ref(),
+        group_host(&schedule),
         Some(&named::<ClusterNodeName>("node-1"))
     );
-    assert!(schedule.nodes.values().all(|node| {
+    assert!(schedule.placement.nodes().all(|(_, node)| {
         node.single_unit().assigned_nodes
             == vec![
                 named::<ClusterNodeName>("node-1"),
@@ -387,7 +392,7 @@ fn drain_require_group_prefers_policy_target_over_common_replica() {
 #[test]
 fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -397,7 +402,7 @@ fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
         ],
         Vec::new(),
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![scheduled_node_on(
             "dedup_notifications",
@@ -427,11 +432,11 @@ fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
         })
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-1"))
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().assigned_nodes,
+        single_unit(&schedule, 0).assigned_nodes,
         vec![
             named::<ClusterNodeName>("node-1"),
             named::<ClusterNodeName>("node-2")
@@ -442,7 +447,7 @@ fn planned_drain_replaces_an_unavailable_replica_with_the_former_owner() {
 #[test]
 fn planned_schedule_move_prefers_the_former_owner_for_the_first_replica_slot() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let current = DomainSchedule::new(
+    let current = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -452,7 +457,7 @@ fn planned_schedule_move_prefers_the_former_owner_for_the_first_replica_slot() {
         ],
         Vec::new(),
     );
-    let mut planned = DomainSchedule::new(
+    let mut planned = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -474,7 +479,7 @@ fn planned_schedule_move_prefers_the_former_owner_for_the_first_replica_slot() {
     );
 
     assert_eq!(
-        planned.nodes[0].single_unit().assigned_nodes,
+        single_unit(&planned, 0).assigned_nodes,
         vec![
             named::<ClusterNodeName>("node-1"),
             named::<ClusterNodeName>("node-2")
@@ -485,7 +490,7 @@ fn planned_schedule_move_prefers_the_former_owner_for_the_first_replica_slot() {
 #[test]
 fn merge_existing_schedule_data_prefers_policy_target_when_primary_dies() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut next = DomainSchedule::new(
+    let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -495,7 +500,7 @@ fn merge_existing_schedule_data_prefers_policy_target_when_primary_dies() {
         ],
         Vec::new(),
     );
-    let existing = DomainSchedule::new(
+    let existing = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -520,11 +525,11 @@ fn merge_existing_schedule_data_prefers_policy_target_when_primary_dies() {
     );
 
     assert_eq!(
-        next.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&next, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-1"))
     );
     assert_eq!(
-        next.nodes[0].single_unit().assigned_nodes,
+        single_unit(&next, 0).assigned_nodes,
         vec![named::<ClusterNodeName>("node-1")]
     );
 }
@@ -532,7 +537,7 @@ fn merge_existing_schedule_data_prefers_policy_target_when_primary_dies() {
 #[test]
 fn merge_existing_schedule_data_falls_back_to_fresh_assignment_without_live_replica() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut next = DomainSchedule::new(
+    let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![scheduled_node_on(
             "dedup_notifications",
@@ -541,7 +546,7 @@ fn merge_existing_schedule_data_falls_back_to_fresh_assignment_without_live_repl
         )],
         Vec::new(),
     );
-    let existing = DomainSchedule::new(
+    let existing = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -559,11 +564,11 @@ fn merge_existing_schedule_data_falls_back_to_fresh_assignment_without_live_repl
     );
 
     assert_eq!(
-        next.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&next, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-1"))
     );
     assert_eq!(
-        next.nodes[0].single_unit().assigned_nodes,
+        single_unit(&next, 0).assigned_nodes,
         vec![named::<ClusterNodeName>("node-1")]
     );
 }
@@ -571,7 +576,7 @@ fn merge_existing_schedule_data_falls_back_to_fresh_assignment_without_live_repl
 #[test]
 fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut next = DomainSchedule::new(
+    let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node("ingest_notifications", ModelKind::Ingestor).placed_on(
@@ -581,7 +586,7 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
         ],
         Vec::new(),
     );
-    let existing = DomainSchedule::new(
+    let existing = ScheduledDomain::new(
         domain,
         vec![scheduled_node_on(
             "ingest_notifications",
@@ -602,7 +607,7 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     );
 
     assert_eq!(
-        next.nodes[0].single_unit().assigned_nodes,
+        single_unit(&next, 0).assigned_nodes,
         vec![named::<ClusterNodeName>("node-1")]
     );
 }
@@ -611,7 +616,7 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
 fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
     let domain = named::<DomainName>("payments");
     let template = scheduled_node("source", ModelKind::Ingestor);
-    let Model::Ingestor(mut ingestor) = template.config.as_ref().clone() else {
+    let Model::Ingestor(mut ingestor) = template.node.config.as_ref().clone() else {
         panic!("the fixture creates an ingestor");
     };
     ingestor.input =
@@ -628,12 +633,12 @@ fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
             )),
             codec: named("event_codec"),
         });
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
-            nervix_models::ScheduledNode::new(
+            nervix_models::NodeSchedule::new(
                 Model::Ingestor(ingestor),
-                template.schema_fingerprint,
+                template.node.schema_fingerprint,
             )
             .placed_on(Some(node_named("node-2")), vec![node_named("node-2")]),
         ],
@@ -647,11 +652,15 @@ fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
     for predecessor in [None, Some(&desired)] {
         let mut next = desired.clone();
         SessionServiceImpl::merge_existing_schedule_data(&mut next, predecessor, &live);
-        assert_eq!(next.nodes[0].single_unit().assigned_nodes, live);
-        assert!(live.iter().all(|node| next.nodes[0].executes_on(node)));
+        assert_eq!(single_unit(&next, 0).assigned_nodes, live);
+        let intake = next
+            .nodes()
+            .next()
+            .expect("the fixture schedules its ingestor");
+        assert!(live.iter().all(|node| intake.executes_on(node)));
         let previous = next.clone();
         SessionServiceImpl::merge_existing_schedule_data(&mut next, Some(&previous), &live[..2]);
-        assert_eq!(next.nodes[0].single_unit().assigned_nodes, live[..2]);
+        assert_eq!(single_unit(&next, 0).assigned_nodes, live[..2]);
     }
 }
 
@@ -662,27 +671,21 @@ fn merge_existing_schedule_data_rejects_a_split_require_group() {
         placement_member("corridor_source", ModelKind::Junction),
         placement_member("corridor_emitter", ModelKind::Junction),
     ];
-    let mut next = DomainSchedule::new(
+    let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("corridor_source", ModelKind::Junction, "node-1"),
             scheduled_node_on("corridor_emitter", ModelKind::Junction, "node-1"),
         ],
-        vec![placement_group(
-            members.clone(),
-            &ClusterNodeName::parse("node-1").expect("valid name"),
-        )],
+        vec![placement_group(members.clone())],
     );
-    let existing = DomainSchedule::new(
+    let existing = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node_on("corridor_source", ModelKind::Junction, "node-2"),
             scheduled_node_on("corridor_emitter", ModelKind::Junction, "node-3"),
         ],
-        vec![placement_group(
-            members,
-            &ClusterNodeName::parse("node-2").expect("valid name"),
-        )],
+        vec![placement_group(members)],
     );
 
     SessionServiceImpl::merge_existing_schedule_data(
@@ -696,15 +699,12 @@ fn merge_existing_schedule_data_rejects_a_split_require_group() {
     );
 
     assert!(
-        next.nodes
-            .values()
-            .all(|node| node.single_unit().primary_node.as_ref()
+        next.placement
+            .nodes()
+            .all(|(_, node)| node.single_unit().primary_node.as_ref()
                 == Some(&ClusterNodeName::parse("node-1").expect("valid name")))
     );
-    assert_eq!(
-        next.placement_groups[0].primary_node.as_ref(),
-        Some(&named::<ClusterNodeName>("node-1"))
-    );
+    assert_eq!(group_host(&next), Some(&named::<ClusterNodeName>("node-1")));
 }
 
 #[test]
@@ -714,27 +714,21 @@ fn merge_existing_schedule_data_preserves_an_intact_require_group() {
         placement_member("corridor_source", ModelKind::Junction),
         placement_member("corridor_emitter", ModelKind::Junction),
     ];
-    let mut next = DomainSchedule::new(
+    let mut next = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("corridor_source", ModelKind::Junction, "node-1"),
             scheduled_node_on("corridor_emitter", ModelKind::Junction, "node-1"),
         ],
-        vec![placement_group(
-            members.clone(),
-            &ClusterNodeName::parse("node-1").expect("valid name"),
-        )],
+        vec![placement_group(members.clone())],
     );
-    let existing = DomainSchedule::new(
+    let existing = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node_on("corridor_source", ModelKind::Junction, "node-2"),
             scheduled_node_on("corridor_emitter", ModelKind::Junction, "node-2"),
         ],
-        vec![placement_group(
-            members,
-            &ClusterNodeName::parse("node-2").expect("valid name"),
-        )],
+        vec![placement_group(members)],
     );
 
     SessionServiceImpl::merge_existing_schedule_data(
@@ -747,15 +741,12 @@ fn merge_existing_schedule_data_preserves_an_intact_require_group() {
     );
 
     assert!(
-        next.nodes
-            .values()
-            .all(|node| node.single_unit().primary_node.as_ref()
+        next.placement
+            .nodes()
+            .all(|(_, node)| node.single_unit().primary_node.as_ref()
                 == Some(&ClusterNodeName::parse("node-2").expect("valid name")))
     );
-    assert_eq!(
-        next.placement_groups[0].primary_node.as_ref(),
-        Some(&named::<ClusterNodeName>("node-2"))
-    );
+    assert_eq!(group_host(&next), Some(&named::<ClusterNodeName>("node-2")));
 }
 
 #[test]
@@ -765,27 +756,21 @@ fn drain_relocates_a_require_group_as_one_unit() {
         placement_member("corridor_source", ModelKind::Junction),
         placement_member("corridor_emitter", ModelKind::Junction),
     ];
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node_on("corridor_source", ModelKind::Junction, "node-2"),
             scheduled_node_on("corridor_emitter", ModelKind::Junction, "node-2"),
         ],
-        vec![placement_group(
-            members.clone(),
-            &ClusterNodeName::parse("node-2").expect("valid name"),
-        )],
+        vec![placement_group(members.clone())],
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node_on("corridor_source", ModelKind::Junction, "node-1"),
             scheduled_node_on("corridor_emitter", ModelKind::Junction, "node-1"),
         ],
-        vec![placement_group(
-            members,
-            &ClusterNodeName::parse("node-1").expect("valid name"),
-        )],
+        vec![placement_group(members)],
     );
 
     let moved = SessionServiceImpl::move_next_scheduled_node_for_drain(
@@ -806,13 +791,13 @@ fn drain_relocates_a_require_group_as_one_unit() {
     assert!(moved.is_some());
     assert!(
         schedule
-            .nodes
-            .values()
-            .all(|node| node.single_unit().primary_node.as_ref()
+            .placement
+            .nodes()
+            .all(|(_, node)| node.single_unit().primary_node.as_ref()
                 == Some(&ClusterNodeName::parse("node-1").expect("valid name")))
     );
     assert_eq!(
-        schedule.placement_groups[0].primary_node.as_ref(),
+        group_host(&schedule),
         Some(&named::<ClusterNodeName>("node-1"))
     );
 }
@@ -824,7 +809,7 @@ fn failover_relocates_a_require_group_to_one_target() {
         placement_member("corridor_source", ModelKind::Junction),
         placement_member("corridor_emitter", ModelKind::Junction),
     ];
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("corridor_source", ModelKind::Junction).placed_on(
@@ -836,10 +821,7 @@ fn failover_relocates_a_require_group_to_one_target() {
                 vec![node_named("node-2"), node_named("node-1")],
             ),
         ],
-        vec![placement_group(
-            members,
-            &ClusterNodeName::parse("node-2").expect("valid name"),
-        )],
+        vec![placement_group(members)],
     );
 
     let moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
@@ -856,22 +838,19 @@ fn failover_relocates_a_require_group_to_one_target() {
     );
 
     assert!(!moves.is_empty());
-    let group_host = schedule.placement_groups[0]
-        .primary_node
-        .as_ref()
-        .expect("require group must retain a host");
+    let group_host = group_host(&schedule).expect("require group must retain a host");
     assert!(
         schedule
-            .nodes
-            .values()
-            .all(|node| node.single_unit().primary_node.as_ref() == Some(group_host))
+            .placement
+            .nodes()
+            .all(|(_, node)| node.single_unit().primary_node.as_ref() == Some(group_host))
     );
 }
 
 #[test]
 fn failover_starts_a_new_guest_state_lifetime_for_every_branch() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("counting_guest", ModelKind::WasmProcessor).placed_on(
@@ -895,7 +874,7 @@ fn failover_starts_a_new_guest_state_lifetime_for_every_branch() {
     assert!(!moves.is_empty());
     let mut replaced = WasmStateGenerations::first();
     replaced.begin_every_branch();
-    let recovered = &schedule.nodes[0];
+    let recovered = placement(&schedule, 0);
     assert_eq!(
         recovered.single_unit().primary_node.as_ref(),
         Some(&node_named("node-3"))
@@ -907,7 +886,7 @@ fn failover_starts_a_new_guest_state_lifetime_for_every_branch() {
 #[test]
 fn forced_recovery_preserves_the_complete_healthy_partition_inside_and_outside_a_hard_group() {
     use nervix_models::{
-        CreateSchema, NodeParametrization, NodeUnitRef, ParseAsType, PlacementGroupSchedule,
+        CreateSchema, NodeParametrization, NodeUnitRef, ParseAsType, PlacementGroup,
         ResolvedParametrization, SchemaField, Unit,
     };
 
@@ -930,18 +909,18 @@ fn forced_recovery_preserves_the_complete_healthy_partition_inside_and_outside_a
         let selection = NodeParametrization::ParametrizedBy {
             parametrizer: named("tenants"),
         };
-        match node.config.as_mut() {
+        match node.node.config.as_mut() {
             Model::WasmProcessor(processor) => processor.parametrized_by = selection,
             Model::Junction(processor) => processor.parametrized_by = selection,
             _ => panic!("this fixture declares a partitioned processor"),
         }
         let mut node = node.with_resolved_parametrization(Some(parametrization.clone()));
-        assert!(node.place_unit(
+        assert!(node.placement.place_unit(
             Unit::partition(0),
             Some(node_named("node-2")),
             vec![node_named("node-2"), node_named("node-3")],
         ));
-        assert!(node.place_unit(
+        assert!(node.placement.place_unit(
             Unit::partition(1),
             Some(node_named("node-1")),
             vec![node_named("node-1"), node_named("node-3")],
@@ -951,22 +930,21 @@ fn forced_recovery_preserves_the_complete_healthy_partition_inside_and_outside_a
     for grouped in [false, true] {
         let guest = partitioned("counting_guest", ModelKind::WasmProcessor);
         let mate = partitioned("forward", ModelKind::Junction);
-        let healthy_guest = guest.units[&Unit::partition(1)].clone();
-        let healthy_mate = mate.units[&Unit::partition(1)].clone();
+        let healthy_guest = guest.placement.units[&Unit::partition(1)].clone();
+        let healthy_mate = mate.placement.units[&Unit::partition(1)].clone();
         let groups = if grouped {
             (0..2)
-                .map(|index| PlacementGroupSchedule {
+                .map(|index| PlacementGroup {
                     members: vec![
                         NodeUnitRef::new(guest.identity(), Unit::partition(index)),
                         NodeUnitRef::new(mate.identity(), Unit::partition(index)),
                     ],
-                    primary_node: guest.units[&Unit::partition(index)].primary_node.clone(),
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let mut schedule = DomainSchedule::new(named("payments"), vec![guest, mate], groups);
+        let mut schedule = ScheduledDomain::new(named("payments"), vec![guest, mate], groups);
         let live = BTreeSet::from([node_named("node-1"), node_named("node-3")]);
         let moves = SessionServiceImpl::failover_unavailable_scheduled_nodes(
             &mut schedule,
@@ -975,8 +953,8 @@ fn forced_recovery_preserves_the_complete_healthy_partition_inside_and_outside_a
             &super::UnitTargets::unconstrained((live).clone()),
         );
         assert!(!moves.is_empty());
-        let guest = &schedule.nodes[0];
-        let mate = &schedule.nodes[1];
+        let guest = placement(&schedule, 0);
+        let mate = placement(&schedule, 1);
         assert_eq!(
             guest.units[&Unit::partition(1)],
             healthy_guest,
@@ -1001,7 +979,7 @@ fn forced_recovery_preserves_the_complete_healthy_partition_inside_and_outside_a
 #[test]
 fn a_planned_drain_keeps_the_guest_state_lifetime() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![scheduled_node_on(
             "counting_guest",
@@ -1010,7 +988,7 @@ fn a_planned_drain_keeps_the_guest_state_lifetime() {
         )],
         Vec::new(),
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![scheduled_node_on(
             "counting_guest",
@@ -1029,7 +1007,7 @@ fn a_planned_drain_keeps_the_guest_state_lifetime() {
     );
 
     assert!(moved.is_some());
-    let drained = &schedule.nodes[0];
+    let drained = placement(&schedule, 0);
     assert_eq!(
         drained.single_unit().primary_node.as_ref(),
         Some(&node_named("node-1"))
@@ -1046,9 +1024,9 @@ fn merge_existing_schedule_data_continues_guest_state_lifetimes() {
     let domain = DomainName::parse("payments").expect("valid domain");
     let mut existing_guest =
         scheduled_node_on("counting_guest", ModelKind::WasmProcessor, "node-1");
-    existing_guest.begin_wasm_state_generation();
-    let existing = DomainSchedule::new(domain.clone(), vec![existing_guest], Vec::new());
-    let mut next = DomainSchedule::new(
+    existing_guest.placement.begin_wasm_state_generation();
+    let existing = ScheduledDomain::new(domain.clone(), vec![existing_guest], Vec::new());
+    let mut next = ScheduledDomain::new(
         domain,
         vec![scheduled_node_on(
             "counting_guest",
@@ -1065,11 +1043,11 @@ fn merge_existing_schedule_data_continues_guest_state_lifetimes() {
     );
 
     assert_eq!(
-        next.nodes[0].wasm_state_generations(),
-        existing.nodes[0].wasm_state_generations()
+        placement(&next, 0).wasm_state_generations(),
+        placement(&existing, 0).wasm_state_generations()
     );
     assert_ne!(
-        next.nodes[0].wasm_state_generations(),
+        placement(&next, 0).wasm_state_generations(),
         Some(&WasmStateGenerations::first())
     );
 }
@@ -1079,7 +1057,7 @@ fn merge_existing_schedule_data_continues_guest_state_lifetimes() {
 #[test]
 fn merge_existing_schedule_data_starts_a_new_lifetime_for_a_rebound_module() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let existing = DomainSchedule::new(
+    let existing = ScheduledDomain::new(
         domain.clone(),
         vec![scheduled_node_on(
             "counting_guest",
@@ -1089,11 +1067,11 @@ fn merge_existing_schedule_data_starts_a_new_lifetime_for_a_rebound_module() {
         Vec::new(),
     );
     let mut rebound_node = scheduled_node_on("counting_guest", ModelKind::WasmProcessor, "node-1");
-    let Model::WasmProcessor(rebound) = rebound_node.config.as_mut() else {
+    let Model::WasmProcessor(rebound) = rebound_node.node.config.as_mut() else {
         panic!("the fixture configures a WASM processor");
     };
     rebound.resource_version = 2;
-    let mut next = DomainSchedule::new(domain, vec![rebound_node], Vec::new());
+    let mut next = ScheduledDomain::new(domain, vec![rebound_node], Vec::new());
 
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
@@ -1103,14 +1081,17 @@ fn merge_existing_schedule_data_starts_a_new_lifetime_for_a_rebound_module() {
 
     let mut replaced = WasmStateGenerations::first();
     replaced.begin_every_branch();
-    assert_eq!(next.nodes[0].wasm_state_generations(), Some(&replaced));
+    assert_eq!(
+        placement(&next, 0).wasm_state_generations(),
+        Some(&replaced)
+    );
 }
 
 /// Tightened limits leave the module binding alone, so every branch keeps the guest state it has.
 #[test]
 fn merge_existing_schedule_data_keeps_lifetimes_through_a_limits_change() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let existing = DomainSchedule::new(
+    let existing = ScheduledDomain::new(
         domain.clone(),
         vec![scheduled_node_on(
             "counting_guest",
@@ -1121,11 +1102,11 @@ fn merge_existing_schedule_data_keeps_lifetimes_through_a_limits_change() {
     );
     let mut tightened_node =
         scheduled_node_on("counting_guest", ModelKind::WasmProcessor, "node-1");
-    let Model::WasmProcessor(tightened) = tightened_node.config.as_mut() else {
+    let Model::WasmProcessor(tightened) = tightened_node.node.config.as_mut() else {
         panic!("the fixture configures a WASM processor");
     };
     tightened.limits.max_fuel = nonzero!(500_000u64);
-    let mut next = DomainSchedule::new(domain, vec![tightened_node], Vec::new());
+    let mut next = ScheduledDomain::new(domain, vec![tightened_node], Vec::new());
 
     SessionServiceImpl::merge_existing_schedule_data(
         &mut next,
@@ -1134,7 +1115,7 @@ fn merge_existing_schedule_data_keeps_lifetimes_through_a_limits_change() {
     );
 
     assert_eq!(
-        next.nodes[0].wasm_state_generations(),
+        placement(&next, 0).wasm_state_generations(),
         Some(&WasmStateGenerations::first())
     );
 }
@@ -1142,7 +1123,7 @@ fn merge_existing_schedule_data_keeps_lifetimes_through_a_limits_change() {
 #[test]
 fn failover_does_not_promote_a_cordoned_live_replica() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -1165,7 +1146,7 @@ fn failover_does_not_promote_a_cordoned_live_replica() {
 
     assert!(!moves.is_empty());
     assert_eq!(
-        schedule.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-1"))
     );
 }
@@ -1173,7 +1154,7 @@ fn failover_does_not_promote_a_cordoned_live_replica() {
 #[test]
 fn failover_promotes_live_replica_before_policy_target() {
     let domain = DomainName::parse("payments").expect("valid domain");
-    let mut schedule = DomainSchedule::new(
+    let mut schedule = ScheduledDomain::new(
         domain.clone(),
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -1183,7 +1164,7 @@ fn failover_promotes_live_replica_before_policy_target() {
         ],
         Vec::new(),
     );
-    let desired = DomainSchedule::new(
+    let desired = ScheduledDomain::new(
         domain,
         vec![
             scheduled_node("dedup_notifications", ModelKind::Deduplicator).placed_on(
@@ -1216,11 +1197,11 @@ fn failover_promotes_live_replica_before_policy_target() {
         }]
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().primary_node.as_ref(),
+        single_unit(&schedule, 0).primary_node.as_ref(),
         Some(&named::<ClusterNodeName>("node-3"))
     );
     assert_eq!(
-        schedule.nodes[0].single_unit().assigned_nodes,
+        single_unit(&schedule, 0).assigned_nodes,
         vec![
             named::<ClusterNodeName>("node-3"),
             named::<ClusterNodeName>("node-1")

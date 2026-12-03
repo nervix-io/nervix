@@ -6,8 +6,8 @@
 //!   the transport's own consumer-group commit, where a resumed ingestor resolves its next
 //!   assignment from, and the opaque handle through which it reads, replaces and commits those
 //!   positions.
-//! - **Depends on.** The vocabulary's timestamps and external partition assignments, `error-stack`,
-//!   and shared ownership.
+//! - **Depends on.** The vocabulary's connector kinds, timestamps and external partition
+//!   assignments, `error-stack`, and shared ownership.
 //! - **Must not know.** How the host stores, replicates, places or schedules offset state, or any
 //!   driver.
 
@@ -21,7 +21,7 @@
 
 use async_trait::async_trait;
 use error_stack::Report;
-use nervix_models::{ExternalPartitionAssignment, Timestamp};
+use nervix_models::{ConnectorKind, ExternalPartitionAssignment, Timestamp};
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
@@ -49,15 +49,15 @@ pub struct DomainOffsetInitialization {
     pub assignment: Option<ExternalPartitionAssignment>,
 }
 
-/// Why host-owned offset state could not serve the ingestor connector that reads `transport`.
+/// Why host-owned offset state could not serve the ingestor of `connector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DomainOffsetError {
-    #[error("failed to read host-owned {transport} offset state")]
-    Read { transport: &'static str },
-    #[error("failed to replace host-owned {transport} offsets")]
-    Reset { transport: &'static str },
-    #[error("failed to commit a host-owned {transport} offset")]
-    Commit { transport: &'static str },
+    #[error("failed to read host-owned {connector} offset state")]
+    Read { connector: ConnectorKind },
+    #[error("failed to replace host-owned {connector} offsets")]
+    Reset { connector: ConnectorKind },
+    #[error("failed to commit a host-owned {connector} offset")]
+    Commit { connector: ConnectorKind },
 }
 
 pub type DomainOffsetResult<T> = Result<T, Report<DomainOffsetError>>;

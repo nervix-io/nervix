@@ -55,7 +55,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | MongoDB collection names and the lookup before each write, BSON field-name admission, native widths/date precision, conflict filters and upserts, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, exact value bindings, duplicate-key actions, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the catalog query before each write, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
-| Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected versus retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
+| Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
 | Hash maps and lookup expressions | `Lookups` |
 | Session subscriptions and domain clock attachment | `Sessions` |
@@ -255,6 +255,9 @@ current connection, retry and deadline limits.
   Committed `http-header-fields` and `http-header-bytes` caps govern literal upgrade headers,
   including the canonical subprotocol offer, at admission and during parameter changes.
   Check the effective idle bound together with the ping cadence and the peer's inbound activity.
+  `DESCRIBE INGESTOR` shows a `401` or `403` to the upgrade, a failure of TLS and a Close with `1008`
+  as `misconfigured:`: correct the access, the client or what it sends first. Every other refusal,
+  Close or lost connection is its transient error. Read `Ingestors` → `WebSocket answers and outcomes`.
 - Every internal schema and every declared JSON, CBOR, or AVRO wire schema is non-empty; types and
   optionality match exactly. Declared wire formats are separate entity kinds even when their names
   coincide. They declare `MODE STRICT|LOOSE` after their names, and a mode-only change uses `ALTER
@@ -668,7 +671,9 @@ current connection, retry and deadline limits.
   Use `metadata.query`, `metadata.evaluated_at` and `TIMESTAMP AT metadata.evaluated_at` for the
   query and its evaluation instant. A `matrix`, `scalar` or `string` result or a native histogram
   fails the poll; ask for an instant vector. A failed poll is not sent again, so its instant stays
-  a gap in the series.
+  a gap in the series. `DESCRIBE INGESTOR` shows a query the API finds invalid, and a `401` or `403`,
+  as `misconfigured:`: correct the `QUERY` with `ALTER`, or the access, and the next poll reads. Every
+  other failure is its transient error. Read `Ingestors` → `When A Prometheus Poll Fails`.
 - Treat Kafka `NO ACK` emitter success as local librdkafka producer-queue admission. Even in
   `ATTACHED` mode, Nervix does not wait for a broker delivery receipt before completing its ACK
   share. `ACK` waits for each record's delivery report, and its `ACK TIMEOUT` replaces the
@@ -680,7 +685,9 @@ current connection, retry and deadline limits.
   `Kafka`.
 - Every Sentry emitter references a `SENTRY CLIENT` with a project DSN and a positive `timeout_ms`,
   encodes one event JSON object per record, or per batch through `ON EMITTING BATCH`, and has no
-  `write_header` invocation.
+  `write_header` invocation. `DESCRIBE EMITTER` shows a `401`, `403` or `404` of Sentry as
+  `misconfigured:`: repair the project or its key, and the held event is sent at the next retry. Read
+  `Emitters` → `Sentry outcomes and retries` before changing the client of an emitter that holds one.
 - A Redis PUBSUB emitter counts successful publications with zero receivers as
   `published_without_subscribers`; they still satisfy its server-acceptance delivery boundary.
   Read [Connector-declared events](../../../../docs/src/metrics-and-observability.md#connector-declared-events)
@@ -894,6 +901,8 @@ Choose checks relevant to the configured graph:
   joins, or by its startup checks, names the setting and both values; read
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
+- `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
+  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

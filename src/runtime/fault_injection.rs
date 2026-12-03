@@ -191,7 +191,7 @@ impl ConfiguredFaultInjection {
         outcome
     }
 
-    pub(in crate::runtime) fn syslog_ingestor_bind_addr(
+    pub(in crate::runtime) fn listener_bind_addr(
         &self,
         _node_id: &ClusterNodeName,
         configured: SocketAddr,

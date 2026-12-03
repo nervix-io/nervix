@@ -153,9 +153,10 @@ Every ingestor body declares its delivery mode with `MODE`, polled and listener 
   `REJECT RETRY AFTER <duration>` or hold them with `BUFFER MAX SIZE <bytes> RESPOND AFTER RESUME`.
   The sender owns retry.
 
-An ingestor's `RETRY POLICY` only paces its next attempt after a transient failure: reading again
-after a failed or timed-out acknowledgement, recovering from a transport failure, or, for a
-`CLIENT PRODUCER`, the producer sending again a batch that was refused only temporarily. Its source
+An ingestor's `RETRY POLICY` only paces its next attempt after a failure, on the
+[retry cadence](#retry-cadence) below: reading again after a failed or timed-out acknowledgement,
+recovering from a transport failure, or, for a `CLIENT PRODUCER`, the producer sending again a batch
+that was refused only temporarily. Its source
 keeps what the ingestor has not acknowledged, so an ingestor has nothing to give up: `GIVE UP AFTER`
 belongs only to an [emitter's retry policy](emitters.md#giving-up), and writing it on an
 ingestor's is a parse error that completion never offers.
@@ -210,6 +211,45 @@ transport acknowledgement and rejection with its duration, each resume and suspe
 connector, the positions an ingestor stopped before its transport confirmed them, and whether the
 ingestor currently has a failure. A node that stops gracefully waits for its ingestors' outstanding confirmations before it
 closes them; see [Shutdown And Recovery](shutdown.md#connector-contracts).
+
+### Retry Cadence
+
+An ingestor whose transport fails waits and tries again, for as long as it runs. One cadence paces
+it, whatever failed: connecting or subscribing, reading, confirming a message or handing one back,
+or keeping a connection alive while the ingestor holds a payload back.
+
+- The cadence is the mode's declared `RETRY POLICY`. `MODE NO ACK` declares none, so an ingestor in
+  that mode follows its node's reconnect policy, `--runtime-reconnect-initial` (250 ms) and
+  `--runtime-reconnect-max` (30 s); see
+  [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).
+- The first failure waits `BACKOFF`. Each further one waits longer, twice as long by default, until
+  the wait reaches `MAX`; a node's `--connector-retry-multiplier` and
+  `--connector-retry-jitter-percent` decide how it grows. Nothing makes a wait shorter than `BACKOFF`
+  or longer than `MAX`, however short the policy is.
+- A batch the ingestor took in and confirmed returns the wait to `BACKOFF`. Connecting again does
+  not, so a peer that accepts a connection and closes it at once is not tried at the shortest wait
+  over and over.
+- A failure that only a change of the external setup repairs, shown as `misconfigured:`, waits `MAX`
+  from the first one.
+- Stopping the ingestor ends a wait, and so does a change of its quiesce state.
+
+`DESCRIBE INGESTOR` shows the failure on its `transient error:` or `misconfigured:` line, the wait
+as `reconnect backoff:` and what is left of it before the next attempt as `reconnect wait:`, until
+the ingestor takes in and confirms a batch again. A setup refused while the ingestor connects clears
+once it connects. A batch the graph failed, or one whose `ACK TIMEOUT` passed, is read again after a
+wait of the same cadence, but it is no failure of the transport: its event and
+`nervix_ingestor_ack_outcomes_total` report it, and those lines do not.
+
+An `HTTP REQUEST` or `PROMETHEUS QUERY` ingestor reads on its `EVERY` schedule, so a failed poll is
+followed by the next due one, or by the instant a server's
+[back-off hint](connector-contract.md#back-off-hints) named. Its cadence, the node's reconnect
+policy, paces what happens between polls: taking its transport up again, and polling again after a
+misconfiguration. Its shown failure clears once its transport is up again or a poll succeeds, and a
+poll that succeeds returns the wait to its start.
+
+The cadence paces the ingestor's own attempts. Where a driver would connect or ask again by itself,
+Nervix turns that off wherever the driver can be told to; a driver that still does, such as Kafka's
+or ZeroMQ's, keeps the schedule its section below states.
 
 ## Rate Limits
 
@@ -840,8 +880,8 @@ HTTP headers.
 Some ingestors receive transport metadata alongside the decoded payload body. They expose it through two functions:
 
 - `read_header(name)` returns the first value as an optional `STRING`, or `NULL` when the header is absent
-- `read_headers(name)` returns every value in transport order as required `LIST<STRING>`, or an
-  empty list when the header is absent
+- `read_headers(name)` returns a required `LIST<STRING>` in the order the connector's header model
+  keeps the values, or an empty list when the header is absent
 
 The `name` argument can be any expression that returns `STRING`. Both functions are available in top-level `FILTER WHERE` and in per-route `SET` / `WHERE` expressions for these ingestors:
 
@@ -998,9 +1038,9 @@ seconds without configured pings; see [`WEBSOCKETS CONNECTION`](#websockets-conn
 none of these keys, so nothing bounds its connection; see [ZeroMQ](#zeromq). A `RABBITMQ` client's
 deadline covers resolving the broker, the address attempts, TLS, the AMQP handshake, opening the
 ingestor's channel, setting its prefetch window and starting its consumer. A request or connection
-that runs out of its deadline becomes the ingestor's transient status, and the ingestor retries on
-its policy; a connection that runs out of `connect_timeout_ms` is reported naming the key and its
-bound.
+that runs out of its deadline becomes the ingestor's transient status, and the ingestor tries again
+on its [retry cadence](#retry-cadence); a connection that runs out of `connect_timeout_ms` is
+reported naming the key and its bound.
 
 A `SYSLOG LISTENER` serves many senders, so a sender that stalls is not the ingestor's status. A TLS
 listener's client bounds the TLS handshake of each connection it accepts by `connect_timeout_ms`, 30
@@ -1014,16 +1054,18 @@ executor queueing, metadata and partition inspection, offset lookups, watermarks
 native default is 60 seconds, and librdkafka accepts 10 through 300000 milliseconds. The job's
 native waits share its remaining budget rather than restarting the timeout per partition.
 Exhausted executor admission and an expired budget become transient ingestor failures and follow
-its retry policy. Kafka control jobs have their own bounded workers, so a slow broker cannot take
-filesystem or consensus worker permits. This does not bound a consumer-group commit's native
-retry lifetime: the caller waits at most 30 seconds and retains that one commit until its exact
-answer arrives before submitting another. Native subscribe, assign and unsubscribe cannot be
-cancelled; their caller's budget limits waiting while an already-running call keeps its worker.
+its [retry cadence](#retry-cadence). Kafka control jobs have their own bounded workers, so a slow
+broker cannot take filesystem or consensus worker permits. This does not bound a consumer-group
+commit's native retry lifetime: the caller waits at most 30 seconds and retains that one commit
+until its exact answer arrives before submitting another. Native subscribe, assign and unsubscribe
+cannot be cancelled; their caller's budget limits waiting while an already-running call keeps its
+worker.
 
 Redis Pub/Sub requires `idle_timeout_ms` in its ingestor client's `CONFIG`. It bounds silence on an
 established subscription, including its same-connection liveness probe; time waiting for room in
 the bounded read-ahead handoff is outside that active read. A failed probe reports the key and its
-bound as a transient status and the host reconnects on its policy.
+bound as a transient status and the host reconnects on the ingestor's
+[retry cadence](#retry-cadence).
 
 ## Client Ingestors
 
@@ -1481,10 +1523,11 @@ it runs at that instant, and its `metadata.polled_at` stays the instant it was d
 instant falls at or after the due instant after it is dropped, and the poll due then runs. With
 `EVERY 10s`, a poll at 12:00:00 answered `429` with `Retry-After: 15` moves the 12:00:10 poll to
 12:00:15, and 12:00:20 polls as usual; with `Retry-After: 3600`, 12:00:10 is dropped and 12:00:20
-polls. While the wait lasts, `DESCRIBE INGESTOR` shows it on its `server back-off:` line, such as
-`server back-off: Retry-After 1h`, until a poll succeeds. Any other failing status, and a
-`Retry-After` read the one way [the connector contract](connector-contract.md#back-off-hints)
-states that reads as none, defers nothing.
+polls. `DESCRIBE INGESTOR` shows the wait on its `server back-off:` line, such as
+`server back-off: Retry-After 1h`, beside the failure whose answer stated it: the two clear
+together, and a later failure replaces both. Any other failing status, and a `Retry-After` read the
+one way [the connector contract](connector-contract.md#back-off-hints) states that reads as none,
+defers nothing.
 
 | What the poll met | `<failure>` |
 | --- | --- |
@@ -1786,10 +1829,11 @@ their downstream work completed. Suspending or stopping the ingestor commits the
 read since the last of those commits, and waits for the broker's answer before the consumer leaves
 its group.
 
-`MODE NO ACK` declares no retry policy, so a Kafka ingestor in that mode that fails to resume or to
-read reconnects on the host's reconnect cadence: it waits 250 ms after its first failure and
-doubles the wait after each further one, up to 30 seconds, until a batch is read again.
-`DESCRIBE INGESTOR` shows the current wait as its reconnect backoff.
+A Kafka ingestor that fails to resume, to read or to commit tries again on its
+[retry cadence](#retry-cadence), which in `MODE NO ACK` is the node's reconnect policy. Meanwhile
+librdkafka reconnects to a broker it lost by itself, first after `reconnect.backoff.ms` (100 ms) and
+then at most `reconnect.backoff.max.ms` (10 s) apart, which the client's `CONFIG` can set; the
+cadence paces when the ingestor calls it again.
 
 `OFFSET BY DOMAIN` is at-least-once. A commit records the partition's next offset in memory. Nervix
 persists the offsets on the runtime state snapshot interval and whenever a node stops executing
@@ -1934,9 +1978,9 @@ it as:
 - `PROVISIONED`: an operator provisioned the subscription, and Nervix never creates or removes it.
   Before an instance joins it, the instance checks that it exists. A missing subscription is the
   ingestor's transient error, as in `PULSAR subscription 'readers' of topic
-  'persistent://public/default/orders' does not exist`, and the instance checks again after its
-  retry policy's backoff, or on the host's reconnect cadence in `MODE NO ACK`, until the operator
-  provisions it. A missing subscription does not keep the ingestor or its domain from starting.
+  'persistent://public/default/orders' does not exist`, and the instance checks again on its
+  [retry cadence](#retry-cadence) until the operator provisions it. A missing subscription does not
+  keep the ingestor or its domain from starting.
 
 `START AT` is required for an owned subscription and is unavailable for a provisioned subscription.
 An existing subscription keeps its cursor regardless of the declared start position. `ALTER PULSAR
@@ -1969,8 +2013,8 @@ The broker holds one type per subscription while any consumer is connected. It r
 of another type, and a second consumer of an `EXCLUSIVE` subscription. The refusal is the ingestor's
 transient error, as in `the PULSAR broker refused a consumer of subscription 'readers' of topic
 'persistent://public/default/orders' with ConsumerBusy: Exclusive consumer is already connected`,
-and the instance joins again after its retry policy's backoff, or on the host's reconnect cadence
-in `MODE NO ACK`, until the broker admits it. A refusal for a subscription another consumer holds,
+and the instance joins again on its [retry cadence](#retry-cadence) until the broker admits it. A
+refusal for a subscription another consumer holds,
 or for a topic the broker has not yet loaded, does not keep the ingestor or its domain from starting.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
@@ -2001,8 +2045,10 @@ connection timeout: a broker that cannot be reached, or one that refuses because
 is still connected to the subscription, is reported as a runtime error that attached sessions
 observe, and does not prevent the drop. A node removes owned subscriptions one at a time and
 applies the drop once its removals have ended, so a drop whose broker cannot be reached completes
-only after that timeout for each owned subscription it removes. The subscription then remains until
-the operator removes it or the broker expires it. `STOP`, a node restart, a relocation and a restore
+only after that timeout for each owned subscription it removes. A change that rebuilds the domain,
+such as a transaction that also creates a processor, removes all the subscriptions it replaces at
+once, so a broker that does not answer delays it by that timeout once. The subscription then remains
+until the operator removes it or the broker expires it. `STOP`, a node restart, a relocation and a restore
 keep the subscription. Replacing the ingestor with `ALTER PULSAR TOPIC INGESTOR`, by
 `SET FROM ...` or by an operation such as `SET TOPIC` or `SET SUBSCRIPTION`, removes the preceding
 owned subscription after its consumers stop and before the replacement starts, unless the
@@ -2057,7 +2103,7 @@ one on connect. A client with neither presents no credential.
 
 The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry.
 An ingestor that loses its broker shows the failure as its transient error and reconnects on its
-`RETRY POLICY`, or on the reconnect policy under `MODE NO ACK`. A consumer of one partition of a
+[retry cadence](#retry-cadence). A consumer of one partition of a
 partitioned topic that cannot reconnect at once rejoins within 30 seconds instead, while the
 partitions it did not lose keep flowing.
 
@@ -2141,6 +2187,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
+| External outcomes | `403`: misconfigured<br>`404`: misconfigured |
 | Buffers | Lapin's existing consumer delivery queue; broker prefetch bounds it in acknowledged modes, but automatic acknowledgements do not apply that bound: unbounded<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
 | Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
 | Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch bound; auto-acknowledged deliveries can accumulate in Lapin's existing consumer queue while the host is not reading.<br>A frame above the negotiated frame_max ends the connection. |
@@ -2173,10 +2220,11 @@ its message wherever the ingestor's route programs or its `TIMESTAMP AT` read `m
 with class `validation` and operation `admit`, and refuses nothing in an ingestor that reads none.
 
 `read_header` and `read_headers` read the AMQP header table, separately from these basic properties.
-The declared model is `sorted_by_name` with exact names: one value per name, visited in ascending
-byte order, with case-sensitive lookup. It does not preserve publisher insertion order or repeated
-entries of the same name. Copy a header or metadata value into a schema field when downstream
-processing needs it; neither is carried through a relay automatically.
+`DESCRIBE INGESTOR` shows `sorted_by_name` with exact names. The table keeps one value per name and
+orders the names by their bytes. For example, `tenant` comes before `zone` even if the publisher
+wrote `zone` first. `read_headers("Tenant")` returns a one-element list if `Tenant` is present and
+an empty list if only `tenant` is present. Copy a header or metadata value into a schema field
+when downstream processing needs it.
 
 #### Consumption and settlement
 
@@ -2217,12 +2265,26 @@ cannot overtake downstream work from that connection.
 A payload its codec refuses is consumed and acknowledged, and its decode rejection follows
 `ON GENERAL ERROR`; see [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
+#### Queue verification and broker errors
+
+Nervix verifies the queue by starting a consumer on the configured name. The broker's answer to
+that request also tells Nervix whether the queue exists and the client may consume from it.
+Provision the queue outside Nervix. See [verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities).
+
+The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` as setup problems.
+For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
+shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
+expired, it shows
+`RabbitMQ queue '<name>' does not exist` on that line. The instance waits the longest delay in its
+retry cadence before each new attempt, starting with the first failure. A failure such as a lost
+connection, an expired deadline or an unclassified reply is transient and uses the ordinary
+schedule. See [retry cadence](#retry-cadence).
+
 #### Suspension and reconnects
 
 Suspension cancels the consumer and RabbitMQ requeues unacknowledged in-flight deliveries. Other
 consumers on the same queue continue. Queue length, message TTL, overflow, and auto-expiry policies
-remain in force. If auto-expiry deletes the queue, resume reports an ingestor error until an operator
-re-provisions it; Nervix never creates it.
+remain in force.
 
 A connection that closes while an acknowledged-mode delivery is still unacknowledged, because the broker restarted,
 closed it, or the network dropped it, also makes RabbitMQ requeue that delivery. The acknowledgement
@@ -2254,9 +2316,8 @@ connected to as written. Resolution, the TCP connection, for `amqps` the TLS han
 handshake, opening the channel, setting the prefetch window and starting the consumer share the
 client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certificate must name the
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
-not resolve, is an ingestor error that `DESCRIBE INGESTOR` shows as the transient error, and the
-instance tries again on its `RETRY POLICY` cadence, or the host's reconnect policy under
-`MODE NO ACK`, without acknowledging anything.
+not resolve, cannot start a consumer or acknowledge any deliveries. For how Nervix reports and
+retries these failures, see [queue verification and broker errors](#queue-verification-and-broker-errors).
 
 The client's `addr` is an AMQP URI whose scheme is `amqp` or `amqps`, which names a host, and whose
 port, when it names one, is not 0. Lapin would take `localhost` for an address that names no host,
@@ -2274,8 +2335,8 @@ PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that can
 holds no PEM certificate or no private key, fails the connection as a configuration error. A broker
 that requires a client certificate and receives none, or one it does not accept, ends the TLS
 session with an alert: `DESCRIBE INGESTOR` shows that the broker refused the TLS session, naming the
-alert, as the transient error, and the instance tries again on its `RETRY POLICY` cadence, or the
-host's reconnect policy under `MODE NO ACK`.
+alert, as the transient error, and the instance tries again on its
+[retry cadence](#retry-cadence).
 `tls_ca_file`, `tls_cert_file` and `tls_key_file` require an `amqps` address, and certificate and
 key must be supplied together. A client that violates either rule is refused before commit,
 naming the key and its required constraint without repeating the address or file path.
@@ -2314,6 +2375,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured |
 | Buffers | messages read ahead of intake: set by subscription_buffer_messages; when full, holds back what fills it |
 | Network waits | subscription: name resolution, address attempts, TLS, Redis setup and SUBSCRIBE or PSUBSCRIBE: `connect_timeout_ms`; 30s when omitted<br>idle subscription activity, including its PING probe: `idle_timeout_ms`; required |
 | Driver limits | Redis closes a subscription whose unsent messages pass the server's client-output-buffer-limit for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60 seconds; the messages it held are lost. |
@@ -2374,8 +2436,8 @@ A `REDIS CLIENT` declares connection-pool bounds even when only ingestors refere
 connection, which the client's command-pool lifetimes, `pool_idle_timeout_ms` and
 `pool_max_lifetime_ms`, never close. It resolves the `addr` hostname through the node's
 asynchronous DNS resolver on initial subscribe and every resume after a disconnect; it does not
-consume a pooled command connection. DNS and connection failures follow the ingestor's existing
-retry cadence; Redis Pub/Sub does not replay messages missed while disconnected.
+consume a pooled command connection. DNS and connection failures follow the ingestor's
+[retry cadence](#retry-cadence); Redis Pub/Sub does not replay messages missed while disconnected.
 
 The subscription and an emitter's command connections of one client reach the server the same way.
 For `rediss://`, or `valkeys://`, TLS verifies the original hostname and negotiates only the
@@ -2416,11 +2478,37 @@ that loss.
 `idle_timeout_ms` is a positive whole number of schedulable milliseconds. The
 subscription sends a same-connection `PING` after half that interval without activity and requires
 activity within the remaining half. Activity means a complete Redis message or probe reply.
-A failed probe is a transient read failure visible in
-`DESCRIBE INGESTOR`, followed by the existing reconnect backoff. A healthy idle connection stays
-subscribed. Time spent waiting for read-ahead room is outside an active idle read. Neither the
-message capacity nor the quiesce byte bound includes kernel buffers or bytes in a partial wire
-frame. Configure both bounds for the expected payload sizes.
+A probe that goes unanswered is a transient read failure visible in `DESCRIBE INGESTOR`, followed by
+the existing reconnect backoff. A healthy idle connection stays subscribed. Time spent waiting for
+read-ahead room is outside an active idle read. Neither the message capacity nor the quiesce byte
+bound includes kernel buffers or bytes in a partial wire frame. Configure both bounds for the
+expected payload sizes.
+
+#### Redis answers and outcomes
+
+On its connection the ingestor logs in with `AUTH`, or with `HELLO` over RESP3, sends `SELECT` when
+`addr` names a database other than 0, subscribes with `SUBSCRIBE` or `PSUBSCRIBE`, and later sends the
+idle `PING`. Redis refuses any of them with an error reply: a prefix, such as `NOPERM`, then a text.
+The ingestor classifies the three prefixes and the two `ERR` texts below as misconfigured. It reads
+the declaration that also supplies the **External outcomes** row in the [Redis Pub/Sub ingest
+table](connector-capabilities.md#redis-pubsub-ingest). Other replies are transient. The subscription
+only receives records, so these failures describe its connection to Redis.
+
+| What the subscription met | Shown as | `<failure>` |
+| --- | --- | --- |
+| `WRONGPASS`: a login whose user or password Redis does not accept | misconfigured | `"WRONGPASS": invalid username-password pair or user is disabled.` |
+| `NOAUTH`: a client without a password, where Redis requires a login | misconfigured | `"NOAUTH": Authentication required.` |
+| `NOPERM`: a command or a channel the user has no permission for | misconfigured | `NoPerm: No permissions to access a channel` |
+| `ERR` with one of the two declared texts: a password sent to a server that has none | misconfigured | `ResponseError: AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?` |
+| Any other reply, such as the `ERR` of a server that has no such database, `OOM` to a subscription while Redis holds its `maxmemory`, or `BUSY` while it runs a script | transient error | `ResponseError: DB index is out of range` |
+| A connection that cannot be opened, that is lost, or that runs out of `connect_timeout_ms` or `idle_timeout_ms` | transient error | The connection's own cause |
+
+`DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
+transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
+misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first failure
+until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
+`PSUBSCRIBE` and its channel or pattern, for `PING`, and for `SELECT` when `addr` names a database
+other than 0.
 
 ### MQTT
 
@@ -2459,6 +2547,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
+| External outcomes | `CONNACK ProtocolError`: misconfigured<br>`CONNACK UnsupportedProtocolVersion`: misconfigured<br>`CONNACK ClientIdentifierNotValid`: misconfigured<br>`CONNACK BadUserNamePassword`: misconfigured<br>`CONNACK NotAuthorized`: misconfigured<br>`CONNACK ServerUnavailable`: transient<br>`CONNACK ServerBusy`: transient<br>`CONNACK Banned`: misconfigured<br>`CONNACK BadAuthenticationMethod`: misconfigured<br>`CONNACK QuotaExceeded`: transient<br>`CONNACK ConnectionRateExceeded`: transient<br>`CONNACK shared subscriptions unavailable`: misconfigured<br>`135`: misconfigured<br>`151`: transient<br>`158`: misconfigured |
 | Buffers | each raw MQTT frame, whose protocol bound every CONNECT advertises as its Maximum Packet Size; one packet is decoded before admission: at most 268435460 bytes; when full, its peer, told this capacity, discards what does not fit instead of sending it<br>each admitted publish including its packet headers, copied out of raw framing: set by max_packet_size, 10240 bytes when omitted; when full, drops and counts what does not fit<br>ACK-mode QoS 1/2 outcomes in the packet-ordered read-ahead queue: set by the Receive Maximum every CONNECT advertises, ACK PARALLEL MAX or 1 under ACK SEQUENTIAL plus node setting mqtt-read-ahead-headroom up to 65,535; when full, holds back what fills it<br>ACK-mode QoS 0 outcomes alongside the reserved acknowledged capacity in the same packet-ordered read-ahead queue: set by node setting `--mqtt-read-ahead-headroom`; when full, drops and counts what does not fit<br>NO ACK outcomes in the packet-ordered read-ahead queue: set by node setting `--mqtt-read-ahead-headroom`; when full, holds back what fills it<br>the next classified packet outcome held for room in read-ahead: at most 1 outcome; when full, holds back what fills it<br>a deferred or in-progress size rejection retained across reads: at most 1 discard; when full, holds back what fills it<br>SUBSCRIBE, PUBACK and PUBREC requests for the connection: set by the Receive Maximum, or 1 under NO ACK; when full, holds back what fills it |
 | Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>SUBACK: unbounded<br>retire a refused or downgraded subscription, or a session its preceding input left with another subscription, before subscribing: driver default, 5 s<br>ordinary and oversized-discard acknowledgements written to the connection: client key `keep_alive_ms`; one interval of it, or of the broker's Server Keep Alive; 60 s when omitted<br>a silent connection: client key `keep_alive_ms`; two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 s when omitted |
 | Driver limits | A publish above the admission bound is acknowledged before it is counted as oversized; its topic, payload and properties never enter read-ahead. The raw framing bound is MQTT's protocol maximum, separate from the admission bound.<br>ACK-mode QoS 0 overflow is counted immediately and never consumes an acknowledged outcome's reserved capacity. An oversized QoS 0 publish refused here counts as overflow only. NO ACK retains backpressure. |
@@ -2490,17 +2579,39 @@ of their own, and `CREATE MQTT CLIENT` refuses any key it does not declare:
 | `max_packet_size` | The largest complete publish, in bytes, an ingestor admits; see the oversized publishes below. From 1 through 268,435,460, `10240` when omitted. Emitters do not read it. |
 | `tls_ca_file`, `tls_cert_file`, `tls_key_file` | The TLS files of an `mqtts` connection, refused with `mqtt`. An `mqtts` client requires `tls_ca_file`, its only trust root, and writes the certificate and key together. |
 
-A broker that refuses a client's credentials, or a client that writes none to a broker requiring
-them, refuses its connection. The ingestor reports the broker's reason as its transient error, such
-as ``Connection refused, return code: `BadUserNamePassword` ``, and connects again on its declared
-`RETRY POLICY`, or on the host's reconnect cadence in `MODE NO ACK`; it never subscribes meanwhile.
-
 Every `CONNECT` asks the broker for the client's `keep_alive_ms`. A broker that supplies a Server
 Keep Alive in `CONNACK` replaces it for that connection. The connection pings its broker after one
 interval without traffic and ends when the following interval passes without an answer, and one
 interval bounds each acknowledgement write. A broker-supplied zero disables the keep-alive and the
 acknowledgement-write deadline derived from it; it does not make a silent connection fail within a
 fixed time.
+
+#### MQTT broker refusals
+
+A broker answers every `CONNECT` with a `CONNACK` and the subscription with a `SUBACK`, and either
+can refuse with an MQTT 5 reason code. The ingestor classifies the answers it declares, which also
+supply the **External outcomes** row above and in the [MQTT TOPIC ingest
+table](connector-capabilities.md#mqtt-topic-ingest). That row writes a `SUBACK` refusal as its
+reason code alone, so the table below gives each code with the name `DESCRIBE INGESTOR` shows. Any
+other refusal, and a connection that fails without an answer, is transient. The subscription only
+receives publishes, so these answers describe its connection and its subscription, never a record.
+
+| What the broker answered | Shown as | `<failure>` |
+| --- | --- | --- |
+| A `CONNACK` that refuses the client's setup: `ProtocolError` (130), `UnsupportedProtocolVersion` (132), `ClientIdentifierNotValid` (133), `BadUserNamePassword` (134), `NotAuthorized` (135), `Banned` (138) or `BadAuthenticationMethod` (140) | misconfigured | ``Connection refused, return code: `BadUserNamePassword` `` |
+| A `CONNACK` whose Shared Subscription Available property says the broker has none | misconfigured | `the MQTT broker does not support shared subscriptions` |
+| A `SUBACK` with `NotAuthorized` (135) or `SharedSubscriptionsNotSupported` (158) | misconfigured | `the MQTT broker refused the subscription: [NotAuthorized]` |
+| A `CONNACK` that refuses for now: `ServerUnavailable` (136), `ServerBusy` (137), `QuotaExceeded` (151) or `ConnectionRateExceeded` (159) | transient error | ``Connection refused, return code: `ServerBusy` `` |
+| A `SUBACK` with `QuotaExceeded` (151) | transient error | `the MQTT broker refused the subscription: [QuotaExceeded]` |
+| Any other refusal, such as a `CONNACK` with `ImplementationSpecificError` (131) or a `SUBACK` with `Unspecified` (128) | transient error | The refusal, written the same way |
+| A host that does not resolve; a connection that cannot be opened, fails its TLS handshake or is lost | transient error | The connection's own cause |
+
+`DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
+transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
+misconfigured one it waits the cadence's `MAX` from the first failure, until an operator repairs the
+setup. The ingestor stays unready until it has a valid subscription, and after a refused
+subscription its next attempt first retires the broker session, as [MQTT sessions and delivery
+modes](#mqtt-sessions-and-delivery-modes) describes.
 
 #### MQTT sessions and delivery modes
 
@@ -2708,7 +2819,7 @@ resolver whenever it connects: on its first subscription and on every resume aft
 connection. It dials the answers in order within the client's five-second connect timeout, which
 also covers TLS and the MQTT handshake. For `mqtts`, TLS verifies the configured host name. A name
 that does not resolve is a connection failure, never a message rejection: the instance resumes
-again on its declared `RETRY POLICY`, or on the host's reconnect cadence in `MODE NO ACK`. See
+again on its [retry cadence](#retry-cadence). See
 [DNS for MQTT](connector-contract.md#dns-for-mqtt).
 
 ### NATS
@@ -2807,13 +2918,13 @@ answering the client's pings, once two of them go unanswered. Messages the clien
 the loss are still delivered. `DESCRIBE INGESTOR` shows the loss as its transient error,
 `NATS connection lost`, and then each failed attempt to connect and subscribe again, such as
 `failed to connect NATS client`, with the delay before the next attempt as its reconnect backoff.
-The instance connects and subscribes again on the host's reconnect cadence: the delay starts at
-250 ms and doubles after each failure up to 30 s. An instance that cannot connect when the ingestor
-starts does not fail the start; it reports the failure and tries again on the same cadence. Once
-the instance has subscribed again, `DESCRIBE INGESTOR` shows `ready: true`, while the last transient
-error and its backoff stay until the instance takes in its next message, which also returns the
-delay to 250 ms. Core NATS retains nothing for a subscription that is not connected, so messages
-published while the instance reconnects never reach it.
+The instance connects and subscribes again on its [retry cadence](#retry-cadence), the node's
+reconnect policy. An instance that cannot connect when the ingestor starts does not fail the start;
+it reports the failure and tries again on the same cadence. Once the instance has subscribed again,
+`DESCRIBE INGESTOR` shows `ready: true`, while the last transient error and its backoff stay until
+the instance takes in its next message, which also returns the wait to its start. Core NATS retains
+nothing for a subscription that is not connected, so messages published while the instance
+reconnects never reach it.
 
 <!-- connector-matrix:ingest-nats-stream:start -->
 ```plexus,ignore
@@ -2849,9 +2960,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
 | Buffers | deliveries a pull request brought ahead of the host: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
-| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them. |
-| Stalled-peer checks | None: no client deadline key bounds a wait. |
+| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
 <!-- connector-matrix:ingest-nats-stream:end -->
@@ -2883,11 +2994,15 @@ it.
 `SUSPEND` lets the instance's pull go: the instance unsubscribes the inbox its pull requests
 deliver to, so the consumer delivers nothing to it while it is suspended. What is published
 meanwhile waits in the stream for the consumer, unless the stream's own limits, such as a maximum
-age, discard it first. A delivery the instance had received but not yet read when it suspends is
-negatively acknowledged, so the consumer delivers it again once the instance resumes, and one
-still on its way is delivered again once the consumer's `AckWait` passes. Under `BUFFER` and `DROP` the instance keeps pulling while it is quiesced and
-acknowledges each delivery once the host buffered or dropped it, as every acknowledged ingestor does
-in those modes.
+age, discard it first. During suspension or close, Nervix asks JetStream to make each delivery
+already waiting in the inbox eligible for immediate redelivery. The client's optional `timeout_ms`
+covers the entire release, from unsubscribing the inbox to writing the requests that return its
+deliveries. A lost connection ends the release too. If the deadline expires, Nervix reports which
+operation timed out and lets the stop or suspension continue. JetStream makes deliveries that
+remain unacknowledged eligible again after its `AckWait`, subject to its retention and delivery limits.
+
+Under `BUFFER` and `DROP` the instance keeps pulling while it is quiesced and acknowledges each
+delivery once the host buffered or dropped it, as every acknowledged ingestor does in those modes.
 
 The consumer's position is the stream's: an instance that resumes, on its own node or on another one
 after its owner stopped, continues after the last delivery it acknowledged. A delivery an instance
@@ -2951,9 +3066,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | the frame a peer is sending: unbounded |
 | Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat. |
+| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
@@ -2981,14 +3097,21 @@ headers nor peer identity or a position to acknowledge.
 
 The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
 only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
-refused connection on its own, without limit and at most about five seconds apart, and waits for
-the peer's ZMTP handshake without a deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the
-ingestor not ready, and the refused attempts are not reported as a transient error. Any other
-failure to bind or connect, such as another socket holding the address or a host name that does
-not resolve, is the ingestor's transient error. The ingestor then opens a new socket on the host's
-reconnect cadence: the delay starts at 250 ms, doubles after each failed attempt up to 30 s, and
-`DESCRIBE INGESTOR` shows it as the reconnect backoff. A stop or a quiesce change ends a connection
-attempt that is still waiting.
+refused connection on its own, without limit, about 1.4 s after the first refusal and then at most
+about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP handshake without a
+deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not ready, and the refused
+attempts are not reported as a transient error. Any other failure to bind or connect, such as
+another socket holding the address or a host name that does not resolve, is the ingestor's
+transient error. The ingestor then opens a new socket on its [retry cadence](#retry-cadence), the
+node's reconnect policy. A stop or a quiesce change ends a connection attempt that is still waiting.
+
+A ZeroMQ peer answers nothing, and the ingestor declares that as its **External outcomes** in the
+table above. No answer refuses a message or reports a misconfiguration, so every bind, connect or
+receive failure the ingestor reports is its transient error, and `DESCRIBE INGESTOR` never shows
+the ingestor as misconfigured because of its peer. A payload the codec refuses is the ingestor's own
+decode rejection, never an answer of the peer. The address locates a peer socket rather than a
+queue or topic, so the ingestor looks nothing up before it reads; see [Verification of provisioned
+entities](connector-contract.md#verification-of-provisioned-entities).
 
 The driver has no heartbeat and never reconnects. A bound socket accepts every peer that connects,
 including one that reconnects after its connection ended. When several peers push to it, the driver
@@ -3155,8 +3278,8 @@ admission and downstream windows. A route may use `WHERE metadata.receive_count 
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
-Starting the ingestor sends no request to the service. Each ingestor instance looks its queue up
-before its first poll and keeps the queue's URL from then on, suspensions included. The ingestor
+Each ingestor instance prepares its client locally when it opens and looks up its queue on its
+first resume. It keeps the queue's URL from then on, suspensions included. The ingestor
 resolves the host of its client's `endpoint` through the node's asynchronous resolver each time it
 opens a connection, and dials the answers as [Dialling The
 Answers](name-resolution.md#dialling-the-answers) describes for Smithy's client. Every request is
@@ -3253,6 +3376,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`bad_data`: misconfigured<br>`timeout`: transient<br>`canceled`: transient<br>`unavailable`: transient<br>`internal`: transient<br>`execution`: transient |
 | Buffers | the query response: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>samples the host takes in as one intake batch: at most 1024 samples; when full, holds back what fills it |
 | Network waits | a query: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused. |
@@ -3309,10 +3433,11 @@ out as text.
 
 - `metric` holds the series' labels in ascending name order, its `__name__` among them where the
   series has one. A label named `value` or `timestamp` stays under `metric`, beside the sample's own.
-- `value` is a JSON number: an integer the API writes as an integer stays that integer, and any other
-  value is the shortest text of the same float. JSON has no number for `NaN`, `+Inf` or `-Inf`, so
-  each travels as the string the API writes it as, for the codec to judge per record. A `string`
-  wire field reads it, and a `number` wire field refuses that record as a
+- `value` is a JSON number: an integer the API writes stays that integer where it fits 64 bits, and
+  any other value is the shortest text of the same float, so `18446744073709551616` arrives as
+  `1.8446744073709552e+19`. JSON has no number for `NaN`, `+Inf` or `-Inf`, so each travels as the
+  string the API writes it as, for the codec to judge per record. A `string` wire field reads it,
+  and a `number` wire field refuses that record as a
   [decode rejection](#when-the-codec-refuses-a-payload), while the samples beside it are delivered.
 - `timestamp` is the sample's own instant as RFC 3339 text in UTC, read from the digits of the API's
   decimal seconds so that no float rounds them. Prometheus reports it to the millisecond.
@@ -3323,7 +3448,7 @@ Prometheus server never answers such a sample, but another server that answers t
 The ingestor consumes it as a [decode rejection](#when-the-codec-refuses-a-payload) of its connector
 under `ON GENERAL ERROR`: it is counted in `nervix_ingestor_decode_rejections_total`, `DESCRIBE
 INGESTOR` shows it as the last decode rejection, such as `connector PROMETHEUS refused the payload:
-prometheus ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
+PROMETHEUS ingestor could not decode one message it read: invalid Prometheus sample value: …`, and
 the samples beside it are delivered. The next poll reads it, and refuses it, again.
 
 `WIRE JSON` declares no nested object, so a codec that reads a label is a JAQ codec, as in the
@@ -3351,36 +3476,51 @@ the newest due instant, and returned samples are evaluated with a fresh domain e
 
 #### When A Prometheus Poll Fails
 
-A poll that cannot read its answer fails as a whole, before any sample of the answer is delivered.
-`DESCRIBE INGESTOR` shows the failure as the ingestor's transient error, in the form
-`transient error: failed to read from prometheus ingestor: <failure>`, and every attached session
-receives it as a server error. The next query that succeeds clears it. A failed poll is not sent
-again: the next query runs at the next due instant, so the failed instant stays a gap in the series.
+A poll that cannot read its answer fails as a whole, before any sample of the answer is delivered,
+and every attached session receives the failure as a server error. A failed poll is not sent again,
+so its instant stays a gap in the series, and the next query that succeeds clears the failure. What
+the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query runs:
 
-A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the next
-query to the instant it names, by at most one `EVERY` interval, as for
+- A failure a later query can get past is the ingestor's transient error, in the form
+  `transient error: failed to read from PROMETHEUS ingestor: <failure>`. The next query runs at the
+  next due instant.
+- A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
+  answers every query the same way until then, so the next one first waits the longest wait of the
+  ingestor's [retry cadence](#retry-cadence), its node's `--runtime-reconnect-max`, which `DESCRIBE
+  INGESTOR` shows as `reconnect backoff:`, and coalesces the occurrences it missed meanwhile.
+
+A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
+after a transient failure to the instant it names, by at most one `EVERY` interval, as for
 [an HTTP poll](#when-an-http-poll-fails): a deferred query keeps the instant it was due as its
-evaluation instant, so the series stays on its grid, and `DESCRIBE INGESTOR` shows the wait on its
-`server back-off:` line until a query succeeds.
+evaluation instant, so the series stays on its grid. `DESCRIBE INGESTOR` shows the wait on its
+`server back-off:` line beside the failure whose answer stated it: the two clear together, and a
+later failure replaces both.
 
-| What the poll met | `<failure>` |
-| --- | --- |
-| A `matrix`, `scalar` or `string` result, which a query ingestor does not read | `Prometheus query returned unsupported result type 'matrix'` |
-| A `vector` that holds a native histogram | `Prometheus query returned unsupported result type 'native histogram'` |
-| A query the API refuses, in the API's own words | `Prometheus rejected the query with HTTP status 400 Bad Request: bad_data: invalid parameter "query": 1:5: parse error: unclosed left parenthesis` |
-| Any other status whose body is not the API's error, such as a proxy's page or a redirect | `Prometheus query failed with HTTP status 503 Service Unavailable` |
-| A response above `MAX BODY SIZE` | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
-| A successful status whose body is not the API's answer | `failed to decode Prometheus query response` |
-| A request that could not be sent, or had no answer within `timeout_ms` | `failed to send Prometheus query`, then the transport's cause |
-| A response body that ended early or outlasted `timeout_ms` | `failed to read Prometheus query response`, then the transport's cause |
+| What the poll met | Shown as | `<failure>` |
+| --- | --- | --- |
+| A query the API finds invalid, which it names `bad_data` | misconfigured | `Prometheus rejected query 'sum(' with HTTP status 400 Bad Request: bad_data: invalid parameter "query": 1:5: parse error: unclosed left parenthesis` |
+| A `401` or `403` whose body is the API's error | misconfigured | `Prometheus rejected query 'up' with HTTP status 403 Forbidden: forbidden: this tenant may not read it` |
+| A `401` or `403` with any other body, or one the poll cannot read | misconfigured | `Prometheus query failed with HTTP status 401 Unauthorized` |
+| A query the API refuses for any other reason: `timeout`, `canceled`, `unavailable`, `internal`, `execution`, or a word only another server that answers the same API writes | transient error | `Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: invalid regular expression in label_replace(): (` |
+| Any other failing status whose body is not the API's error, such as a proxy's page or a redirect, or whose body the poll cannot read | transient error | `Prometheus query failed with HTTP status 503 Service Unavailable`, then what stopped the read of a body it cannot read, such as `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
+| A `matrix`, `scalar` or `string` result, which a query ingestor does not read | transient error | `Prometheus query returned unsupported result type 'matrix'` |
+| A `vector` that holds a native histogram | transient error | `Prometheus query returned unsupported result type 'native histogram'` |
+| A successful response above `MAX BODY SIZE` | transient error | `Prometheus query response exceeds MAX BODY SIZE 16MiB` |
+| A successful status whose body is not the API's answer | transient error | `failed to decode Prometheus query response` |
+| A request that could not be sent, or had no answer within `timeout_ms` | transient error | `failed to send Prometheus query`, then the transport's cause |
+| A successful response whose body ended early or outlasted `timeout_ms` | transient error | `failed to read Prometheus query response`, then the transport's cause |
 
-No failure names the request's URL, which carries the PromQL, the instant and any credentials `addr`
-holds.
+A rejection quotes the API's own `errorType` and message, and one that is misconfigured names the
+query as the statement writes it. The status decides ahead of the `errorType`: a server that refuses
+access refuses it whatever else it says.
 
-One sample can also fail alone, when its value is neither a number nor one of the API's non-finite
-strings, or its instant does not fit a timestamp. Prometheus writes neither, though another server
-that answers the same API can. That sample is left out and reported to every attached session as a
-server error, and the samples beside it are delivered.
+No failure names the request's URL, which carries the instant and any credentials `addr` holds beside
+the PromQL.
+
+A sample the ingestor cannot turn into its object fails no poll. The ingestor consumes it as a
+[decode rejection](#when-the-codec-refuses-a-payload) of its connector, as
+[Prometheus Samples](#prometheus-samples) describes, and the samples beside it are delivered. The
+poll that read it succeeds, so it clears the failure of an earlier one.
 
 #### Prometheus Response Bound
 
@@ -3411,7 +3551,8 @@ cadence and delivers retained results in order after resume. It retains each int
 payload: `MAX SIZE` counts the bytes of its samples' JSON, `ON OVERFLOW` drops whole batches, and
 `nervix_ingestor_quiesce_buffered_records` and `nervix_ingestor_quiesce_dropped_total` count batches
 rather than samples. On resume, each retained batch enters the graph as an ingest group of its own,
-oldest first.
+oldest first. Memory-pressure quiesce skips queries under either mode; see
+[Quiesce Modes](#quiesce-modes).
 
 A quiesce change or a stop that meets a query in flight abandons that query and keeps nothing of its
 answer. A hold that begins or ends during a query therefore leaves a gap of one occurrence, under
@@ -3435,13 +3576,13 @@ milliseconds, or one of `tls_cert_file` and `tls_key_file` without the other. Fo
 `client 'prom_main' configuration is invalid in domain 'shop': missing required client config key 'timeout_ms'`.
 Keys are lowercase and case-sensitive. A value can name a file
 of the client's `MOUNT`, as in `'tls_ca_file' = '{{ dev_tls }}/ca.pem'`. The rendered configuration
-must satisfy these rules before commitment, and an ingestor checks it again when opening, so the
-address it queries is the one the rules admit.
+must satisfy these rules before commitment. When Nervix prepares the ingestor's plan, it turns the
+rendered address into the checked API root the ingestor uses for its queries.
 
 #### Prometheus Client Transport
 
-A query travels through the HTTP client Nervix shares with Sentry and OTEL over HTTP, and inherits
-its [transport contract](connector-contract.md#http-client-transport):
+A query travels through the HTTP client Nervix shares with HTTP polling, Sentry and OTEL over HTTP,
+and inherits its [transport contract](connector-contract.md#http-client-transport):
 
 - Each query is one `GET` to `api/v1/query` beneath `addr`, with the PromQL in its `query` parameter
   and the due instant, in decimal seconds, in its `time` parameter. The PromQL travels in the URL, so
@@ -3777,6 +3918,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`TLS failure`: misconfigured<br>`1008`: misconfigured<br>`1011`: transient<br>`1012`: transient<br>`1013`: transient |
 | Buffers | accepted signaling frames retained for ingestor reads: set by handshake_buffer_capacity messages (default 16), each at most max_message_size bytes; when full, holds back what fills it<br>one accepted frame waiting for handoff room: set by max_message_size bytes (default 67108864); when full, holds back what fills it<br>one data frame read while the host holds the ingestor's loop, which keeps the connection answering pings: set by max_message_size bytes (default 67108864); when full, holds back what fills it<br>the incoming message assembled by the transport: set by max_message_size bytes (default 67108864), with each frame bounded by max_frame_size bytes (default 16777216); when exceeded, fails the read and reconnects on the retry policy<br>outgoing frames the transport has not written yet: signaling messages, pings, pong replies and the Close: set by write_buffer_size bytes (default 131072), plus max_message_size bytes (default 67108864) or 125, whichever is larger, plus 14 bytes of frame header; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS and the opening upgrade: `connect_timeout_ms`; 30s when omitted<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame, including one catch-up response window after a missed client ping: `idle_timeout_ms`; when omitted, three ping_interval_ms intervals, or 30 s without configured pings<br>writing a configured ping: fixed 1s<br>close: fixed 1s |
 | Driver limits | The opening upgrade response carries at most 124 header fields, and at most 64 KiB arrives before its head ends; a larger response fails that connection attempt.<br>The response head arrives within 512 reads that, after the 64th, average at least 128 bytes; a peer that trickles it fails that connection attempt. |
@@ -3961,9 +4103,12 @@ failed, is released without a Close.
 When the peer sends a Close during signaling, Nervix writes out what the transport already holds
 and then the queued reply before releasing the connection, within the same one-second
 control-frame budget used after readiness. The reply echoes
-the peer's status and reason, and the transient resume failure retains both as typed values. A
+the peer's status and reason, and the resume failure retains both as typed values. The status
+decides whether that failure is a misconfiguration or a transient one, as [WebSocket answers and
+outcomes](#websocket-answers-and-outcomes) lists. A
 Close without a status remains distinct from a stream that ended without one. The failed attempt
-still discards its accepted payloads, and the host reconnects on its policy.
+still discards its accepted payloads, and the host reconnects on the ingestor's
+[retry cadence](#retry-cadence).
 
 For `ws` and `wss`, each initial connection and resume resolves the URL host through the node's
 asynchronous resolver. It tries the returned addresses in order within the configured
@@ -3974,17 +4119,17 @@ An address whose connection, TLS handshake or upgrade fails, including an answer
 limits above, gives way to the next address within the same budget; only a refused subprotocol
 offer ends the attempts at once.
 An expired DNS answer is refreshed on a new attempt, while a healthy connection stays open.
-Resolution, connection and read failures are transient ingestor failures. Nervix answers a peer's
+Resolution, connection and read failures are transient ingestor failures, except where the server's
+answer says that the setup is wrong, as [WebSocket answers and
+outcomes](#websocket-answers-and-outcomes) lists. Nervix answers a peer's
 Close before releasing the connection and reports any supplied code and reason in `DESCRIBE INGESTOR`;
-EOF also triggers recovery. This `MODE NO ACK` ingestor reconnects on the host's cadence: 250 ms,
-500 ms, 1 second, and continuing to double up to 30 seconds. The current wait is visible as the
-reconnect backoff in `DESCRIBE INGESTOR`. A successful upgrade alone does not reset the delay or
-clear the last failure: a delivered batch does. A peer that repeatedly connects and closes without
-delivering a batch therefore receives the growing delay too. Cancelling or stopping the ingestor
-drops a pending connection attempt.
-Both quiesce modes continue polling the connection so keepalives and reconnect behavior remain live.
-A stop-reading mode is unavailable because it would starve protocol maintenance and become a
-disconnect.
+EOF also triggers recovery. This `MODE NO ACK` ingestor reconnects on its
+[retry cadence](#retry-cadence), the node's reconnect policy. A successful upgrade alone does not
+reset the wait or clear the last failure: a delivered batch does. A peer that repeatedly connects
+and closes without delivering a batch therefore receives the growing wait too. Cancelling or
+stopping the ingestor drops a pending connection attempt. Both quiesce modes continue polling the
+connection so keepalives and reconnect behavior remain live. A stop-reading mode is unavailable
+because it would starve protocol maintenance and become a disconnect.
 
 When the host suspends or closes the ingestor, it sends a Close frame and waits up to one second for
 the peer's reply, including the time needed to write what the transport already holds and the
@@ -4005,6 +4150,11 @@ their listeners execute on every live cluster node.
 
 A `WEBSOCKETS CLIENT` can declare `WITH SIGNALING PROTOCOL <name>` after its name. A server-side `WEBSOCKETS ENDPOINT` can declare the same clause
 after its `PATH`.
+
+A `WEBSOCKETS CONNECTION` ingestor opens with the declaration its client names when the ingestor
+starts. A protocol created, or dropped and created again, in a running domain is therefore the one a
+connection opens with once `ALTER WEBSOCKETS CONNECTION INGESTOR … SET CLIENT` gives it a client
+that names that protocol.
 
 A signaling protocol declares a wire format and expresses the whole handshake as
 [JAQ](./schemas-and-codecs.md#jaq-transformations) programs:
@@ -4053,6 +4203,37 @@ Invalid signaling programs fail validation with the protocol, clause, step, and 
 Handshake send, capture, encoding, and transport failures retain their causes in the ingestor
 diagnostic. A failed handshake delivers no frame to the relay. A `WEBSOCKETS CLIENT` connection
 whose handshake fails ends with a Close frame naming why, with the statuses listed above.
+
+#### WebSocket answers and outcomes
+
+Where a server refuses a `WEBSOCKETS CONNECTION` ingestor or ends its connection, the server's answer
+says whether the ingestor only has to wait or an operator has to change something, such as the login,
+the permission, the client's certificates or what the client sends first. `DESCRIBE INGESTOR` shows
+`misconfigured: <failure>` or `transient error: <failure>`.
+
+| What the connection met | Shown as | `<failure>` |
+| --- | --- | --- |
+| A `401` or `403` to the opening upgrade: the server refuses the client's access | misconfigured | `the WebSocket endpoint at 203.0.113.7:443 refused the upgrade with HTTP status 403 Forbidden` |
+| A failure of TLS while the connection opens: a certificate the client does not trust, a client identity the server refuses, or a server that speaks no TLS | misconfigured | `TLS with the WebSocket endpoint at 203.0.113.7:443 failed: invalid peer certificate: UnknownIssuer` |
+| A Close with code `1008` (policy violation) | misconfigured | `WebSocket peer closed with code 1008: subscribe first`, or during signaling `peer closed before signaling completed with code 1008: subscribe first` |
+| Any other HTTP status to the opening upgrade, such as `404` or `503` | transient error | `the WebSocket endpoint at 203.0.113.7:443 refused the upgrade with HTTP status 503 Service Unavailable` |
+| A Close with any other code, such as `1001`, `1011`, `1012` or `1013` | transient error | `WebSocket peer closed with code 1012: service restart` |
+| A Close without a code, or a connection that ended without a Close or broke | transient error | `WebSocket peer closed without a status`, `WebSocket peer ended its connection`, or the transport's own cause |
+| An address that accepts no connection, or breaks it while it opens | transient error | `opening a connection to the WebSocket endpoint at 203.0.113.7:443 failed: IO error: Connection refused (os error 111)` |
+| A failed name lookup, or an opening that runs out of `connect_timeout_ms` | transient error | The lookup's own cause, or the elapsed deadline |
+| A message a `FAIL JAQ` guard of the signaling protocol rejects, or a handshake that outlasts its `TIMEOUT` | transient error | `signaling rejected by FAIL JAQ matcher '.error': subscription refused` |
+
+After a transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence).
+After a misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first
+failure until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
+Close during signaling clears once a connection is ready. A server that closes a ready connection with
+`1008` lets each new one in first, so that failure stays shown until the ingestor takes in a batch.
+
+An endpoint's name can resolve to several addresses, and the ingestor connects to the first that
+accepts it. Where none does, an address that refused the client's access or failed its TLS decides
+the failure, whatever the other addresses met. A signaling protocol's `FAIL JAQ` guards and its
+`TIMEOUT` judge the messages the two sides exchange. They are no answer of the transport, so what
+they end stays a transient failure.
 
 ### Data Arriving During The Handshake
 
@@ -4134,7 +4315,9 @@ CREATE SIGNALING PROTOCOL protobuf_subscribe
 ```
 
 `VERSION` is mandatory. `VERSION LATEST` binds the highest completed version when the statement is
-applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it.
+applied, and the protocol stores that number. `SHOW CREATE SIGNALING PROTOCOL` renders it. A version
+whose sources do not compile, or do not declare both messages, is refused before anything is stored,
+also by `REBIND RESOURCE`.
 
 Protobuf decoding is permissive: unknown fields are kept and missing fields take
 their proto3 defaults, so nearly any binary frame decodes as the `WAIT MESSAGE`

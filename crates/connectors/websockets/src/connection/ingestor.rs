@@ -6,7 +6,8 @@
 //!   buffer and cap, DNS-backed resume within the client's `connect_timeout_ms`, the typed refusal
 //!   of an upgrade answer that contradicts the request's subprotocol offer, signaling before
 //!   readiness and the ending of a connection whose handshake fails, accepted-frame storage,
-//!   payload delivery, and suspend and close operations.
+//!   payload delivery, and suspend and close operations. The `opening` module owns why a connection
+//!   could not be opened, and the `outcomes` module what a server's answers mean.
 //! - **Depends on.** The ingestor contract, typed plans and host services, compiled signaling engine,
 //!   vocabulary values, execution primitives, TLS configuration, and WebSocket transport.
 //! - **Must not know.** Configuration Models, Plexus, runtime collectors, relays, branches,
@@ -45,11 +46,11 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMessageMetadata,
-    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
-    IngestorReadHold, IngestorResult, IngestorResume, RetainedIngestHeaders,
-    RustlsClientConfigProvider,
+    BrokerIngestorConnector, ConfiguredDeadline, DeadlineElapsed, IngestMessageHeaders,
+    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
+    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
+    IngestorMessage, IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
+    RetainedIngestHeaders, RustlsClientConfigProvider,
 };
 use nervix_dns::{DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
@@ -59,7 +60,7 @@ use nervix_models::{
 use nervix_primitives::{
     net::TcpStream,
     sync::Arc,
-    time::{Instant, timeout},
+    time::{Instant, error::Elapsed, timeout},
 };
 use thiserror::Error;
 use tokio_tungstenite::{
@@ -155,6 +156,15 @@ enum WebsocketsConnectionIngestorFailure {
     SubprotocolNotOffered,
     #[error("WebSocket peer selected a subprotocol although the upgrade offered none")]
     SubprotocolNotRequested,
+}
+
+impl WebsocketsConnectionIngestorFailure {
+    /// The report of one of this client's own bounded steps that ran out of its budget. The
+    /// timer's expiry is a fieldless signal: it stays attached for typed inspection, and this
+    /// failure, which names the budget, stays the deepest context a status shows.
+    fn expired(self, elapsed: Elapsed) -> Report<Self> {
+        Report::new(self).attach(elapsed)
+    }
 }
 
 /// The transport fails an upgrade whose answer contradicts the request's subprotocol offer (RFC
@@ -353,8 +363,12 @@ pub struct WebsocketsConnectionIngestor {
 
 mod connection;
 mod handshake;
+mod opening;
+mod outcomes;
 mod pings;
 use connection::{ConnectionEnding, OwnFrames as _, WebsocketConnection, WebsocketRead};
+use opening::{AttemptFailure, FailedAttempts};
+use outcomes::ServerAnswer;
 
 enum WebsocketPingOutcome {
     Sent,
@@ -388,42 +402,33 @@ impl WebsocketsConnectionIngestor {
                     connector: WEBSOCKETS.keyword(),
                 }))
             }
-            Err(error) => {
+            Err(elapsed) => {
                 self.connection = None;
-                Err(Report::new(error)
-                    .change_context(WebsocketsConnectionIngestorFailure::PingTimeout {
-                        budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
-                    })
-                    .change_context(IngestorError::Read {
-                        connector: WEBSOCKETS.keyword(),
-                    }))
+                Err(Self::ping_timed_out(elapsed))
             }
         }
     }
 
-    /// Why a resume opened no connection: when the attempts ran out of the client's
-    /// `connect_timeout_ms`, the failure names it beneath the resume's.
-    fn unconnected(
-        &self,
-        budget: &OperationBudget,
-        failures: Vec<String>,
-    ) -> Report<IngestorError> {
-        let resume = IngestorError::Resume {
-            connector: WEBSOCKETS.keyword(),
-        };
-        let mut report = if budget.remaining().is_zero() {
-            Report::new(
-                self.connect_timeout
-                    .elapsed("opening the WebSocket connection"),
-            )
-            .change_context(resume)
-        } else {
-            Report::new(resume)
-        };
-        for failure in failures {
-            report = report.attach_printable(failure);
+    /// The read failure of a ping the transport did not take within its control-frame budget.
+    fn ping_timed_out(elapsed: Elapsed) -> Report<IngestorError> {
+        WebsocketsConnectionIngestorFailure::PingTimeout {
+            budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
         }
-        report
+        .expired(elapsed)
+        .change_context(IngestorError::Read {
+            connector: WEBSOCKETS.keyword(),
+        })
+    }
+
+    /// The deadline the attempts of one opening ran out of, if they did.
+    fn elapsed_opening(&self, budget: &OperationBudget) -> Option<DeadlineElapsed> {
+        if !budget.remaining().is_zero() {
+            return None;
+        }
+        let elapsed = self
+            .connect_timeout
+            .elapsed("opening the WebSocket connection");
+        Some(elapsed)
     }
 
     async fn close_transport(
@@ -457,18 +462,18 @@ impl WebsocketsConnectionIngestor {
         };
         timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, closing)
             .await
-            .map_err(|error| {
-                Report::new(error).change_context(
-                    WebsocketsConnectionIngestorFailure::CloseTimeout {
-                        budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
-                    },
-                )
+            .map_err(|elapsed| {
+                WebsocketsConnectionIngestorFailure::CloseTimeout {
+                    budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
+                }
+                .expired(elapsed)
             })?
     }
 
     /// The read failure of a connection whose peer sent Close, after the reply the transport
     /// queued has had its bounded chance to reach the peer.
     async fn peer_closed(&mut self, frame: Option<CloseFrame<'_>>) -> Report<IngestorError> {
+        let answer = frame.as_ref().map(|frame| ServerAnswer::Closed(frame.code));
         let failure = match frame {
             Some(frame) => WebsocketsConnectionIngestorFailure::PeerClosed {
                 code: u16::from(frame.code),
@@ -491,8 +496,12 @@ impl WebsocketsConnectionIngestor {
             Ok(Err(error)) => report.attach_printable(error),
             Err(error) => report.attach_printable(error),
         };
-        report.change_context(IngestorError::Read {
+        let read = IngestorError::Read {
             connector: WEBSOCKETS.keyword(),
+        };
+        report.change_context(match answer {
+            Some(answer) => answer.failure_of(read),
+            None => read,
         })
     }
 
@@ -579,46 +588,52 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
 
     type Plan = WebsocketsConnectionIngestorPlan;
 
-    async fn open(
-        plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        let tls_connector = if plan.endpoint.requires_tls {
-            let config = RustlsClientConfigProvider::new(&plan.entries, &host.tls_policy())
-                .build_with_default_roots()
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            let tls_connector = if plan.endpoint.requires_tls {
+                let config = RustlsClientConfigProvider::new(&plan.entries, &host.tls_policy())
+                    .build_with_default_roots()
+                    .change_context(IngestorError::Open {
+                        connector: WEBSOCKETS.keyword(),
+                    })?;
+                Some(Connector::Rustls(config))
+            } else {
+                None
+            };
+            let dns = host.dns().change_context(IngestorError::Open {
+                connector: WEBSOCKETS.keyword(),
+            })?;
+            // The host hands the protocol over as the shared value it compiled, and nothing for an
+            // ingestor whose client names no protocol.
+            let signaling_protocol = host
+                .signaling_protocol::<WebsocketsSignalingProtocol>()
                 .change_context(IngestorError::Open {
                     connector: WEBSOCKETS.keyword(),
                 })?;
-            Some(Connector::Rustls(config))
-        } else {
-            None
-        };
-        let dns = host.dns().change_context(IngestorError::Open {
-            connector: WEBSOCKETS.keyword(),
-        })?;
-        // The host hands the protocol over as the shared value it compiled, and nothing for an
-        // ingestor whose client names no protocol.
-        let signaling_protocol = host
-            .signaling_protocol::<WebsocketsSignalingProtocol>()
-            .change_context(IngestorError::Open {
-                connector: WEBSOCKETS.keyword(),
-            })?;
-        Ok(Self {
-            endpoint: plan.endpoint.clone(),
-            dns,
-            connect_timeout: plan.connect_timeout,
-            tls_connector,
-            signaling_protocol,
-            connection: None,
-            pending: handshake::HandshakeFrames::new(plan.handshake_capacity),
-            read_ahead: None,
-            headers: plan.headers.clone(),
-            ping_interval: plan.ping_interval,
-            idle_deadline: plan.idle_deadline,
-            transport_config: plan.transport_config,
-            largest_signaling_message: plan.largest_signaling_message,
-        })
+            Ok(Self {
+                endpoint: plan.endpoint,
+                dns,
+                connect_timeout: plan.connect_timeout,
+                tls_connector,
+                signaling_protocol,
+                connection: None,
+                pending: handshake::HandshakeFrames::new(plan.handshake_capacity),
+                read_ahead: None,
+                headers: plan.headers,
+                ping_interval: plan.ping_interval,
+                idle_deadline: plan.idle_deadline,
+                transport_config: plan.transport_config,
+                largest_signaling_message: plan.largest_signaling_message,
+            })
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -654,7 +669,7 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
             .change_context(IngestorError::Resume {
                 connector: WEBSOCKETS.keyword(),
             })?;
-        let mut failures = Vec::new();
+        let mut failures = FailedAttempts::default();
         let mut connected = None;
         for attempt in budget.attempts(&addresses) {
             nervix_primitives::task::consume_budget().await;
@@ -690,15 +705,15 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
                             }),
                     );
                 }
-                Ok(Err(error)) => failures.push(format!("{}: {error}", attempt.address)),
-                Err(_) => failures.push(format!(
-                    "{}: no WebSocket connection within {:?}",
-                    attempt.address, attempt.budget
-                )),
+                Ok(Err(error)) => failures.push(AttemptFailure::of(attempt.address, error)),
+                Err(_) => failures.push(AttemptFailure::TimedOut {
+                    address: attempt.address,
+                    budget: attempt.budget,
+                }),
             }
         }
         let Some((mut relay, response)) = connected else {
-            return Err(self.unconnected(&budget, failures));
+            return Err(failures.into_report(self.elapsed_opening(&budget)));
         };
         let headers = WebsocketConnection::capture_headers(response.headers());
         if let Some(protocol) = self.signaling_protocol.as_ref() {
@@ -733,8 +748,13 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
                             "offering a WebSocket peer whose signaling handshake failed a Close",
                         );
                     }
-                    return Err(failure.change_context(IngestorError::Resume {
+                    let resume = IngestorError::Resume {
                         connector: WEBSOCKETS.keyword(),
+                    };
+                    let answer = ServerAnswer::of_signaling(failure.current_context());
+                    return Err(failure.change_context(match answer {
+                        Some(answer) => answer.failure_of(resume),
+                        None => resume,
                     }));
                 }
             }
@@ -870,7 +890,8 @@ impl BrokerIngestorConnector for WebsocketsConnectionIngestor {
 mod tests {
     use std::{net::IpAddr, time::Duration};
 
-    use nervix_connector::HostServiceError;
+    use error_stack::FrameKind;
+    use nervix_connector::{HostServiceError, NoIngestHeaders};
     use nervix_connector_fake::FakeIngestorHost;
     use nervix_dns::{DnsConfiguration, NameServers};
     use nervix_primitives::net::TcpListener;
@@ -910,7 +931,7 @@ mod tests {
             WebsocketsConnectionIngestorPlan::new(entries, WebsocketsUpgradeHeaders::default())
                 .assured("the endpoint and deadline are valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let failure = timeout(Duration::from_secs(10), ingestor.resume(&host))
@@ -984,7 +1005,7 @@ mod tests {
         let plan =
             WebsocketsConnectionIngestorPlan::new(entries, WebsocketsUpgradeHeaders::default())
                 .assured("a plan reads no file");
-        let failure = WebsocketsConnectionIngestor::open(&plan, &fixture.host(), 0)
+        let failure = WebsocketsConnectionIngestor::open(plan, &fixture.host(), 0)
             .await
             .err()
             .assured("the ingestor cannot add a section it cannot parse to its roots");
@@ -1005,7 +1026,7 @@ mod tests {
             WebsocketsUpgradeHeaders::default(),
         )
         .assured("the endpoint is valid");
-        let failure = WebsocketsConnectionIngestor::open(&plan, &host(), 0)
+        let failure = WebsocketsConnectionIngestor::open(plan, &host(), 0)
             .await
             .err()
             .assured("an ingestor that dials by name needs its node's resolver");
@@ -1035,7 +1056,7 @@ mod tests {
             .with_dns(fixture.resolver)
             .with_signaling_protocol("a protocol this connector does not read")
             .host();
-        let failure = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let failure = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .err()
             .assured("the connector reads only the protocol representation it compiles");
@@ -1072,7 +1093,7 @@ mod tests {
         let plan =
             WebsocketsConnectionIngestorPlan::new(config, headers).assured("the endpoint is valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let server = async {
@@ -1117,7 +1138,7 @@ mod tests {
             .with_dns(fixture.resolver)
             .with_signaling_protocol(signaling)
             .host();
-        let ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         (ingestor, listener)
@@ -1313,6 +1334,26 @@ mod tests {
                 .err()
                 .assured("a peer that never reads cannot answer the Close");
             assert!(format!("{error:#}").contains("close handshake"));
+            let failure = error
+                .downcast_ref::<WebsocketsConnectionIngestorFailure>()
+                .assured("the close keeps its typed failure");
+            assert!(
+                matches!(
+                    failure,
+                    WebsocketsConnectionIngestorFailure::CloseTimeout { budget }
+                        if *budget == WEBSOCKETS_CONTROL_FRAME_BUDGET
+                ),
+                "unexpected close failure: {failure}"
+            );
+            assert!(
+                error.contains::<Elapsed>(),
+                "the timer's expiry stays attached"
+            );
+            assert_eq!(
+                deepest_context(&error),
+                Some(failure.to_string()),
+                "the budget, not the bare expiry, is the deepest cause"
+            );
             assert_eq!(ingestor.pending.len(), usize::from(suspend));
             if suspend {
                 let batch = ingestor
@@ -1383,14 +1424,162 @@ mod tests {
         assert!(ingestor.needs_resume());
     }
 
-    struct DnsFixture {
+    /// The deepest context of `error`: the cause an ingestor's status shows.
+    fn deepest_context<C>(error: &Report<C>) -> Option<String> {
+        let mut deepest = None;
+        for frame in error.frames() {
+            if let FrameKind::Context(context) = frame.kind() {
+                deepest = Some(context.to_string());
+            }
+        }
+        deepest
+    }
+
+    /// An ingestor opened against an endpoint it has not connected to.
+    async fn unconnected() -> (WebsocketsConnectionIngestor, DnsFixture) {
+        let fixture = DnsFixture::start().await;
+        let plan = WebsocketsConnectionIngestorPlan::new(
+            endpoint("ws://websocket.nervix.test/events".to_string()),
+            WebsocketsUpgradeHeaders::default(),
+        )
+        .assured("the endpoint is valid");
+        let ingestor = WebsocketsConnectionIngestor::open(plan, &fixture.host(), 0)
+            .await
+            .assured("the ingestor opens");
+        (ingestor, fixture)
+    }
+
+    fn one_message() -> IngestorBatchRequest {
+        IngestorBatchRequest {
+            max_messages: std::num::NonZeroUsize::MIN,
+            batch_timeout: None,
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_ping_the_transport_did_not_take_in_time_names_its_budget_as_the_deepest_cause() {
+        let elapsed = timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .err()
+            .assured("a future that never finishes outlasts no time at all");
+
+        let error = WebsocketsConnectionIngestor::ping_timed_out(elapsed);
+
+        assert!(matches!(
+            error.current_context(),
+            IngestorError::Read { .. }
+        ));
+        assert!(
+            error.contains::<Elapsed>(),
+            "the timer's expiry stays attached"
+        );
+        assert_eq!(
+            deepest_context(&error),
+            Some(format!(
+                "WebSocket ping could not be written within {WEBSOCKETS_CONTROL_FRAME_BUDGET:?}"
+            )),
+            "the budget, not the bare expiry, is the deepest cause"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_read_before_any_connection_asks_the_host_for_a_resume() {
+        let (mut ingestor, _fixture) = unconnected().await;
+
+        let batch = ingestor
+            .next_batch(&host(), one_message(), &IngestorReadCancellation::new())
+            .await
+            .assured("a read without a connection is no failure");
+
+        assert!(
+            matches!(batch, IngestorBatch::ResumeRequired),
+            "the host resumes an ingestor that holds no connection before it reads"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn closing_an_ingestor_without_a_connection_drops_what_it_held() {
+        let (mut ingestor, _fixture) = unconnected().await;
+        let headers = Arc::new(RetainedIngestHeaders::capture(&NoIngestHeaders));
+        ingestor
+            .pending
+            .push_back(WebsocketsConnectionIngestorMessage::new(
+                WebsocketDataFrame::Text("accepted while signaling".to_string()),
+                headers,
+            ));
+
+        ingestor
+            .close()
+            .await
+            .assured("a close without a connection has no handshake to fail");
+
+        assert!(ingestor.pending.is_empty());
+        assert!(ingestor.needs_resume());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_close_whose_transport_failed_keeps_the_drivers_cause() {
+        let (mut ingestor, peer) = connected_pair().await;
+        drop(peer);
+
+        let error = ingestor
+            .close()
+            .await
+            .err()
+            .assured("a peer that is gone cannot finish the close handshake");
+
+        assert!(matches!(
+            error.current_context(),
+            IngestorError::Close { .. }
+        ));
+        assert!(
+            matches!(
+                error.downcast_ref::<WebsocketsConnectionIngestorFailure>(),
+                Some(WebsocketsConnectionIngestorFailure::CloseTransport)
+            ),
+            "unexpected close failure: {error:#}"
+        );
+        assert!(
+            error
+                .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+                .is_some(),
+            "the driver's failure is the cause beneath: {error:#}"
+        );
+        assert!(ingestor.needs_resume());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_read_passes_over_a_pong_to_the_data_frame_after_it() {
+        use futures_util::SinkExt as _;
+
+        let (mut ingestor, mut peer) = connected_pair().await;
+        peer.send(Message::Pong(b"unsolicited".to_vec()))
+            .await
+            .assured("the peer sends a pong");
+        peer.send(Message::Text("after the pong".into()))
+            .await
+            .assured("the peer sends a frame");
+
+        let batch = ingestor
+            .next_batch(&host(), one_message(), &IngestorReadCancellation::new())
+            .await
+            .assured("a pong is no failure");
+
+        let IngestorBatch::Messages(messages) = batch else {
+            panic!("the read returns the data frame after the pong");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload(), b"after the pong");
+    }
+
+    pub(super) struct DnsFixture {
         authority: DnsAuthority,
         resolver: DnsResolver,
         _files: TempDir,
     }
 
     impl DnsFixture {
-        async fn start() -> Self {
+        pub(super) async fn start() -> Self {
             let authority = DnsAuthority::start_on_loopback()
                 .await
                 .assured("a loopback UDP port is available");
@@ -1420,7 +1609,7 @@ mod tests {
             }
         }
 
-        fn answer(&self, addresses: Vec<IpAddr>) {
+        pub(super) fn answer(&self, addresses: Vec<IpAddr>) {
             self.authority.set(
                 "websocket.nervix.test",
                 DnsAnswer::Addresses {
@@ -1432,14 +1621,14 @@ mod tests {
 
         /// The handle of one ingestor on a node whose resolver is this fixture's, with the default
         /// outward TLS policy and no signaling protocol.
-        fn host(&self) -> IngestorHost {
+        pub(super) fn host(&self) -> IngestorHost {
             FakeIngestorHost::default()
                 .with_dns(self.resolver.clone())
                 .host()
         }
     }
 
-    fn endpoint(value: String) -> Vec<ClientConfigEntry> {
+    pub(super) fn endpoint(value: String) -> Vec<ClientConfigEntry> {
         vec![ClientConfigEntry {
             key: "endpoint".to_string(),
             value,
@@ -1515,7 +1704,7 @@ mod tests {
                 .assured("the upgrade response is sent");
             (authority, path)
         });
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
         assert_eq!(
@@ -1588,7 +1777,7 @@ mod tests {
         )
         .assured("the endpoint is valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let (resumed, (offer, upgraded)) = tokio::join!(
@@ -1668,7 +1857,7 @@ mod tests {
             )
             .assured("the endpoint is valid");
             let host = fixture.host();
-            let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+            let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
                 .await
                 .assured("the ingestor opens");
             let (resumed, _) = tokio::join!(
@@ -1731,7 +1920,7 @@ mod tests {
         )
         .assured("the WebSocket endpoint is valid");
         let host = fixture.host();
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor opens");
         let (resumed, _) = tokio::join!(
@@ -1775,7 +1964,7 @@ mod tests {
                 .assured("the WebSocket upgrade succeeds");
             drop(socket);
         });
-        let mut ingestor = WebsocketsConnectionIngestor::open(&plan, &host, 0)
+        let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
         assert_eq!(
@@ -1822,6 +2011,12 @@ mod connection_tests;
 
 #[cfg(test)]
 mod failed_handshake_tests;
+
+#[cfg(test)]
+mod opening_tests;
+
+#[cfg(test)]
+mod outcomes_tests;
 
 #[cfg(test)]
 mod outgoing_tests;

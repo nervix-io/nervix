@@ -249,7 +249,7 @@ fn a_message_its_connector_could_not_decode_is_a_decode_rejection_of_the_connect
 
     let report = error_stack::Report::new(NotANumber).change_context(
         nervix_connector::IngestorError::Decode {
-            connector: "prometheus",
+            connector: ConnectorKind::Prometheus.keyword(),
         },
     );
 
@@ -263,7 +263,7 @@ fn a_message_its_connector_could_not_decode_is_a_decode_rejection_of_the_connect
     assert!(rejection.fields.is_empty());
     assert_eq!(
         rejection.message,
-        "prometheus ingestor could not decode one message it read: the sample value is not a \
+        "PROMETHEUS ingestor could not decode one message it read: the sample value is not a \
          number"
     );
     assert_eq!(rejection.occurred_at, occurred_at());

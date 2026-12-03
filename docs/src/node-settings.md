@@ -567,9 +567,11 @@ The capacity claim is one of three parts of the record Raft commits for every no
 One announcement commits all three under the claim's incarnation rules: an identical announcement
 changes nothing, a newer incarnation replaces the whole record, a different record for an
 incarnation that already has one is refused, departure keeps the last record, and `DROP NODE`
-removes it. Raft records the revision, its log index, that committed each record. The records are
-schedule planning inputs beside members, voters and cordons, so a changed record invalidates a
-captured plan. A record travels in neither gossip nor the join handshake, and its change publishes
+removes it. Raft records the revision, its log index, that committed each record. A change that
+places a unit on a node or moves one from it depends on the node's record, beside its membership, its
+vote, its cordon and the verdict about its run, so a changed record refuses a captured change that
+uses the node, and [no other change](consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on).
+A record travels in neither gossip nor the join handshake, and its change publishes
 no notice.
 
 ### Detected Properties
@@ -674,8 +676,8 @@ restored from an archive keeps its own UUID and key.
 
 ## Cluster Licensing
 
-A cluster starts with the embedded free policy, which disables every capability; the catalog's one
-capability, `licensing.dummy`, is disabled. Licensing never limits base features: it refuses no
+A cluster starts with the embedded free policy, which disables every capability: the catalog's
+`licensing.dummy` and `storage.encryption` are disabled. Licensing never limits base features: it refuses no
 node join, domain creation or restore, so a cluster has only the limits it has without a license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
 describes what a license adds and how to obtain one.
@@ -903,43 +905,60 @@ renders as `none`.
 | `connectivity_reported_by` | string | On a follower: the leader whose observation it shows |
 
 A capability is a feature a license switches on. The typed `capabilities` section lists every
-catalog capability with its `state`, `enabled` or `disabled`, and the text form prints one line
-per capability, such as `capability licensing.dummy: enabled`. The section's `permitted` state and
-its `permitted_until` deadline belong to a capability whose removal has a grace period; no current
-capability has one. A capability the license's decision does not list is disabled, so a cluster
-keeps working with a licensing service that does not know the capability yet. A capability the
-cluster does not know is left out of the section and counts under `conditions not understood`. The
-catalog's only capability, `licensing.dummy`, changes nothing in Nervix:
-the free policy disables it, and a license whose plan enables it shows that a verified decision
-reached the cluster. A follower marks the leader's
-incarnation- and tenure-bound connectivity observation as reported. Connectivity distinguishes
-reachable service, transport outage and non-retryable service refusal, retaining each outage or
-refusal's start and typed cause. Connectivity grants nothing; a failed request renews no deadline.
+catalog capability with its `state`, `enabled`, `disabled` or `permitted`, and the text form prints
+one line per capability, such as `capability licensing.dummy: enabled`. A capability is `permitted`
+while a committed transition keeps it after its removal. Its `permitted_until` is when that grace
+ends, null in the other states, and the text form prints
+`capability storage.encryption: permitted until <deadline>`. This state is the verdict
+`LicensingPolicy::capability` publishes on every node, the one a capability's owner reads without
+parsing a signed document or asking the service. A capability the license's decision does not list
+is disabled, so a cluster keeps working with a licensing service that does not know the capability
+yet. A capability the cluster does not know is left out of the section and counts under
+`conditions not understood`. `licensing.dummy` changes nothing in Nervix: the free policy disables
+it, and a license whose plan enables it shows that a verified decision reached the cluster.
+`storage.encryption` permits Nervix to protect the state it stores, though no storage feature
+reads it yet; the free policy disables it. A follower marks the leader's incarnation- and
+tenure-bound connectivity observation as reported. Connectivity distinguishes reachable service,
+transport outage and non-retryable service refusal, retaining each outage or refusal's start and
+typed cause. Connectivity grants nothing; a failed request renews no deadline.
 A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
-A signed reduction of a cluster quota below existing usage starts a committed grace period at
-receipt. The current catalog declares no cluster quota, so no grace period starts until a
-capability's own limit brings one; licensing never limits nodes or domains. The target quota governs
-new usage immediately. During grace, a replacement may restore usage up to the
-allowance held when the reduction arrived; it cannot expand that allowance. Refresh, restart and
-leader transfer preserve the transition's identity, start and deadline. The next refresh reports
-the committed transition, and a service-signed acknowledgement replaces its copy. Only that
-acknowledgement or a signed administrator extension can move a deadline later. Before acknowledgement,
-the signed offline deadline also bounds the temporary permission.
+A signed decision that removes `storage.encryption` while the conditions in force enable it starts
+a committed grace period at receipt: the capability stays `permitted` until the start plus the
+signed `transition.capability_removal_grace`, and is disabled from that deadline on; a grace of zero
+disables it at once. A decision that takes it away again while it is still under grace starts no
+second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
+reduction of a cluster quota below existing usage starts a committed grace period at receipt the
+same way, with `transition.quota_reduction_grace`. The current catalog declares no cluster quota, so
+no quota grace starts until a capability's own limit brings one; licensing never limits nodes or
+domains. The target quota governs new usage immediately. During grace, a replacement may restore
+usage up to the allowance held when the reduction arrived; it cannot expand that allowance. Refresh,
+restart and leader transfer preserve the transition's identity, start and deadline. The next refresh
+reports the committed transition, and a service-signed acknowledgement replaces its copy. Only that
+acknowledgement or a signed administrator extension can move a deadline later. Before
+acknowledgement, the signed offline deadline also bounds the temporary permission. A lost or late
+notification and an unreachable service take no permission away: a removal applies when its
+decision commits, and its grace starts then.
 The typed `transitions` section has one row per condition a committed transition affects: its
 `transition_id` and `condition`, its `started_at`, signed `deadline` and `effective_until`, the
-quota before and after as `previous_kind` and `target_kind` (`bounded` or `unlimited`) with
-`previous_value` and `target_value` (null for an unlimited quota), its `usage_at_start`, and
-`acknowledged`, a boolean. `issued_at`
-and `received_at` are independent typed decision timestamps; `transitions_active` counts committed
+condition before and after as `previous_kind` and `target_kind`, and `acknowledged`, a boolean. For a
+quota they are `bounded` or `unlimited`, with `previous_value` and `target_value` (null for an
+unlimited quota) and its `usage_at_start`. For a removed capability they are `enabled` and
+`disabled`, and `previous_value`, `target_value` and `usage_at_start` are null. `issued_at` and
+`received_at` are independent typed decision timestamps; `transitions_active` counts committed
 grants that remain active.
 
-An improvement applies immediately and ends grants it makes unnecessary. At a term-end tick or
-release, Nervix targets the embedded free policy and assesses any reduction using the signed grace
-in force. Expired ephemeral activations retain their firm stop and receive no grace. Licensing
-itself drops no domain, removes no member and tears down no existing work.
+An improvement applies immediately and ends grants it makes unnecessary, and a decision that enables
+a capability again ends its grace. At a term-end tick or release, Nervix targets the embedded free
+policy and assesses any reduction or removal using the signed grace in force. A new activation,
+after a release or in place of an expired ephemeral one, starts from the free policy: its first
+decision removes nothing an earlier activation granted, and the earlier activation's grants end with
+it. Expired ephemeral
+activations retain their firm stop and receive no grace: once the stop gate closes, every capability
+is disabled, a grace included. Licensing itself drops no domain, removes no member and tears down no
+existing work.
 [Licensing Metrics](metrics-and-observability.md#licensing-metrics) owns the licensing series and
 [notices](client-session-protocol.md#what-a-session-is-told) describe asynchronous warnings.
 
@@ -1047,9 +1066,8 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-ingest-group-max-rows` | 1024 | Decoded rows that close an ingest group |
 | `--runtime-ingest-group-idle-flush` | 5ms | Idle deadline of a partial ingest group |
 | `--runtime-unacknowledged-poll-batch` | 1 | Messages requested per unacknowledged broker poll |
-| `--runtime-ingestor-error-retry` | 100ms | Delay after a transient ingestor error |
-| `--runtime-reconnect-initial` | 250ms | Initial reconnect delay for host-owned retry |
-| `--runtime-reconnect-max` | 30s | Maximum reconnect delay for host-owned retry |
+| `--runtime-reconnect-initial` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
+| `--runtime-reconnect-max` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
 | `--runtime-replication-poll` | 1s | Cadence of state replication polls |
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
@@ -1201,11 +1219,9 @@ worker. Data, extension and bulk divide the remaining CPU count as evenly as pos
 order, after honoring explicit requests. Each retains at least one place on small nodes, so the
 CPU admission total is at most the larger of CPU count and five. These are admission capacities;
 they do not promise an idle physical core. A stuck extension cannot take a data or control place.
-Consensus storage defaults to one worker; filesystem and connector storage each default to two.
 
 For each class, `--execution-<class>-workers` overrides its workers. Class names are
-`control-cpu`, `credentials-cpu`, `data-cpu`, `extension-cpu`, `bulk-cpu`, `consensus-storage`,
-`filesystem-storage`, and `connector-storage`. A class's workers are all its admission: a job that
+`control-cpu`, `credentials-cpu`, `data-cpu`, `extension-cpu` and `bulk-cpu`. A job that
 finds every worker busy waits for one in the order it asked, and no setting bounds how many jobs
 wait. Counts must be positive and representable by the admission primitive; explicit CPU
 over-allocation is refused.
@@ -1257,13 +1273,25 @@ caches, 683 MiB in total. These are ceilings, not eagerly allocated buffers; gra
 and thread stacks need additional headroom. Explicit totals that exceed known memory refuse
 startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the totals scale with memory.
 
-The native process uses `--runtime-worker-threads` (default: resolved CPU count, or one),
-`--runtime-max-blocking-threads` (at least all executor workers, retaining a default floor of 512
-for registered external and standard I/O work), and `--runtime-thread-stack-size` (8 MiB).
-Runtime workers cannot exceed the CPU claim. Blocking capacity must hold every executor worker;
-the combined thread count and its stack-size product must be addressable. Stack size must be positive, addressable and
-no larger than known memory. Keeping the stack and external-work allowance preserves existing
-engine and driver requirements; executor CPU admission supplies the compute bound.
+The native process uses `--runtime-worker-threads` (default: resolved CPU count, or one) and
+`--runtime-thread-stack-size` (default: 8 MiB). Runtime workers cannot exceed the CPU claim.
+Stack size must be positive, addressable and no larger than known memory. Both the combined
+thread count and that count times the stack size must be addressable.
+
+`--execution-connector-blocking-permits` limits concurrent synchronous connector calls across
+the node. Nervix takes the largest of 256, CPU admission plus three places, and the explicit
+connector limit if supplied. Twice that value is the blocking-thread ceiling. The connector
+limit defaults to half that ceiling. An explicit connector limit stays exact and increases the
+ceiling when necessary. A limit must be positive and fit the semaphore. At eight CPU jobs the
+defaults are 512 threads and 256 permits. Setting 400 permits gives a ceiling of 800.
+
+The ceiling includes protected space for all admitted CPU jobs and one ordered consensus job.
+The remaining threads are shared by connector calls and plain file and database calls. Even
+when every connector permit is taken, connector calls leave at least two shared positions for
+ordinary I/O. A node started inside another application sizes its own blocking pools from those
+same settings. The caller's runtime supplies its async workers. Each task that submits plain I/O
+awaits that job before submitting the next. Startup logs and `DESCRIBE CLUSTER` show the resolved
+ceiling and permit count.
 
 With known memory, omitted high and low watermarks default to 7/8 and 3/4 of memory. An explicit
 pair keeps its exact values, including deliberately early pause thresholds. A pair must be supplied
@@ -1474,7 +1502,7 @@ describes, defaults included.
 | `--otel-trace-sample-ratio`, `--otel-trace-export-timeout`, `--otel-trace-export-interval`, `--otel-trace-queue-capacity`, `--otel-trace-export-batch-spans` | node capability | trace export |
 | `--web-console-request-timeout`, `--web-console-connect-timeout`, `--web-console-retry-backoff`, `--web-console-retry-max-backoff`, `--web-console-restoration-backoff`, `--web-console-restore-frame-capacity` | node capability | [web console pacing](#web-console-pacing) |
 | `--cpu-count`, `--memory-limit`, `--node-detection-timeout` | node capability | capacity |
-| `--execution-*`, `--runtime-worker-threads`, `--runtime-max-blocking-threads`, `--runtime-thread-stack-size` | node capability | execution |
+| `--execution-*`, `--runtime-worker-threads`, `--runtime-thread-stack-size` | node capability | execution |
 | `--client-producer-node-bytes`, `--client-consumer-node-bytes` | node capability | client admission |
 | `--control-plane-*` | node capability | local maintenance and recovery |
 | `--session-*` | node capability | session verification, queues and observations |
@@ -1509,7 +1537,7 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--wasm-memory-guard-bytes` | 32 MiB on 64-bit hosts; 64 KiB on 32-bit hosts | unmapped guard region on each side of every guest memory; compiled guest code skips the bounds check of an access whose static offset falls inside it |
 | `--wasm-memory-growth-reservation-bytes` | 2 GiB on 64-bit hosts; 1 MiB on 32-bit hosts | extra address space a guest memory reserves to grow into when it is larger than its reservation or moves to grow past it |
 | `--udf-watchdog` | 5 s | positive; each call of a compiled Roto UDF that returns later fails its whole batch |
-| `--connector-retry-multiplier` | 2 | positive multiplier applied between reconnect attempts |
+| `--connector-retry-multiplier` | 2 | positive multiplier applied to the wait of a retry cadence after each failure |
 | `--connector-retry-jitter-percent` | 0 | 0 through 100 percent added to the next multiplied delay, within the declared cap |
 | `--kafka-domain-assignment-retry` | 100 ms | positive retry cadence while a domain-offset assignment is unavailable |
 | `--partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
@@ -1543,6 +1571,22 @@ The WebAssembly proposals a guest may use are a fixed part of the guest contract
 every node enables exactly the set [WASM Processor Guests](wasm-processor-guests.md#webassembly-features)
 lists, and keeps relaxed SIMD at the node's native results, whatever its Wasmtime version enables by
 default.
+
+Every other Wasmtime option that has an effect in Nervix's build is a fixed contract as well, set
+explicitly so that a Wasmtime upgrade cannot change it. None is a setting:
+
+| Engine behavior | Fixed value |
+| --- | --- |
+| Instance allocation | On demand: each branch allocates its own memory, table and call stacks, with no pool whose slots could run out |
+| Memory relocation | Allowed: a guest memory that outgrows its reservation moves, so a zero `--wasm-memory-reservation-bytes` still grows to `MAX MEMORY` |
+| Memory initialization | Copy-on-write from the module's image, where the platform supports it, so a branch holds only the pages it writes; a module with sparse data gets an image for up to 16 MiB of initialized memory |
+| Table initialization | Lazy: a slot is filled when it is first used |
+| Call stacks | Mapped fresh for a branch and never zeroed again |
+| Out-of-bounds accesses | Caught as faults in the guard region and raised as traps |
+| Trap backtrace | The innermost 20 guest frames with their module offsets; debug information in a module and the `WASMTIME_BACKTRACE_DETAILS` environment variable are ignored |
+| Bits of a computed NaN | The node's processor's, as [Floating-Point NaN Bits](wasm-processor-guests.md#floating-point-nan-bits) states |
+| Fuel of each instruction | The units [Execution Limits](wasm-processor-guests.md#execution-limits) defines |
+| Compilation | Cranelift with its backtracking register allocator, without inlining or branch hints, with native unwind information and symbols and without native debug information |
 
 `--udf-watchdog` is checked when a Roto UDF call returns: a call that took longer fails its whole
 batch, and each node judges the calls it runs by its own value. It cannot interrupt native code
@@ -1871,13 +1915,11 @@ disclosing secrets. Connector-specific values remain in their owning manual and
 
 ## Verification Boundary
 
-The executor's connector-storage capacity is `Setting<ConnectorStorageWorkers>` with class
-`NodeCapabilities` inside `WorkerCounts`. Its one default is two workers. The semantic value is
-nonzero, and both an explicit local claim and the default are checked against the primitive's
-maximum permit representation before pool construction. Startup resolves it through the local
-executor configuration, and the executor snapshot and worker metrics expose the running value.
-The execution settings resolve it with the detected node capacities before construction.
-Filesystem and consensus retain independent admission while a connector call holds its worker.
+The executor's `BlockingCapacity` owns `Setting<ConnectorBlockingPermits>` with class
+`NodeCapabilities`. Startup resolves it with the detected CPU capacity before constructing the
+runtime. Both explicit and derived limits are checked against the primitive's maximum permit
+representation. Verification checks both the reported configuration and that the consensus lane
+and plain I/O can progress when a connector permit is held.
 
 The interconnect's bulk receive window is `Setting<BulkReceiveWindow>` with class
 `NodeCapabilities` inside `PeerReceiveSettings`, resolved against the supplied executor before

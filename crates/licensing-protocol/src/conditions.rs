@@ -96,8 +96,12 @@ pub enum ConditionKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConditionShape {
-    /// A cluster usage condition a license enables or disables.
-    Capability,
+    /// A cluster usage condition a license enables or disables. `affects_existing` says whether
+    /// removing it while it is enabled affects existing use, which decides whether a transition
+    /// keeps it permitted for the capability removal grace.
+    Capability {
+        affects_existing: bool,
+    },
     Quota {
         scope: Scope,
         affects_existing: bool,
@@ -119,7 +123,7 @@ pub struct ConditionDefinition {
 impl ConditionDefinition {
     pub const fn kind(self) -> ConditionKind {
         match self.shape {
-            ConditionShape::Capability => ConditionKind::Capability,
+            ConditionShape::Capability { .. } => ConditionKind::Capability,
             ConditionShape::Quota { .. } => ConditionKind::Quota,
             ConditionShape::Duration { .. } => ConditionKind::Duration,
             ConditionShape::Policy => ConditionKind::Policy,
@@ -129,7 +133,7 @@ impl ConditionDefinition {
 
     pub const fn scope(self) -> Scope {
         match self.shape {
-            ConditionShape::Capability => Scope::Cluster,
+            ConditionShape::Capability { .. } => Scope::Cluster,
             ConditionShape::Quota { scope, .. } => scope,
             _ => Scope::Organization,
         }
@@ -137,6 +141,8 @@ impl ConditionDefinition {
 }
 
 pub const LICENSING_DUMMY: &str = nervix_licensing_vocabulary::CapabilityName::Dummy.as_str();
+pub const STORAGE_ENCRYPTION: &str =
+    nervix_licensing_vocabulary::CapabilityName::StorageEncryption.as_str();
 pub const PERSISTENT_ACTIVATIONS: &str = "license.activations.persistent";
 pub const EPHEMERAL_ACTIVATIONS: &str = "license.activations.ephemeral";
 pub const ACTIVATION_KINDS: &str = "activation.kinds";
@@ -154,8 +160,18 @@ pub const QUOTA_GRACE: &str = "transition.quota_reduction_grace";
 pub const CATALOG: &[ConditionDefinition] = &[
     ConditionDefinition {
         name: LICENSING_DUMMY,
-        shape: ConditionShape::Capability,
+        shape: ConditionShape::Capability {
+            affects_existing: false,
+        },
         owner: "none: it changes nothing, and DESCRIBE LICENSE shows its state",
+    },
+    ConditionDefinition {
+        name: STORAGE_ENCRYPTION,
+        shape: ConditionShape::Capability {
+            affects_existing: true,
+        },
+        owner: "storage encryption, through the published licensing policy's verdict; no state \
+                owner reads it yet, and DESCRIBE LICENSE shows its state",
     },
     ConditionDefinition {
         name: PERSISTENT_ACTIVATIONS,
@@ -245,7 +261,7 @@ pub struct Catalog;
 
 impl Catalog {
     pub fn definition(name: &str) -> Option<ConditionDefinition> {
-        // Exactly eleven fixed protocol declarations, independent of graph/organization size.
+        // Exactly twelve fixed protocol declarations, independent of graph/organization size.
         CATALOG.iter().find(|entry| entry.name == name).copied()
     }
 
@@ -334,7 +350,7 @@ impl Catalog {
             let present = match definition.shape {
                 // A capability a document does not list is disabled, so a cluster and a service
                 // built from different catalogs agree on it: completeness never requires one.
-                ConditionShape::Capability => continue,
+                ConditionShape::Capability { .. } => continue,
                 ConditionShape::Quota {
                     scope: Scope::Cluster,
                     ..
@@ -434,7 +450,7 @@ impl FreePolicy {
         let mut quotas = BTreeMap::new();
         for definition in CATALOG {
             match definition.shape {
-                ConditionShape::Capability => {
+                ConditionShape::Capability { .. } => {
                     capabilities.insert(
                         definition.name.to_owned(),
                         ConditionValue::Known(Capability::Disabled),

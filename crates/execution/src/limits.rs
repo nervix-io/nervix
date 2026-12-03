@@ -3,11 +3,10 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use error_stack::Report;
-use meticulous::OptionExt as _;
-use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
-use nervix_primitives::sync::Semaphore;
 use thiserror::Error;
 use ubyte::ByteUnit;
+
+use crate::BlockingCapacity;
 
 /// Working memory for one command's normalized state records and the database journal beside it.
 #[cfg_attr(
@@ -101,20 +100,6 @@ pub enum CpuClass {
     Bulk,
 }
 
-/// A bounded share of admission onto the blocking pool for synchronous storage and connector I/O.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StorageClass {
-    /// Consensus storage, admitted one job at a time. Admission is granted in the order it was
-    /// requested and the next job cannot start until the previous one exits, so appends, deletions
-    /// and applied positions reach the durable barrier in the order they were admitted.
-    Consensus,
-    /// Every other synchronous filesystem and database operation.
-    Filesystem,
-    /// Blocking connector control I/O. A driver may retain a call after its caller stops waiting,
-    /// so these jobs never take filesystem or consensus worker permits.
-    Connector,
-}
-
 /// A reserved transient-memory budget. A class cannot borrow beyond its own ceiling, so a
 /// saturated relay or bulk transfer leaves management and command capacity untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,7 +110,10 @@ pub enum MemoryClass {
     Commands,
     Relay,
     /// Transient decoded materialized snapshots. Independent admission lets their readers
-    /// evaluate and dispatch through the relay pool while the source columns stay charged.
+    /// evaluate and dispatch through the relay pool while the source columns stay charged. What a
+    /// state inspection keeps from one page to the next, such as its census of a moving partition, is
+    /// charged here too: an operation takes this class first, so the inspection keeps it while it
+    /// waits for the memory its pages take.
     StateRead,
     /// Optional retained materialized-source views. This pool has the relay pool's capacity but
     /// independent admission, so a cached view cannot hold up live relay work. Retention never
@@ -162,42 +150,19 @@ impl MemoryClass {
     }
 }
 
-/// The class one worker pool admits. Its kind also selects the simulation execution strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WorkerClassName {
-    Cpu(CpuClass),
-    Storage(StorageClass),
-}
-
-impl WorkerClassName {
+impl CpuClass {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Cpu(CpuClass::Control) => "control_cpu",
-            Self::Cpu(CpuClass::Credentials) => "credentials_cpu",
-            Self::Cpu(CpuClass::Data) => "data_cpu",
-            Self::Cpu(CpuClass::Extension) => "extension_cpu",
-            Self::Cpu(CpuClass::Bulk) => "bulk_cpu",
-            Self::Storage(StorageClass::Consensus) => "consensus_storage",
-            Self::Storage(StorageClass::Filesystem) => "filesystem_storage",
-            Self::Storage(StorageClass::Connector) => "connector_storage",
+            Self::Control => "control_cpu",
+            Self::Credentials => "credentials_cpu",
+            Self::Data => "data_cpu",
+            Self::Extension => "extension_cpu",
+            Self::Bulk => "bulk_cpu",
         }
     }
 }
 
-impl From<CpuClass> for WorkerClassName {
-    fn from(class: CpuClass) -> Self {
-        Self::Cpu(class)
-    }
-}
-
-impl From<StorageClass> for WorkerClassName {
-    fn from(class: StorageClass) -> Self {
-        Self::Storage(class)
-    }
-}
-
-/// How many jobs each class may have running at once. A job that finds every worker of its class
-/// busy waits for one, and nothing bounds how many jobs wait.
+/// CPU admission counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerCounts {
     pub control_cpu: NonZeroUsize,
@@ -205,51 +170,32 @@ pub struct WorkerCounts {
     pub data_cpu: NonZeroUsize,
     pub extension_cpu: NonZeroUsize,
     pub bulk_cpu: NonZeroUsize,
-    pub consensus_storage: NonZeroUsize,
-    pub filesystem_storage: NonZeroUsize,
-    pub connector_storage: Setting<ConnectorStorageWorkers>,
+}
+
+impl WorkerCounts {
+    pub(crate) fn cpu_total(self) -> Option<usize> {
+        let Self {
+            control_cpu,
+            credentials_cpu,
+            data_cpu,
+            extension_cpu,
+            bulk_cpu,
+        } = self;
+        [
+            control_cpu,
+            credentials_cpu,
+            data_cpu,
+            extension_cpu,
+            bulk_cpu,
+        ]
+        .into_iter()
+        .try_fold(0_usize, |total, count| total.checked_add(count.get()))
+    }
 }
 
 impl Default for WorkerCounts {
     fn default() -> Self {
         crate::settings::default_config().workers
-    }
-}
-
-/// Node-local capacity for synchronous connector control I/O.
-pub struct ConnectorStorageWorkers;
-
-impl SettingDefinition for ConnectorStorageWorkers {
-    type Class = NodeCapabilities;
-    type Value = NonZeroUsize;
-    type Context = ();
-    type Error = ExecutionConfigError;
-
-    const NAME: &'static str = "execution-connector-storage-workers";
-    const DERIVATION: Option<&'static str> = None;
-
-    fn default_value(_: &()) -> NonZeroUsize {
-        NonZeroUsize::new(2).verified("two connector workers are nonzero")
-    }
-
-    fn validate(value: &NonZeroUsize, _: &()) -> Result<(), Report<ExecutionConfigError>> {
-        if value.get() > Semaphore::MAX_PERMITS {
-            return Err(Report::new(ExecutionConfigError::WorkerCountTooLarge {
-                class: WorkerClassName::Storage(StorageClass::Connector).as_str(),
-                workers: value.get(),
-                maximum: Semaphore::MAX_PERMITS,
-            }));
-        }
-        Ok(())
-    }
-}
-
-impl ConnectorStorageWorkers {
-    /// Resolve the default or a local capacity claim through the same validation boundary.
-    pub fn resolve(
-        value: Option<NonZeroUsize>,
-    ) -> Result<Setting<Self>, Report<ExecutionConfigError>> {
-        Setting::resolve(value, &())
     }
 }
 
@@ -419,6 +365,7 @@ impl OperationLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
     pub workers: WorkerCounts,
+    pub connector_blocking_permits: Option<NonZeroUsize>,
     pub budgets: MemoryBudgets,
     pub limits: OperationLimits,
 }
@@ -433,6 +380,7 @@ impl Default for ExecutionConfig {
 /// narrowed to the width a permit count is expressed in.
 pub(crate) struct ValidatedConfig {
     pub(crate) workers: WorkerCounts,
+    pub(crate) blocking: BlockingCapacity,
     pub(crate) budgets: ValidatedBudgets,
     pub(crate) limits: OperationLimits,
 }
@@ -454,6 +402,17 @@ pub(crate) struct ValidatedBudgets {
 /// contradiction by waiting forever for a budget that cannot hold it.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ExecutionConfigError {
+    #[error("the resolved blocking-thread ceiling cannot be represented on this host")]
+    UnaddressableBlockingThreads,
+    #[error(
+        "execution-connector-blocking-permits ({permits}) exceeds the primitive's {maximum} \
+         permits"
+    )]
+    ConnectorPermitsTooLarge { permits: usize, maximum: usize },
+    #[error("the protected blocking runtime could not start")]
+    StartBlockingRuntime,
+    #[error("the executor and protected runtime were resolved from different node settings")]
+    BlockingCapacityMismatch,
     #[error("the execution memory budgets of {budgets} exceed node memory {memory}")]
     MemoryBudgetExceeded { budgets: ByteUnit, memory: ByteUnit },
     #[error("CPU count {cpus} cannot be represented on this host")]
@@ -604,6 +563,7 @@ impl ExecutionConfig {
         };
         Ok(ValidatedConfig {
             workers: self.workers,
+            blocking: BlockingCapacity::resolve(self.workers, self.connector_blocking_permits)?,
             budgets: ValidatedBudgets {
                 intake: permits(
                     MemoryClass::Intake.as_str(),

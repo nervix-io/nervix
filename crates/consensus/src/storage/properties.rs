@@ -177,7 +177,7 @@ fn bolero_consensus_state_records_recover_every_stored_value() {
 
 /// The tag every keyed state-machine record family's keys begin with, in the order recovery loads
 /// them.
-const RECORD_TAGS: [u8; 25] = *b"sdaucvronfCgxItPphijyklqe";
+const RECORD_TAGS: [u8; 26] = *b"sUdaucvronfCgxItPphijyklqe";
 
 impl StateKeyspace {
     /// Every record the state-machine keyspace holds, keyed by its raw key.
@@ -299,10 +299,15 @@ fn is_invalid_storage(error: &io::Error) -> bool {
 
 /// The facts the readers of a recovered state rely on without checking them again: every record
 /// that names its own key names the key it is stored under, a schedule keys each entry by the node
-/// it places, and every upload holds a version of its own.
+/// it places, every unit is a unit of a node its domain's Models schedule, and every upload holds a
+/// version of its own.
 fn assert_readers_can_rely_on(state: &StateMachineData) {
-    for (domain, schedule) in state.schedule.domains.iter() {
+    for (domain, schedule) in state.schedule.schedules() {
         assert_eq!(&schedule.domain, domain);
+        for (unit, _) in state.schedule.units(domain) {
+            assert!(schedule.nodes.contains_key(&unit.node));
+            assert!(unit.node.kind.is_schedulable());
+        }
         for (node, scheduled) in &schedule.nodes {
             assert_eq!(node, &scheduled.identity());
         }
@@ -579,17 +584,52 @@ fn recovery_refuses_a_schedule_entry_keyed_by_another_node() {
         schema,
         nervix_models::SchemaFingerprint::from_digest([1; 32]),
     );
-    let mut schedule = nervix_models::DomainSchedule::new(domain.clone(), [], Vec::new());
-    schedule.nodes.insert(
+    let mut scheduled = nervix_models::ScheduledDomain::new(domain.clone(), [], Vec::new());
+    scheduled.schedule.nodes.insert(
         nervix_models::NodeRef::new(
             nervix_models::ModelKind::Relay,
             fixture_name::<nervix_models::ModelName>("readings"),
         ),
         node,
     );
-    state.schedule.domains.insert(domain, schedule);
+    state.schedule_domain(&domain, Some(&scheduled));
 
     let error = recover_damaged(&state, |_| {}).expect_err("a relay key holds a schema entry");
+
+    assert!(is_invalid_storage(&error), "{error:?}");
+}
+
+#[test]
+fn recovery_refuses_a_unit_its_models_do_not_schedule() {
+    let mut arbitrary = Arbitrary::new(&[], Domain::Vocabulary);
+    let mut state = StateMachineData::default();
+    let seeded = crate::apply_consensus_command(
+        &mut state,
+        &crate::ConsensusCommand::SeedClusterParameters {
+            values: Box::default(),
+        },
+    );
+    assert_eq!(seeded.response, crate::ConsensusResponse::Applied);
+    let domain: DomainName = fixture_name("stored");
+    let relay = arbitrary
+        .model_of(nervix_arbitrary::ModelVariant::Relay)
+        .try_map_resource_versions(|_, _| Ok::<_, ()>(1_u64))
+        .assured("a relay binds no resource version");
+    let node = nervix_models::NodeSchedule::new(
+        relay,
+        nervix_models::SchemaFingerprint::from_digest([1; 32]),
+    );
+    let scheduled = nervix_models::ScheduledDomain::new(domain.clone(), [node], Vec::new());
+    state.schedule_domain(&domain, Some(&scheduled));
+    let recovered = recover_damaged(&state, |_| {})
+        .assured("the Models and the unit they schedule recover together");
+    assert_eq!(recovered.schedule, state.schedule);
+
+    let error = recover_damaged(&state, |records| {
+        let key = only_key_under(records, b's');
+        records.remove(&key);
+    })
+    .expect_err("no Models schedule the stored unit");
 
     assert!(is_invalid_storage(&error), "{error:?}");
 }

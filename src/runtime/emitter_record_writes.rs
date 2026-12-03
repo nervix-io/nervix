@@ -20,20 +20,21 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::collections::BTreeMap;
-
 use nervix_connector::{
     EmitterHttpRequest, EmitterRecord, EmitterRecordId, EmitterRecordPosition, EmitterRowRequest,
     PerRecordOutcome, PreparedRowRequest, RecordEnvelope, RejectedEmitterMember,
     RowRequestPreparation,
 };
 
-use super::{emitter_batch_packing::BatchEnvelope, *};
+use super::{
+    emitter_envelope::BatchEnvelope,
+    internal_batch_payloads::{
+        AttemptAnswers, InvalidPayloadAnswer, PayloadObservation, PreparedContent,
+        RetainedPayloads, WrittenPayloads,
+    },
+    *,
+};
 use crate::metrics::{EmitterInteractionMetrics, EmitterWork, EmitterWorkKind};
-
-/// The guarantee every lookup of an answered record relies on.
-const CHECKED_RECORD: &str =
-    "CheckedAnswers::check admits only records this write handed over, each answered once";
 
 /// A record emitter's answers for one write, checked against the records the write handed over.
 struct CheckedAnswers {
@@ -53,12 +54,23 @@ impl CheckedAnswers {
         records: usize,
     ) -> EmitterRuntimeResult<Self> {
         let parts = outcome.into_parts();
-        let mut answered = vec![false; records];
+        let mut answers = AttemptAnswers::new(records);
+        let report = |problem| {
+            let context = match problem {
+                InvalidPayloadAnswer::Unknown { record } => {
+                    EmitterRuntimeError::UnknownEmitterRecord { record, records }
+                }
+                InvalidPayloadAnswer::Repeated { record } => {
+                    EmitterRuntimeError::EmitterRecordAnsweredTwice { record }
+                }
+            };
+            Report::new(context)
+        };
         for record in &parts.delivered {
-            Self::record_answer(&mut answered, *record)?;
+            answers.record(record.index()).map_err(report)?;
         }
-        for rejected in &parts.rejected {
-            Self::record_answer(&mut answered, rejected.id)?;
+        for member in &parts.rejected {
+            answers.record(member.id.index()).map_err(report)?;
         }
         let answered_records = parts
             .delivered
@@ -83,25 +95,6 @@ impl CheckedAnswers {
             rejected: parts.rejected,
             unresolved,
         })
-    }
-
-    fn record_answer(answered: &mut [bool], record: EmitterRecordId) -> EmitterRuntimeResult<()> {
-        let records = answered.len();
-        let Some(slot) = answered.get_mut(record.index()) else {
-            return Err(Report::new(EmitterRuntimeError::UnknownEmitterRecord {
-                record: record.index(),
-                records,
-            }));
-        };
-        if *slot {
-            return Err(Report::new(
-                EmitterRuntimeError::EmitterRecordAnsweredTwice {
-                    record: record.index(),
-                },
-            ));
-        }
-        *slot = true;
-        Ok(())
     }
 }
 
@@ -166,34 +159,6 @@ impl RowAnswers {
     }
 }
 
-/// What a prepared payload hands its emitter on every attempt, prepared once and written unchanged.
-pub(super) trait PreparedContent {
-    /// The value one write hands the emitter for the payload.
-    type Written;
-
-    /// Content bytes retained for another write, before driver framing or compression.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "payload ownership transitions read the retained content length without \
-                      allocation or synchronization"
-        )
-    )]
-    fn prepared_bytes(&self) -> usize;
-
-    /// The value the write hands the emitter for this payload under `record`. The emitter takes its own
-    /// copy, so the payload stays retained until an answer resolves it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the external write outcome converts into the connector-owned prepared \
-                      payload representation"
-        )
-    )]
-    fn written(&self, record: EmitterRecordId, occurred_at: Timestamp) -> Self::Written;
-}
-
 /// A payload for a record emitter, carrying one row or, with `BATCH`, one packed candidate: the
 /// envelope every member shares, which every attempt writes unchanged, and exactly the bytes the
 /// connector prepared from the codec output.
@@ -221,7 +186,8 @@ impl PreparedContent for EncodedPayload {
                       payload representation"
         )
     )]
-    fn written(&self, record: EmitterRecordId, occurred_at: Timestamp) -> EmitterRecord {
+    fn written(&self, index: usize, occurred_at: Timestamp) -> EmitterRecord {
+        let record = EmitterRecordId::new(index);
         // A record carries its writes in the one form its entity's header model declares.
         let emitter_record = match &self.envelope.headers {
             EmitterHeaders::Text(headers) => EmitterRecord::new(
@@ -278,7 +244,8 @@ impl PreparedContent for PreparedHttpRequest {
                       payload representation"
         )
     )]
-    fn written(&self, record: EmitterRecordId, occurred_at: Timestamp) -> EmitterHttpRequest {
+    fn written(&self, index: usize, occurred_at: Timestamp) -> EmitterHttpRequest {
+        let record = EmitterRecordId::new(index);
         EmitterHttpRequest {
             id: record,
             method: self.fields.method.clone(),
@@ -312,7 +279,8 @@ impl PreparedContent for RowRequestBody {
                       payload representation"
         )
     )]
-    fn written(&self, record: EmitterRecordId, occurred_at: Timestamp) -> EmitterRowRequest {
+    fn written(&self, index: usize, occurred_at: Timestamp) -> EmitterRowRequest {
+        let record = EmitterRecordId::new(index);
         EmitterRowRequest {
             id: record,
             body: self.body.clone(),
@@ -459,234 +427,57 @@ impl CheckedPreparation {
     }
 }
 
-/// A payload prepared for an emitter, retained with everything it is written with until the emitter
-/// answers for it.
-#[derive(Debug)]
-pub(super) struct PreparedPayload<Content> {
-    /// The source rows the payload carries, in packing order. A payload always carries one.
-    pub(super) members: Vec<EmitterRecordPosition>,
-    /// The execution time of the batch the first member came from, which the emitter reports the
-    /// payload's rejection with. Each member's own replaces it when the rejection is routed.
-    pub(super) occurred_at: Timestamp,
-    /// What every attempt hands the emitter for the payload.
-    pub(super) content: Content,
-}
-
-impl<Content: PreparedContent> PreparedPayload<Content> {
-    fn observe_retained(&self, work: &mut EmitterWork) {
-        work.add(EmitterWorkKind::Prepared, self.members.len().arch_into());
-        work.add(EmitterWorkKind::Payloads, 1);
-        work.add(
-            EmitterWorkKind::Bytes,
-            self.content.prepared_bytes().arch_into(),
-        );
+impl PayloadObservation for EmitterWork {
+    fn scope(&self) -> Self {
+        EmitterWork::scope(self)
     }
 
-    fn observe_released(&self, work: &mut EmitterWork) {
-        work.remove(EmitterWorkKind::Prepared, self.members.len().arch_into());
-        work.remove(EmitterWorkKind::Payloads, 1);
-        work.remove(
-            EmitterWorkKind::Bytes,
-            self.content.prepared_bytes().arch_into(),
-        );
+    fn clear(&mut self) {
+        EmitterWork::clear(self);
     }
 
-    fn first_member(&self) -> EmitterRecordPosition {
-        *self
-            .members
-            .first()
-            .assured("a payload is prepared only from a candidate with at least one member")
+    #[inline]
+    fn retained(&mut self, members: u64, bytes: u64) {
+        self.add(EmitterWorkKind::Prepared, members);
+        self.add(EmitterWorkKind::Payloads, 1);
+        self.add(EmitterWorkKind::Bytes, bytes);
     }
 
-    /// The value one write hands the emitter for this payload.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the external write outcome converts into the connector-owned prepared \
-                      payload representation"
-        )
-    )]
-    fn written(&self, record: EmitterRecordId) -> Content::Written {
-        self.content.written(record, self.occurred_at)
+    #[inline]
+    fn released(&mut self, members: u64, bytes: u64) {
+        self.remove(EmitterWorkKind::Prepared, members);
+        self.remove(EmitterWorkKind::Payloads, 1);
+        self.remove(EmitterWorkKind::Bytes, bytes);
+    }
+
+    fn in_flight(&mut self, members: u64) {
+        self.set(EmitterWorkKind::InFlight, members);
     }
 }
 
-/// The payloads prepared for an emitter and not yet answered for, in packing order.
-///
-/// Payloads are keyed by their first member. No two payloads share a member, and every member of a
-/// payload follows the members of the payloads packed before it, so their first members order them
-/// the way they were packed. A retry therefore writes the retained payloads in their own order and
-/// before any payload packed after them.
-#[derive(Debug)]
-pub(super) struct PreparedPayloads<Content> {
-    retained: BTreeMap<EmitterRecordPosition, PreparedPayload<Content>>,
-    /// Production stores retain their task's metric handle; pure harness stores need no observer.
-    observations: Option<EmitterWork>,
-}
+/// The shared prepared store with the emitter's observation handle.
+pub(super) type PreparedPayloads<Content> = RetainedPayloads<Content, EmitterWork>;
 
-impl<Content> Default for PreparedPayloads<Content> {
-    fn default() -> Self {
-        Self {
-            retained: BTreeMap::new(),
-            observations: None,
-        }
-    }
-}
-
-/// The values one write hands an emitter for the retained payloads, and which payload each carries.
-pub(super) struct PreparedWrite<Written> {
-    pub(super) records: Vec<Written>,
-    pub(super) payloads: WrittenPayloads,
-}
-
-/// The payload each record of one write carries, by the record's identity.
-pub(super) struct WrittenPayloads {
-    first_members: Vec<EmitterRecordPosition>,
-    /// This write owns its in-flight contribution through answers, errors and cancellation.
-    _in_flight: Option<EmitterWork>,
-}
-
-impl<Content: PreparedContent> PreparedPayloads<Content> {
+impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
     pub(super) fn observed(metrics: &EmitterInteractionMetrics) -> Self {
-        Self {
-            retained: BTreeMap::new(),
-            observations: Some(metrics.work()),
-        }
+        Self::with_observations(metrics.work())
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.retained.is_empty()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.retained.clear();
-        if let Some(work) = &mut self.observations {
-            work.clear();
-        }
-    }
-
-    /// Extends `taken`, one flag for each buffered batch, to every batch a retained payload carries
-    /// rows of, whenever the payload carries rows of a batch already taken: a payload is written
-    /// again with exactly the members it was first written with, so it leaves the buffer whole.
-    /// Answers whether it took any further batch.
-    pub(super) fn spread_over_members(&self, taken: &mut [bool]) -> bool {
-        let mut spread = false;
-        for payload in self.retained.values() {
-            let mut carries_taken = false;
-            for member in &payload.members {
-                let member_taken = taken
-                    .get(member.batch_index)
-                    .verified("retained members name batches in the buffer they were packed from");
-                carries_taken |= *member_taken;
-            }
-            if !carries_taken {
-                continue;
-            }
-            for member in &payload.members {
-                let member_taken = taken
-                    .get_mut(member.batch_index)
-                    .verified("retained members name batches in the buffer they were packed from");
-                if !*member_taken {
-                    *member_taken = true;
-                    spread = true;
-                }
-            }
-        }
-        spread
-    }
-
-    /// Rebinds private storage positions after carriers leave the buffer. Every carrier of a
-    /// payload leaves with it: branch retirement removes a whole source branch, which every
-    /// production payload stays inside, and a give-up removes every carrier of a payload it gives
-    /// up. Contents and execution time move unchanged; no request is prepared or encoded here.
-    pub(super) async fn remap_batches(&mut self, positions: &[Option<usize>]) {
-        // The iterator owns the payloads still being moved. Its observation leaves with it if
-        // this future is cancelled; the store separately owns the survivors already inserted.
-        let mut moving_work = self.observations.take();
-        if let Some(work) = &moving_work {
-            self.observations = Some(work.scope());
-        }
-        for mut payload in std::mem::take(&mut self.retained).into_values() {
-            nervix_primitives::task::consume_budget().await;
-            let keep = positions
-                .get(payload.first_member().batch_index)
-                .verified("retained members name batches in the buffer being compacted")
-                .is_some();
-            for member in &mut payload.members {
-                let position = positions
-                    .get(member.batch_index)
-                    .verified("retained members name batches in the buffer being compacted");
-                if keep {
-                    member.batch_index = position
-                        .verified("every carrier of a payload leaves the buffer together with it");
-                } else {
-                    position
-                        .is_none()
-                        .then_some(())
-                        .verified("every carrier of a payload leaves the buffer together with it");
-                }
-            }
-            if let Some(work) = &mut moving_work {
-                payload.observe_released(work);
-            }
-            if keep {
-                if let Some(work) = &mut self.observations {
-                    payload.observe_retained(work);
-                }
-                self.retained.insert(payload.first_member(), payload);
-            }
-        }
-    }
-
-    /// Retains `payload` and marks every row it carries as prepared, so no later attempt packs a
-    /// member again while the payload waits for its answer.
+    /// Marks the members before making the payload available to attempts.
     pub(super) fn retain(
         &mut self,
         payload: PreparedPayload<Content>,
         batches: &mut [EmitterPublishBatch],
     ) -> EmitterRuntimeResult<()> {
-        for member in &payload.members {
+        self.retain_with(payload, |member| {
             let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
                 Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
                     "a prepared payload references missing emitter batch {}",
                     member.batch_index
                 ))
             })?;
-            batch.mark_prepared(member.row_index)?;
-        }
-        if let Some(work) = &mut self.observations {
-            payload.observe_retained(work);
-        }
-        self.retained.insert(payload.first_member(), payload);
-        Ok(())
-    }
-
-    /// One record for every retained payload, in packing order, each carrying what its payload
-    /// was prepared with.
-    pub(super) fn next_write(&self) -> PreparedWrite<Content::Written> {
-        let mut records = Vec::with_capacity(self.retained.len());
-        let mut first_members = Vec::with_capacity(self.retained.len());
-        let mut messages = 0_u64;
-        for (first_member, payload) in &self.retained {
-            records.push(payload.written(EmitterRecordId::new(records.len())));
-            first_members.push(*first_member);
-            messages = messages
-                .checked_add(payload.members.len().arch_into())
-                .assured("one write counts source memberships already retained in memory");
-        }
-        let mut in_flight = None;
-        if let Some(work) = &self.observations {
-            let mut write = work.scope();
-            write.set(EmitterWorkKind::InFlight, messages);
-            in_flight = Some(write);
-        }
-        PreparedWrite {
-            records,
-            payloads: WrittenPayloads {
-                first_members,
-                _in_flight: in_flight,
-            },
-        }
+            batch.mark_prepared(member.row_index)
+        })
     }
 
     /// The emitter's answers for one write, applied to the members of the payloads they name.
@@ -701,12 +492,12 @@ impl<Content: PreparedContent> PreparedPayloads<Content> {
     pub(super) fn answers(
         &mut self,
         batches: &mut [EmitterPublishBatch],
-        payloads: WrittenPayloads,
+        payloads: WrittenPayloads<EmitterWork>,
         outcome: PerRecordOutcome<EmitterRecordId>,
     ) -> EmitterRuntimeResult<RowAnswers> {
-        let checked = CheckedAnswers::check(outcome, payloads.first_members.len())?;
+        let checked = CheckedAnswers::check(outcome, payloads.record_count())?;
         for record in checked.delivered {
-            let payload = self.take(&payloads, record);
+            let payload = self.take_answered(&payloads, record.index());
             for member in payload.members {
                 let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
                     Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
@@ -719,7 +510,7 @@ impl<Content: PreparedContent> PreparedPayloads<Content> {
         }
         let mut rejected = Vec::new();
         for RejectedEmitterMember { id, error } in checked.rejected {
-            let payload = self.take(&payloads, id);
+            let payload = self.take_answered(&payloads, id.index());
             for member in payload.members {
                 let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
                     Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
@@ -746,19 +537,15 @@ impl<Content: PreparedContent> PreparedPayloads<Content> {
     pub(super) fn give_up_written(
         &self,
         batches: &mut [EmitterPublishBatch],
-        payloads: &WrittenPayloads,
+        payloads: &WrittenPayloads<EmitterWork>,
         record: EmitterRecordId,
     ) -> EmitterRuntimeResult<()> {
-        let first_member = payloads.first_members.get(record.index()).ok_or_else(|| {
+        let payload = self.payload_at(payloads, record.index()).ok_or_else(|| {
             Report::new(EmitterRuntimeError::UnknownEmitterRecord {
                 record: record.index(),
-                records: payloads.first_members.len(),
+                records: payloads.record_count(),
             })
         })?;
-        let payload = self.retained.get(first_member).verified(
-            "the write was built from the retained payloads, and a payload its destination gave \
-             up stays retained until the emitter gives its batches up",
-        );
         for member in &payload.members {
             let batch = batches.get_mut(member.batch_index).ok_or_else(|| {
                 Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
@@ -769,27 +556,6 @@ impl<Content: PreparedContent> PreparedPayloads<Content> {
             batch.give_up_now();
         }
         Ok(())
-    }
-
-    /// Takes the payload `record` carried out of the retained ones, now that the emitter answered for
-    /// it.
-    fn take(
-        &mut self,
-        payloads: &WrittenPayloads,
-        record: EmitterRecordId,
-    ) -> PreparedPayload<Content> {
-        let first_member = payloads
-            .first_members
-            .get(record.index())
-            .verified(CHECKED_RECORD);
-        let payload = self.retained.remove(first_member).verified(
-            "the write was built from the retained payloads, and an answered payload leaves them \
-             only here, once",
-        );
-        if let Some(work) = &mut self.observations {
-            payload.observe_released(work);
-        }
-        payload
     }
 }
 
@@ -803,7 +569,7 @@ mod shuttle_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use nervix_connector::EmitterWriteError;
 
@@ -883,7 +649,7 @@ mod tests {
                       payload representation"
         )
     )]
-    fn written(write: &PreparedWrite<EmitterRecord>) -> Vec<(usize, Vec<u8>)> {
+    fn written(write: &PreparedWrite<EmitterRecord, EmitterWork>) -> Vec<(usize, Vec<u8>)> {
         write
             .records
             .iter()
@@ -2090,7 +1856,7 @@ mod tests {
         /// The records one write hands the emitter, compared with the retained payloads in packing
         /// order: each carries exactly the bytes, key, headers and ordering group it was prepared
         /// with.
-        fn assert_written_unchanged(&self, write: &PreparedWrite<EmitterRecord>) {
+        fn assert_written_unchanged(&self, write: &PreparedWrite<EmitterRecord, EmitterWork>) {
             assert_eq!(write.records.len(), self.retained.len());
             for (index, (record, model)) in
                 write.records.iter().zip(self.retained.values()).enumerate()

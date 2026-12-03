@@ -16,6 +16,7 @@ use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Publish, QoS, SessionMo
 use crate::{BROKER_TIMEOUT, MQTT_ADDR, ScenarioWorld, expand_placeholders};
 
 mod endpoint;
+use endpoint::BrokerAdvertisement;
 pub(super) use endpoint::Endpoint;
 
 pub(super) struct Observer {
@@ -155,11 +156,31 @@ async fn assert_publication(world: &mut ScenarioWorld, retain: String) {
 
 #[given(expr = "an MQTT publication endpoint is configured for {word}")]
 async fn configure_endpoint(world: &mut ScenarioWorld, purpose: String) {
-    let (maximum, drop_first) = match purpose.as_str() {
+    let (advertisement, drop_first) = match purpose.as_str() {
         "retry" => (None, true),
-        "size" => (Some(1024), false),
+        "size" => (Some(BrokerAdvertisement::PacketMaximum(1024)), false),
         _ => panic!("the feature selects retry or size"),
     };
+    start_endpoint(world, "mqtt_publication_addr", advertisement, drop_first).await;
+}
+
+#[given("an MQTT endpoint advertises that shared subscriptions are unavailable")]
+async fn advertise_shared_subscriptions_unavailable(world: &mut ScenarioWorld) {
+    start_endpoint(
+        world,
+        "mqtt_shared_subscription_addr",
+        Some(BrokerAdvertisement::SharedSubscriptionsUnavailable),
+        false,
+    )
+    .await;
+}
+
+async fn start_endpoint(
+    world: &mut ScenarioWorld,
+    placeholder: &str,
+    advertisement: Option<BrokerAdvertisement>,
+    drop_first: bool,
+) {
     let endpoint = world
         .dependencies
         .endpoints()
@@ -172,9 +193,13 @@ async fn configure_endpoint(world: &mut ScenarioWorld, purpose: String) {
         .parse()
         .assured("the test broker is addressed by its IP");
     let port = address.port().assured("the broker names its mapped port");
-    let endpoint = Endpoint::start(std::net::SocketAddr::new(ip, port), maximum, drop_first)
-        .await
-        .assured("the scenario can bind a loopback forwarder");
+    let endpoint = Endpoint::start(
+        std::net::SocketAddr::new(ip, port),
+        advertisement,
+        drop_first,
+    )
+    .await
+    .assured("the scenario can bind a loopback forwarder");
     address
         .set_host(Some("127.0.0.1"))
         .assured("loopback is a URL host");
@@ -183,7 +208,7 @@ async fn configure_endpoint(world: &mut ScenarioWorld, purpose: String) {
         .assured("MQTT accepts an explicit port");
     world
         .placeholders
-        .insert("mqtt_publication_addr".to_owned(), address.to_string());
+        .insert(placeholder.to_owned(), address.to_string());
     world.mqtt_publication_endpoint = Some(endpoint);
 }
 

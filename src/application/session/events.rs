@@ -252,7 +252,12 @@ impl SessionServiceImpl {
         let domains = self.inner.consensus.current_domains().await;
         let mut infos = Vec::with_capacity(domains.len());
         for (domain, state) in domains {
+            let mut waiting = Vec::new();
+            for operation in state.waiting_operations() {
+                waiting.push(operation.into());
+            }
             infos.push(DomainInfo {
+                waiting,
                 domain,
                 status: state.status,
                 pace: state.config.pace,

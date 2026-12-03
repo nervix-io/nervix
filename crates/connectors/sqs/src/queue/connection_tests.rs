@@ -16,14 +16,14 @@ use aws_sdk_sqs::{
 };
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector as _, DeadlineElapsed, EmitterOpenError, EmitterRecord,
-    EmitterRecordId, EmitterWriteError, HostServiceError, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector as _, IngestorError, IngestorHost, IngestorReadCancellation, IngestorResume,
-    RecordEmitter as _,
+    BrokerIngestorConnector as _, DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _,
+    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterResume, EmitterWriteError,
+    HostServiceError, IngestorBatch, IngestorBatchRequest, IngestorConnector as _, IngestorError,
+    IngestorHost, IngestorReadCancellation, IngestorResume, RecordEmitter as _,
 };
-use nervix_connector_fake::FakeIngestorHost;
+use nervix_connector_fake::{FakeEmitterHost, FakeIngestorHost};
 use nervix_dns::{DnsConfiguration, DnsLookupError, DnsLookupFailure, DnsResolver, NameServers};
-use nervix_models::{ClientConfigEntry, DeadlineKey, SqsQueueName, Timestamp};
+use nervix_models::{ClientConfigEntry, DeadlineKey, SqsQueueName, SqsSend, Timestamp};
 use nervix_primitives::{
     net::{TcpListener, TcpSocket, TcpStream},
     task::JoinHandle,
@@ -33,8 +33,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::queue::{
-    EmptyCaFile, InvalidSqsClientKey, SQS, SqsQueueEmitter, SqsQueueIngestor,
-    SqsQueueIngestorError, SqsQueueIngestorPlan,
+    EmptyCaFile, InvalidSqsClientKey, SQS, SqsQueueEmitter, SqsQueueEmitterConfig,
+    SqsQueueIngestor, SqsQueueIngestorError, SqsQueueIngestorPlan,
     connection::{SqsClientConfig, SqsRequest},
 };
 
@@ -88,7 +88,7 @@ impl Fixture {
     }
 
     /// The handle of one ingestor on a node whose resolver is this fixture's: the one service an
-    /// SQS ingestor takes from its node, when its plan is composed.
+    /// SQS ingestor takes from its node when it opens.
     pub(crate) fn ingestor_host(&self) -> IngestorHost {
         FakeIngestorHost::default().with_dns(self.dns()).host()
     }
@@ -570,19 +570,75 @@ async fn a_ca_file_that_cannot_be_read_is_a_configuration_failure() {
     );
 }
 
-/// An ingestor instance of the client `config` declares, composed and opened with `host`, polling
-/// the queue every check looks up.
+fn ingestor_plan(config: &[ClientConfigEntry]) -> SqsQueueIngestorPlan {
+    SqsQueueIngestorPlan {
+        config: config.to_vec(),
+        queue: SqsQueueName::try_from(QUEUE).assured("the fixture queue is named orders"),
+    }
+}
+
+/// Opens an ingestor instance with the client configuration and the queue every check looks up.
 pub(crate) async fn open_ingestor(
     config: &[ClientConfigEntry],
     host: &IngestorHost,
 ) -> SqsQueueIngestor {
-    let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-    let plan = SqsQueueIngestorPlan::new(config, queue, host)
+    SqsQueueIngestor::open(ingestor_plan(config), host, 0)
         .await
-        .expect("the ingestor client configuration is valid");
-    SqsQueueIngestor::open(&plan, host, 0)
+        .unwrap_or_else(|error| panic!("the ingestor could not open locally: {error:#}"))
+}
+
+#[nervix_primitives::test]
+async fn an_emitter_keeps_the_queue_url_it_found_on_first_resume() {
+    let fixture = Fixture::start().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
-        .expect("opening an ingestor sends no request")
+        .unwrap_or_else(|error| panic!("could not bind the SQS fixture: {error}"));
+    let port = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("could not read the SQS fixture address: {error}"))
+        .port();
+    fixture.answer(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let service = stand_in(listener, 1, QueueAnswer::Url);
+
+    let plan = SqsQueueEmitterConfig {
+        config: client_config(&format!("http://{SERVICE}:{port}")),
+        queue: SqsQueueName::try_from(QUEUE).assured("the fixture queue is named orders"),
+        send: SqsSend::Single,
+    };
+    let host = FakeEmitterHost::default().with_dns(fixture.dns()).host();
+    let mut emitter = SqsQueueEmitter::open(plan, host)
+        .await
+        .unwrap_or_else(|error| panic!("the emitter could not open locally: {error:#}"));
+    assert_eq!(fixture.authority.questions_for(SERVICE), 0);
+    assert!(emitter.needs_resume());
+    let resumed = emitter.resume().await;
+    assert!(
+        matches!(&resumed, Ok(EmitterResume::Ready)),
+        "the first queue lookup must make the emitter ready: {resumed:?}"
+    );
+    assert!(!emitter.needs_resume());
+    let requests = service
+        .await
+        .unwrap_or_else(|error| panic!("the SQS fixture did not finish: {error}"));
+    let [request] = requests.as_slice() else {
+        panic!("the emitter should send one queue lookup");
+    };
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("x-amz-target: amazonsqs.getqueueurl")
+    );
+
+    let suspended = emitter.suspend().await;
+    assert!(
+        suspended.is_ok(),
+        "suspending the emitter failed: {suspended:?}"
+    );
+    let resumed = emitter.resume().await;
+    assert!(
+        matches!(&resumed, Ok(EmitterResume::Ready)),
+        "resume must keep the queue URL after the endpoint is gone: {resumed:?}"
+    );
 }
 
 /// A request for the next batch, which an ingestor that has not looked its queue up never sends.
@@ -776,14 +832,10 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
         );
         assert_untrusted_ca_file(&report, case);
 
-        let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
         let host = fixture.ingestor_host();
-        let plan = SqsQueueIngestorPlan::new(&config, queue, &host).await;
-        let report = match plan {
-            Ok(plan) => {
-                let mut ingestor = SqsQueueIngestor::open(&plan, &host, 0)
-                    .await
-                    .expect("opening an ingestor sends no request");
+        let opened = SqsQueueIngestor::open(ingestor_plan(&config), &host, 0).await;
+        let report = match opened {
+            Ok(mut ingestor) => {
                 let resume = ingestor.resume(&host).await;
                 panic!(
                     "a CA file with {case} configured an ingestor, whose resume gave {resume:?}"
@@ -792,10 +844,8 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
             Err(report) => report,
         };
         assert!(
-            matches!(
-                report.current_context(),
-                SqsQueueIngestorError::ClientConfig
-            ),
+            report.downcast_ref::<SqsQueueIngestorError>()
+                == Some(&SqsQueueIngestorError::ClientConfig),
             "{case}: {report:?}"
         );
         assert_untrusted_ca_file(&report, case);
@@ -982,16 +1032,14 @@ async fn a_client_must_name_its_region_and_credentials_in_both_directions() {
             &EmitterOpenError::InvalidConfiguration { connector: SQS },
             "{missing}"
         );
-        let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-        let plan = SqsQueueIngestorPlan::new(&config, queue, &fixture.ingestor_host()).await;
-        let Err(report) = plan else {
+        let opened =
+            SqsQueueIngestor::open(ingestor_plan(&config), &fixture.ingestor_host(), 0).await;
+        let Err(report) = opened else {
             panic!("an ingestor client without {missing} was configured");
         };
         assert!(
-            matches!(
-                report.current_context(),
-                SqsQueueIngestorError::ClientConfig
-            ),
+            report.downcast_ref::<SqsQueueIngestorError>()
+                == Some(&SqsQueueIngestorError::ClientConfig),
             "{missing}: {report:?}"
         );
     }
@@ -1020,14 +1068,13 @@ async fn a_ca_file_holding_a_certificate_configures_both_directions() {
     SqsQueueEmitter::client_from_config(&config, fixture.dns())
         .await
         .expect("an emitter trusting a CA certificate is configured");
-    let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-    SqsQueueIngestorPlan::new(&config, queue, &fixture.ingestor_host())
+    SqsQueueIngestor::open(ingestor_plan(&config), &fixture.ingestor_host(), 0)
         .await
         .expect("an ingestor trusting a CA certificate is configured");
 }
 
 #[nervix_primitives::test]
-async fn a_plan_composed_on_a_node_without_its_resolver_names_the_resolver() {
+async fn an_ingestor_opened_on_a_node_without_its_resolver_names_the_resolver() {
     let cases = [
         (client_config("http://127.0.0.1:9324"), "a valid client"),
         // Entries that name no endpoint are a configuration failure of their own: the node's
@@ -1035,16 +1082,20 @@ async fn a_plan_composed_on_a_node_without_its_resolver_names_the_resolver() {
         (Vec::new(), "a client that names no endpoint"),
     ];
     for (config, case) in cases {
-        let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-        let plan =
-            SqsQueueIngestorPlan::new(&config, queue, &FakeIngestorHost::default().host()).await;
-        let Err(report) = plan else {
-            panic!("{case} was composed into a plan on a node without its resolver");
+        let host = FakeIngestorHost::default().host();
+        let opened = SqsQueueIngestor::open(ingestor_plan(&config), &host, 0).await;
+        let Err(report) = opened else {
+            panic!("{case} opened on a node without its resolver");
         };
 
         assert_eq!(
             report.current_context(),
-            &SqsQueueIngestorError::NodeResolverUnavailable,
+            &IngestorError::Open { connector: SQS },
+            "{case}"
+        );
+        assert_eq!(
+            report.downcast_ref::<SqsQueueIngestorError>(),
+            Some(&SqsQueueIngestorError::NodeResolverUnavailable),
             "{case}"
         );
         assert_eq!(

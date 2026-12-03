@@ -230,8 +230,6 @@ pub(crate) enum EmitterStartError {
     Envelope,
     #[error("the FROM WHERE of input relay '{relay}' did not compile")]
     SourceFilter { relay: RelayName },
-    #[error("the emitter's client configuration is invalid")]
-    ClientConfig,
     #[error("the input collection policy is invalid")]
     CollectPolicy,
 }
@@ -663,8 +661,8 @@ mod tests {
     use std::time::Duration;
 
     use nervix_models::{
-        AckMode, CreateEmitter, CreateRelay, DomainSchedule, EmitterEntity, GeneralErrorPolicy,
-        ProcessorInputs, RelayParametrization, RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, CreateEmitter, CreateRelay, EmitterEntity, GeneralErrorPolicy, ProcessorInputs,
+        RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nervix_primitives::{
         sync::{atomic::AtomicBool, mpsc, oneshot, watch},
@@ -709,7 +707,7 @@ mod tests {
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
         };
-        let schedule = DomainSchedule::new(
+        let schedule = ScheduledDomain::new(
             domain("edge"),
             vec![
                 scheduled_model(nervix_models::Model::Schema(nervix_models::CreateSchema {
@@ -750,10 +748,14 @@ mod tests {
             Vec::new(),
         );
         let activation =
-            DomainActivationPlan::from_scheduled_nodes(&domain("edge"), &schedule.nodes)
+            DomainActivationPlan::from_scheduled_nodes(&domain("edge"), &schedule.schedule.nodes)
                 .assured("the fixture schedule declares its schema, codec and relay");
-        let plans = EmitterExecutionPlans::from_scheduled_nodes(&schedule.nodes, &activation)
-            .assured("the fixture emitter has its client, codec and input relay");
+        let plans = EmitterExecutionPlans::from_scheduled_nodes(
+            &schedule.schedule.nodes,
+            &schedule.placement,
+            &activation,
+        )
+        .assured("the fixture emitter has its client, codec and input relay");
         plans
             .emitter(&named("audit"))
             .assured("the fixture schedule holds the emitter")

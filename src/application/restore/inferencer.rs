@@ -16,7 +16,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use error_stack::{Report, ResultExt as _};
 use nervix_backup::{BranchLifecycleRecord, DescribedSection, InferencerStateDescriptor};
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
-use nervix_models::{DomainSchedule, ModelKind, NodeRef};
+use nervix_models::{ModelKind, NodeRef, PlacedNode, ScheduledDomain};
 
 use super::{prepare::VerifiedArchive, steps::remote_branch_key};
 use crate::{
@@ -54,18 +54,17 @@ pub(super) async fn prepare_inferencer_checkpoint(
     archive: &VerifiedArchive,
     descriptor: &InferencerStateDescriptor,
     values: &DescribedSection,
-    schedule: Option<&DomainSchedule>,
+    scheduled: Option<&ScheduledDomain>,
     lifecycles: &[&BranchLifecycleRecord],
 ) -> Result<StagedArtifact, Report<InferencerRestoreError>> {
     let reference = NodeRef::new(ModelKind::Inferencer, descriptor.entity.clone());
-    let schedule = schedule.ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
-    let node = schedule
-        .nodes
-        .get(&reference)
+    let scheduled = scheduled.ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
+    let PlacedNode { node, placement } = scheduled
+        .node(&reference)
         .ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
     // A branch's partitions place an archived key's state in the unit the restored count gives the
     // key, whichever unit archived it: a holding unit a shrinking count dropped included.
-    if !node.units.contains_key(&descriptor.unit) && node.partition_parametrizer().is_none() {
+    if placement.unit(descriptor.unit).is_none() && node.partition_parametrizer().is_none() {
         return Err(Report::new(InferencerRestoreError::Unit));
     }
     if node.schema_fingerprint != descriptor.schema {
@@ -233,7 +232,6 @@ impl<R: Read> Read for TensorSectionReader<'_, R> {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::StorageClass;
     use ubyte::ByteUnit;
 
     use super::*;
@@ -263,8 +261,7 @@ mod tests {
             .assured("the test's chunk fits");
         let bytes = *b"0123456789abcdefghij";
         let requested = executor
-            .run_storage(
-                StorageClass::Filesystem,
+            .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_, cancellation| {
                     let mut reader = TensorSectionReader::buffered(

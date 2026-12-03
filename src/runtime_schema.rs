@@ -63,7 +63,7 @@ use nervix_approx_into::ApproxInto;
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
 use nervix_columnar_json::{FieldNulls, JsonColumnSpec, JsonColumns, NestedNulls};
 use nervix_duration_interchange::{Form as DurationForm, Iso8601, WireValue, Written};
-use nervix_jaq::{CompiledJaqProgram, JaqFormatError, JaqNativeFormat, JaqProgramError};
+use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError};
 use nervix_models::{
     AvroType, CborType, CodecEncodingRule, CodecJaqTransformations, CodecName, CreateCodec,
     DurationValue, JsonType, ModelName, ParseAsType, PayloadSizeLimit, RemoteRuntimeElementValue,
@@ -240,10 +240,8 @@ impl CompiledJaqTransformations {
         };
         match CompiledJaqProgram::compile(program) {
             Ok(compiled) => Ok(Some(Arc::new(compiled))),
-            Err(error) => Err(Report::new(CodecError::InvalidJaqTransformation {
+            Err(error) => Err(error.change_context(CodecError::InvalidJaqTransformation {
                 codec: codec.as_str().to_string(),
-                reason: error.to_string(),
-                report: error,
             })),
         }
     }
@@ -513,20 +511,14 @@ pub enum CodecError {
         #[source]
         source: apache_avro::Error,
     },
-    #[error("failed to parse {format} payload for codec '{codec}': {reason}")]
-    JaqNativeDecode {
-        codec: String,
-        format: &'static str,
-        reason: String,
-        report: error_stack::Report<JaqFormatError>,
-    },
-    #[error("failed to encode {format} payload for codec '{codec}': {reason}")]
-    JaqNativeEncode {
-        codec: String,
-        format: &'static str,
-        reason: String,
-        report: error_stack::Report<JaqFormatError>,
-    },
+    /// A JAQ-native payload could not be read. The `JaqFormatError` beneath names the format and
+    /// keeps the reader's failure.
+    #[error("failed to parse payload for codec '{codec}'")]
+    JaqNativeDecode { codec: String },
+    /// A JAQ-native payload could not be written. The `JaqFormatError` beneath names the format
+    /// and keeps the writer's failure.
+    #[error("failed to encode payload for codec '{codec}'")]
+    JaqNativeEncode { codec: String },
     #[error("failed to write the encoded payload for codec '{codec}'")]
     PayloadWrite {
         codec: String,
@@ -535,12 +527,10 @@ pub enum CodecError {
     },
     #[error("failed to parse protobuf payload for codec '{codec}'")]
     ProtobufDecode { codec: String },
-    #[error("failed to parse protobuf payload for codec '{codec}': {reason}")]
-    ProtobufJaqInput {
-        codec: String,
-        reason: String,
-        report: error_stack::Report<JaqProgramError>,
-    },
+    /// A decoded protobuf message could not become the value its program runs on. The
+    /// `JaqProgramError` beneath keeps the conversion's failure.
+    #[error("failed to parse protobuf payload for codec '{codec}'")]
+    ProtobufJaqInput { codec: String },
     #[error("failed to encode protobuf payload for codec '{codec}'")]
     ProtobufEncode { codec: String },
     #[error("failed to parse syslog payload for codec '{codec}'")]
@@ -549,12 +539,10 @@ pub enum CodecError {
     SyslogEncode { codec: String },
     #[error("codec '{codec}' expected an object")]
     ExpectedObject { codec: String },
-    #[error("codec '{codec}' has invalid jaq transformation: {reason}")]
-    InvalidJaqTransformation {
-        codec: String,
-        reason: String,
-        report: error_stack::Report<JaqProgramError>,
-    },
+    /// A declared program does not compile. The `JaqProgramError` beneath keeps the compiler's
+    /// description.
+    #[error("codec '{codec}' has invalid jaq transformation")]
+    InvalidJaqTransformation { codec: String },
     #[error(
         "protobuf codec '{codec}' declares no BATCH MESSAGE, which a batching emitter publishes in"
     )]
@@ -568,12 +556,10 @@ pub enum CodecError {
         batch_message: String,
         message: String,
     },
-    #[error("codec '{codec}' jaq transformation failed: {reason}")]
-    JaqTransform {
-        codec: String,
-        reason: String,
-        report: error_stack::Report<JaqProgramError>,
-    },
+    /// A program failed on a value, or its output is not JSON. The `JaqProgramError` beneath
+    /// names the failure.
+    #[error("codec '{codec}' jaq transformation failed")]
+    JaqTransform { codec: String },
     #[error("codec '{codec}' ON INGESTION program evaluation failed")]
     JaqIngestionEvaluation {
         codec: String,
@@ -1223,13 +1209,8 @@ impl CompiledCodecBatchEncoder<'_> {
                 native
                     .format
                     .write_value_into(&value, output)
-                    .map_err(|error| {
-                        Report::new(CodecError::JaqNativeEncode {
-                            codec: codec.to_string(),
-                            format: native.format.name(),
-                            reason: error.to_string(),
-                            report: error,
-                        })
+                    .change_context_lazy(|| CodecError::JaqNativeEncode {
+                        codec: codec.to_string(),
                     })?;
             }
             CompiledWireSchema::Protobuf(protobuf) => {
@@ -4021,13 +4002,11 @@ fn run_jaq_transformation(
     program: &CompiledJaqProgram,
     input: JsonValue,
 ) -> error_stack::Result<JsonValue, CodecError> {
-    program.run_single(input).map_err(|error| {
-        Report::new(CodecError::JaqTransform {
+    program
+        .run_single(input)
+        .change_context_lazy(|| CodecError::JaqTransform {
             codec: codec.name.as_str().to_string(),
-            reason: error.to_string(),
-            report: error,
         })
-    })
 }
 
 fn decode_avro(

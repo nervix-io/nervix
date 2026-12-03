@@ -1,11 +1,14 @@
-//! Fault controls inside one node's entity swap, at the point where the swap replaces a named
-//! entity: its previous runtime, if this node ran one, has stopped, a processor's having handed its
-//! branches over, and its replacement, if this node runs one, has not started yet.
+//! Fault controls inside one node's entity swap, at two points. One is where the swap replaces a
+//! named entity: its previous runtime, if this node ran one, has stopped, a processor's having
+//! handed its branches over, and its replacement, if this node runs one, has not started yet. The
+//! other is where it has rebound a reassigned entity: the replicated states of its placement are
+//! bound to the roles the change gives this node, and the rest of the entity's step has not run.
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** The swap faults a scenario arms for one node and domain: a pause that holds one swap
-//!   at that point, and a failure that makes every swap fail there until the scenario clears it,
-//!   which it refuses for an ingestor, whose step cannot fail once its change commits.
+//!   at either point, and a failure that makes every swap fail while it replaces an entity until the
+//!   scenario clears it, which it refuses for an ingestor, whose step cannot fail once its change
+//!   commits.
 //! - **Depends on.** Vocabulary identities and the shared test pause.
 //! - **Must not know.** Schedules, swap ordering, execution state or the runtime.
 
@@ -14,8 +17,9 @@
     nervix::context(outside, reason = "owns test swap controls for one node and domain")
 )]
 
+use ahash::RandomState;
 use nervix_models::{ClusterNodeName, DomainName, ModelKind, NodeRef};
-use nervix_primitives::sync::Arc;
+use nervix_primitives::{collections::DashMap, sync::Arc};
 
 use super::{FaultInjection, TestPause};
 
@@ -35,11 +39,53 @@ impl EntitySwapFaultKey {
     }
 }
 
-/// A pause that holds the next swap while it replaces `entity`.
+/// A pause that holds the next swap at one point of its step over `entity`.
 #[derive(Debug, Clone)]
-pub(super) struct EntitySwapReplacementPause {
+struct EntitySwapPause {
     entity: NodeRef,
     pause: Arc<TestPause>,
+}
+
+/// The pauses armed at one point of a swap. Each holds one swap.
+#[derive(Debug, Default)]
+pub(super) struct EntitySwapPauses {
+    armed: DashMap<EntitySwapFaultKey, EntitySwapPause, RandomState>,
+}
+
+impl EntitySwapPauses {
+    fn arm(&self, key: EntitySwapFaultKey, entity: NodeRef) {
+        self.armed.insert(
+            key,
+            EntitySwapPause {
+                entity,
+                pause: Arc::new(TestPause::default()),
+            },
+        );
+    }
+
+    /// The pause armed for `key`, which the scenario calls `named`.
+    fn armed(&self, key: &EntitySwapFaultKey, named: &str) -> Arc<TestPause> {
+        let Some(armed) = self.armed.get(key) else {
+            panic!(
+                "no {named} pause is armed for domain '{}' on node '{}'",
+                key.domain.as_str(),
+                key.node.as_str()
+            );
+        };
+        armed.pause.clone()
+    }
+
+    /// Holds the swap of `key` that steps over `entity`, when a scenario armed that pause, until the
+    /// scenario releases it.
+    async fn hold_if_armed(&self, key: EntitySwapFaultKey, entity: &NodeRef) {
+        let pause = match self.armed.get(&key) {
+            Some(armed) if armed.entity == *entity => armed.pause.clone(),
+            Some(_) | None => return,
+        };
+        pause.reach();
+        pause.wait_until_released().await;
+        self.armed.remove(&key);
+    }
 }
 
 impl FaultInjection {
@@ -82,13 +128,9 @@ impl FaultInjection {
         domain: &DomainName,
         entity: NodeRef,
     ) {
-        self.inner.entity_swap_replacement_pauses.insert(
-            EntitySwapFaultKey::new(node, domain),
-            EntitySwapReplacementPause {
-                entity,
-                pause: Arc::new(TestPause::default()),
-            },
-        );
+        self.inner
+            .entity_swap_replacement_pauses
+            .arm(EntitySwapFaultKey::new(node, domain), entity);
     }
 
     /// Waits until the swap armed above holds at its replacement pause.
@@ -116,18 +158,10 @@ impl FaultInjection {
         node: &ClusterNodeName,
         domain: &DomainName,
     ) -> Arc<TestPause> {
-        let Some(armed) = self
-            .inner
-            .entity_swap_replacement_pauses
-            .get(&EntitySwapFaultKey::new(node, domain))
-        else {
-            panic!(
-                "no entity swap replacement pause is armed for domain '{}' on node '{}'",
-                domain.as_str(),
-                node.as_str()
-            );
-        };
-        armed.pause.clone()
+        self.inner.entity_swap_replacement_pauses.armed(
+            &EntitySwapFaultKey::new(node, domain),
+            "entity swap replacement",
+        )
     }
 
     /// Holds a swap of `domain` on `node` that is replacing `entity`, when a scenario armed that
@@ -138,14 +172,55 @@ impl FaultInjection {
         domain: &DomainName,
         entity: &NodeRef,
     ) {
-        let key = EntitySwapFaultKey::new(node, domain);
-        let pause = match self.inner.entity_swap_replacement_pauses.get(&key) {
-            Some(armed) if armed.entity == *entity => armed.pause.clone(),
-            Some(_) | None => return,
-        };
-        pause.reach();
-        pause.wait_until_released().await;
-        self.inner.entity_swap_replacement_pauses.remove(&key);
+        self.inner
+            .entity_swap_replacement_pauses
+            .hold_if_armed(EntitySwapFaultKey::new(node, domain), entity)
+            .await;
+    }
+
+    /// Holds the next entity swap of `domain` on `node` that rebinds the reassigned `entity`, once
+    /// its placement is bound, until the scenario releases it.
+    pub fn pause_entity_rebind_on(
+        &self,
+        node: &ClusterNodeName,
+        domain: &DomainName,
+        entity: NodeRef,
+    ) {
+        self.inner
+            .entity_rebind_pauses
+            .arm(EntitySwapFaultKey::new(node, domain), entity);
+    }
+
+    /// Waits until the swap armed above holds at its rebind pause.
+    pub async fn wait_for_entity_rebind_pause(&self, node: &ClusterNodeName, domain: &DomainName) {
+        let pause = self.entity_rebind_pause(node, domain);
+        pause.wait_until_reached().await;
+    }
+
+    /// Releases the swap held at its rebind pause.
+    pub fn release_entity_rebind_pause(&self, node: &ClusterNodeName, domain: &DomainName) {
+        let pause = self.entity_rebind_pause(node, domain);
+        pause.release();
+    }
+
+    fn entity_rebind_pause(&self, node: &ClusterNodeName, domain: &DomainName) -> Arc<TestPause> {
+        self.inner
+            .entity_rebind_pauses
+            .armed(&EntitySwapFaultKey::new(node, domain), "entity rebind")
+    }
+
+    /// Holds a swap of `domain` on `node` that has rebound `entity`, when a scenario armed that
+    /// pause, until the scenario releases it. The pause holds one swap.
+    pub(crate) async fn pause_rebound_entity_if_armed(
+        &self,
+        node: &ClusterNodeName,
+        domain: &DomainName,
+        entity: &NodeRef,
+    ) {
+        self.inner
+            .entity_rebind_pauses
+            .hold_if_armed(EntitySwapFaultKey::new(node, domain), entity)
+            .await;
     }
 
     /// Whether a swap of `domain` on `node` that is replacing `entity` fails there.

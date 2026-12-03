@@ -23,12 +23,12 @@ use nervix_dataflow_graph::{
     DataflowSchemaField,
 };
 #[cfg(test)]
-use nervix_models::ScheduledNode;
+use nervix_models::NodeSchedule;
 use nervix_models::{
-    ConcreteBranchCoverage, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind,
-    ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, SchemaField,
-    SchemaFingerprint,
+    ConcreteBranchCoverage, ConnectorKind, CreateSchema, DomainName, DomainSchedule,
+    ImpactEdgeKind, ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName,
+    NodeRef, ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
+    SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::Arc;
 use petgraph::{
@@ -71,8 +71,9 @@ pub(crate) struct UnattributedImpactTopology {
 
 impl ActiveGraph {
     pub(crate) fn from_scheduled_models(
-        schedule: &DomainSchedule,
+        scheduled: &ScheduledDomain,
     ) -> Result<Self, Report<RegistryError>> {
+        let schedule = &scheduled.schedule;
         let models = schedule
             .nodes
             .values()
@@ -84,7 +85,7 @@ impl ActiveGraph {
             .resolve_partition_topology(
                 &schedule.domain,
                 &schedule.partition_topology,
-                Some(schedule),
+                Some(scheduled),
                 None,
             )
             .map(std::borrow::Cow::into_owned)
@@ -119,7 +120,7 @@ impl ActiveGraph {
         &'a self,
         domain: &DomainName,
         topology: &nervix_models::PartitionTopology,
-        existing: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
         restored: Option<&nervix_models::PartitionTopologySnapshot>,
     ) -> Result<std::borrow::Cow<'a, Self>, Report<RegistryError>> {
         if !self.has_inherited_partitions {
@@ -140,8 +141,8 @@ impl ActiveGraph {
                     node.resolved_parametrization =
                         Some(parametrization.clone().with_partitions(epoch.partitions));
                 } else if parametrization.is_awaiting_topology()
-                    && let Some(previous) =
-                        existing.and_then(|schedule| schedule.nodes.get(&identity))
+                    && let Some(existing) = existing
+                    && let Some(previous) = existing.schedule.nodes.get(&identity)
                     && let Some(previous) = &previous.resolved_parametrization
                     && previous.same_key_as(parametrization)
                     && let Some(partitions) = previous.partitions()
@@ -159,7 +160,7 @@ impl ActiveGraph {
                     domain,
                     &ingestor.name,
                     topology,
-                    existing.and_then(|schedule| schedule.nodes.get(&identity)),
+                    existing.and_then(|existing| existing.node(&identity)),
                     restored
                         .and_then(|snapshot| snapshot.intake_units.get(&ingestor.name))
                         .copied(),
@@ -475,14 +476,14 @@ impl ActiveGraph {
     /// Every node of this graph as an unplaced schedule entry, carrying the parametrization and the
     /// schema fingerprint the registry resolved for it, before a scheduler decides where it runs.
     #[cfg(test)]
-    pub(crate) fn unplaced_schedule_nodes(&self) -> Vec<ScheduledNode> {
+    pub(crate) fn unplaced_schedule_nodes(&self) -> Vec<NodeSchedule> {
         let mut nodes = Vec::with_capacity(self.graph.node_count());
         for index in self.graph.node_indices() {
             let node = self
                 .graph
                 .node_weight(index)
                 .verified("this index came from the same graph, which is not modified here");
-            let mut scheduled = ScheduledNode::new(
+            let mut scheduled = NodeSchedule::new(
                 (*node.config).clone(),
                 self.schema_fingerprint_for_index(index),
             )
@@ -684,7 +685,11 @@ pub(crate) struct ActiveNode {
 }
 
 impl ActiveNode {
+    /// The units this node is scheduled as, none for a node nothing schedules.
     pub(in crate::registry) fn placement_units(&self) -> Vec<nervix_models::Unit> {
+        if !self.kind.is_schedulable() {
+            return Vec::new();
+        }
         super::unit_placement::UnitLayout::of(self)
             .units()
             .collect()
@@ -734,6 +739,14 @@ impl ActiveNode {
         format!("{}:{}", self.kind.as_str(), self.identifier.as_str())
     }
 
+    /// The identity of an external node drawn beside an ingestor or an emitter: what names the
+    /// node, the `side` that reaches it, and its name. A client a domain configures is named by the
+    /// kind of its model, and the applications a client ingestor serves by their connector, both
+    /// as the vocabulary spells them.
+    fn dataflow_client_id(owner: impl std::fmt::Display, side: ModelKind, name: &str) -> String {
+        format!("{owner}_{side}:{name}", side = side.as_str())
+    }
+
     /// The external system node an ingestor reads from. Graph counts use the node alone so they do
     /// not allocate metric strings that only a rendered edge needs.
     fn dataflow_ingestor_client_node(&self) -> Option<DataflowNode> {
@@ -746,7 +759,7 @@ impl ActiveNode {
                 let source = input.source.source_ref();
                 let entity_kind = input.source.entity_kind().as_str();
                 Some(DataflowNode::new(
-                    format!("{}_ingestor:{}", entity_kind, source.as_str()),
+                    Self::dataflow_client_id(entity_kind, ModelKind::Ingestor, source.as_str()),
                     source.as_str(),
                     DataflowNodeRole::Client { transport },
                 ))
@@ -754,7 +767,11 @@ impl ActiveNode {
             // Application producers have no configured identity of their own; they submit
             // through the ingestor, so the node is named by it.
             IngestorInput::Client(_) => Some(DataflowNode::new(
-                format!("CLIENT_ingestor:{}", ingestor.name.as_str()),
+                Self::dataflow_client_id(
+                    ConnectorKind::Client,
+                    ModelKind::Ingestor,
+                    ingestor.name.as_str(),
+                ),
                 "applications",
                 DataflowNodeRole::Client { transport },
             )),
@@ -782,7 +799,11 @@ impl ActiveNode {
         };
         let client = emitter.connector.client()?;
         Some(DataflowNode::new(
-            format!("client_emitter:{}", client.as_str()),
+            Self::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Emitter,
+                client.as_str(),
+            ),
             client.as_str(),
             DataflowNodeRole::Client {
                 transport: emitter.connector.kind().phrase().to_string(),
@@ -1293,6 +1314,41 @@ mod tests {
             unparametrized_ingestor, wasm_processor, window_processor, wire_schema,
         },
     };
+
+    /// An external node's identity spells what names it and the side that reaches it as the
+    /// vocabulary does: a configured client by its model kind, in lower case, and the applications a
+    /// client ingestor serves by their connector's keyword.
+    #[test]
+    fn an_external_node_is_named_by_the_vocabulary_on_each_side() {
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Ingestor,
+                "broker"
+            ),
+            "client_ingestor:broker"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Endpoint.as_str(),
+                ModelKind::Ingestor,
+                "web"
+            ),
+            "endpoint_ingestor:web"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(ConnectorKind::Client, ModelKind::Ingestor, "orders_in"),
+            "CLIENT_ingestor:orders_in"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Emitter,
+                "broker"
+            ),
+            "client_emitter:broker"
+        );
+    }
 
     #[test]
     fn window_model_change_changes_its_state_fingerprint() {

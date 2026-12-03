@@ -178,10 +178,9 @@ Feature: NATS ingestion
       """
       transient error: expected INFO, got nothing
       """
-    And within "60s" DESCRIBE INGESTOR "nats_notifications" on the leader node contains
-      """
-      reconnect backoff: 8s
-      """
+    # The wait only grows while the endpoint stays down, so an observer that misses one of its values
+    # still sees that it passed eight seconds.
+    And within "60s" DESCRIBE INGESTOR "nats_notifications" on the leader node reports a reconnect backoff of at least "8s"
     When the controlled NATS endpoint forwards everything
     Then within "30s" DESCRIBE INGESTOR "nats_notifications" on the leader node contains
       """
@@ -507,6 +506,54 @@ Feature: NATS ingestion
       "user_id":3
       """
     And within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "suspended_{{test_id}}" acknowledges through stream sequence 3 with nothing pending
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @nats_stream_ingestion @nats_stream_release_deadline
+  Scenario Outline: A stalled NATS STREAM pull release reports the client deadline and lets STOP finish
+    Given NATS is running
+    And a stallable endpoint "nats_release_peer" stands in front of "nats_addr"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "release_{{test_id}}" exists for subject "release_{{test_id}}"
+    And NATS JetStream durable pull consumer "nervix_{{test_id}}" exists on stream "release_{{test_id}}"
+    And client "observer" is connected to the leader node
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG {
+        'addr' = '{{nats_release_peer}}', 'timeout_ms' = 500
+      };
+      CREATE NATS STREAM INGESTOR nats_orders
+        FROM nats_main STREAM 'release_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "release_{{test_id}}" has a waiting pull request
+    When the stallable endpoint "nats_release_peer" is paused
+    And these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "10s" client "observer" receives a runtime error containing "releasing the NATS JetStream pull did not finish within timeout_ms 500ms"
+    And within "10s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      stopped domain '{{domain}}'
+      """
 
     Examples:
       | cluster_size |

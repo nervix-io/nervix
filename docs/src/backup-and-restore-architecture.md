@@ -515,20 +515,21 @@ Preparation then verifies and describes the archive under admitted memory, on wo
 2. **Measuring pass.** One verifying read of the whole archive sizes the retained preparation
    reservation: sixteen times every record's bytes, the manifest included, sixty-four times every
    model text's bytes, and 2 MiB of fixed overhead. Resource uploads, guest saves and Arrow groups
-   stay on disk and are charged separately when they convert. The reservation is taken from the
-   `restore_metadata` class, 2 GiB per node by default, without waiting: a restore the class cannot
-   hold now is refused before it changes anything.
+   stay on disk and are charged separately when they convert. The measuring pass gives its own
+   charge back first, and the reservation is then waited for in the `restore_metadata` class, 2 GiB
+   per node by default, while the restore holds nothing of it: a full class holds the restore back,
+   and a description larger than the whole class is refused at once, before anything changes.
 3. **Description.** A second read decodes every record into the archive description under that
-   reservation, with each domain's model text, at most 64 MiB. The reservation then grows by the
-   fixed share of every key the archive's deduplicator descriptors count: its entry in the
-   resident keyspace and its resolver in the streamed checkpoint's serializer scratch.
+   reservation, with each domain's model text, at most 64 MiB.
 4. **Parsing.** Each domain's text is parsed as admitted bulk CPU work. Every statement must create
    one model, without `IF NOT EXISTS`; a failure names the domain, the statement's number and its
    line.
 
 The description, the parsed Models and the reservation share one lifetime, and every later
 conversion job retains that owner through cancellation. Later reads of a verified archive open
-sections at their recorded offsets without digesting them again.
+sections at their recorded offsets without digesting them again. A section read whole is read in one
+storage job, in blocks of the node's bulk chunk, under a bulk charge of exactly its bytes, taken from
+the share its conversion holds.
 
 Unless the restore is `WITHOUT STATE`, preparation then converts state as installation will: every
 archived branch key is checked against the parametrization its restored entity declares, and every
@@ -569,11 +570,10 @@ them:
   `DEDUPLICATE ON` expressions give it, one bounded group at a time on the bulk CPU workers, charged to
   bulk memory only while it converts. The conversion holds the keyspace as the runtime holds a
   restored one, every key normalized in an expiry map, which is how a key the archive holds twice is
-  found and refused; the keys' parts and values are charged to `restore_metadata` as each group is
-  admitted, beside the fixed per-key share the description admitted. The native checkpoint then
-  streams from the resident keyspace into a quota-owned file one entry at a time, in exactly the
-  encoding the runtime writes for the same keys. The bulk grant covers the node's resolved writer
-  buffer with a floor of 2 MiB.
+  found and refused; each key's entry, parts, values and serializer resolver are charged to
+  `restore_metadata` as its group is admitted. The native checkpoint then streams from the resident
+  keyspace into a quota-owned file one entry at a time, in exactly the encoding the runtime writes
+  for the same keys. The bulk grant covers the node's resolved writer buffer with a floor of 2 MiB.
 - **Inferencer tensors.** Planning checks the scheduled unit, schema/model fingerprints, declaration
   shapes, exact length/digest, typed branch fingerprint and lifecycle incarnation. The restored
   parametrization checks the descriptor's key and names the branch in a refusal. The same conversion
@@ -610,21 +610,39 @@ and received uploads retain their staged file and its disk quota through the sto
 them, including its cancellation.
 
 A full memory class or worker queue never fails a restore. Each conversion is one attempt within its
-own shares, which it waits for while it holds nothing of their classes: a keyspace within a
-`restore_metadata` share for its keys and a bulk share for its groups and encoding, taken in that
-order; a window, and a materialized relay's conversion or regrouping, within one bulk share. Every
-charge the attempt takes is drawn from its shares, so the attempt never waits, and each group gives
-its charges back to the share before the next. An attempt that needs more than a share gives
-everything back, its staged pieces and admitted keys included, and the conversion runs again from
-its first group within a share at least twice as large. The starting shares come from the largest
-archived group and the native encoding working set, so a conversion rarely runs twice. A full
+own share of bulk memory, which it waits for while it holds nothing of the class: a keyspace's share
+for its groups and its encoding; a window's, and a materialized relay's conversion or regrouping, for
+everything. Every bulk charge the attempt takes is drawn from its share, the archived sections it
+reads and the staged pieces it copies included, so the attempt never waits for bulk memory, and each
+group gives its charges back to the share before the next. An attempt that needs more than its share
+gives everything back, its staged pieces and admitted keys included, and the conversion runs again
+from its first group within a share at least twice as large. The starting share comes from the
+largest archived group and the native encoding working set, so a conversion rarely runs twice. A full
 staging quota judged nothing of the archive either: the conversion releases what it holds and runs
 again every 50 milliseconds for up to 30 seconds after the quota first refused it. A refusal that
 outlasts that wait ends the conversion and is reported as the staging quota having had no room for
 it, since what the restore itself stages can be what fills the quota. A request larger than a whole
-memory class, and content that does not fit the restored shapes, end it at once. The restore's
-description charge, the archive's metadata and the fixed share of every archived key admitted once
-before planning, is the restore's own resident state while its conversions run.
+memory class, and content that does not fit the restored shapes, end it at once.
+
+A keyspace's keys take their restore metadata at once and never wait for it, because the restore
+holds its archive's description in the same class. What the class has free holds them in the ordinary
+case, and they give it back when the conversion ends. Keys the class has no room for now end the
+conversion, and the restore then gives back everything it holds of the class: the keys, the archive's
+description, the parsed Models and the plan. It waits, holding nothing, for one charge of its
+description and the room its conversions can take, opens the archive again and goes on:
+
+- **Planning** plans the whole restore again, with its conversions drawing from that room, and gives
+  the room back once the restore is planned.
+- **A restore that applies** keeps the steps it recorded and what its installation staged, goes on
+  with the keyspace that found no room, and gives the room back when that step's last keyspace has
+  converted.
+
+So another operation that waits for the class, or another restore, is never held up by a restore that
+waits for it. The room is what the archive says the largest keyspace concerned can take: each key's
+entry, parts and resolver, the bytes of its groups, which bound its values, and the encoding of its
+largest entry. It is at most what the class holds beside the description. Keys that need more than
+that can never fit, so they refuse the restore at once while it is planned, before anything changes,
+with the bytes they need and the bytes the node has.
 
 ## Planning
 
@@ -687,7 +705,7 @@ restore created stays stopped with what it committed; when the domain was create
 usable on every live node, the create step itself stays applied and is reported as failed.
 
 Client configuration inspection within the accepted apply-models step waits for command-memory
-capacity and a filesystem worker. Temporary admission pressure does not fail a step
+capacity and use a blocking thread for I/O. Temporary admission pressure does not fail a step
 after its earlier effects have committed. The node retains the restore's archive and domain lease
 through this wait; it holds no inspection copy before its memory charge is admitted. The service
 task's shutdown cancellation drops the wait, and a worker already running retains its charge until
@@ -1168,6 +1186,7 @@ keyspaces' disk allocation; until the first sweep completes they read zero.
 | Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
 | Downloads and retention | `backup.feature` and `backup_delivery.feature`, and the Shuttle checks that a download stays bounded, a lost client releases its hold once, and concurrent downloads collect an archive once. |
 | Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, and concurrent retries join one execution. |
+| Conversion memory | `backup_branch_state_room.feature` on one and three nodes: a keyspace that converts beside an operation waiting for the whole `restore_metadata` class, a keyspace and a window that convert within the bulk share each holds while the class has room for nothing else, and a keyspace the class could never hold beside its archive's description; the owner tests of `application::restore::memory_tests`, which also plan two restores that fill the class and read a section within its conversion's share; the registered keyspace property, which checks the room counted from an archive against what its conversion takes. |
 | Complete-set publication and the gate | `backup.feature`, `backup_generation.feature`, `backup_materialized.feature`, `backup_branch_state.feature` and `backup_branch_state_large.feature`: interrupted installation through a checkpoint staging failure, durable-publication failure, each including one whose coordinator loses leadership before recording it and whose recovery under the same execution reference fails again, restart and delayed coordinators; the consensus Shuttle checks that publication and handle clearing precede resume and fence delayed publishers. |
 | Staging quota and maintenance | `backup_staging.feature`, the state store's storage regressions, the kept-measurement property, and the consensus Shuttle check that reclamation holds its revision through queued installation. |
 | Interconnect operations | The Turmoil scenarios for a fenced section fetch across a partition, window sections above the bulk budget, a bounded inventory under a held link, and a restart during transfer, with their committed seeds; [Deterministic Interconnect Simulation](./interconnect-simulation.md) lists them. |

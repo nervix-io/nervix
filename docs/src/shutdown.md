@@ -149,7 +149,7 @@ Every other wait of a shutdown has a bound of its own:
   on, as [Observability](#observability) describes. The interconnect drains its transport within the
   task grace period. Closing the node's databases synchronizes their journals and blocks until their
   background workers have left, so the services that own them are dropped last, as one job on the
-  node's filesystem storage workers; a node that cannot take that job reports teardown `Abandoned`.
+  node's blocking runtime; a node that cannot take that job reports teardown `Abandoned`.
   A background worker whose flush or compaction failed never holds that close open; see [Terminal
   Teardown](#terminal-teardown).
 
@@ -701,7 +701,7 @@ participant has prepared that revision, the destination activates it, the gate o
 counts as moved. A live node that runs none of the unit completes the revision through its own
 installation, and the leader does not wait for it, so a node that prepares slowly cannot spend the
 stopping node's budget. A participant that has not prepared the revision by the unit deadline fails
-the unit; the gate then stays shut until its lease ends at that same deadline, and the leader
+the unit; the hold then stays until every participant has applied the move, and the leader
 attempts other units while time remains. If no unit budget remains, the leader reports the
 unfinished drain. The stopping node's shutdown timeout bounds its wait for a leader even when that
 leader continues cleanup after the node stops waiting.
@@ -786,7 +786,8 @@ and processors finish the admitted work. Returning a drained ownership status pu
 participant's capture freeze under its retained hold. Capture verifies both the held operation and
 its exact freeze identity, so a pending flush cannot make mutable state ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
-deadline, distinct from the activation lease. A pending-drain timeout reports its node and counts,
+deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
+and counts,
 releases every attempted hold, and leaves independent schedule units available for later moves.
 An engagement or drain-status request waits for its participant's answer until the gate's own
 deadline; a participant that is slow while it lives costs the unit latency and creates no
@@ -801,19 +802,19 @@ coordinator process cannot replay it. Engagement binds the identity to one domai
 affected-entity set, and purpose; a retry succeeds only for the same identity and the complete
 scope.
 
-Gate leases are deadline-bound and release themselves if the coordinator disappears. The default
-lease is sixty seconds and a planned handoff budgets two of them, one for preparation and one for
-activation. Both are longer than the default shutdown timeout, so a gate a terminating node engaged
-on its peers can outlive that node's own process; the lease deadline, not the node, is what reopens
-them.
+No deadline ends the hold of a planned move once its participant drained, as [The Hold Of A
+Planned Move](control-plane.md#the-hold-of-a-planned-move) defines. A hold a terminating leader
+engaged on its peers can therefore outlive that leader's process. The leader that follows it, or the
+process that resumes its leadership after a quick restart, ends it: each peer lets its part of the
+move go as soon as it runs what is committed of it.
 
-When activation fails after the schedule is committed, the gate stays shut until its lease expires
-rather than opening before the destination is ready.
+When activation fails after the schedule is committed, the hold stays until every participant has
+applied the move rather than opening before the destination is ready.
 
-The gate a node holds on itself ends with that node instead. Its lease is volatile state of the
+The hold a node keeps on itself ends with that node instead. Its lease is volatile state of the
 node's runtime, and runtime teardown ends every lease the node holds once the node's domain tasks
-have stopped, including a lease left held because a destination did not activate, then waits for
-the tasks that complete engagements and expire leases. A lease therefore keeps neither its relay
+have stopped, including a hold left because a destination did not activate, then waits for
+the tasks that complete engagements and end leases. A lease therefore keeps neither its relay
 gates nor the ingestors it quiesced, nor anything those retain, such as the node's metrics and the
 consensus observations they read, past the node's stop, and terminal teardown releases the node's
 storage as it does after any other drain. An engagement a peer requests after the node's runtime
@@ -866,8 +867,9 @@ ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
-the destination's checkpoint inventory under the destination's process incarnation and the complete
-target-schedule fingerprint, and applying staged checkpoints accepts only that exact preparation. A
+the destination's checkpoint inventory under the destination's process incarnation and the
+fingerprint of the unit's target ownership, and applying staged checkpoints accepts only that exact
+preparation. A
 relay that only forwards records owns zero durable checkpoints. The destination can install its
 committed move with an empty inventory after restarting. A stateful move with missing or mismatched
 preparation fails and leaves every saved checkpoint unchanged unless the schedule authorizes a
@@ -1024,7 +1026,7 @@ its coordinator answers; a later commit waits for that same answer first. Cancel
 does not cancel or replace that native job. An ingestor ended at its stop grace while its commit is
 unanswered can leave the commit's outcome uncertain. `OFFSET BY DOMAIN` instead waits for Nervix's
 assigned state replicas; it commits no consumer-group offset on Kafka. Neither mode's commit
-confirmation waits for native client destruction, which runs separately on the connector workers.
+confirmation waits for native client destruction, which runs separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
@@ -1044,7 +1046,7 @@ What that contract is depends on the ingestor, and three groups differ sharply:
 | Ingestor | Ingestor acknowledgement | Admitted work the save cut, or a forced ending |
 | --- | --- | --- |
 | Kafka, Pulsar, RabbitMQ, SQS, MQTT, and NATS STREAM in an `ACK` mode | The offset is committed, the broker acknowledged, or the message deleted only after the record is acknowledged through the graph | Redelivered after the restart |
-| HTTP polling, Prometheus | None; the ingestor polls the external system each cadence | Read again by a later poll |
+| HTTP polling, Prometheus | None; the ingestor polls the external system each cadence | Not redelivered. A later HTTP poll reads what the endpoint answers then, and a later Prometheus query asks for its own instant |
 | NATS SUBJECT, Redis Pub/Sub, ZeroMQ, WebSocket clients, Syslog | None exists; these ingestors offer no acknowledged mode | Lost, with nothing to redeliver it |
 | HTTP and WebSocket endpoints | `MODE NO ACK` confirms admission; `MODE ACK` holds its reply through the graph root | Held ACK replies report unavailable on intake stop; only the sender can retry, and admitted effects may duplicate |
 | Client ingestors | The producer receives each batch's outcome once its acknowledgement root resolves | Reported to its producer as of unknown outcome, or not at all when the producer's session ended first; the application decides whether to submit it again |
@@ -1277,11 +1279,11 @@ checkpoint written before it.
 
 Once those writes are done, runtime teardown ends every entity-gate lease the node holds, as
 [Ownership Handoff During Shutdown](#ownership-handoff-during-shutdown) describes, and waits for
-the tasks that finish engagements, releases and lease expiry. Each of them retains what its hold
-fences, which by then nothing dispatches through, so ending them only lifts that hold and lets the
-runtime's own storage and metrics go when the node's services are dropped. The wait has no grace
+the tasks that finish engagements, releases and the end of each lease. Each of them retains what its
+hold fences, which by then nothing dispatches through, so ending them only lifts that hold and lets
+the runtime's own storage and metrics go when the node's services are dropped. The wait has no grace
 of its own: an engagement still waiting for its relays stops waiting, and a lease stops waiting for
-its deadline.
+its end.
 
 Runtime teardown ends each resolved replication route before clearing its state registry. A
 retained route cannot attach to replacement state; a request already admitted through a borrowed
@@ -1326,7 +1328,12 @@ and peer protocol owners. An ending peer owner cancels unadmitted records and re
 terminal-outcome permits even if the runtime retains an intake already admitted; that intake's
 verdict remains admitted. A batch the runtime holds back for room for its acknowledgement watches
 is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane
-when the node stops; it is never admitted afterwards. Decoded metadata stays charged while a borrower keeps it. Runtime
+when the node stops; it is never admitted afterwards. The relay intake ends with the background
+tasks, before the interconnect. Until the interconnect stops, the node refuses every new relay grant
+for capacity instead of taking a batch that nothing would admit, so its peers hold their batches
+back, as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns
+before membership removes it takes them as a new run. Decoded metadata stays charged while a
+borrower keeps it. Runtime
 teardown cancels and joins its charged ACK watcher tasks, closes delivery and admission routing
 queues, and negatively resolves remaining volatile correlations exactly once. The once-a-second
 acknowledgement sweep is one of the joined tasks. A sweep is synchronous, so its task cannot observe the
@@ -1347,7 +1354,7 @@ when a process crashes.
 
 Runtime teardown stops a Kafka ingestor's instances like any other ingestor's, and a Kafka emitter
 like any other emitter, and each stopped instance hands its consumer, and each emitter its producer,
-to its retirement on the connector storage workers; see
+to its retirement under the executor's connector semaphore; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement). Teardown does not wait
 for those retirements. The process's runtime does, as it stops once the application has returned: a
 retirement already running finishes, within the five seconds a joined consumer's coordinator has to
@@ -1479,8 +1486,8 @@ succeeds.
 
 After admission, the control plane converts the committed schedule into a complete typed execution
 revision before runtime installation. Running and stopped domains use that same revision for local
-placement, state identities, passive recovery, and ownership handoff. The handoff fingerprint keeps
-the committed schedule's exact bytes. If an installation fails, the failed revision is not recorded
+placement, state identities, passive recovery, and ownership handoff. The ownership fingerprints it
+carries are those of the committed Models and unit records. If an installation fails, the failed revision is not recorded
 as applied, and the next attempt plans each domain's change from the schedule that domain's
 execution runs, including a domain the failed attempt had already brought to the revision.
 

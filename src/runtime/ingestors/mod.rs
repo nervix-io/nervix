@@ -32,6 +32,7 @@ mod composition_shuttle_tests;
 mod composition_tests;
 mod connector;
 mod connector_host;
+mod domain_offsets;
 pub(in crate::runtime) mod endpoint;
 pub(in crate::runtime) mod http;
 pub(in crate::runtime) mod kafka;
@@ -91,36 +92,16 @@ pub(crate) enum IngestorConnectorStartError {
     ClientConfiguration,
     #[error("the node DNS resolver is not installed")]
     NodeDnsUnavailable,
-    #[error("missing signaling protocol '{protocol}'")]
-    SignalingProtocolMissing { protocol: SignalingProtocolName },
     #[error("endpoint '{endpoint}' is not instantiated")]
     EndpointNotInstantiated { endpoint: EndpointName },
     #[error("endpoint '{endpoint}' requires a signaling protocol for MODE ACK")]
     EndpointAcknowledgementProtocolMissing { endpoint: EndpointName },
     #[error("endpoint '{endpoint}' cannot encode its acknowledgement in the signaling wire format")]
     EndpointAcknowledgementEncoding { endpoint: EndpointName },
-    #[error("Kafka DOMAIN offsets are not authoritative on this node")]
-    KafkaDomainOffsetsNotAuthoritative,
-    #[error("invalid {setting} '{value}'")]
-    InvalidDuration {
-        setting: DeliverySetting,
-        value: String,
-        #[source]
-        source: nervix_models::DurationTextError,
+    #[error("{connector} DOMAIN offsets are not authoritative on this node")]
+    DomainOffsetsNotAuthoritative {
+        connector: nervix_models::ConnectorKind,
     },
-}
-
-/// A duration an ingestor's delivery mode declares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-pub(crate) enum DeliverySetting {
-    #[strum(serialize = "ack timeout")]
-    AckTimeout,
-    #[strum(serialize = "batch timeout")]
-    BatchTimeout,
-    #[strum(serialize = "retry backoff")]
-    RetryBackoff,
-    #[strum(serialize = "retry max backoff")]
-    RetryMaxBackoff,
 }
 
 impl RetiringIngestorInput {
@@ -130,6 +111,18 @@ impl RetiringIngestorInput {
             return None;
         };
         let IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(source)) = &input.source
+        else {
+            return None;
+        };
+        Some(source)
+    }
+
+    /// The Pulsar topic input that is retired, absent when the retired input reads none.
+    pub(super) fn pulsar_previous(&self) -> Option<&PulsarTopicIngestorStartPlan> {
+        let IngestorInputPlan::Transport(input) = &self.previous.input else {
+            return None;
+        };
+        let IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(source)) = &input.source
         else {
             return None;
         };
@@ -182,8 +175,8 @@ impl Runtime {
                     )
                     .await;
             }
-            IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(source)) => {
-                self.retire_pulsar_input(source, &retirement).await;
+            IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(_)) => {
+                self.retire_pulsar_inputs(&[&retirement]).await;
             }
             IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(_))
             | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(_)) => {
@@ -201,6 +194,40 @@ impl Runtime {
             | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(_))
             | IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(_)) => {}
         }
+    }
+
+    /// Retires what the inputs a rebuild replaces keep at their brokers, once the domain's
+    /// ingestors have stopped and before the previous execution is removed. Nothing puts that
+    /// execution back, so a broker that does not answer never fails the rebuild: every failure is
+    /// reported, and the MQTT instances that start here owe their sessions the retirements their
+    /// brokers could not carry out.
+    ///
+    /// The inputs retire at once. The previous execution still runs meanwhile, and the cluster ends
+    /// the domain's pause when this takes longer than it waits for this node to apply the change,
+    /// so brokers that do not answer must not add up.
+    pub(in crate::runtime) async fn retire_rebuilt_ingestor_inputs(
+        &self,
+        previous: Option<&ExecutionRevision>,
+        desired: Option<&ExecutionRevision>,
+        local_node_id: Option<&ClusterNodeName>,
+        retiring: BTreeMap<IngestorName, RetiringIngestorInput>,
+    ) {
+        let mut retiring_mqtt = BTreeMap::new();
+        let mut retiring_pulsar = Vec::new();
+        for (name, retirement) in retiring {
+            nervix_primitives::task::consume_budget().await;
+            if retirement.mqtt_previous().is_some() {
+                retiring_mqtt.insert(name, retirement);
+            } else if retirement.pulsar_previous().is_some() {
+                retiring_pulsar.push(retirement);
+            } else {
+                Box::pin(self.retire_ingestor_input(retirement)).await;
+            }
+        }
+        let retiring_pulsar = retiring_pulsar.iter().collect::<Vec<_>>();
+        let mqtt = self.retire_rebuilt_mqtt_inputs(previous, desired, local_node_id, retiring_mqtt);
+        let pulsar = self.retire_pulsar_inputs(&retiring_pulsar);
+        futures_util::future::join(Box::pin(mqtt), Box::pin(pulsar)).await;
     }
 
     /// Prepares the replacement of a retiring input while the swap that replaces it can still be
@@ -250,8 +277,8 @@ impl Runtime {
                     .await;
                 self.complete_mqtt_session_retirements(&ingestor.domain, &ingestor.name, &clean);
             }
-            IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(source)) => {
-                self.retire_pulsar_input(source, &retirement).await;
+            IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(_)) => {
+                self.retire_pulsar_inputs(&[&retirement]).await;
             }
             IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(_))
             | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(_)) => {
@@ -301,26 +328,6 @@ impl Runtime {
             Box::pin(self.retire_replaced_ingestor_input(retirement)).await;
         }
         self.keep_mqtt_session_retirements_for(domain, desired, local_node_id);
-    }
-
-    /// Removes an owned Pulsar subscription the replacement does not read, best-effort, reporting
-    /// a failure.
-    async fn retire_pulsar_input(
-        &self,
-        source: &PulsarTopicIngestorStartPlan,
-        retirement: &RetiringIngestorInput,
-    ) {
-        if let Err(error) = source
-            .retire_before(
-                self,
-                &retirement.previous.ingestor,
-                &retirement.units,
-                retirement.pulsar_replacement(),
-            )
-            .await
-        {
-            self.events().report_error(format!("{error:#}"));
-        }
     }
 
     /// Ends the quiescence an endpoint input's ending units kept.
@@ -398,11 +405,14 @@ impl Runtime {
 )]
 mod tests {
     use nervix_models::{
-        ClientPoolBounds, CreateClientMqtt, CreateClientRedis, CreateClientSqs, CreateClientZeroMq,
-        HttpIngestor, HttpRequestIngestor, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
-        MqttTopicIngestor, PrometheusIngestor, PrometheusQueryIngestor, RabbitMqIngestMode,
-        RabbitMqIngestor, RabbitMqQueueIngestor, RedisIngestor, RedisPubSubIngestMode,
-        RedisPubSubIngestor, SqsIngestMode, SqsIngestor, SqsQueueIngestor, ZeroMqIngestMode,
+        ClientPoolBounds, CreateClientMqtt, CreateClientPulsar, CreateClientRedis, CreateClientSqs,
+        CreateClientWebsockets, CreateClientZeroMq, HttpIngestor, HttpRequestIngestor,
+        MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, PrometheusIngestor,
+        PrometheusQueryIngestor, PulsarIngestMode, PulsarIngestor, PulsarSubscription,
+        PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicIngestor,
+        RabbitMqIngestMode, RabbitMqIngestor, RabbitMqQueueIngestor, RedisIngestor,
+        RedisPubSubIngestMode, RedisPubSubIngestor, SqsIngestMode, SqsIngestor, SqsQueueIngestor,
+        WebsocketsConnectionIngestor, WebsocketsIngestMode, WebsocketsIngestor, ZeroMqIngestMode,
         ZeroMqIngestor, ZeroMqPullIngestor,
     };
 
@@ -653,6 +663,7 @@ mod tests {
                     let unit = Unit::try_instance(index)
                         .assured("the fixture index fits the execution-unit range");
                     let scheduled = node
+                        .placement
                         .units
                         .get_mut(&unit)
                         .expect("the fixture schedules both instances");
@@ -1010,6 +1021,83 @@ mod tests {
         assert!(owed_instances(&runtime, &domain, &name).is_empty());
     }
 
+    /// One input a change retires, of an ingestor that owns the subscription `subscription` of
+    /// `topic` at the broker `addr`, which no replacement reads.
+    fn retiring_pulsar_input(
+        domain: &DomainName,
+        topic: &str,
+        subscription: &str,
+        addr: &str,
+    ) -> RetiringIngestorInput {
+        let client_name: ClientName = named("broker");
+        let client = Model::ClientPulsar(CreateClientPulsar {
+            labels: Default::default(),
+            name: client_name.clone(),
+            mount: None,
+            config: vec![nervix_models::ClientConfigEntry {
+                key: "addr".to_string(),
+                value: addr.to_string(),
+            }],
+        });
+        let entity = IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {
+            client: client_name,
+            topic: named(topic),
+            subscription: PulsarSubscription {
+                name: named(subscription),
+                ownership: PulsarSubscriptionOwnership::Ingestor {
+                    start_at: nervix_models::IngestStartPosition::Earliest,
+                },
+                kind: PulsarSubscriptionType::Shared,
+            },
+            instances: nervix_models::IngestorInstances::ONE,
+            mode: PulsarIngestMode::NoAck,
+            rate_limits: nervix_models::RateLimits::NONE,
+            quiesce: IngestQuiesceMode::Suspend,
+        }));
+        let plan = planned_transport_ingestor(domain, entity, client)
+            .ingestors()
+            .find(|plan| plan.ingestor.name == named::<IngestorName>("orders_ingestor"))
+            .assured("the fixture plans the ingestor named orders_ingestor")
+            .clone();
+        RetiringIngestorInput {
+            previous: plan,
+            replacement: None,
+            units: vec![Unit::SINGLE],
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_rebuild_waits_once_for_the_brokers_of_every_pulsar_ingestor_it_retires() {
+        let runtime = runtime_with_dns().await;
+        let domain: DomainName = named("subscriptions");
+        let broker = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the silent broker binds");
+        let addr = format!(
+            "pulsar://{}",
+            broker
+                .local_addr()
+                .expect("the silent broker has an address")
+        );
+        // Two owned subscriptions, whose removals reach the same broker.
+        let first = retiring_pulsar_input(&domain, "orders", "first", &addr);
+        let second = retiring_pulsar_input(&domain, "orders", "second", &addr);
+        // The broker accepts and never answers. Both removals reach it before either has run out of
+        // its budget, and the broker that hangs up then ends both.
+        let connected = async {
+            let first = broker.accept().await.expect("the first removal connects");
+            let second = broker.accept().await.expect("the second removal connects");
+            drop((first, second));
+        };
+        let retiring = [&first, &second];
+        let retired = runtime.retire_pulsar_inputs(&retiring);
+        nervix_primitives::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(connected, retired)
+        })
+        .await
+        .expect("both removals run at once, within the budget of one removal");
+    }
+
     #[nervix_primitives::test]
     async fn a_newly_owed_retirement_leaves_what_other_instances_owe() {
         let runtime = Runtime::with_executor(Executor::default());
@@ -1167,14 +1255,6 @@ mod tests {
                 "failed to bind an ingestor or reingestor of domain 'sales'",
             ),
             (
-                Report::new(IngestorConnectorStartError::SignalingProtocolMissing {
-                    protocol: named("handshake"),
-                })
-                .change_context(initialize()),
-                "failed to initialize ingestor 'orders_ingestor' in domain 'sales': missing \
-                 signaling protocol 'handshake'",
-            ),
-            (
                 Report::new(IngestorConnectorStartError::EndpointNotInstantiated {
                     endpoint: named("events_endpoint"),
                 })
@@ -1183,9 +1263,11 @@ mod tests {
                  'events_endpoint' is not instantiated",
             ),
             (
-                Report::new(IngestorConnectorStartError::KafkaDomainOffsetsNotAuthoritative)
-                    .change_context(initialize()),
-                "failed to initialize ingestor 'orders_ingestor' in domain 'sales': Kafka DOMAIN \
+                Report::new(IngestorConnectorStartError::DomainOffsetsNotAuthoritative {
+                    connector: nervix_models::ConnectorKind::Kafka,
+                })
+                .change_context(initialize()),
+                "failed to initialize ingestor 'orders_ingestor' in domain 'sales': KAFKA DOMAIN \
                  offsets are not authoritative on this node",
             ),
         ];
@@ -1202,7 +1284,7 @@ mod tests {
         let cadence: nervix_models::DomainClockPeriod = "1s"
             .parse()
             .assured("the fixture cadence is a positive duration");
-        for (source, client_model) in [
+        let cases = [
             (
                 IngestorEntity::Http(HttpIngestor::Request(HttpRequestIngestor {
                     client: client_name.clone(),
@@ -1315,7 +1397,38 @@ mod tests {
                     config: Vec::new(),
                 }),
             ),
-        ] {
+            (
+                IngestorEntity::Websockets(WebsocketsIngestor::Connection(
+                    WebsocketsConnectionIngestor {
+                        client: client_name.clone(),
+                        headers: Vec::new(),
+                        mode: WebsocketsIngestMode::NoAck,
+                        quiesce: IngestQuiesceMode::Drop,
+                    },
+                )),
+                Model::ClientWebsockets(CreateClientWebsockets {
+                    labels: Default::default(),
+                    name: client_name.clone(),
+                    mount: None,
+                    signaling_protocol: None,
+                    config: Vec::new(),
+                }),
+            ),
+        ];
+        // Every ingestor whose declaration requires the node resolver is a case here, so an entity
+        // that starts resolving names cannot be left out.
+        let covered = cases
+            .iter()
+            .map(|(source, _)| source.kind().phrase())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut resolving = std::collections::BTreeSet::new();
+        for kind in nervix_models::IngestorEntityKind::all() {
+            if kind.capabilities().host.resolver.is_required() {
+                resolving.insert(kind.phrase());
+            }
+        }
+        assert_eq!(covered, resolving);
+        for (source, client_model) in cases {
             let plans = planned_transport_ingestor(&domain, source, client_model);
             let plan = plans
                 .ingestors()

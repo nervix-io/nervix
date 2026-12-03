@@ -437,8 +437,9 @@ for example because its lease lapsed. Such a relocation moves nothing and is not
 Its outcome stays unknown until the statement is repeated under the same execution reference,
 which a client that follows the session protocol does on its own, and the leader that serves the
 repetition plans the unit again from the schedule committed by then. A relocation whose plan went
-stale before its write, for example because the schedule changed, fails, and you retry the
-statement.
+stale before its write fails, and you retry the statement. Its plan goes stale when the domain's
+Models, a unit it moves, or a node it moves a unit from or onto changed. A cordon, a restart or a
+join of any other node, and a move of any other unit, leave it to complete.
 
 The reported quiesce level is `ENTITY_PAUSE` when the plan moves at least one execution unit in a
 running domain, and `DYNAMIC` when the plan moves nothing or the domain is stopped. A stopped

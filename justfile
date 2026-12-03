@@ -730,12 +730,13 @@ licensing-smoke-key:
         exit 1
     fi
 
-# DESCRIBE LICENSE lists every catalog capability; a license can enable licensing.dummy.
+# DESCRIBE LICENSE lists every catalog capability; a license can enable licensing.dummy and
+# storage.encryption, and a removed storage.encryption stays permitted until its grace ends.
 test-licensing-capabilities *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/licensing/capabilities{,}.feature") }} {{ quote(args) }}
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/licensing/{capabilities,storage_encryption}.feature") }} {{ quote(args) }}
 
 # Verify a maintained SSE parser source tree with its dependency-owner regressions.
 test-licensing-parser-source source *args:
@@ -810,6 +811,22 @@ test-emitter-destinations *args: build-deps
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/emitter_destinations*.feature") }} {{ quote(args) }}
+
+# Exercise Kafka emission, what a stopping emitter's producer still holds and what a kept producer does
+# when its broker restarts, without unrelated client-tool preparation.
+test-kafka-emission *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_emission*.feature") }} {{ quote(args) }}
+
+# Exercise Pulsar emission and what an emitter's retained producer does when its broker drops it,
+# without unrelated client-tool preparation.
+test-pulsar-emission *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/pulsar_emission*.feature") }} {{ quote(args) }}
 
 # Qualify SYSLOG's existing batch outline and exact single-message and singleton-batch bytes.
 test-syslog-encoding *args: build-deps
@@ -1742,11 +1759,12 @@ test-nkeys-signing checkout *args:
 test-pulsar-driver checkout *args:
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/pulsar-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --no-default-features --features compression,tokio-rustls-runtime --lib -- {{ args }}
 
-# Qualify the pinned Kafka driver's AWS-LC backend through its own tests with the product's enabled
-# features: librdkafka built against aws-lc-sys, an AWS-LC TLS context and an SSL client.
+# Qualify the pinned Kafka driver through its own tests with the product's enabled features: its
+# AWS-LC backend, which is librdkafka built against aws-lc-sys, an AWS-LC TLS context and an SSL
+# client, and its library, which holds the flush a producer's polling thread makes.
 test-kafka-driver checkout *args:
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/kafka-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package rdkafka-sys --no-default-features --features aws-lc,cmake_build,curl-static,curl-rustls,libz-static,static-linking --test aws_lc -- {{ args }}
-    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/kafka-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package rdkafka --no-default-features --features aws-lc,cmake_build,curl-static,curl-rustls,libz-static,static-linking,tokio --test ssl_backends -- {{ args }}
+    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/kafka-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package rdkafka --no-default-features --features aws-lc,cmake_build,curl-static,curl-rustls,libz-static,static-linking,tokio --lib --test ssl_backends -- {{ args }}
 
 # Run the vocabulary settings' compiling and class-rejection API examples.
 test-settings:
@@ -2367,6 +2385,10 @@ test-dns *args:
 # nervix-connector-* integration crate rather than the server lib.
 test-connectors *args:
     cargo test --package 'nervix-connector*' --lib -- {{ args }}
+
+# Exercise the pinned ClickHouse driver and the connector's live-server checks.
+test-clickhouse *args:
+    cargo test --package nervix-connector-clickhouse --all-targets -- {{ args }}
 
 # Run the MySQL declaration consumers, statement builder and binding owners without a server.
 test-mysql *args:
@@ -5673,8 +5695,8 @@ test-chaos-lifetimes-verifiers:
     exec bash scripts/chaos/tests/lifetimes-self-test.sh
 
 # Run the controls of the shared correctness harness (the expected-failure option, burst loads,
-# negative-outcome counters, the strict verdict and expected failures) without the other external
-# harness checks.
+# negative-outcome and message-error counters, the strict verdict with its expected failures, and
+# expected failures of a run) without the other external harness checks.
 test-chaos-correctness-harness:
     exec bash scripts/chaos/tests/correctness-harness-self-test.sh
 
@@ -5683,10 +5705,20 @@ test-chaos-correctness-harness:
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
 
+# Run the correlator-comparison option checks, its fixture generator, its expected pairs and its
+# verdict over the reported comparison failures without the other external harness checks.
+test-chaos-correlator-comparison:
+    exec bash scripts/chaos/tests/correlator-comparison-self-test.sh
+
 # Run the graceful-stop option checks, its fixture generator and its STOP answer verdict without the
 # other external harness checks.
 test-chaos-graceful-stop:
     exec bash scripts/chaos/tests/graceful-stop-self-test.sh
+
+# Run the key-failures option checks, its fixture generator and its strict verdict with expected
+# failures without the other external harness checks.
+test-chaos-key-failures:
+    exec bash scripts/chaos/tests/key-failures-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

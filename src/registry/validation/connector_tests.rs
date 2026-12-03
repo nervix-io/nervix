@@ -56,19 +56,19 @@ fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRe
 #[test]
 fn transport_policy_errors_keep_the_node_and_duration_reader_cause() {
     let domain: DomainName = named("validation");
-    let identifier: ModelName = named("incoming");
+    let name: IngestorName = named("incoming");
     let retry = RetryPolicy {
         backoff: "10ms".to_string(),
         max_backoff: "1s".to_string(),
     };
-    let Err(error) = validate_transport_delivery(
-        &domain,
-        &identifier,
-        nervix_models::IngestAcknowledgement::Sequential {
-            timeout: "nonsense",
-            retry: &retry,
-        },
-    ) else {
+    let delivery = IngestorDelivery {
+        domain: &domain,
+        name: &name,
+    };
+    let Err(error) = delivery.validate(nervix_models::IngestAcknowledgement::Sequential {
+        timeout: "nonsense",
+        retry: &retry,
+    }) else {
         panic!("an unreadable ACK TIMEOUT must be refused before execution");
     };
     let RegistryError::InvalidConnectorDeclaration {
@@ -82,7 +82,7 @@ fn transport_policy_errors_keep_the_node_and_duration_reader_cause() {
     assert_eq!(actual_domain, &domain);
     assert_eq!(
         node,
-        &nervix_models::NodeRef::new(nervix_models::ModelKind::Ingestor, identifier)
+        &nervix_models::NodeRef::new(nervix_models::ModelKind::Ingestor, ModelName::from(&name))
     );
     assert_eq!(
         issue,
@@ -524,7 +524,7 @@ fn direct_values_sensitivity_reports_the_typed_external_target() {
             sensitive: true,
         }],
     };
-    let mapping = nervix_models::ClickHouseValueMapping {
+    let mapping = nervix_models::PostgresValueMapping {
         column: "external_secret".to_string(),
         expression: nervix_plexus::parse_expression("input.secret")
             .assured("input.secret is a valid expression"),
@@ -585,7 +585,7 @@ fn direct_values_type_failure_keeps_the_vm_compile_cause() {
             sensitive: false,
         }],
     };
-    let mapping = |column: &str, expression: &str| nervix_models::ClickHouseValueMapping {
+    let mapping = |column: &str, expression: &str| nervix_models::PostgresValueMapping {
         column: column.to_string(),
         expression: nervix_plexus::parse_expression(expression)
             .expect("the mapping expression is valid syntax"),

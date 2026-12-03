@@ -66,8 +66,9 @@ that order, each at most once, and every head shares one grammar for them, so co
 composed phrases `ALL BRANCHES` and `BRANCH KEY` after `FOR` for every kind. A statement reads the
 session's active domain and fails without one. Any node serves it: the node a session is attached
 to coordinates the read and asks the owners, so a state read is never forwarded to the leader.
-`DESCRIBE LICENSE` returns the same envelope for the cluster's licensing state, with no domain and
-no clauses.
+`DESCRIBE LICENSE` returns the same envelope for the cluster's licensing state, and `SHOW OPERATIONS`
+for its waiting operations, both with no domain and no clauses. `SHOW OPERATIONS` is served by the
+leader.
 
 | Statement | State it reads | Sections |
 | --- | --- | --- |
@@ -79,11 +80,13 @@ no clauses.
 | `SHOW INFERENCER ... STATE` | The `STATE` tensors each branch carries | `header`, then `tensor_1` onwards in `STATE` declaration order |
 | `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts instead |
 | `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` |
+| `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` |
 
 [Runtime Nodes](./processors.md#inspect-remembered-keys) and
 [Relay](./relay.md#inspect-materialized-state) define each section's fields, order and meaning, and
 [Cluster Licensing](./node-settings.md#cluster-licensing) those of `DESCRIBE LICENSE`, one typed
-column per fact.
+column per fact. [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of `SHOW OPERATIONS`.
 
 ### Selecting branches
 
@@ -182,8 +185,8 @@ as unavailable for the same reason.
 `StateInspection` names the inspected entity and carries exactly one result, a page or a typed
 refusal.
 
-- **Entity.** A domain node, its domain and node reference, or the cluster license, which has
-  neither a domain nor a Model name.
+- **Entity.** A domain node, its domain and node reference, or the cluster license or the cluster's
+  waiting operations, which have neither a domain nor a Model name.
 - **Page.** The complete counts of the whole selection, the number of units, the returned units in
   order and an optional continuation. A WASM page also names the processor's pinned module.
 - **Unit.** The execution unit, its owner and its state replicas, the read origin, the unit's
@@ -269,17 +272,28 @@ back; a full class never refuses it. The owner captures and encodes a page withi
 state-read, restore metadata and bulk classes, taken in that order while it holds nothing of them.
 The first row of a page is required, and the read waits for room for it; every later row joins only
 while the share has room for it now, so a page ends where the share's room ends, with complete
-counts and a continuation. A receiving coordinator admits a page's memory one step ahead of what
-spends it: the descriptor's length first, then everything the bodies take, before it reads a body.
-Processor pages charge for the selected column buffers, the views and indices that gather them,
-and the stored run records that name their branches. Inferencer pages size their column builders
-for the accepted tensors and headers. Owner pages add the descriptor and Arrow body charges when
-they send the page to another node. The reader reports what its current bulk memory can hold with
-the bodies' decoding charge. The owner stops before an optional row that would exceed that room.
-The reader can wait for memory to receive the first row.
-Only a size the whole class could never hold is refused, at once, as `reply_too_large`; a receiver
-that finds no room before the read's deadline refuses it as `deadline`. Each step's charge comes from
-the charge rule of the owner that spends it. [Cluster
+counts and a continuation. A window no batch has reached since its unit was restored is still the
+checkpoint its store keeps, and a page of its unit opens every such window to count it. Each one's
+metadata and columns are required too, so a share without room for the next one runs the page again
+within a larger share.
+
+What a read keeps from one page to the next, an inferencer's layout and the census of a [partition
+transition](#partition-transitions), is charged to state-read memory, the class it takes first, and
+it keeps no bulk memory. A read that keeps a census admits it together with one share of that class
+for the pages its own node serves, while it holds nothing. A page the share has no room for, or a
+census its class has no room for, ends the attempt: the read gives everything back, waits for what
+the attempt needed, and reads again within the read's deadline.
+
+A receiving coordinator admits a page's memory one step ahead of what spends it: the descriptor's
+length first, then everything the bodies take, before it reads a body. Processor pages charge for
+the selected column buffers, the views and indices that gather them, and the stored run records that
+name their branches. Inferencer pages size their column builders for the accepted tensors and
+headers. Owner pages add the descriptor and Arrow body charges when they send the page to another
+node. The reader reports what its current bulk memory can hold with the bodies' decoding charge. The
+owner stops before an optional row that would exceed that room. The reader can wait for memory to
+receive the first row. Only a size the whole class could never hold is refused, at once, as
+`reply_too_large`; a receiver that finds no room before the read's deadline refuses it as
+`deadline`. Each step's charge comes from the charge rule of the owner that spends it. [Cluster
 Interconnect](./interconnect.md#processor-state-page-operation) and [Data-Plane
 Concurrency](./data-plane-concurrency.md#materialized-inspection-capture) own those steps.
 

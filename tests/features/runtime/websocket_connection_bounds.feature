@@ -150,6 +150,10 @@ Feature: Outbound WebSocket connection bounds
 
   Scenario Outline: A WebSocket signaling handshake the peer <behavior> ends its connection with Close status <status> before the reconnect on <cluster_size> nodes
     Given a WebSocket bounds peer <behavior> its first signaling handshake
+    # A peer that closes with 1008 is a misconfiguration, which waits the node's longest reconnect wait.
+    And node-1 starts with runtime-reconnect-max = 1s
+    And node-2 starts with runtime-reconnect-max = 1s
+    And node-3 starts with runtime-reconnect-max = 1s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """

@@ -7,7 +7,7 @@ use meticulous::OptionExt as _;
 use meticulous::ResultExt as _;
 use nervix_models::{
     ActualExecutionStepImpact, CommandExecutionReference, ConfigurationTransition, DomainName,
-    DomainSchedule, ExecutionStepImpactReport, ExecutionStepOutcome, ImpactDiagnostic,
+    DomainWrites, ExecutionStepImpactReport, ExecutionStepOutcome, ImpactDiagnostic,
     ImpactDiagnosticKind, NodeRef, ResourceName, Statement, Timestamp,
     TransactionOperationAdmission, TransactionOperationNumber, TransactionOperationRange,
     TransactionPreviewIdentity, UserName,
@@ -22,8 +22,8 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 use crate::{
-    DiagnosticSpan, DomainMutationLease, DomainMutationOwner, DomainPlanningInputs,
-    TransactionReportArchive,
+    DiagnosticSpan, DomainChange, DomainMutationLease, DomainMutationOwner, DomainReads,
+    LeaderTenure, TransactionReportArchive,
 };
 
 #[derive(
@@ -181,7 +181,8 @@ pub struct TransactionCommitAdmissionFailure {
     pub activity: TransactionActivity,
     pub expected_preview: TransactionPreviewIdentity,
     pub report: TransactionReportArchive,
-    pub inputs: DomainPlanningInputs,
+    /// What the planning that failed depends on.
+    pub reads: DomainReads,
     pub operation: TransactionOperationNumber,
     pub error: String,
 }
@@ -314,17 +315,18 @@ pub(crate) fn test_commit_plan(
     }
 }
 
-/// A model step that publishes `schedule` and gates nothing, for a test transaction whose one
-/// step changes its domain's schedule.
+/// A model step that makes `writes` and gates nothing, for a test transaction whose one step
+/// changes its domain's schedule.
 #[cfg(test)]
-pub(crate) fn test_schedule_step(schedule: &DomainSchedule) -> TransactionCommitStepKind {
+pub(crate) fn test_schedule_step(writes: &DomainWrites) -> TransactionCommitStepKind {
     let no_gate = || TransactionEntityGatePlan {
         targets: nervix_models::EntityGateTargets::default(),
         relays: Vec::new(),
     };
     TransactionCommitStepKind::Models {
         transitions: Vec::new(),
-        schedule: Some(Box::new(schedule.clone())),
+        writes: Box::new(writes.clone()),
+        depends_on: nervix_models::ChangeDependencies::default(),
         no_op_operations: Vec::new(),
         model_gate: no_gate(),
         ownership_gate: no_gate(),
@@ -340,6 +342,9 @@ pub struct TransactionCommitAdvance {
     pub result: TransactionStepResult,
     pub effect: Option<TransactionStepEffect>,
     pub completion: Option<TransactionOutcome>,
+    /// The leadership that took the hold of the planned move the step commits, when it commits
+    /// one; see [`crate::ConsensusCommand::AdvanceTransactionCommit`].
+    pub tenure: Option<LeaderTenure>,
 }
 
 #[derive(
@@ -368,6 +373,10 @@ pub struct TransactionApplyingStep {
     pub next_statement: usize,
     pub result: TransactionStepResult,
     pub effect: Option<TransactionStepEffect>,
+    /// The whole schedule of the domain as the step's change found it, which a rollback puts back:
+    /// the writes that give it to a domain without Models. Absent for a step that changes no
+    /// schedule.
+    pub preceding: Option<Box<DomainWrites>>,
     pub completion: Option<TransactionOutcome>,
 }
 
@@ -376,7 +385,7 @@ impl TransactionApplyingStep {
         &self,
         statements: &[TransactionStatement],
     ) -> Option<PublishedTransactionDrop> {
-        let Some(TransactionStepEffect::ReplaceDomainSchedule { .. }) = &self.effect else {
+        let Some(TransactionStepEffect::ChangeDomainSchedule { .. }) = &self.effect else {
             return None;
         };
         if !self.result.result.success {
@@ -1384,35 +1393,34 @@ impl ReplicatedTransaction {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum TransactionStepEffect {
-    ReplaceDomainSchedule {
-        inputs: Box<DomainPlanningInputs>,
-        schedule: Option<Box<DomainSchedule>>,
+    ChangeDomainSchedule {
+        change: Box<DomainChange>,
     },
     CreateResourceCatalog {
-        inputs: Box<DomainPlanningInputs>,
+        reads: Box<DomainReads>,
         identifier: ResourceName,
         labels: nervix_models::EntityLabels,
     },
     EditResourceLabels {
-        inputs: Box<DomainPlanningInputs>,
+        reads: Box<DomainReads>,
         identifier: ResourceName,
         labels: nervix_models::EntityLabels,
     },
     ResetWasmState {
-        inputs: Box<DomainPlanningInputs>,
+        reads: Box<DomainReads>,
         reset: Box<nervix_models::ResetWasmState>,
         request: nervix_models::CommandExecutionReference,
-        schedule: Box<nervix_models::DomainSchedule>,
     },
 }
 
 impl TransactionStepEffect {
-    pub fn inputs(&self) -> &DomainPlanningInputs {
+    /// What the step depends on.
+    pub fn reads(&self) -> &DomainReads {
         match self {
-            Self::ReplaceDomainSchedule { inputs, .. }
-            | Self::CreateResourceCatalog { inputs, .. }
-            | Self::EditResourceLabels { inputs, .. } => inputs,
-            Self::ResetWasmState { inputs, .. } => inputs,
+            Self::ChangeDomainSchedule { change } => &change.reads,
+            Self::CreateResourceCatalog { reads, .. }
+            | Self::EditResourceLabels { reads, .. }
+            | Self::ResetWasmState { reads, .. } => reads,
         }
     }
 }
@@ -1427,13 +1435,14 @@ pub enum TransactionApplicationOutcome {
     /// The step's committed effect did not become usable, and it stays committed.
     Failed { error: String },
     /// The step's committed model schedule did not become usable. The entry that records the
-    /// failure also puts back the schedule the step replaced, which the step's own effect captured
-    /// as its planning basis, so the step leaves no model change behind.
+    /// failure also puts back what the step replaced, which applying the step recorded, so the step
+    /// leaves no model change behind.
     RolledBack {
         error: String,
-        /// The domain as the failed step left it. The rollback conflicts when these no longer
-        /// describe the domain, so it never discards a change made after the step.
-        inputs: Box<DomainPlanningInputs>,
+        /// What putting back the domain's schedule was decided from. The rollback conflicts when
+        /// these no longer describe the domain, so it never discards a change made after they were
+        /// read.
+        reads: Box<DomainReads>,
     },
 }
 
@@ -1624,6 +1633,7 @@ pub(crate) fn assert_count_archives(count: usize) {
             },
         },
         effect: None,
+        preceding: None,
         completion: None,
     };
     assert_round_trip(&applying);
@@ -1786,6 +1796,7 @@ mod tests {
                 },
             },
             effect: None,
+            preceding: None,
             completion: Some(TransactionOutcome::Committed),
         }
     }

@@ -44,7 +44,7 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
     }
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = super::KafkaTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = super::KafkaTopicIngestor::open(plan, &host, 0)
         .await
         .assured("the limited consumer accepts its group configuration");
     let resumed = ingestor
@@ -59,7 +59,7 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
         .await
         .assured("the broker commits the first read");
 
-    let before_hold = executor.snapshot().connector_storage.completed;
+    let before_hold = executor.connector_blocking().completed;
     let held = ingestor
         .hold_maintenance()
         .assured("a limited group consumer services its membership during a hold");
@@ -67,7 +67,7 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
         .checked_add(READ_DEADLINE)
         .assured("the test's short hold fits the monotonic clock");
     let observe_hold = async {
-        while executor.snapshot().connector_storage.completed < before_hold + 2 {
+        while executor.connector_blocking().completed < before_hold + 2 {
             sleep(FETCH_INTERVAL).await;
         }
     };

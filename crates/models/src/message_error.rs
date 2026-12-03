@@ -328,8 +328,15 @@ pub enum MessageErrorOperation {
     FilterWhere,
     Inferencer,
     Wasm,
+    /// A deduplicator's `DEDUPLICATE ON` key part that cannot be computed for a row.
+    Deduplicate,
+    /// A reorderer's `BY` key part that cannot be computed for a row.
+    Reorder,
     /// The admission or the aggregate arguments of a window processor's row.
     Window,
+    /// A correlator's comparison of a record that arrived on one side with the records waiting on
+    /// the other: its `CORRELATE WHERE`.
+    Correlate,
     Inherit,
     Set,
     Finalize,
@@ -347,13 +354,16 @@ pub enum MessageErrorOperation {
 
 impl MessageErrorOperation {
     /// Every operation, in declaration order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::Admit,
         Self::SourceWhere,
         Self::FilterWhere,
         Self::Inferencer,
         Self::Wasm,
+        Self::Deduplicate,
+        Self::Reorder,
         Self::Window,
+        Self::Correlate,
         Self::Inherit,
         Self::Set,
         Self::Finalize,
@@ -375,18 +385,21 @@ impl MessageErrorOperation {
             Self::FilterWhere => 2,
             Self::Inferencer => 3,
             Self::Wasm => 4,
-            Self::Window => 5,
-            Self::Inherit => 6,
-            Self::Set => 7,
-            Self::Finalize => 8,
-            Self::RouteWhere => 9,
-            Self::BranchSet => 10,
-            Self::Values => 11,
-            Self::Invoke => 12,
-            Self::Encode => 13,
-            Self::Publish => 14,
-            Self::Decode => 15,
-            Self::RateLimit => 16,
+            Self::Deduplicate => 5,
+            Self::Reorder => 6,
+            Self::Window => 7,
+            Self::Correlate => 8,
+            Self::Inherit => 9,
+            Self::Set => 10,
+            Self::Finalize => 11,
+            Self::RouteWhere => 12,
+            Self::BranchSet => 13,
+            Self::Values => 14,
+            Self::Invoke => 15,
+            Self::Encode => 16,
+            Self::Publish => 17,
+            Self::Decode => 18,
+            Self::RateLimit => 19,
         }
     }
 }

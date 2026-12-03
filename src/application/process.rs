@@ -55,9 +55,14 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         )
         .change_context(AppError::InvalidExecutionSettings)?
         .counts();
-        let settings =
-            RuntimeThreadSettings::resolve(RuntimeThreadOverrides::default(), cpus, workers, None)
-                .change_context(AppError::InvalidRuntimeCapacity)?;
+        let settings = RuntimeThreadSettings::resolve(
+            RuntimeThreadOverrides::default(),
+            cpus,
+            workers,
+            None,
+            None,
+        )
+        .change_context(AppError::InvalidRuntimeCapacity)?;
         let runtime = settings.build().change_context(AppError::BuildRuntime)?;
         // Completions read no settings, so they export no traces.
         let tracing_guard = {
@@ -84,27 +89,41 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         .capacity
         .memory_limit()
         .and_then(|memory| std::num::NonZeroU64::new(memory.as_u64()));
-    let runtime_settings =
-        RuntimeThreadSettings::resolve(application.settings.runtime_threads, cpus, workers, memory)
-            .change_context(AppError::InvalidRuntimeCapacity)?;
+    let runtime_settings = RuntimeThreadSettings::resolve(
+        application.settings.runtime_threads,
+        cpus,
+        workers,
+        application.settings.execution.connector_blocking_permits,
+        memory,
+    )
+    .change_context(AppError::InvalidRuntimeCapacity)?;
     let runtime = runtime_settings
         .build()
+        .change_context(AppError::BuildRuntime)?;
+    let protected_blocking = runtime_settings
+        .start_protected_blocking()
         .change_context(AppError::BuildRuntime)?;
     let tracing_guard = {
         let _entered = runtime.enter();
         init_tracing(application.trace_export())?
     };
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
+        let blocking = runtime_settings.blocking_capacity();
         tracing::info!(
             target: "nervix_server::application",
             worker_threads = runtime_settings.worker_threads().get(),
-            max_blocking_threads = runtime_settings.max_blocking_threads().get(),
+            blocking_threads = blocking.threads().get(),
+            connector_blocking_permits = blocking.connector_permits().value().get(),
             thread_stack_size = runtime_settings.thread_stack_size().as_u64(),
             "the native runtime capacity was resolved"
         );
         termination_signals.supervise(application.shutdown.clone())?;
-        application.run_with_tracing(Some(&tracing_guard)).await
-    })
+        application
+            .run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()))
+            .await
+    });
+    protected_blocking.shutdown();
+    result
 }
 
 /// Runs the command line on a runtime the caller owns, with termination signals registered
@@ -120,5 +139,5 @@ pub async fn run_cli(
     }
     let application = Application::try_from(args)?;
     termination_signals.supervise(application.shutdown.clone())?;
-    application.run_with_tracing(Some(tracing)).await
+    application.run_with_tracing(Some(tracing), None).await
 }

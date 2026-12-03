@@ -87,7 +87,30 @@ macro_rules! connector_ingestor_kinds {
                         <$Model as $crate::IngestorDeclaration>::ALTERNATIVE_LOCATORS,)+
                 }
             }
+
+            fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
+                match self {
+                    $(Self::$Variant =>
+                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES,)+
+                }
+            }
+
+            fn external_answers(&self) -> $crate::ExternalAnswers {
+                match self {
+                    $(Self::$Variant =>
+                        <$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS,)+
+                }
+            }
         }
+
+        // An entity whose outside system answers nothing has no answer to classify.
+        $(
+            const _: () = assert!(
+                !<$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS.is_none()
+                    || <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
+                "an ingestor entity whose outside system answers nothing declares no external outcome"
+            );
+        )+
 
         $(
             impl $crate::IngestorEntityModel for $Model {
@@ -603,7 +626,25 @@ macro_rules! connector_emitters {
                     $(Self::$Variant => concat!($connector_keyword, " ", $keyword),)+
                 }
             }
+
+            fn external_answers(&self) -> $crate::ExternalAnswers {
+                match self {
+                    $(Self::$Variant =>
+                        <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS,)+
+                }
+            }
         }
+
+        // An entity whose outside system answers nothing has no answer to give a code.
+        $(
+            const _: () = assert!(
+                !<$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.is_none()
+                    || <$Model as $crate::EmitterDeclaration>::CAPABILITIES
+                        .external_code
+                        .is_none(),
+                "an emitter entity whose outside system answers nothing declares no external code"
+            );
+        )+
     };
 }
 

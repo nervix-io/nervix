@@ -152,14 +152,20 @@ impl IngestorConnector for RedeliveringIngestor {
 
     type Plan = ();
 
-    async fn open(
-        _plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
         _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Err(Report::new(IngestorError::Open {
-            connector: "redelivering",
-        }))
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Err(Report::new(IngestorError::Open {
+                connector: "redelivering",
+            }))
+        }
     }
 
     fn needs_resume(&mut self) -> bool {
@@ -457,12 +463,18 @@ impl IngestorConnector for ClosingIngestor {
 
     type Plan = ();
 
-    async fn open(
-        _plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
         _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        panic!("the test supplies its already constructed ingestor");
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            panic!("the test supplies its already constructed ingestor");
+        }
     }
 
     fn needs_resume(&mut self) -> bool {

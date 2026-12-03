@@ -142,7 +142,7 @@ instance uses to execute belongs to that instance.
 | State | Where it lives | Survives |
 | --- | --- | --- |
 | Guest computation state, the bytes `nervix_dump_state` returns | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it |
-| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed domain schedule | Everything consensus survives |
+| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
 | Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
@@ -532,9 +532,9 @@ again:
   never current, whatever revision it carries;
 - a replica acknowledgement counts only toward the placement it names, so an acknowledgement for a
   replaced generation never satisfies the current one;
-- a handoff or forced-recovery preparation is bound to the fingerprint of its complete target
-  schedule, which covers every generation, so a preparation staged before a transition cannot
-  activate after it;
+- a handoff or forced-recovery preparation is bound to the fingerprint of the unit's target
+  ownership, which covers every generation the unit's record names, so a preparation staged before a
+  transition cannot activate after it;
 - a restarted former owner is inert until it has applied the committed schedule, and a checkpoint of
   a branch whose generation moved on is refused before it is saved.
 
@@ -606,8 +606,10 @@ request reference with a different scope or reason is rejected.
    branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure
    here restores the stopped branch tasks and releases the gate; nothing durable has changed.
 3. **Publishing.** The leader commits the schedule that advances the selected generation and records
-   the reset with its request, scope, reason, and the `Publishing` phase. Once this schedule is
-   applied the old checkpoints are unreachable and the reset cannot roll back. Live replicas install
+   the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
+   gate can activate it, so the commit is refused once one of them ended or the record of a unit of
+   the processor changed, and the reset then fails like one that could not prepare. Once this schedule
+   is applied the old checkpoints are unreachable and the reset cannot roll back. Live replicas install
    the new placement before the owner, in an activation ordered by the coordinator rather than the
    ordinary cluster runtime-revision barrier, because an owner whose initial checkpoint fails is the
    node that would keep that barrier incomplete.

@@ -172,9 +172,6 @@ macro_rules! setting_name {
     (unacknowledged_poll_batch) => {
         "runtime-unacknowledged-poll-batch"
     };
-    (ingestor_error_retry) => {
-        "runtime-ingestor-error-retry"
-    };
     (reconnect_initial) => {
         "runtime-reconnect-initial"
     };
@@ -246,8 +243,6 @@ runtime_capabilities! {
     ingest_group_idle_flush: RuntimeIngestGroupIdleFlush(Duration) = Duration::from_millis(5) => duration,
     /// Messages requested per unacknowledged broker poll.
     unacknowledged_poll_batch: RuntimeUnacknowledgedPollBatch(u64) = 1 => count,
-    /// Delay after a transient ingestor error.
-    ingestor_error_retry: RuntimeIngestorErrorRetry(Duration) = Duration::from_millis(100) => duration,
     /// Initial reconnect delay for host-owned retry.
     reconnect_initial: RuntimeReconnectInitial(Duration) = Duration::from_millis(250) => duration,
     /// Maximum reconnect delay for host-owned retry.

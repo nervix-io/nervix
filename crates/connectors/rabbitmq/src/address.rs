@@ -2,9 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Reading `addr` into the broker it names, the same way before a client is committed
-//!   and for every connection: its scheme, its host as the URL grammar reads it and its port, which
-//!   Nervix checks, and the credentials, virtual host and query options Lapin's URI grammar reads.
+//! - **Owns.** Reading `addr` into the broker it names, the same way before a client is committed,
+//!   when an emitter opens and for every connection of an ingestor instance: its scheme, its host as
+//!   the URL grammar reads it and its port, which Nervix checks, and the credentials, virtual host
+//!   and query options Lapin's URI grammar reads.
 //! - **Depends on.** The URL grammar, Lapin's AMQP URI grammar and `error-stack`.
 //! - **Must not know.** Connections, TLS, queues or Models.
 //!

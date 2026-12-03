@@ -397,6 +397,85 @@ Feature: Bounded typed materialized relay inspection
     And the background read answered 2 rows of 2 from a remote owner
 
   @materialized_state_inspection
+  Scenario Outline: A read during a partition count change waits for state-read memory while it holds no bulk memory
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    # The read waits for as long as the scenario holds the memory it needs, so its own deadline
+    # ends none of the waits below.
+    And node-1 starts with inspection-read-timeout = 10m
+    And node-2 starts with inspection-read-timeout = 10m
+    And node-3 starts with inspection-read-timeout = 10m
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge moving-state-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "moving-state-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "moving-state-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","seq":1}}
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","seq":2}}
+      """
+    # A stopped domain's partitions claim no key, so the change stays open, and every read keeps a
+    # census of which partition holds each key. Its restarted owners have installed none of its rows,
+    # so each opens the rows it stored, in state-read memory.
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And the cluster is restarted
+    Then within "60s" a client of every node sees relay "events" hold 2 materialized rows
+    # The scenario stands for an operation that holds the node's state-read memory and needs its
+    # whole bulk memory to finish. The read waits for state-read memory meanwhile. It must hold no
+    # bulk memory while it waits, or neither of the two could go on before the read's deadline.
+    When inspection client "reader" connects to the owner of partition 1 of the last read
+    And state-read memory on the reading node keeps only "1" bytes free
+    And client "reader" begins executing these Plexus commands in the background
+      """
+      <read>
+      """
+    Then within "60s" a charge waits for state-read memory on the reading node
+    And within "30s" the reading node grants its whole bulk memory
+    And the background Plexus execution is still running after "100ms"
+    When state-read memory on the reading node is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      <answer>
+      """
+
+    Examples:
+      | cluster_size | read                                                                       | answer                   |
+      | 1            | SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT TEXT; | "tenant":"beta"          |
+      | 3            | SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT TEXT; | "tenant":"beta"          |
+      | 1            | DESCRIBE RELAY events;                                                     | partition 1: branches: 1 |
+      | 3            | DESCRIBE RELAY events;                                                     | partition 1: branches: 1 |
+
+  @materialized_state_inspection
   Scenario: A materialized page read from another node waits for the owner's bulk memory to hold its first row
     Given a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands

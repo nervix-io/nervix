@@ -223,11 +223,12 @@ and transaction planning fences include the captured records; data-plane payload
 admission prefixes remain volatile. A peer-pool publication retains the committed claim without replacing its connection
 slots, and `RelaySliceCursor` advances a contiguous prefix only after confirmed admission.
 
-Redis subscription plans carry a nonzero bounded message capacity and a validated idle deadline.
-The ingestor's absent subscription means it needs a resume. An installed subscription owns its
-bounded receiver and exact reader task; close and suspend join that task before replacing it.
-Queued messages precede its terminal read failure. These handles, queued payloads and parsing
-state remain volatile and are never part of a persisted Model.
+A Redis ingestor's plan carries its client's resolved entries and its subscription. Opening the
+ingestor reads a nonzero bounded message capacity and a validated idle deadline from those entries,
+so an opened instance always holds both. The ingestor's absent subscription means it needs a resume.
+An installed subscription owns its bounded receiver and exact reader task; close and suspend join
+that task before replacing it. Queued messages precede its terminal read failure. These handles,
+queued payloads and parsing state remain volatile and are never part of a persisted Model.
 
 Running MQTT acknowledgement state distinguishes automatic acknowledgement from manual
 acknowledgement with its bounded QoS 0 capacity. Each queued QoS 0 outcome owns its permit until
@@ -387,15 +388,15 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_99ff267ebd234a37_` keyspaces and `ClusterState`
-metadata encoding 69 identify its stored shapes, including the verdicts that a recorded run is lost, the publication revision and targets
+Consensus's `raft_e354fab9994830e1_` keyspaces and `ClusterState`
+metadata encoding 73 identify its stored shapes, including a domain's Models apart from the record of each of its units, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
 inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
 carry separate relay memory, checkpoint announcement and replica confirmation cadences and omit
-state-snapshot and WASM checkpoint deadlines, remote acknowledgement timing that carries only
+state-snapshot and WASM checkpoint deadlines and a fixed ingestor error retry, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
 the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved
@@ -925,13 +926,18 @@ owned by that exact coordination identity. The exact operation's drain-status qu
 only after observing no affected admitted work or flush obligations. The operation's registry guard
 keeps its hold alive through that observation and publication. Request cancellation leaves the
 receiver-owned engagement and its original lease intact; retries await the same operation and
-renew no lease. The preparation deadline separately bounds engagement, drain and capture.
+extend no lease. The preparation deadline separately bounds engagement, drain and capture. A held
+operation's lease runs until its deadline, was taken up by the coordinator of a planned move, is
+ending once this node runs what is committed of that move, or ended. Only a running lease has a
+deadline, only a running lease is taken up, and an ending or ended one never is again.
 
 A domain schedule's planning snapshot keeps its captured committed topology, its cordons and loss
 verdicts included, with two distinct identity sets: the current runs of the voters that are not lost,
 and eligible placement destinations. Termination of an already cordoned voter leaves both sets
-unchanged; losing or restarting that voter changes the first set and invalidates the plan. Schedule and transaction publication validate the composed
-destination set and retain the independent consensus topology fence.
+unchanged; losing or restarting a voter changes the first set and invalidates a plan whose change
+places a unit on that node or moves one from it, and no other plan. Schedule and transaction
+publication compare both sets for the nodes the change uses, and retain the independent consensus
+fence of [what the change depends on](./consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on).
 The snapshot also retains the terminating live voters independently for destination diagnostics.
 After membership and liveness, relocation reports that process state before a committed cordon.
 Its terminating set is a captured diagnostic fact, while publication continues to fence the
@@ -1198,7 +1204,9 @@ arithmetic and failure contracts.
 
 One in-memory domain activation plan resolves each relay's compiled schema, branch retention and
 materialized-state presence; each codec's schema and wire definition; and each endpoint's VHOST and
-signaling reference. A missing reference is a typed planning failure before installation. The
+signaling reference. It plans each signaling protocol with its time limit as a duration instead of
+the text the statement wrote, and a WebSockets connection's start plan holds that planned protocol
+instead of its name. A missing reference is a typed planning failure before installation. The
 same plan shape feeds running and passive builds. Passive builds retain the planned materialized
 relay identities and endpoint routes, while admission remains stopped. A server-side listener stays
 bound on every live node independently of graph placement or domain leadership.

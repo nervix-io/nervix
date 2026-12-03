@@ -23,10 +23,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, Expression, FlushPolicy,
-    GeneralErrorPolicy, IngestorName, MessageErrorOperation, Model, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
+    GeneralErrorPolicy, IngestorEntityModel, IngestorName, MessageErrorOperation, Model, ModelKind,
+    ModelName, NodeRef, NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
     ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
-    Unit,
+    SignalingProtocolName, Unit, WebsocketsEndpointIngestor,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -82,12 +82,19 @@ pub(crate) enum EntrypointPlanError {
         ingestor: IngestorName,
         schema: SchemaName,
     },
+    #[error("ingestor '{ingestor}' opens with missing signaling protocol '{protocol}'")]
+    MissingSignalingProtocol {
+        ingestor: IngestorName,
+        protocol: SignalingProtocolName,
+    },
     #[error("ingestor '{ingestor}' declares {clause} '{value}', which is not a positive duration")]
     InvalidClientDuration {
         ingestor: IngestorName,
         clause: &'static str,
         value: String,
     },
+    #[error("ingestor '{ingestor}' declares an invalid transport delivery policy")]
+    InvalidTransportDelivery { ingestor: IngestorName },
     #[error("endpoint ingestor '{ingestor}' declares invalid {clause} '{value}'")]
     InvalidEndpointDuration {
         ingestor: IngestorName,
@@ -102,8 +109,9 @@ pub(crate) enum EntrypointPlanError {
         quiesce: nervix_models::IngestQuiesceKind,
     },
     #[error(
-        "WebSocket endpoint ingestor '{ingestor}' in MODE ACK requires a signaling protocol on \
-         endpoint '{endpoint}'"
+        "{kind} ingestor '{ingestor}' in MODE ACK requires a signaling protocol on endpoint \
+         '{endpoint}'",
+        kind = WebsocketsEndpointIngestor::KIND
     )]
     MissingEndpointAckProtocol {
         ingestor: IngestorName,
@@ -538,13 +546,14 @@ impl EntrypointPlans {
     pub(crate) fn from_scheduled_nodes(
         domain: &nervix_models::DomainName,
         nodes: &ScheduledNodes,
+        placement: &nervix_models::DomainPlacement,
         activation: &DomainActivationPlan,
         topology: &nervix_models::PartitionTopology,
         epochs: &BTreeMap<ParametrizerName, nervix_models::ParametrizerPartitionEpoch>,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         let routes = EntrypointRouteContext { activation };
         let mut plans = Self::default();
-        for node in nodes.values() {
+        for (identity, node) in nodes {
             match node.config.as_ref() {
                 Model::Ingestor(ingestor) => {
                     if node.identifier != ModelName::from(&ingestor.name) {
@@ -563,13 +572,14 @@ impl EntrypointPlans {
                             reference: source_ref,
                         }));
                     };
-                    let Some(first_unit) = node.units.keys().next().copied() else {
+                    let placed = placement.of(identity);
+                    let Some(first_unit) = placed.units.keys().next().copied() else {
                         // An inherited declaration has no intake lifetime before topology exists.
                         continue;
                     };
                     let mut plan = IngestorStartPlan::decide(
                         domain,
-                        node,
+                        placed,
                         first_unit,
                         ingestor,
                         source.config.as_ref(),
@@ -635,8 +645,8 @@ impl EntrypointPlans {
                         resolved_routes.push(route);
                     }
                     plan.ingestor.routes = resolved_routes;
-                    for unit in node.units.keys() {
-                        let mut plan = plan.for_unit(*unit, node);
+                    for unit in placed.units.keys() {
+                        let mut plan = plan.for_unit(*unit, placed);
                         if let super::ingestor_plan::IngestorInputPlan::Transport(transport) =
                             &mut plan.input
                             && let Some(observation) = topology.sources.get(&ingestor.name)
@@ -657,7 +667,7 @@ impl EntrypointPlans {
                                                 nervix_models::ExternalPartitionAssignment {
                                                     partitions,
                                                     readers: std::num::NonZeroU64::new(
-                                                        u64::try_from(node.units.len())
+                                                        u64::try_from(placed.units.len())
                                                             .verified("a unit count fits u64"),
                                                     )
                                                     .verified("this loop has at least one unit"),
@@ -674,7 +684,7 @@ impl EntrypointPlans {
                         }
                         plans
                             .ingestors
-                            .insert(NodeUnitRef::new(node.identity(), *unit), Arc::new(plan));
+                            .insert(NodeUnitRef::new(identity.clone(), *unit), Arc::new(plan));
                     }
                 }
                 Model::Reingestor(reingestor) => {
@@ -734,7 +744,7 @@ mod tests {
 
     use nervix_models::{
         AssignmentTarget, AssignmentTargetScope, CreateParametrizer, FieldReference, FieldScope,
-        ParametrizerEviction, ProcessorInputs, ProcessorOutputs,
+        ParametrizerEviction, ProcessorInputs, ProcessorOutputs, ScheduledDomain,
     };
 
     use super::*;
@@ -744,6 +754,19 @@ mod tests {
         relay, relay_parametrized_by_relay_branch, schema, unplaced_schedule, wire_schema,
         with_inherit_all,
     };
+
+    #[test]
+    fn connector_diagnostics_name_the_websocket_endpoint_entity() {
+        let error = EntrypointPlanError::MissingEndpointAckProtocol {
+            ingestor: named("incoming"),
+            endpoint: named("intake"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "WEBSOCKETS ENDPOINT ingestor 'incoming' in MODE ACK requires a signaling protocol on \
+             endpoint 'intake'"
+        );
+    }
 
     /// A payload relay the ingestor fills and a relay parametrized by its `value` field.
     fn domain_models() -> Vec<Model> {
@@ -1036,19 +1059,24 @@ mod tests {
     ) {
         let mut models = domain_models();
         models.push(entrypoint);
-        let mut nodes = unplaced_schedule(models);
-        let mut node = nodes
+        let ScheduledDomain {
+            mut schedule,
+            placement,
+        } = unplaced_schedule(models);
+        let mut node = schedule
+            .nodes
             .shift_remove(&NodeRef::new(kind, named::<ModelName>(name)))
             .assured("the fixture schedules the node under its own name");
         node.identifier = named("renamed");
-        nodes.insert(node.identity(), node);
-        let domain = named::<nervix_models::DomainName>("sales");
-        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
-            .assured("the fixture surfaces resolve");
+        schedule.nodes.insert(node.identity(), node);
+        let activation =
+            DomainActivationPlan::from_scheduled_nodes(&schedule.domain, &schedule.nodes)
+                .assured("the fixture surfaces resolve");
 
         let error = EntrypointPlans::from_scheduled_nodes(
-            &domain,
-            &nodes,
+            &schedule.domain,
+            &schedule.nodes,
+            &placement,
             &activation,
             &nervix_models::PartitionTopology::default(),
             &BTreeMap::new(),

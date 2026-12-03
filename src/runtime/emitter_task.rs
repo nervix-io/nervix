@@ -633,12 +633,21 @@ impl EmitterRecordAcknowledgementServices for AckSet {
     }
 }
 
-impl EmitterTransientErrorStatus for EmitterConnectorContext {
-    fn record_transient_error(&self, reason: String, retry_after: Duration) {
+impl EmitterConnectorContext {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(recurring, reason = "the retained client publishes its own retry")
+    )]
+    fn record_connector_retry(
+        &self,
+        reason: String,
+        retry_after: Duration,
+        kind: EmitterRetryKind,
+    ) {
         self.status.fail_connector(
             reason,
             Some(EmitterRetryStatus {
-                kind: EmitterRetryKind::Infrastructure,
+                kind,
                 reconnect: RuntimeReconnectStatus {
                     backoff: retry_after,
                     retry_at: Instant::now() + retry_after,
@@ -646,6 +655,24 @@ impl EmitterTransientErrorStatus for EmitterConnectorContext {
                 give_up_at: None,
             }),
         );
+    }
+}
+
+impl EmitterTransientErrorStatus for EmitterConnectorContext {
+    fn record_transient_error(&self, reason: String, retry_after: Duration) {
+        self.record_connector_retry(reason, retry_after, EmitterRetryKind::Infrastructure);
+    }
+
+    fn record_misconfiguration(
+        &self,
+        reason: String,
+        retry_after: Duration,
+    ) -> error_stack::Result<(), HostServiceError> {
+        self.record_connector_retry(reason, retry_after, EmitterRetryKind::Misconfigured);
+        self.interactions
+            .begin_open()
+            .finish(EmitterOpenOutcome::Misconfigured);
+        Ok(())
     }
 
     fn clear_transient_error(&self) {
@@ -793,8 +820,8 @@ impl EmitterGeneralErrorHandler for EmitterConnectorContext {
     nervix::dispatch(reason = "the failure is formatted through its context's Display contract")
 )]
 pub(super) fn emitter_error_message<C: error_stack::Context>(error: &Report<C>) -> String {
-    if let Some(verification) = error.downcast_ref::<EntityVerificationError>() {
-        return verification.to_string();
+    if let Some(verification) = EntityVerificationError::description(error) {
+        return verification;
     }
     if let Some(missing) = error.downcast_ref::<MissingExternalEntity>() {
         return missing.to_string();
@@ -1034,8 +1061,8 @@ impl EmitterTaskState {
         }
     }
 
-    fn receives_input(&self, buffered_messages: usize) -> bool {
-        !self.retry.is_active() || buffered_messages == 0
+    fn receives_input(&self, held_messages: usize) -> bool {
+        !self.retry.is_active() || held_messages == 0
     }
 
     /// Finishes the emitter after the loop ended without a stop, by the deadline on the task's stop
@@ -1173,7 +1200,7 @@ struct EmitterTaskLoop<'a> {
     codec: Option<&'a Arc<CompiledCodec>>,
     input_metrics: &'a HashMap<RelayName, NodeInputMetricsHandle>,
     fault_injection: &'a ConfiguredFaultInjection,
-    buffered_messages: &'a AtomicUsize,
+    held_messages: &'a EmitterHeldMessages,
     work_cancel_rx: &'a mut watch::Receiver<bool>,
     shutdown_rx: &'a mut watch::Receiver<bool>,
     stop_rx: &'a mut watch::Receiver<Option<Instant>>,
@@ -1324,19 +1351,16 @@ impl EmitterTask {
             NodeUnitRef::new(NodeRef::new(ModelKind::Emitter, &emitter.name), unit),
         );
         let force_flush = runtime.force_flush_participant(domain, quiesce_counters.clone());
-        let emitter_buffer_count = runtime
+        let held_messages = runtime
             .inner
             .emitter_buffers
             .entry(DomainNodeUnitRef::new(
                 DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter.name.clone()),
                 unit,
             ))
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+            .or_default()
             .clone();
-        let buffered_messages =
-            Arc::new(EmitterBufferedMessages::new(emitter_buffer_count.clone()));
-        EmitterConnectorStarter::check_client_config(&plan)
-            .change_context(EmitterStartError::ClientConfig)?;
+        let buffered_messages = Arc::new(EmitterBufferedMessages::new(held_messages.clone()));
         let input_collect_policy =
             Runtime::parse_runtime_node_input_collect_policy(emitter.collect_policy.as_ref())
                 .change_context(EmitterStartError::CollectPolicy)?;
@@ -1524,7 +1548,7 @@ impl EmitterTask {
                 codec: codec.as_ref(),
                 input_metrics: &task_input_metrics,
                 fault_injection: &fault_injection,
-                buffered_messages: &emitter_buffer_count,
+                held_messages: &held_messages,
                 work_cancel_rx: &mut work_cancel_rx,
                 shutdown_rx: &mut shutdown_rx,
                 stop_rx: &mut stop_rx,
@@ -1631,9 +1655,7 @@ impl EmitterTaskLoop<'_> {
                 self.retention.wake(self.state.wake(self.context)),
                 self.state.retry.is_active(),
             );
-            let receive_input = self
-                .state
-                .receives_input(self.buffered_messages.load(Ordering::Acquire));
+            let receive_input = self.state.receives_input(self.held_messages.held());
             let work = match self.interaction.next_with_input(wake, receive_input).await {
                 Ok(work) => work,
                 // The emitter holds work whose cadence it cannot resolve, because the domain
@@ -1691,7 +1713,7 @@ impl EmitterTaskLoop<'_> {
                         clear_emitter_stop_signal(self.stop_signal, deadline);
                         continue;
                     }
-                    if self.buffered_messages.load(Ordering::Acquire) > 0
+                    if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
                             &self.state.connector,
                             self.fault_injection,
@@ -1784,7 +1806,7 @@ impl EmitterTaskLoop<'_> {
                     }
                 }
                 RelayInteractionEvent::ForceFlush(completion) => {
-                    if self.buffered_messages.load(Ordering::Acquire) > 0
+                    if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
                             &self.state.connector,
                             self.fault_injection,
@@ -1795,9 +1817,11 @@ impl EmitterTaskLoop<'_> {
                             .retry
                             .include_acks(self.state.connector.pending_acks(&self.state.buffer));
                         // Not reaching the destination fails every batch the emitter holds.
-                        self.state
-                            .give_up
-                            .record_unavailable(&mut self.state.buffer, &reason);
+                        self.state.give_up.record_unavailable(
+                            &mut self.state.buffer,
+                            &reason,
+                            self.state.connector.unavailable_code(),
+                        );
                         self.state
                             .give_up_due_work(self.context, &self.batch_context)
                             .await;
@@ -1917,7 +1941,7 @@ impl EmitterTaskLoop<'_> {
                         ?reason,
                         "emitter relay interaction stopped"
                     );
-                    if self.buffered_messages.load(Ordering::Acquire) > 0
+                    if self.held_messages.held() > 0
                         && let Some(reason) = emitter_unavailable_reason(
                             &self.state.connector,
                             self.fault_injection,
@@ -2053,9 +2077,11 @@ impl EmitterTaskLoop<'_> {
                         if let Some(reason) = self.state.connector.unavailable_reason() {
                             let reason = reason.to_owned();
                             // A reconnect that failed is a failed attempt for every batch held.
-                            self.state
-                                .give_up
-                                .record_unavailable(&mut self.state.buffer, &reason);
+                            self.state.give_up.record_unavailable(
+                                &mut self.state.buffer,
+                                &reason,
+                                self.state.connector.unavailable_code(),
+                            );
                             self.state
                                 .give_up_due_work(self.context, &self.batch_context)
                                 .await;
@@ -2186,9 +2212,11 @@ impl EmitterTaskLoop<'_> {
                         // has failed its first attempt. One that only waits for a retry already
                         // scheduled has not been attempted yet.
                         if let Some(reason) = unavailable.as_deref() {
-                            self.state
-                                .give_up
-                                .record_unavailable(&mut self.state.buffer, reason);
+                            self.state.give_up.record_unavailable(
+                                &mut self.state.buffer,
+                                reason,
+                                self.state.connector.unavailable_code(),
+                            );
                         }
                         if !self.state.retry.is_active() {
                             self.state.retry.defer(

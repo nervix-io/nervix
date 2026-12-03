@@ -15,12 +15,14 @@ use std::num::NonZeroU64;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterParameterChange, ClusterParameterRecord, ClusterParameterUpdates,
-    ClusterParameterValues, CreateSchema, DomainConfig, DomainNodeRef, DomainPace, DomainSchedule,
-    DomainStartPoint, DomainStatus, Model, ModelKind, ScheduledNode, SchemaFingerprint, SchemaName,
-    Timestamp, UserName,
+    ClusterParameterValues, CreateSchema, DomainConfig, DomainNodeRef, DomainPace,
+    DomainStartPoint, DomainStatus, Model, ModelKind, NodeSchedule, ScheduledDomain,
+    SchemaFingerprint, SchemaName, Timestamp, UserName,
 };
 
 use super::*;
+#[cfg(feature = "shuttle")]
+use crate::DomainPlanningInputs;
 
 fn entity() -> DomainNodeRef {
     DomainNodeRef::node_in(
@@ -45,8 +47,8 @@ fn publication(
         fields: Vec::new(),
         labels: labels.clone(),
     });
-    let scheduled = ScheduledNode::new(model, SchemaFingerprint::from_digest([0; 32]));
-    let schedule = DomainSchedule::new(entity.domain.clone(), [scheduled], Vec::new());
+    let node = NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]));
+    let scheduled = ScheduledDomain::new(entity.domain.clone(), [node], Vec::new());
     let parameters = ClusterParameterValues::default()
         .changed(
             &ClusterParameterUpdates::try_from(vec![ClusterParameterChange::EntityLabelsMaxCount(
@@ -56,10 +58,7 @@ fn publication(
         )
         .assured("the count is within the declared policy range");
     let mut state = StateMachineData::default();
-    state
-        .schedule
-        .domains
-        .insert(entity.domain.clone(), schedule);
+    state.schedule_domain(&entity.domain, Some(&scheduled));
     state.domains.insert(
         entity.domain.clone(),
         DomainState {
@@ -387,11 +386,11 @@ impl AppliedLog {
         outcome
     }
 
-    /// Plans against the published state and commits through the state machine's planning-input
-    /// check, planning again after a conflict, as a transaction planner does.
-    fn replace_schedule_until_applied(
+    /// Plans against the published state and commits through the state machine's check of what the
+    /// change read, planning again after a conflict, as a transaction planner does.
+    fn change_schedule_until_applied(
         &self,
-        plan: impl Fn(&DomainPlanningInputs) -> DomainSchedule,
+        plan: impl Fn(&DomainPlanningInputs) -> ScheduledDomain,
     ) {
         // The other proposer of these checks commits at most once, so a second attempt always
         // plans against the state it left.
@@ -400,17 +399,17 @@ impl AppliedLog {
                 .published
                 .read()
                 .domain_planning_inputs(&entity().domain);
-            let schedule = plan(&inputs);
-            let outcome = self.apply(&ConsensusCommand::ReplaceDomainSchedule {
-                inputs: Box::new(inputs),
-                schedule: Some(Box::new(schedule)),
+            let scheduled = plan(&inputs);
+            let outcome = self.apply(&ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: Box::new(inputs.model_change(Some(&scheduled))),
                 mutation: None,
             });
             if outcome.response == crate::ConsensusResponse::Applied {
                 return;
             }
         }
-        panic!("a schedule replacement is applied once nothing else commits beside it");
+        panic!("a schedule change is applied once nothing else commits beside it");
     }
 
     /// A capture is one published revision exactly: its labels are the ones that revision
@@ -614,7 +613,7 @@ fn shuttle_two_user_label_edits_each_apply_once_and_a_late_replay_keeps_the_late
 enum ModelEditOutcome {
     /// The editor found no Model to edit.
     Absent,
-    /// The state machine refused the commit because its planning inputs had changed.
+    /// The state machine refused the commit because the Models it read had changed.
     Refused,
     /// The commit applied the edit to the Model whose labels it planned against.
     Applied { planned_against: EntityLabels },
@@ -625,21 +624,21 @@ enum ModelEditOutcome {
 fn relabelled(
     inputs: &DomainPlanningInputs,
     labels: EntityLabels,
-) -> Option<(DomainSchedule, EntityLabels)> {
-    let mut schedule = inputs.schedule()?.clone();
-    let node = schedule.nodes.get_mut(&entity().node)?;
+) -> Option<(ScheduledDomain, EntityLabels)> {
+    let mut scheduled = inputs.scheduled()?.clone();
+    let node = scheduled.schedule.nodes.get_mut(&entity().node)?;
     let planned_against = node.config.labels().clone();
     let limits = EntityLabelLimits::from(&inputs.parameters()?.values);
     let edited = planned_against
         .updated(&setting(&labels), &limits)
         .assured("the fixture edit fits the committed limits");
     *node.config.labels_mut() = edited;
-    Some((schedule, planned_against))
+    Some((scheduled, planned_against))
 }
 
 /// A label edit planned against a Model races the Model's drop and its recreation with other
-/// labels, and a reader. The state machine's planning-input check refuses an edit planned before
-/// the drop once the drop committed, so the recreated Model never carries the dropped Model's
+/// labels, and a reader. The state machine's check of what a change read refuses an edit planned
+/// before the drop once the drop committed, so the recreated Model never carries the dropped Model's
 /// labels: it holds exactly its own, plus the edit only when the edit was planned against it.
 #[cfg(feature = "shuttle")]
 #[test]
@@ -657,12 +656,12 @@ fn shuttle_a_model_label_edit_planned_before_a_drop_never_reaches_the_recreated_
                     .read()
                     .domain_planning_inputs(&entity().domain);
                 let edit = label_map(serde_json::json!({ "edit": "planned" }));
-                let Some((schedule, planned_against)) = relabelled(&inputs, edit) else {
+                let Some((scheduled, planned_against)) = relabelled(&inputs, edit) else {
                     return ModelEditOutcome::Absent;
                 };
-                let outcome = log.apply(&ConsensusCommand::ReplaceDomainSchedule {
-                    inputs: Box::new(inputs),
-                    schedule: Some(Box::new(schedule)),
+                let outcome = log.apply(&ConsensusCommand::ChangeDomainSchedule {
+                    tenure: None,
+                    change: Box::new(inputs.model_change(Some(&scheduled))),
                     mutation: None,
                 });
                 match outcome.response {
@@ -670,25 +669,25 @@ fn shuttle_a_model_label_edit_planned_before_a_drop_never_reaches_the_recreated_
                         ModelEditOutcome::Applied { planned_against }
                     }
                     crate::ConsensusResponse::Conflict(_) => ModelEditOutcome::Refused,
-                    other => panic!("a schedule replacement applies or conflicts: {other:?}"),
+                    other => panic!("a schedule change applies or conflicts: {other:?}"),
                 }
             }
         });
         let dropper = thread::spawn({
             let log = log.clone();
             move || {
-                log.replace_schedule_until_applied(|inputs| {
-                    let mut schedule = inputs
-                        .schedule()
+                log.change_schedule_until_applied(|inputs| {
+                    let mut scheduled = inputs
+                        .scheduled()
                         .verified("the dropped Model's domain keeps its schedule")
                         .clone();
-                    schedule.nodes.shift_remove(&entity().node);
-                    schedule
+                    scheduled.schedule.nodes.shift_remove(&entity().node);
+                    scheduled
                 });
                 thread::yield_now();
-                log.replace_schedule_until_applied(|inputs| {
-                    let mut schedule = inputs
-                        .schedule()
+                log.change_schedule_until_applied(|inputs| {
+                    let mut scheduled = inputs
+                        .scheduled()
                         .verified("the recreated Model's domain keeps its schedule")
                         .clone();
                     let model = Model::Schema(CreateSchema {
@@ -696,11 +695,12 @@ fn shuttle_a_model_label_edit_planned_before_a_drop_never_reaches_the_recreated_
                         fields: Vec::new(),
                         labels: label_map(serde_json::json!({ "owner": "Platform" })),
                     });
-                    schedule.nodes.insert(
+                    // A schema runs nowhere, so its Model is all there is of it.
+                    scheduled.schedule.nodes.insert(
                         entity().node,
                         ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32])),
                     );
-                    schedule
+                    scheduled
                 });
             }
         });

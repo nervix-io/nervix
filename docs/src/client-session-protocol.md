@@ -526,7 +526,10 @@ serves the request. `ClientMessage.progress_interval_ms` names how often, in mil
 `RequestRejected` as an invalid request. From when the session takes the request until it queues
 the request's terminal reply, the session sends a `RequestProgress` reply under the request's
 identity at that interval, whichever lane serves the request and however long it waits there,
-including behind another request in the ordered lane. A report completes nothing and carries
+including behind another request in the ordered lane. While the request's command waits for an
+operation that has no time limit of its own, such as a `STOP`, each report carries that
+`WaitingOperation`: its id, its kind and since when it waits. The session sends the first such
+report as soon as the command begins to wait, without waiting for the interval. A report completes
 nothing: the request's terminal reply still follows it. The client restarts its wait for the request
 at each report, so a request the server keeps serving for longer than the client's own deadline is
 still answered, while a server that stops reporting, a session that ends and a transport that breaks
@@ -551,6 +554,12 @@ A session serves each request on one of two lanes:
   so a long command never delays a completion, an inspection, or a domain request. Their replies can
   arrive in any order. Selecting a domain changes only which domain's observations the session
   receives.
+- **Operation commands** are the one kind of command the concurrent lane serves. A command whose
+  source begins with `CANCEL` or `ENFORCE`, holds that one statement alone and names no transaction
+  position ends the wait of another command and changes nothing of the session, so it runs beside
+  the ordered lane: a session can end the wait of its own command. It overtakes the commands written
+  before it, so it is sent once the operation it names is known to wait. In a batch with other
+  statements it keeps its place on the ordered lane.
 
 A cancellation is on neither lane: it is answered as soon as it arrives. Neither is a submitted
 batch or a producer close: the receive loop hands both to the producer's own task and reads the
@@ -697,7 +706,8 @@ after admission also keeps the ordered lane until it is served, but then attache
 the server delivers only an attachment whose reply it queued; a domain clock detach cancelled after
 admission has still detached, and sending it again reports the session's state. A cancellation never
 rolls back admitted work: it is how a client stops waiting, not how it undoes a command, and undoing
-is a new command.
+is a new command. `CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where
+a `CancelRequest` for the same command only ends this client's wait for it.
 
 ### Rejections
 
@@ -740,7 +750,7 @@ inspection text is not a complete configuration export. See the
 
 Inspection preflight can refuse a request when local capacity is full. After a transaction or
 restore has been accepted, its model application waits for client-inspection command memory and a
-filesystem worker. Temporary pressure supplies no failed configuration verdict; the
+blocking thread. Temporary pressure supplies no failed configuration verdict; the
 existing execution identity, outcome recovery and node-shutdown rules continue to govern the command.
 
 A command's reply is a `CommandOutcome`: the execution reference it answers, whether the outcome was
@@ -2384,7 +2394,9 @@ With `RESUME`, complete publication, gate release and the transition to `Running
 generation and clock mapping precede the successful outcome. A client can immediately inspect
 that lifecycle or attach its clock. A dry run reports the planned lifecycle without activation.
 `DomainInfo` in `DomainList` and `DomainsChanged` carries a required `start_version` beside its
-status and pace. Its status is `Stopped`, `Running`, `Paused` or `Stopping`: a stopping domain has
+status and pace, and the required list of requests for an operation on the domain that still wait,
+each with its id, kind and since when. The list is empty when none waits, and the licensing stop's
+entry has no id, because nothing calls it off. Its status is `Stopped`, `Running`, `Paused` or `Stopping`: a stopping domain has
 stopped its intake and waits for its work in motion before it stops, and refuses every other
 change meanwhile. Wire verification rejects missing required lifecycle and generation fields;
 the decoder never invents a default generation.
@@ -2851,12 +2863,12 @@ the same report. A `STOP` that was refused, cancelled or withdrawn carries none.
 steps a node had in hand and the batches it had queued, collected or buffered for a route,
 `RelayBatchesInMotion` the batches a relay was still delivering, `RelayAdmitting` a relay that took a
 batch as its node looked at what the domain held, `EmitterRecordsInMotion` the records an emitter
-held to publish, the records of a publish on the wire included, and `PublishOnTheWire` the publish
-attempts on the wire. An enforced stop can carry each of them, and a completed one
-`RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain had rested. The
-other kinds are held work that has no saved form yet and an ingestor's discarded pause buffer. Each
-kind names what its count is, and the counts of the states of motion overlap: one record whose
-publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
+held to publish and its connector had not confirmed, the records of a publish on the wire included,
+and `PublishOnTheWire` the publish attempts on the wire. An enforced stop can carry each of them, and
+a completed one `RelayAdmitting` and `PublishOnTheWire`, when held work moved again after its drain
+had rested. The other kinds are held work that has no saved form yet and an ingestor's discarded
+pause buffer. Each kind names what its count is, and the counts of the states of motion overlap: one
+record whose publish is on the wire is one `EmitterRecordsInMotion`, one `NodeWorkInMotion` and one
 `PublishOnTheWire`. A reader reports each count under its own kind and never adds the counts of
 different kinds together. [Stopping A Domain](domains-and-time.md#stopping-a-domain) owns what each
 state counts.
@@ -2882,9 +2894,13 @@ process-bound read origin, complete counts and named sections. A section carries
 indices. Watermarks are distinct, non-sensitive datetime columns. Frames conform to their section
 schema, keep branch keys and redaction, and share the verified outer reply's backing bytes.
 
-The entity is a typed choice between a domain node and the cluster license. A domain-node entity
-carries its domain and node reference. A cluster-license entity has neither a domain nor a model
-name. `DESCRIBE LICENSE` uses the same page, unit, origin and Row-section contract, capturing one
+The entity is a typed choice between a domain node, the cluster license and the cluster's waiting
+operations. A domain-node entity
+carries its domain and node reference. The other two have neither a domain nor a model
+name. `SHOW OPERATIONS` answers about the last: its single unit belongs to the leader, its origin's
+generation and revision are the applied revision the list was read at and its stage is `live`. Its
+two sections, `operations` and `waits`, are described in [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand). `DESCRIBE LICENSE` uses the same page, unit, origin and Row-section contract, capturing one
 published policy revision and its committed usage. Its single unit belongs to the answering node,
 its origin's generation and revision are that policy revision and its stage is `stored`, and it
 carries no continuation. Its three sections are `summary`, `capabilities` and `transitions`.

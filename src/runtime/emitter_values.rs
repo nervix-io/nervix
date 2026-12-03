@@ -24,7 +24,7 @@ use nervix_connector::{
     MappedEmitterRows, RowEmitter, RowRequestEmitter,
 };
 
-use super::{emitter_record_writes::PreparedContent as _, *};
+use super::{internal_batch_payloads::PreparedContent as _, *};
 
 /// Why an emitter's `VALUES` mapping did not compile. The VM's own failure is beneath, and the
 /// emitter that starts the emitter names itself and its domain in the contexts above.
@@ -199,7 +199,7 @@ impl MappedRowEmitter {
             in_flight.set(crate::metrics::EmitterWorkKind::InFlight, rows.arch_into());
             self.connector.publish(write).await
         };
-        let outcome = context.received_outcome(rows, outcome);
+        let outcome = context.received_outcome(self.connector.kind().connector(), rows, outcome);
         RowAnswers::from(outcome)
             .apply(context, batches, acknowledgements)
             .await
@@ -343,7 +343,8 @@ impl EmitterConnector for MappedRequestEmitter {
         let PreparedWrite { records, payloads } = row_requests.next_write();
         let request_count = records.len();
         let outcome = self.connector.publish(records).await;
-        let outcome = context.received_outcome(request_count, outcome);
+        let outcome =
+            context.received_outcome(self.connector.kind().connector(), request_count, outcome);
         row_requests
             .answers(batches, payloads, outcome)?
             .apply(context, batches, DeliveredAcknowledgements::Host)
@@ -391,12 +392,11 @@ fn compile_sql_values_program(
 ) -> error_stack::Result<CompiledSqlValuesProgram, MappedValuesError> {
     let MappedValuesPlan {
         label,
-        namespace,
         columns,
         program: parsed,
     } = mapping;
     let label = *label;
-    let namespace = *namespace;
+    let namespace = mapping.namespace();
     let empty_emitter_schema =
         StdArc::new(arrow_schema::Schema::new(Vec::<arrow_schema::Field>::new()));
     let infer_bindings = vec![
@@ -752,7 +752,7 @@ mod tests {
         CarrierSelection as RecordedCarrier, EmitterObservations, FakeEmitter, HandedRequest,
         PublishAnswer as RequestAnswer, PublishScript, RequestPreparation, RowRequests, Rows,
     };
-    use nervix_models::ClickHouseValueMapping;
+    use nervix_models::EmitterValueMapping;
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::*;
@@ -828,8 +828,8 @@ mod tests {
         );
     }
 
-    fn mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-        ClickHouseValueMapping {
+    fn mapping(column: &str, raw: &str) -> EmitterValueMapping {
+        EmitterValueMapping {
             column: column.to_string(),
             expression: expression(raw),
         }
@@ -843,8 +843,14 @@ mod tests {
             mapping("label", "input.name"),
             mapping("doubled", "input.value * 2"),
         ];
-        let mapping = MappedValuesPlan::decide(&emitter, "ClickHouse", "clickhouse", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
+            &values,
+        )
+        .expect("the mapping should lower");
 
         MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
@@ -949,8 +955,14 @@ mod tests {
             mapping("nonzero", "nullif(input.value, 0)"),
             mapping("doubled", "input.value * 2"),
         ];
-        let mapping = MappedValuesPlan::decide(&emitter, "Iceberg", "iceberg", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::Iceberg,
+            ),
+            &values,
+        )
+        .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
             emitter: &emitter,
@@ -984,8 +996,14 @@ mod tests {
         let emitter: EmitterName = named("test_emitter");
         let schema = test_schema(&[("value", ParseAsType::I64), ("name", ParseAsType::String)]);
         let values = vec![mapping("ratio", "100 / input.value")];
-        let mapping = MappedValuesPlan::decide(&emitter, "ClickHouse", "clickhouse", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
+            &values,
+        )
+        .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
             emitter: &emitter,
@@ -1017,7 +1035,7 @@ mod tests {
             .expect("a failed mapping carries its structured message error");
         assert_eq!(error.operation, MessageErrorOperation::Values);
         assert!(
-            error.message.contains("ClickHouse VALUES side error"),
+            error.message.contains("CLICKHOUSE VALUES side error"),
             "unexpected side error message: {}",
             error.message
         );
@@ -1050,7 +1068,7 @@ mod tests {
             EmitterRuntimeError::EncodeBatch
         ));
         assert!(report.contains::<RuntimeSchemaError>());
-        assert!(format!("{report:?}").contains("ClickHouse VALUES input projection failed"));
+        assert!(format!("{report:?}").contains("CLICKHOUSE VALUES input projection failed"));
     }
 
     /// The projection evaluates one program and builds one Arrow batch, so its allocation count is
@@ -1160,8 +1178,12 @@ mod tests {
     fn value_projection() -> MappedValuesProjection {
         let emitter: EmitterName = named("test_emitter");
         let values = [mapping("value", "input.value")];
-        let mapping = MappedValuesPlan::decide(&emitter, "OTEL", "otel", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Otel),
+            &values,
+        )
+        .expect("the mapping should lower");
         MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
             emitter: &emitter,
@@ -1306,10 +1328,14 @@ mod tests {
     #[test]
     fn mapped_value_decision_requires_mappings() {
         let emitter = EmitterName::parse("output").expect("valid emitter name");
-        let errors =
-            [("Iceberg", "iceberg"), ("ClickHouse", "clickhouse")].map(|(label, namespace)| {
-                MappedValuesPlan::decide(&emitter, label, namespace, &[]).err()
-            });
+        let errors = [
+            nervix_models::ConnectorKind::Iceberg,
+            nervix_models::ConnectorKind::ClickHouse,
+        ]
+        .map(|kind| {
+            let label = crate::emitter_start_plan::EmitterPlanLabel::new(kind);
+            MappedValuesPlan::decide(&emitter, &label, &[]).err()
+        });
         for result in errors {
             let Some(error) = result else {
                 panic!("empty VALUES mappings must fail before compilation")
@@ -1327,8 +1353,14 @@ mod tests {
         let emitter: EmitterName = named("test_emitter");
         let schema = test_schema(&[("value", ParseAsType::I64)]);
         let values = [mapping("external_id", "input.missing")];
-        let mapping = MappedValuesPlan::decide(&emitter, "ClickHouse", "clickhouse", &values)
-            .assured("the syntactically valid fixture mapping lowers before type checking");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
+            &values,
+        )
+        .assured("the syntactically valid fixture mapping lowers before type checking");
         let report = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
             emitter: &emitter,
@@ -1341,7 +1373,7 @@ mod tests {
         assert!(matches!(
             report.current_context(),
             MappedValuesError::TypeInference {
-                label: "ClickHouse",
+                label: "CLICKHOUSE",
                 emitter: failed,
             } if failed == &emitter
         ));

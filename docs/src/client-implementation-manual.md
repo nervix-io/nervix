@@ -288,7 +288,13 @@ archive; see [Restore Streams](#restore-streams).
   `RequestProgress` reply completes nothing and MUST NOT be taken as the request's terminal reply or
   as the protocol violation of C-11: the client restarts its wait for the request at each report.
   A report for a request no longer waiting, which can arrive after the request's terminal reply,
-  MUST be ignored.
+  MUST be ignored. A report's `waiting` operation, when present, names what the request's command
+  waits with. A client SHOULD show its id once, with `CANCEL '<id>'` and `ENFORCE '<id>'` as the ways
+  to end it, and MAY offer both. It sends either as an ordinary command under a new execution
+  reference, alone in its source and without a transaction position, and MUST NOT hold it back until
+  the waiting command answers: the server serves it beside the ordered lane. The waiting command's
+  own outcome still decides what became of it. A `CancelRequest` (C-9) ends only the wait and leaves
+  the operation as it is.
 
 ## Structured Choice Lookups
 
@@ -931,7 +937,9 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
     completed outcome reports `Running` at the archived generation after all state is published;
     the default reports `Stopped`. Clients MUST also decode the required `start_version` in each
     `DomainInfo` from domain lists and domain-change events, and MUST reject missing required
-    generation or status fields rather than supply a default.
+    generation or status fields rather than supply a default. Each `DomainInfo` also carries the
+    required list of waiting operations; a client MUST accept an entry without an id and offer no
+    command for it.
 - **W-5.** When a call fails in transport, or a frame or the reply does not arrive in time, the
   restore's outcome is uncertain. The same holds when the reply fails W-3 validation; an invalid
   reply cannot establish that the restore changed nothing. A client MUST stream the whole archive
@@ -1290,6 +1298,7 @@ beside the probes and the representation properties.
 | C-8 | `A malformed request is refused with a typed rejection and the session keeps serving` in `session_protocol.feature`; `a_rejected_request_surfaces_as_a_typed_error` |
 | C-9, C-10 | `A long command leaves the session responsive and a waiter cancelled before admission admits nothing` and `Cancelling a durably admitted command ends only the wait for it` in `session_protocol.feature`; `Ctrl-C cancels a CLI command the leader has not admitted`, `A CLI command cancelled after admission is uncertain until its execution reference recovers it` and `The CLI REPL survives a cancelled and an uncertain command, and running the uncertain one again recovers it` in `cli_session.feature`; `cancelling_a_command_releases_its_pending_reply`, `a_command_cancelled_before_admission_fails_as_cancelled_with_no_effect`, `a_command_cancelled_after_admission_is_uncertain_under_its_reference`, `a_command_that_finished_before_its_cancellation_returns_its_outcome`, `a_call_cancelled_between_attempts_sends_nothing_more` and `a_cancellation_the_ended_session_cannot_send_leaves_the_command_uncertain` in `nervix-client-core` |
 | C-11 | `a_request_is_answered_by_its_outcome_a_rejection_or_a_cancellation_that_can_reach_it` in `nervix-client-wire`; `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain`, `a_read_answered_by_a_command_outcome_is_interrupted_without_adopting_it`, `a_reply_of_another_kind_ends_the_exchange_before_the_reader_follows_it`, `a_reply_no_request_waits_for_is_still_followed_whatever_its_kind` and `a_rejection_answers_any_request_and_a_cancellation_only_one_it_can_reach` in `nervix-client-core`; `a_reply_answers_a_console_request_only_when_the_contract_says_its_kind_does`, `a_reply_of_another_kind_preserves_the_whole_command_and_issue_order`, `a_visual_create_answered_with_a_reply_of_another_kind_keeps_waiting_for_its_own_outcome` and `a_reply_of_another_kind_to_a_superseded_lookup_is_discarded_without_ending_the_session` in `nervix-web-console`; `A native command recovers its own execution after a reply of another kind on <cluster_size> nodes` in `client_wire_failures.feature`, `The CLI recovers its own execution after a reply of another kind on <cluster_size> nodes` in `cli_session.feature`, and `A REPL command answered with a reply of another kind recovers its own execution on <cluster_size> nodes` and `A visual Create answered with a reply of another kind recovers its own execution on <cluster_size> nodes` in the web console's `reply_kind.feature` |
+| C-12 | `a_command_the_server_keeps_reporting_outlives_its_request_and_call_timeouts` and `a_waiting_commands_operation_is_heard_and_ended_by_the_same_client` in `nervix-client-core`; `a_progress_report_decodes_as_progress_and_never_as_a_reply` in `nervix-client-wire`; `The CLI REPL prints a waiting STOP's id, and Ctrl-C calls it off` in `operations.feature` |
 | Q-1, Q-2 | `configured_choices` unit tests for exact wire-schema, resource, version, VHOST, signaling, and dependency choices; `typed_choices_and_lookup_states_round_trip` in `nervix-client-wire`; `A resource-backed codec selects a completed version and file explicitly` and `A codec can choose a wire schema staged earlier in its transaction` in `visual_create_codec.feature`; `WebSocket client and endpoint select an existing signaling protocol` in `visual_create_client_endpoint.feature`; Go and Node.js corpus probes in `client_conformance.feature` |
 | L-1 to L-3 | `use_domain_is_served_by_the_client`, `list_domains_is_served_from_a_domain_list_request`, `execute_rejects_mixed_client_local_multi_statement_request`, `execute_rejects_client_local_command_during_transaction`, and `a_create_subscription_statement_is_sent_as_a_subscribe_request`; `Implicit multi-command requests are rejected` in `plexus_transactions.feature` |
 | E-1 to E-5 | In `client_wire_failures.feature`: `A command lost after durable admission is recovered by its request identity`, `A reclaimed command identity stays expired after a durable restart`, `A race across leaders recovers a typed execution reference conflict`, `A command identity outside its retry window starts no effect`, `A full command history refuses new identities and keeps every retained result`, `Concurrent exact BEGIN retries join one durable execution`, and `Reusing a durable transaction identity with different content fails semantically`; `A native command recovers its own execution after a foreign command reply on <cluster_size> nodes` in `client_wire_failures.feature` and `The CLI recovers its own execution after a foreign command reply on <cluster_size> nodes` in `cli_session.feature`; `Web console refuses a command outcome that names another execution and recovers its own` in `plexus_repl.feature`; `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `a_repl_command_answered_with_another_execution_is_repeated_under_its_own_reference` and `a_visual_create_answered_with_another_execution_keeps_waiting_for_its_own_outcome` in the console |
@@ -1551,9 +1560,10 @@ unsuccessful command disposition while retaining its typed reason. Clients MUST 
 from the presence of `state` or parse text to reconstruct rows.
 
 Clients MUST preserve the inspection entity's typed scope. `DomainNodeInspectionEntity` contains
-a domain and node reference; `ClusterLicenseInspectionEntity` contains neither. Native host
-domain/name accessors return absent values for a cluster-license observation, and its entity kind
-is `LICENSE`. The page and Row-section contract is shared by both scopes. Licensing's
+a domain and node reference; `ClusterLicenseInspectionEntity` and
+`ClusterOperationsInspectionEntity` contain neither. Native host domain/name accessors return absent
+values for both, and their entity kinds are `LICENSE` and `OPERATIONS`. The page and Row-section
+contract is shared by every scope. Licensing's
 `capabilities` and `transitions` sections use that generic contract for capability states and
 committed grants; preserve their complete schemas and typed rows, including datetime precision and
 all original/target values. Their rows contribute to the page and unit counts. Native and console warnings render the same licensing transition

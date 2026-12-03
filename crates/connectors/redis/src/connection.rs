@@ -4,11 +4,12 @@
 //!
 //! - **Owns.** Reading the server a client's entries name: its address, the settings Redis is set
 //!   up with, its TLS and the `connect_timeout_ms` that bounds opening a connection. Opening one
-//!   connection to it: the name's lookup, the address attempts and TLS. Why a client or one of its
-//!   connections could not be opened.
-//! - **Depends on.** The connector contract's client configuration, deadlines and replacement-CA
-//!   TLS, the node's DNS resolver and bounded executor, the Redis driver's address parser and
-//!   connection settings, `tokio-rustls`, and the primitive boundary's sockets and timers.
+//!   connection to it: the name's lookup, the address attempts, in turn or all at once as the
+//!   caller asks, and TLS. Why a client or one of its connections could not be opened.
+//! - **Depends on.** The declared connector name and configuration entries, the connector
+//!   contract's deadlines and replacement-CA TLS, the node's resolver, executor and outward TLS,
+//!   the Redis driver's address parser and settings, `tokio-rustls`, `error-stack`, `futures-util`,
+//!   Tokio's I/O traits and the primitives boundary's sockets and timers.
 //! - **Must not know.** Subscriptions, command connections, the pool that keeps them, the host, or
 //!   what Redis's protocol carries on a connection.
 
@@ -42,7 +43,7 @@ use nervix_connector::{
 };
 use nervix_dns::{DnsLookupFailure, DnsResolver, LookupShare, OperationBudget};
 use nervix_execution::Executor;
-use nervix_models::ClientConfigEntry;
+use nervix_models::{ClientConfigEntry, ConnectorKind};
 use nervix_primitives::{net::TcpStream, task::consume_budget, time::timeout};
 use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo as _, RedisConnectionInfo};
 use rustls_pki_types::ServerName;
@@ -50,69 +51,54 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 
-/// Why a Redis client, its command pool, or one of its connections could not be opened.
+/// Why a Redis client or one of its connections could not be opened.
 #[derive(Debug, Error)]
 pub enum RedisClientError {
-    #[error("missing Redis client config key '{key}'")]
+    #[error("missing {connector} client config key '{key}'", connector = ConnectorKind::Redis)]
     MissingConfig { key: &'static str },
     /// The driver does not read the client's `addr`, as its cause beneath says.
-    #[error("invalid Redis client addr")]
+    #[error("invalid {connector} client addr", connector = ConnectorKind::Redis)]
     InvalidAddress,
     /// The client's `connect_timeout_ms` breaks the deadline rule, which the cause beneath names.
-    #[error("invalid Redis client connect_timeout_ms")]
+    #[error("invalid {connector} client connect_timeout_ms", connector = ConnectorKind::Redis)]
     InvalidConnectTimeout,
-    /// One of the command pool's lifetimes breaks its declared value rule, which the cause beneath
-    /// names.
-    #[error("invalid Redis client {key}")]
-    InvalidPoolLifetime { key: &'static str },
-    /// The node handed the command pool no resolver for its connections to dial through, which
-    /// the host's refusal beneath says.
-    #[error("the Redis command pool needs the DNS resolver of its node")]
-    MissingNodeResolver,
     /// The client's TLS files, or the host's trust store, gave no TLS configuration; the cause
     /// beneath names what they lack.
-    #[error("failed to prepare the TLS of the Redis client")]
+    #[error("failed to prepare the TLS of the {connector} client", connector = ConnectorKind::Redis)]
     Tls,
     /// The address asks the driver to confirm nothing of the server's certificate, with its
     /// `#insecure` fragment.
-    #[error("Redis TLS without certificate verification is not supported")]
+    #[error("{connector} TLS without certificate verification is not supported", connector = ConnectorKind::Redis)]
     UnverifiedTls,
-    #[error("unsupported Redis connection address")]
+    #[error("unsupported {connector} connection address", connector = ConnectorKind::Redis)]
     UnsupportedAddress,
-    #[error("resolving Redis host '{host}' failed: {failure}")]
+    #[error("resolving {connector} host '{host}' failed: {failure}", connector = ConnectorKind::Redis)]
     Resolve {
         host: String,
         failure: DnsLookupFailure,
     },
     /// The configured host is no name a certificate can carry.
-    #[error("Redis host '{host}' cannot be verified by a certificate")]
+    #[error("{connector} host '{host}' cannot be verified by a certificate", connector = ConnectorKind::Redis)]
     InvalidServerName { host: String },
     /// The server accepted no connection; the cause beneath is the last attempt that failed.
-    #[error("no connection to the Redis server could be opened")]
+    #[error("no connection to the {connector} server could be opened", connector = ConnectorKind::Redis)]
     Connect,
     /// The connection ran out of the client's `connect_timeout_ms`; the cause beneath names the
     /// step that did not finish and the bound.
-    #[error("the Redis connection was not established")]
+    #[error("the {connector} connection was not established", connector = ConnectorKind::Redis)]
     NotEstablished,
-    /// Redis refused the settings of a command connection, as the driver's cause beneath says.
-    #[error("failed to set up the Redis command connection")]
-    CommandSetup,
-    /// Redis did not answer the check of a command connection as it must, as the driver's cause
-    /// beneath says.
-    #[error("the check of a Redis command connection failed")]
-    CommandCheck,
 }
 
 /// Why one attempt to reach the server failed.
 #[derive(Debug, Error)]
 pub enum RedisAttemptError {
     /// The address accepted no connection, or the TLS handshake on it failed.
-    #[error("failed to connect to Redis at {address}: {failure}")]
+    #[error("failed to connect to {connector} at {address}: {failure}", connector = ConnectorKind::Redis)]
     Address {
         address: SocketAddr,
         failure: io::Error,
     },
-    #[error("failed to connect to the Redis socket '{}': {failure}", .path.display())]
+    #[error("failed to connect to the {connector} socket '{}': {failure}", .path.display(), connector = ConnectorKind::Redis)]
     Socket { path: PathBuf, failure: io::Error },
 }
 

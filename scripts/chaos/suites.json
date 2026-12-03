@@ -620,6 +620,13 @@
           "run": ["binding-endpoints", "--nodes", "1", "--fault", "cluster-restart"]
         },
         {
+          "id": "key-failures",
+          "shard": 16,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of Error Handling 04",
+          "run": ["key-failures"]
+        },
+        {
           "id": "ingestor-metrics-owner-crash",
           "shard": 17,
           "budget_minutes": 10,
@@ -637,6 +644,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Graceful Lifecycle 01",
           "run": ["graceful-stop"]
+        },
+        {
+          "id": "correlator-comparison",
+          "shard": 17,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Error Handling 06",
+          "run": ["correlator-comparison", "--nodes", "3"]
         },
         {
           "id": "inspection-3-owner-crash",

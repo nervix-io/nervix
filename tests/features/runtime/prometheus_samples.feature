@@ -185,7 +185,7 @@ Feature: Prometheus samples
       """
     And within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      connector PROMETHEUS refused the payload: prometheus ingestor could not decode one message it read: invalid Prometheus sample value
+      connector PROMETHEUS refused the payload: PROMETHEUS ingestor could not decode one message it read: invalid Prometheus sample value
       """
 
     Examples:
@@ -220,7 +220,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus query returned unsupported result type '<result_type>'
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus query returned unsupported result type '<result_type>'
       """
 
     Examples:
@@ -259,7 +259,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus query returned unsupported result type 'native histogram'
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus query returned unsupported result type 'native histogram'
       """
 
     Examples:
@@ -267,9 +267,14 @@ Feature: Prometheus samples
       | 1            |
       | 3            |
 
+  # No later poll gets an answer to a query Prometheus cannot parse, so the ingestor names the query and
+  # waits its node's longest reconnect wait between polls, until the statement asks another one.
   @prometheus_rejected_queries
-  Scenario Outline: A query the API refuses reports the API's own errorType and error
+  Scenario Outline: A query the API finds invalid is shown as misconfigured by name until the statement asks a valid one
     Given Prometheus is running
+    And node-1 starts with runtime-reconnect-max = 2s
+    And node-2 starts with runtime-reconnect-max = 2s
+    And node-3 starts with runtime-reconnect-max = 2s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -290,11 +295,72 @@ Feature: Prometheus samples
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION samples_subscription TO samples;
       START;
       """
-    Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
+    Then within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus rejected the query with HTTP status 400 Bad Request: bad_data: invalid parameter "query": 1:5: parse error: unclosed left parenthesis
+      misconfigured: Prometheus rejected query 'sum(' with HTTP status 400 Bad Request: bad_data: invalid parameter "query": 1:5: parse error: unclosed left parenthesis
+      """
+    And within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      reconnect backoff: 2s
+      """
+    And the last command output contains
+      """
+      transient error: -
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      ALTER PROMETHEUS QUERY INGESTOR prom_samples SET QUERY 'vector(7.5)';
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      {"value":7.5}
+      """
+    And within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The query is valid, so a later poll can get past what stopped its evaluation.
+  @prometheus_rejected_queries
+  Scenario Outline: A query whose evaluation fails reports the API's own errorType and error
+    Given Prometheus is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA sample ( value F64 );
+      CREATE WIRE JSON SCHEMA sample_wire MODE LOOSE ( value number );
+      CREATE WIRE JSON CODEC sample_codec FROM WIRE SCHEMA sample_wire TO SCHEMA sample;
+      CREATE RELAY samples SCHEMA sample UNPARAMETRIZED;
+      CREATE PROMETHEUS CLIENT prom_main CONFIG {
+        'addr' = '{{prometheus_addr}}',
+        'timeout_ms' = 5000
+      };
+      CREATE PROMETHEUS QUERY INGESTOR prom_samples
+        FROM prom_main QUERY 'label_replace(vector(1), "a", "b", "c", "(")' EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
+        TO samples INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "prom_samples" on every node contains
+      """
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus rejected the query with HTTP status 422 Unprocessable Entity: execution: invalid regular expression in label_replace(): (
+      """
+    And the last command output contains
+      """
+      misconfigured: -
       """
 
     Examples:
@@ -329,7 +395,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: Prometheus query failed with HTTP status 503 Service Unavailable
+      transient error: failed to read from PROMETHEUS ingestor: Prometheus query failed with HTTP status 503 Service Unavailable
       """
 
     Examples:
@@ -363,7 +429,7 @@ Feature: Prometheus samples
       """
     Then within "30s" DESCRIBE INGESTOR "prom_samples" on the leader node contains
       """
-      transient error: failed to read from prometheus ingestor: failed to send Prometheus query
+      transient error: failed to read from PROMETHEUS ingestor: failed to send Prometheus query
       """
     And the last command output does not contain
       """

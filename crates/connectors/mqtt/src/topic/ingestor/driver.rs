@@ -400,8 +400,7 @@ impl<E: ConnectionEvents> ConnectionDriver<E> {
                     let SubscriptionGrant::Requested(qos) = self.grant else {
                         continue;
                     };
-                    if let Err(refusal) = MqttTopicIngestorError::subscription_answer(&suback, qos)
-                    {
+                    if let Err(refusal) = MqttTopicIngestorError::subscription_answer(suback, qos) {
                         return self.end(refusal);
                     }
                     self.grant = SubscriptionGrant::Held;

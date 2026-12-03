@@ -24,11 +24,12 @@ use nervix_backup::{
 };
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{RemoteOperationFailure, StateSchema};
-use nervix_models::{DomainName, DomainSchedule, NodeRef, SchemaFingerprint};
+use nervix_models::{DomainName, ScheduledDomain, SchemaFingerprint};
 
 use super::{
     CaptureSectionKey, CapturedSection,
     interconnect::{CaptureDomainStateRequest, failed, failure_context},
+    state_sections::primary_node,
 };
 use crate::{
     application::session_service::SessionServiceImpl,
@@ -43,7 +44,7 @@ impl SessionServiceImpl {
         &self,
         executor: &Executor,
         captured: Vec<CapturedBranchState>,
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
     ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
         let mut staged = Vec::new();
@@ -61,21 +62,11 @@ impl SessionServiceImpl {
         for captured in captured {
             nervix_primitives::task::consume_budget().await;
             let placement = &captured.placement;
-            let Some(node) = schedule.and_then(|schedule| {
-                schedule
-                    .nodes
-                    .get(&NodeRef::new(placement.kind, placement.identifier.clone()))
-            }) else {
+            let local_node = self.inner.consensus.local_node_id();
+            let Some(placed) = primary_node(placement, scheduled, local_node) else {
                 continue;
             };
-            if node
-                .units
-                .get(&placement.unit)
-                .and_then(|unit| unit.primary_node.as_ref())
-                != Some(self.inner.consensus.local_node_id())
-            {
-                continue;
-            }
+            let node = placed.node;
             if placement.state.schema() != StateSchema::Fingerprinted(node.schema_fingerprint) {
                 continue;
             }

@@ -290,12 +290,16 @@ impl IngestorConnector for GatheringIngestor {
 
     type Plan = ();
 
-    async fn open(
-        _plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
         _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        panic!("the tests install their ingestor directly")
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move { panic!("the tests install their ingestor directly") }
     }
 
     async fn suspend(&mut self) -> IngestorResult<()> {
@@ -962,7 +966,6 @@ async fn a_flush_due_while_a_read_waits_happens_without_cancelling_the_read() {
     } = Fixture::new();
     host.flush_every = Some(Duration::from_millis(250));
     let unacknowledged = BrokerIngestorPolicy {
-        error_retry: nervix_models::DataPlaneSettings::default().ingestor_error_retry(),
         unacknowledged_poll_batch: NonZeroUsize::MIN,
         acknowledgement: IngestorAckPolicy::None,
         retry: crate::runtime::reconnect_backoff::reconnect_policy(

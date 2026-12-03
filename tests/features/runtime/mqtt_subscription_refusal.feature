@@ -1,5 +1,6 @@
 Feature: Refused MQTT subscriptions never become ready through an empty retained session
 
+  @mqtt_subscription_refusal
   Scenario Outline: An authenticated MQTT subscription keeps retrying after refusal and recovers when permission is granted
     Given MQTT is running
     And entity gate deadline is configured as "30s"
@@ -39,7 +40,7 @@ Feature: Refused MQTT subscriptions never become ready through an empty retained
       """
     And within "30s" DESCRIBE INGESTOR "refused" on the leader node contains
       """
-      the MQTT broker refused the subscription
+      misconfigured: the MQTT broker refused the subscription
       """
     When these Plexus commands begin executing in the background
       """
@@ -64,7 +65,7 @@ Feature: Refused MQTT subscriptions never become ready through an empty retained
       """
     And within "30s" DESCRIBE INGESTOR "refused" on the leader node contains
       """
-      the MQTT broker refused the subscription
+      misconfigured: the MQTT broker refused the subscription
       """
     When MQTT client "refused_{{test_id}}" is allowed to subscribe
     Then within "30s" DESCRIBE INGESTOR "refused" on the leader node contains

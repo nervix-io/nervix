@@ -1,6 +1,10 @@
-//! Layer: test harness.
+//! Checks of the events a Redis emitter reports beside the outcome of each record.
+//!
+//! Outside the layer order: a test harness.
+//!
 //! - **Owns.** Event observations and delivery outcomes through the production Redis emitter.
-//! - **Depends on.** The connector contract, counting RESP peer and retained host double.
+//! - **Depends on.** The connector contract, the counting RESP peer, and the scripted emitter host
+//!   and its pool waits.
 //! - **Must not know.** The server's metrics, graph, retries or acknowledgement maps.
 
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -8,7 +12,9 @@ use nervix_connector::{
     EmitterConnector as _, EmitterRecord, EmitterRecordId, UndeclaredConnectorEvent,
 };
 use nervix_connector_fake::{FakeEmitterHost, FakePooledClientWaits};
-use nervix_models::{ConnectorEvent, Timestamp};
+use nervix_models::{
+    ConnectorEvent, ExternalErrorCode, MessageErrorOperation, RejectedErrorClass, Timestamp,
+};
 
 use super::{counting_redis::CountingRedis, test_fixture::Fixture, *};
 
@@ -77,22 +83,108 @@ async fn successful_publish_counts_only_zero_receivers_and_keeps_every_record_de
 }
 
 #[nervix_primitives::test]
-async fn a_failed_publish_contributes_no_successful_zero_receiver_event() {
+async fn a_transient_publish_failure_keeps_earlier_deliveries_and_leaves_later_records_pending() {
     let fixture = Fixture::start().await;
-    let redis = CountingRedis::start_with_publish_response(b"-ERR unavailable\r\n").await;
+    let redis =
+        CountingRedis::start_with_publish_sequence(&[b":1\r\n", b"-ERR unavailable\r\n"]).await;
+    let host = FakeEmitterHost::declaring(RedisPubSubEmitter::KIND.capabilities().events);
+    let mut emitter =
+        RedisPubSubEmitter::open(config(), host.leasing(lease(&fixture, &redis).await))
+            .await
+            .assured("the fixture host declares the event this emitter resolves");
+    let result = emitter
+        .publish(vec![record(0), record(1), record(2)])
+        .await
+        .into_parts();
+    assert_eq!(result.delivered, [EmitterRecordId::new(0)]);
+    assert!(result.rejected.is_empty());
+    let failure = result
+        .infrastructure_error
+        .assured("the second publish received a transient Redis failure");
+    assert_eq!(
+        *failure.current_context(),
+        EmitterWriteError::Publish {
+            connector: ConnectorKind::Redis.keyword(),
+        }
+    );
+    assert_eq!(
+        host.observations().events[&ConnectorEvent::PublishedWithoutSubscribers],
+        0
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_size_refusal_keeps_earlier_deliveries_and_rejects_only_the_oversized_record() {
+    let fixture = Fixture::start().await;
+    let redis = CountingRedis::start_with_publish_sequence(&[
+        b":1\r\n",
+        b"-ERR Protocol error: invalid bulk length\r\n",
+    ])
+    .await;
+    let host = FakeEmitterHost::declaring(RedisPubSubEmitter::KIND.capabilities().events);
+    let mut emitter =
+        RedisPubSubEmitter::open(config(), host.leasing(lease(&fixture, &redis).await))
+            .await
+            .assured("the fixture host declares the event this emitter resolves");
+    let result = emitter
+        .publish(vec![record(0), record(1)])
+        .await
+        .into_parts();
+
+    assert_eq!(result.delivered, [EmitterRecordId::new(0)]);
+    assert!(result.infrastructure_error.is_none());
+    let [rejected] = result.rejected.as_slice() else {
+        panic!("the destination limit rejects exactly one record");
+    };
+    assert_eq!(rejected.id, EmitterRecordId::new(1));
+    assert_eq!(rejected.error.class, RejectedErrorClass::DestinationLimit);
+    assert_eq!(rejected.error.operation, MessageErrorOperation::Publish);
+    assert_eq!(
+        rejected
+            .error
+            .external_code
+            .as_ref()
+            .map(ExternalErrorCode::as_str),
+        Some("ERR")
+    );
+    assert!(rejected.error.message.contains("invalid bulk length"));
+}
+
+#[nervix_primitives::test]
+async fn a_publish_permission_refusal_keeps_its_typed_cause_and_external_code() {
+    let fixture = Fixture::start().await;
+    let redis =
+        CountingRedis::start_with_publish_response(b"-NOPERM publish is forbidden\r\n").await;
     let host = FakeEmitterHost::declaring(RedisPubSubEmitter::KIND.capabilities().events);
     let mut emitter =
         RedisPubSubEmitter::open(config(), host.leasing(lease(&fixture, &redis).await))
             .await
             .assured("the fixture host declares the event this emitter resolves");
     let result = emitter.publish(vec![record(0)]).await.into_parts();
+
     assert!(result.delivered.is_empty());
     assert!(result.rejected.is_empty());
-    assert!(result.infrastructure_error.is_some());
+    let failure = result
+        .infrastructure_error
+        .assured("denied permission makes this emitter misconfigured");
     assert_eq!(
-        host.observations().events[&ConnectorEvent::PublishedWithoutSubscribers],
-        0
+        *failure.current_context(),
+        EmitterWriteError::Misconfigured {
+            connector: ConnectorKind::Redis.keyword(),
+        }
     );
+    let cause = failure
+        .downcast_ref::<RedisError>()
+        .assured("publishing keeps the server refusal as a typed Redis error");
+    assert_eq!(cause.code(), Some("NOPERM"));
+    let code = failure
+        .downcast_ref::<ExternalErrorCode>()
+        .assured("the host reads the server's original code from the report");
+    assert_eq!(code.as_str(), "NOPERM");
+    let shown = failure
+        .downcast_ref::<String>()
+        .assured("the host can display the server's answer");
+    assert!(shown.contains("publish is forbidden"));
 }
 
 #[nervix_primitives::test]

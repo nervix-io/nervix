@@ -4,8 +4,9 @@
 
 An execution plan is the in-memory boundary between a committed domain schedule and the tasks
 that run it. Plexus becomes a semantic Model, registry validation establishes its contracts, and
-scheduling commits the graph and its placement. The decision layer then converts the committed
-schedule into one complete typed execution revision. The runtime binds node-local resources and
+scheduling commits the graph and, [in records of their own](./consensus-storage-and-replication.md#domain-schedule-records),
+the placement of its units. The decision layer then converts both into one complete typed execution
+revision. The runtime binds node-local resources and
 executes that revision. No production data-plane task reads a semantic Model, a scheduled node's
 Model configuration, or the active registry graph.
 
@@ -44,11 +45,13 @@ apply anything. The revision holds:
   unit-keyed placement, ownership transitions, and applicable state generations;
 - activation, resource, entrypoint, emitter, processor, and message-error plans from that same
   schedule; and
-- the ownership-handoff fingerprint computed from the committed schedule's unit placements.
+- the fingerprints of the domain's Models as owners execute them, whole and of each node's
+  definition, from which the fingerprints of each unit's ownership are computed.
 
-Each scheduled node owns a map of `Unit` identities with `Single`, `Partition(p)`, or `Instance(i)`
-placements. The unit carries its primary, assigned nodes, ownership transition, and WASM guest
-generations. The revision and planned resource assignments preserve those unit keys, and schedule
+The placement of each scheduled node maps its `Unit` identities, `Single`, `Partition(p)` or
+`Instance(i)`, to where they run. Planning takes the Models and that placement as two separate
+inputs, so a plan sees nothing of a unit but where it is now. The unit carries its primary, assigned
+nodes, ownership transition, and WASM guest generations. The revision and planned resource assignments preserve those unit keys, and schedule
 reassignments name the node and unit together. Relays, processors and generators parametrized by a
 branch of several partitions emit one `Partition` unit per partition. An instance-capable ingestor
 emits one `Instance` unit per resolved intake index; other nodes emit one `Single` unit.
@@ -87,10 +90,11 @@ also carries its predecessor digest, so an incremental application is attempted 
 currently installed revision is the predecessor it was planned against. Application plans each
 domain's change from the schedule that domain's execution runs ([Installation And
 Publication](#installation-and-publication)), and schedule application installs every domain
-execution a node runs, so the two match. The handoff fingerprint
-has a separate purpose: ownership preparation and activation must agree on the exact committed
-schedule, including its assignments and state generations. Planning preserves its established
-encoding and does not substitute the source digest for it.
+execution a node runs, so the two match. The ownership fingerprints
+have a separate purpose: the preparation of a unit's move must be planned against the exact
+committed Models and the unit's exact record, and its activation must find the unit's record and its
+node's definition exactly as the move committed them. Planning does not substitute the source digest
+for either.
 
 Entity labels remain in the authoritative Model index and committed schedule. Execution planning
 projects configuration without labels before constructing typed plans or computing source,
@@ -110,12 +114,23 @@ runtime never repairs a missing decision with a Model lookup or an implicit defa
 committed schedule supplies the placement and state authority used for installed execution.
 
 The WebSockets connection plan carries a validated `WebsocketsUpgradeHeaders` collection beside
-its resolved client and signaling reference. Validation and planning both preserve a typed refusal
-if literal fields violate HTTP bounds or protocol-owned names. Runtime composition passes the
-validated collection directly to the connector; it does not read or reinterpret the ingestor Model.
-Registry admission and parameter transitions check the canonical collection against committed
+its resolved client and planned signaling protocol. Validation and planning both preserve a typed
+refusal if literal fields violate HTTP bounds or protocol-owned names. Runtime composition passes
+the validated collection directly to the connector; it does not read or reinterpret the ingestor
+Model. Registry admission and parameter transitions check the canonical collection against committed
 header caps. Plan conversion retains physical representation bounds without imposing fixed
 defaults on an already admitted model.
+
+Domain activation plans every declared signaling protocol: its wire format with the resource version
+it pins, its ordered steps, the matchers that end it, when received data becomes payload, and its
+parsed time limit. A connection's plan shares the one its client names, so no later stage looks a
+protocol up by name or reads its `TIMEOUT` again, and a client that names a protocol the revision
+does not hold fails planning. A full build compiles every planned protocol and the domain shares the
+result. A protocol declared since is compiled by the start whose plan carries it: creating or
+dropping a protocol in a running domain is a dynamic change, which installs nothing, and an entity
+swap starts the connection from its new revision alone. The leader's
+[content checks](./resource-versions.md#selection-and-validation) bind a protobuf protocol to its
+pinned version before the commit, so neither compiles content that was not proven.
 
 Process startup has an earlier registry path: `RuntimeChanges` carries each recovered active graph
 inside the registry and application boundary. Before runtime application, it projects that graph
@@ -129,8 +144,8 @@ both use the same schedule-to-revision planning boundary.
 
 | Revision part | Decision made before installation | Node-local binding or execution |
 | --- | --- | --- |
-| Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
-| Entrypoints | Ingestor connector, client, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
+| Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
+| Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, branch construction, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
@@ -170,28 +185,32 @@ declarations. Restore selects the newest snapshot for that exact identity and br
 eviction publishes an empty final generation. Node-local binding retains the validated snapshot
 footprint and rejects a declaration exceeding the section bound before allocating INITIAL.
 
-Emitter planning reads the concrete destination's own publishing enum. Broker, MQTT and SQS
-alternatives lower exhaustively into their connector policies; request-only and unconfirmed-only
+Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
+alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only
 entities need no mode-admission recheck. NATS SUBJECT lowers to a core-write leaf with no
 acknowledgement policy, while NATS STREAM lowers to a separate leaf carrying the named stream,
 literal publish subject and validated PubAck window. The runtime starts the matching connector
 implementation from that leaf; neither implementation selects a publishing mode from a Model.
-Shared retry and acknowledgement-duration validation borrows the entity-owned policy. The
-destination's validated external-name type passes through the plan into connector configuration
-without normalization. Iceberg resolves its configured storage
-client into the S3, GCS or Azure Blob backend while constructing this plan; the runtime receives
-that resolved backend and never infers it from the statement or location.
+Composition converts the decided window and timeout to the confirmation the connector uses,
+and passes the validated conflict action, commit cadence or OpenTelemetry settings into the
+corresponding connector plan. Shared retry and acknowledgement-duration validation borrows the
+entity-owned policy. The destination's validated external-name type passes through the plan into
+connector configuration without normalization. Iceberg resolves its configured storage client into
+the S3, GCS or Azure Blob backend while constructing this plan. The runtime receives that resolved
+backend.
 
 NATS ingestors and emitters take the node's executor from their host handle. Both authenticate
-through the same options owner; mounted credentials reads take filesystem worker admission and
+through the same options owner; mounted credentials reads use ordinary blocking I/O and
 charge their temporary bytes before allocation. A connector creates no independent executor at
 startup or reconnect.
 
 The registry establishes batching legality and direct-mapping key and type contracts from each
-entity's vocabulary declaration before planning. An emitter that requires `BATCH` therefore receives
-the already-validated batch configuration; planning does not maintain another required-batching
-table. Transport-ingestor ACK, batch and retry durations are likewise validated before admission,
-including the shared schedulable bound, so an unusable policy cannot reach ingestor installation.
+entity's vocabulary declaration before planning. A compile-time assertion ties the leaf's batch
+field to that declaration. The specific batch limits come from the validated statement. The
+connector's declared name supplies the mapping's diagnostic label and its lower-case field
+namespace. Registry validation and the ingestor planner use the same duration checks for broker
+acknowledgements, gathering batches and retry pacing. Composition receives those parsed durations
+and the window count. RabbitMQ's count keeps its AMQP width through that conversion.
 
 An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` clause converted once
 into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one
@@ -232,8 +251,9 @@ division; the host applies no second Iceberg batching policy.
 
 A Sentry event plan carries the effective platform as a required string. Planning resolves an
 omitted `PLATFORM` from the entity's declared default once; composition passes that value into
-the connector configuration. Preparation uses it only when the codec omits `platform`. The
-runtime neither reads the Sentry Model nor selects its own default.
+the connector's plan, beside the project the rendered client's `dsn` names and the client's other
+settings. Preparation uses the platform only when the codec omits `platform`. The runtime neither
+reads the Sentry Model nor selects its own default.
 
 A Kafka ingestor also takes the node's executor from its handle. Partition inspectors used by
 scheduling and the host's partition watch use that same node executor. The connector interprets
@@ -310,8 +330,9 @@ successful application. Shutdown ends a pending retry wait.
 Forced-recovery preparation subscribes to domain installation before checking for its execution,
 and takes the runtime's application sequence while selecting that execution. This waits for a
 startup installation whose lifecycle is already visible but whose graph is still being built.
-The same preparation deadline bounds the wait. A completed installation must match the requested
-schedule fingerprint; the sequence is released before transferring checkpoints or restoring guests.
+The same preparation deadline bounds the wait. A completed installation must match the unit's
+requested ownership fingerprint; the sequence is released before transferring checkpoints or
+restoring guests.
 
 A full running build binds the domain clock, pinned resources, codecs, relay boundaries, state
 placements, processor and error plans, connectors, and node tasks from the revision. Its
@@ -508,10 +529,13 @@ change keeps its task; a moved owner rebinds only its affected runtime and state
 partition a node keeps owning keeps its owner task, while its relay-state task restarts around the
 rebinding with the originator the new assignment issued, as
 [Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries) describes. A
-reassignment rebinds the replicated state of every node it names, so a Kafka ingestor kept this way
-takes the originator its domain offsets' new binding issued: a change that only replaces a replica
-of those offsets never refuses the ingestor's commits. An ingestor instance the schedule stopped
-keeps the originator it last held, which every later binding refuses. An ingestor whose instance layout
+reassignment rebinds the replicated state of every node it names. Rebinding an ingestor's domain
+offsets hands the unit that keeps running on them the originator the new binding issues, inside the
+critical section that supersedes the one the unit held, so a commit the rebinding overtook is
+recorded under its successor. A change that only replaces a replica of those offsets therefore never
+refuses the unit's commits, and neither does one that fails afterwards: the restore of the previous
+placement rebinds them the same way. A unit the schedule stopped keeps the originator it last held,
+which every later binding refuses. An ingestor whose instance layout
 changes, such as an `INSTANCES` alteration of a domain-offset Kafka ingestor, retires the placement
 tasks of every unit it had, those a shrink removes included, and rebinds every unit it has, those
 whose owner stays included: the planned handoff captured each unit's offsets, and only a new binding
@@ -591,6 +615,15 @@ subscription. An unchanged subscription is retained even when the replacement de
 `PROVISIONED`; replacing its routes, codec, mode, type or instance count does not remove its
 backlog.
 
+A rebuild retires every input at once, before it removes the preceding execution, and waits for the
+brokers that do not answer no longer than one removal needs: the driver's ten-second connection
+timeout for Pulsar, and one connection's five-second budget for MQTT. The cluster's wait for a node
+to apply a revision is the node unavailability timeout plus the runtime readiness propagation bound,
+40 seconds by default, and it ends the domain's pause when it runs out, even on a node whose
+preceding execution is still installed. So the retirements of one rebuild must never add up. An
+entity swap retires its inputs one after another, once nothing else of it can fail, with its holds
+engaged.
+
 The emitter plan pairs its ordered relay inputs with one typed emitter and its applicable client,
 codec, expression, flush, batching, and error contracts. A native `TO CLIENT` emitter has no
 external client or codec. Its plan carries the exact output schema, acknowledging sequential or
@@ -643,7 +676,13 @@ checkpoint on restart. A spread ingestor instead captures the metrics of its exa
 including the physical-node contributions retained through ownership handoff.
 Remote relay-consumer edges are derived from the same planned nodes and inputs as local tasks.
 
-Planned handoff prepares state against the exact committed-schedule fingerprint. Reassignment
+Planned handoff prepares a unit's state between two fingerprints of that unit's ownership. Its base,
+which the move is planned against, covers the domain's Models and the unit's committed placement and
+guest-state generations. Its target, which the move commits, covers the definition of the unit's
+node, with the external partitions an ingestor's units deal among themselves, and the same of the
+unit. A committed change of another unit therefore leaves the preparation valid, and so does a
+definition of another node that commits behind the move before the destination installs either. An
+ingestor's units hand over one state, so each carries the fingerprints of all of them. Reassignment
 then activates prepared state under the desired plan, fences the previous owner, and starts or
 retains only the tasks that should execute here. A crash or disconnected owner follows the
 control plane's failover and state-recovery rules; in-flight batches and ACKs do not survive it.

@@ -50,6 +50,7 @@ mod frame;
 pub mod grpc;
 mod impact;
 mod limits;
+mod operation;
 mod producer;
 mod progress;
 mod reply;
@@ -111,6 +112,7 @@ pub use frame::{
     UploadReplyFrame, VerifiedFrame,
 };
 pub use limits::{LimitsError, MAX_IN_FLIGHT_REQUESTS, SessionLimitSettings, SessionLimits};
+pub use operation::WaitingOperation;
 pub use producer::{
     CloseIngestorDisposition, CloseIngestorOutcome, CloseIngestorRequest, OpenIngestorDisposition,
     OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerEnded, ProducerId,

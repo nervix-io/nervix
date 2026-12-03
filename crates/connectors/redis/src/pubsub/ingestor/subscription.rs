@@ -5,9 +5,12 @@
 //! - **Owns.** Protocol setup, the channel or pattern subscription and Redis's confirmation of it,
 //!   the sole RESP reader and the messages it parses, its bounded message handoff, idle probes on
 //!   the same socket, and ending the reader before its ingestor resumes another connection.
-//! - **Depends on.** Redis's command encoder and asynchronous RESP parser, validated deadlines,
-//!   and the primitive boundary's bounded channel, task and timers.
-//! - **Must not know.** Runtime hosts, graph state, quiesce policy, branches or Plexus.
+//! - **Depends on.** An open stream to the server, Redis's command encoder and asynchronous RESP
+//!   parser with its `combine` decoder, the vocabulary's subscription target, validated deadlines,
+//!   the operation budget an idle interval is spent from, `error-stack`, the recovery classes,
+//!   Tokio's I/O traits, and the primitives boundary's bounded channel, task and timers.
+//! - **Must not know.** How its stream was resolved, dialled or secured, runtime hosts, graph
+//!   state, quiesce policy, branches or Plexus.
 
 #![cfg_attr(
     nervix_lint,
@@ -20,10 +23,6 @@
 
 use std::{fmt, num::NonZeroUsize};
 
-use combine::{
-    parser::combinator::AnySendSyncPartialState,
-    stream::{Decoder, PointerOffset},
-};
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::ConfiguredDeadline;
 use nervix_dns::{LookupShare, OperationBudget};
@@ -38,9 +37,10 @@ use redis::{Cmd, ProtocolVersion, PushKind, RedisConnectionInfo, Value};
 use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
 
 use super::{RedisPubSubIngestorError, RedisPubSubIngestorResult};
-use crate::connection::RedisStream;
-
-type RedisDecoder = Decoder<AnySendSyncPartialState, PointerOffset<[u8]>>;
+use crate::{
+    connection::RedisStream,
+    pubsub::session::{self, LoginUser, RedisDecoder},
+};
 
 /// The ingestor retains this handle while the reader owns the socket and a bounded sender.
 pub(super) struct RedisSubscription {
@@ -68,7 +68,7 @@ impl RedisSubscription {
         let mut transport = SubscriptionReader {
             input,
             output,
-            decoder: Decoder::new(),
+            decoder: RedisDecoder::new(),
             idle_timeout,
         };
         transport.setup(settings).await?;
@@ -120,33 +120,17 @@ struct SubscriptionReader {
 
 impl SubscriptionReader {
     async fn setup(&mut self, settings: &RedisConnectionInfo) -> RedisPubSubIngestorResult<()> {
-        if settings.protocol() == ProtocolVersion::RESP3 {
-            let mut hello = redis::cmd("HELLO");
-            hello.arg(3_u8);
-            if let Some(password) = settings.password() {
-                hello
-                    .arg("AUTH")
-                    .arg(settings.username().unwrap_or("default"))
-                    .arg(password);
-            }
-            let response = self.command(&hello).await?;
-            if !matches!(response, Value::Map(_)) {
+        if let Some(login) = session::login(settings, LoginUser::Configured) {
+            let response = self.command(&login).await?;
+            if settings.protocol() != ProtocolVersion::RESP3 {
+                self.expect_ok(response, "AUTH")?;
+            } else if !matches!(response, Value::Map(_)) {
                 return Err(Report::new(RedisPubSubIngestorError::UnexpectedResponse {
                     operation: "HELLO",
                 }));
             }
-        } else if let Some(password) = settings.password() {
-            let mut auth = redis::cmd("AUTH");
-            if let Some(username) = settings.username() {
-                auth.arg(username);
-            }
-            auth.arg(password);
-            let response = self.command(&auth).await?;
-            self.expect_ok(response, "AUTH")?;
         }
-        if settings.db() != 0 {
-            let mut select = redis::cmd("SELECT");
-            select.arg(settings.db());
+        if let Some(select) = session::database(settings) {
             let response = self.command(&select).await?;
             self.expect_ok(response, "SELECT")?;
         }
@@ -427,7 +411,7 @@ mod tests {
         fn new(stream: DuplexStream, protocol: ProtocolVersion) -> Self {
             Self {
                 stream,
-                decoder: Decoder::new(),
+                decoder: RedisDecoder::new(),
                 protocol,
             }
         }
@@ -626,7 +610,7 @@ mod tests {
         let mut reader = SubscriptionReader {
             input,
             output,
-            decoder: Decoder::new(),
+            decoder: RedisDecoder::new(),
             idle_timeout: idle(),
         };
         let started = Instant::now();

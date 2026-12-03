@@ -30,8 +30,9 @@ use nervix_primitives::time::timeout_at;
 
 use super::*;
 
-/// Whether the sends of one relay delivery started an exchange with its receiver, and with which
-/// run of it.
+/// Whether the sends of one relay delivery started an exchange with its receiver, with which run of
+/// it, and whether a run may have taken the delivery's body without its sender learning what became
+/// of it.
 ///
 /// A send records the start immediately before it registers the delivery's outbound attempt and
 /// asks the receiver for a grant, which is the first step of a delivery that a receiver can act
@@ -39,17 +40,16 @@ use super::*;
 /// started an exchange left no attempt on its receiver, so the receiver cannot have admitted it
 /// and the sender may hand the delivery to another receiver.
 ///
-/// Only the sender's task touches the record: a send borrows it, so no other task can hold it, and
-/// the sender reads it after awaiting or dropping the send. Program order on that one task orders
-/// every store before every later load, so two relaxed atomics hold it without a lock. Together
-/// they describe one optional process epoch: `addressed` means something only once
-/// `exchange_started` is set, and [`Self::receiver_run`] is the only reader.
+/// A send records the run it hands the body to immediately before the body leaves, and that run's
+/// answer that it refused the batch takes the record back. A delivery that no run holds undecided
+/// was therefore admitted by none: no send of it handed the body over, or the run that took the body
+/// refused it. A run that holds it undecided is the only one that can decide it.
 #[derive(Debug, Default)]
 pub struct RelaySendProgress {
-    exchange_started: AtomicBool,
-    /// The process epoch of the receiver run the delivery's latest exchange addressed, meaningful
-    /// once `exchange_started` is set.
-    addressed: AtomicU64,
+    /// The receiver run the delivery's latest exchange addressed.
+    addressed: RecordedRun,
+    /// The receiver run the delivery's body was handed to, until that run's refusal decides it.
+    undecided: RecordedRun,
 }
 
 impl RelaySendProgress {
@@ -59,17 +59,66 @@ impl RelaySendProgress {
     /// or status that another run answers is indeterminate, so an admitted delivery was always
     /// admitted by this run.
     pub fn receiver_run(&self) -> Option<u64> {
-        // Relaxed: the sends that record a start run on the sender's task, which awaits them or
-        // drops them before reading, and that orders their stores before these loads.
-        if !self.exchange_started.load(Ordering::Relaxed) {
-            return None;
-        }
-        Some(self.addressed.load(Ordering::Relaxed))
+        self.addressed.get()
+    }
+
+    /// The process epoch of the receiver run that may have admitted the delivery without its sender
+    /// knowing it, or `None` when no run can have admitted it.
+    pub fn undecided_run(&self) -> Option<u64> {
+        self.undecided.get()
     }
 
     fn record_exchange_start(&self, receiver_epoch: u64) {
-        self.addressed.store(receiver_epoch, Ordering::Relaxed);
-        self.exchange_started.store(true, Ordering::Relaxed);
+        self.addressed.set(receiver_epoch);
+    }
+
+    /// Record that the delivery's body is about to leave for the run with process epoch
+    /// `receiver_epoch`. A run that already holds the delivery undecided stays the one to decide it.
+    fn record_body_start(&self, receiver_epoch: u64) {
+        if self.undecided.get().is_none() {
+            self.undecided.set(receiver_epoch);
+        }
+    }
+
+    /// Record that the run with process epoch `receiver_epoch` answered that it refused the batch,
+    /// which decides the delivery when that run is the one that holds it undecided.
+    fn record_refusal(&self, receiver_epoch: u64) {
+        if self.undecided.get() == Some(receiver_epoch) {
+            self.undecided.clear();
+        }
+    }
+}
+
+/// The process epoch of one receiver run, or none, as the sends of one delivery record it.
+///
+/// Only the sender's task touches the record: a send borrows it, so no other task can hold it, and
+/// the sender reads it after awaiting or dropping the send. Program order on that one task orders
+/// every store before every later load, so two relaxed atomics hold it without a lock. Together
+/// they describe one optional process epoch: `epoch` means something only while `recorded` is set,
+/// and [`Self::get`] is the only reader.
+#[derive(Debug, Default)]
+struct RecordedRun {
+    recorded: AtomicBool,
+    epoch: AtomicU64,
+}
+
+impl RecordedRun {
+    fn get(&self) -> Option<u64> {
+        // Relaxed: the sends that record a run are on the sender's task, which awaits them or drops
+        // them before reading, and that orders their stores before these loads.
+        if !self.recorded.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(self.epoch.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, epoch: u64) {
+        self.epoch.store(epoch, Ordering::Relaxed);
+        self.recorded.store(true, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.recorded.store(false, Ordering::Relaxed);
     }
 }
 
@@ -401,6 +450,7 @@ impl TransportState {
             }
             RelayGrantDisposition::Rejected(reason) => {
                 relay_owner.retire_outbound(&outbound_key);
+                progress.record_refusal(grant.receiver_epoch);
                 return Err(Report::new(TransportError::RelayRejected(reason)));
             }
             RelayGrantDisposition::Cancelled => {
@@ -422,6 +472,9 @@ impl TransportState {
         let path = format!("{RELAY_PATH_PREFIX}{grant_id}");
         let sender_epoch = self.process_epoch.to_string();
         let receiver_epoch = grant.receiver_epoch.to_string();
+        // From here the receiver can take the body and admit the batch whatever becomes of this
+        // send, so only the receiver's answer tells whether it did.
+        progress.record_body_start(grant.receiver_epoch);
         relay
             .request_raw(
                 self,
@@ -901,6 +954,14 @@ impl TransportState {
                     .await;
             }
         }
+        // A stopping node's application ends before its transport. A grant issued after that could
+        // only have its body refused, so the grant itself is refused, for capacity: the body stays
+        // with its sender, which holds the delivery back for the run that replaces this one.
+        if self.incoming_tx.is_closed() {
+            return self
+                .refuse_relay_grant(respond, RelayGrantRefusal::QueueItem)
+                .await;
+        }
         let bounds = self.peer_receive.bounds();
         if grant.body_bytes > bounds.relay_batch_bytes.get()
             || grant.metadata.decoded_bytes > bounds.relay_decoded_bytes.get()
@@ -1200,6 +1261,32 @@ fn header_u64<B>(request: &Request<B>, name: &'static str) -> Result<u64, Report
         })
     })?;
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod send_progress_tests {
+    use super::*;
+
+    /// The run that took the body first stays the one to decide the delivery: neither a later run
+    /// that is handed the body nor that run's refusal decides for it.
+    #[test]
+    fn only_the_run_that_took_the_body_decides_the_delivery() {
+        let progress = RelaySendProgress::default();
+        assert_eq!(progress.undecided_run(), None);
+        progress.record_refusal(7);
+        assert_eq!(progress.undecided_run(), None, "no run was handed the body");
+
+        progress.record_body_start(7);
+        progress.record_body_start(9);
+        assert_eq!(progress.undecided_run(), Some(7));
+        progress.record_refusal(9);
+        assert_eq!(progress.undecided_run(), Some(7));
+
+        progress.record_refusal(7);
+        assert_eq!(progress.undecided_run(), None);
+        progress.record_body_start(9);
+        assert_eq!(progress.undecided_run(), Some(9));
+    }
 }
 
 #[cfg(test)]

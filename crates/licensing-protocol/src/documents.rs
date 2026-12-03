@@ -236,6 +236,45 @@ pub struct AffectedQuota {
     pub usage: u64,
 }
 
+/// A capability a transition keeps permitted after a change removed it. A removed capability was
+/// enabled and its target is disabled, so the entry names only its condition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AffectedCapability {
+    pub condition: String,
+}
+
+/// What one transition keeps: the quotas a change reduced below their usage, or the capabilities it
+/// removed. One transition covers conditions of one kind, so one grace sets its one deadline. The
+/// signed form is the list of entries, and an entry's fields say its kind: a list that mixes the
+/// two kinds matches neither and is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AffectedConditions {
+    Quotas(Vec<AffectedQuota>),
+    Capabilities(Vec<AffectedCapability>),
+}
+
+impl AffectedConditions {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Quotas(quotas) => quotas.is_empty(),
+            Self::Capabilities(capabilities) => capabilities.is_empty(),
+        }
+    }
+
+    /// Whether the transition keeps the capability `name`. A transition names each capability at
+    /// most once, and only catalog capabilities, so the scan is bounded by the catalog.
+    pub fn keeps_capability(&self, name: &str) -> bool {
+        match self {
+            Self::Quotas(_) => false,
+            Self::Capabilities(capabilities) => capabilities
+                .iter()
+                .any(|capability| capability.condition == name),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transition {
@@ -246,7 +285,7 @@ pub struct Transition {
     pub deadline: DateTime<Utc>,
     pub trigger: TransitionTrigger,
     pub reason: TransitionReason,
-    pub affected: Vec<AffectedQuota>,
+    pub affected: AffectedConditions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

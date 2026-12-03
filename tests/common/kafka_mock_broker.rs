@@ -3,8 +3,9 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** One single-broker mock cluster, the librdkafka client whose instance hosts it for as
-//!   long as the scenario keeps it, the topics it serves, whether it refuses the writes produced
-//!   to it or the offsets its consumer groups commit, and an outage of its broker.
+//!   long as the scenario keeps it, the topics it serves, whether a topic has a leader, whether the
+//!   broker refuses the writes produced to it, answers one out of sequence, refuses producers their
+//!   ids or refuses the offsets its consumer groups commit, and an outage of its broker.
 //! - **Depends on.** rust-rdkafka through the Kafka connector's testing re-export.
 //! - **Must not know.** Nervix, its emitters, or the shared Kafka test broker.
 //!
@@ -12,12 +13,16 @@
 //! writes. Its one replica also defeats a topic's `min.insync.replicas`, which Kafka caps at the
 //! replication factor. The mock broker answers the Kafka protocol for one scenario alone. While a
 //! scenario asks it to, it refuses every produce request with `NOT_ENOUGH_REPLICAS`: a producer
-//! retries that answer, and the broker stores nothing it refused, so nothing it refused appears once
-//! it accepts writes again. While a scenario asks it to, it also refuses offset commits with
-//! `GROUP_AUTHORIZATION_FAILED`, an answer a consumer does not retry, and a group's committed offset
-//! stays where it was. While its broker is down, it closes every connection and accepts none, as a
-//! restarting broker does, and it keeps its topics, their records and its groups' committed offsets
-//! for when the broker comes back.
+//! retries that answer, and the broker stores nothing it refused, so nothing it refused appears
+//! once it accepts writes again. Once a scenario asks it to, it answers one produce request with
+//! `OUT_OF_ORDER_SEQUENCE_NUMBER` and stores nothing of it, as a broker that lost records it had
+//! confirmed does: librdkafka ends an idempotent producer it answers that way. While a scenario
+//! asks it to, it refuses every producer an id with `CLUSTER_AUTHORIZATION_FAILED`, which ends an
+//! idempotent producer before it sends a record. While a scenario asks it to, it also refuses
+//! offset commits with `GROUP_AUTHORIZATION_FAILED`, an answer a consumer does not retry, and a
+//! group's committed offset stays where it was. While its broker is down, it closes every
+//! connection and accepts none, as a restarting broker does, and it keeps its topics, their records
+//! and its groups' committed offsets for when the broker comes back.
 
 use std::{fmt, io, time::Duration};
 
@@ -38,11 +43,19 @@ const REFUSED_PRODUCE_REQUESTS: usize = 10_000;
 /// scenario.
 const REFUSED_OFFSET_COMMITS: usize = 10_000;
 
+/// How many requests for a producer id a broker refusing every one answers with
+/// `CLUSTER_AUTHORIZATION_FAILED` at most: far more than emitters, which open a producer after each
+/// retry backoff, send during a scenario.
+const REFUSED_PRODUCER_IDS: usize = 10_000;
+
 /// The librdkafka setting that makes a client host a mock cluster of that many brokers.
 const MOCK_BROKER_COUNT: &str = "test.mock.num.brokers";
 
 /// The id of the mock cluster's one broker: librdkafka numbers a mock cluster's brokers from one.
 const BROKER_ID: i32 = 1;
+
+/// The one partition each topic has.
+const PARTITION: i32 = 0;
 
 pub(crate) struct KafkaMockBroker {
     /// The client whose librdkafka instance hosts the mock cluster, which lives as long as it.
@@ -101,6 +114,21 @@ impl KafkaMockBroker {
             .map_err(io::Error::other)
     }
 
+    /// Leaves `topic` without a leader until it regains one. A producer keeps what it holds for the
+    /// topic meanwhile, and the broker's other topics go on.
+    pub(crate) fn lose_leader(&self, topic: &str) -> io::Result<()> {
+        self.cluster()?
+            .partition_leader(topic, PARTITION, None)
+            .map_err(io::Error::other)
+    }
+
+    /// Makes the broker lead `topic` again.
+    pub(crate) fn regain_leader(&self, topic: &str) -> io::Result<()> {
+        self.cluster()?
+            .partition_leader(topic, PARTITION, Some(BROKER_ID))
+            .map_err(io::Error::other)
+    }
+
     /// Makes the broker refuse every produce request with `NOT_ENOUGH_REPLICAS` until it accepts
     /// writes again.
     pub(crate) fn refuse_writes(&self) -> io::Result<()> {
@@ -114,6 +142,35 @@ impl KafkaMockBroker {
     /// Makes the broker store the writes produced to it again.
     pub(crate) fn accept_writes(&self) -> io::Result<()> {
         self.cluster()?.clear_request_errors(RDKafkaApiKey::Produce);
+        Ok(())
+    }
+
+    /// Makes the broker answer the next produce request with `OUT_OF_ORDER_SEQUENCE_NUMBER` and
+    /// store nothing of it. Every later request is stored.
+    pub(crate) fn answer_next_write_out_of_sequence(&self) -> io::Result<()> {
+        self.cluster()?.request_errors(
+            RDKafkaApiKey::Produce,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER],
+        );
+        Ok(())
+    }
+
+    /// Makes the broker refuse every producer an id with `CLUSTER_AUTHORIZATION_FAILED` until it
+    /// grants them again.
+    pub(crate) fn refuse_producer_ids(&self) -> io::Result<()> {
+        let refusals = vec![
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED;
+            REFUSED_PRODUCER_IDS
+        ];
+        self.cluster()?
+            .request_errors(RDKafkaApiKey::InitProducerId, &refusals);
+        Ok(())
+    }
+
+    /// Makes the broker grant producers their ids again.
+    pub(crate) fn grant_producer_ids(&self) -> io::Result<()> {
+        self.cluster()?
+            .clear_request_errors(RDKafkaApiKey::InitProducerId);
         Ok(())
     }
 

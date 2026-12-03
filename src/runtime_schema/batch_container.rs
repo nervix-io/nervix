@@ -128,6 +128,8 @@ impl From<&JaqProgramError> for BatchContainerError {
             JaqProgramError::MultipleOutputs => Self::MultipleOutputs,
             JaqProgramError::Compile { .. }
             | JaqProgramError::Eval { .. }
+            | JaqProgramError::InputConversion
+            | JaqProgramError::StateConversion
             | JaqProgramError::BinaryStringNotJson
             | JaqProgramError::InvalidJsonText { .. }
             | JaqProgramError::JsonObjectKeyType { .. }
@@ -169,13 +171,8 @@ impl CompiledCodecBatchEncoder<'_> {
                     native
                         .format
                         .write_value_into(&value, &mut io::sink())
-                        .map_err(|error| {
-                            Report::new(CodecError::JaqNativeEncode {
-                                codec: codec.name.as_str().to_string(),
-                                format: native.format.name(),
-                                reason: error.to_string(),
-                                report: error,
-                            })
+                        .change_context_lazy(|| CodecError::JaqNativeEncode {
+                            codec: codec.name.as_str().to_string(),
                         })?;
                 }
                 Ok(BatchMemberEncoding::Member(BatchMember(
@@ -865,8 +862,14 @@ mod tests {
 
         assert!(matches!(
             error.current_context(),
-            CodecError::JaqNativeEncode { format: "TOML", .. }
+            CodecError::JaqNativeEncode { .. }
         ));
+        assert_eq!(
+            error.downcast_ref::<nervix_jaq::JaqFormatError>(),
+            Some(&nervix_jaq::JaqFormatError::Encode {
+                format: JaqNativeFormat::Toml
+            })
+        );
     }
 
     #[test]
