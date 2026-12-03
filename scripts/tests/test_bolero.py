@@ -506,6 +506,7 @@ class InventoryTests(unittest.TestCase):
             "emitter-row-preparations",
             "emitter-retained-payloads",
             "sqs-batch-requests",
+            "sqs-queue-plans",
             "iceberg-nested-datetime-staging",
             "iceberg-table-projection",
             "iceberg-staged-file-encoding",

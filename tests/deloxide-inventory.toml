@@ -1004,6 +1004,7 @@ tags = [
   "@nats_stream_suspend",
   "@sqs_parallel_batch",
   "@sqs_ingestor_receive_deadline",
+  "@sqs_contract_open",
   "@kept_ingestor_offsets",
   "@redis_subscription_backpressure",
   "@redis_idle_subscription",
@@ -5783,6 +5784,26 @@ id = "stress.sqs-ingestor-receive-deadline"
 invariant = "An SQS QUEUE ingestor whose service stops answering fails its receive within its long poll and timeout_ms and reports it, and a resume on its retry policy delivers the next message once the service answers again, on one and three nodes."
 invocation = "stress-scenarios"
 scenario = "An SQS QUEUE ingestor whose service stops answering is reported within timeout_ms"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Public SQS ingestion and emission start and recovery on one and three nodes. Domain activation and teardown reach tracked lifecycle locks. SDK client construction, the queue lookups and the retry waits are outside the detector."
+examples = 2
+feature = "tests/features/runtime/sqs_client_transport.feature"
+id = "scenario.sqs-contract-open"
+invariant = "An SQS ingestor and emitter can start while their queue service is unreachable and deliver a record through both queues after the service returns."
+invocation = "scenarios"
+scenario = "An SQS ingestor and emitter start while their queue service is unreachable"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: domain activation and teardown reach tracked lifecycle locks while SQS startup and recovery are exercised. SDK client construction, the queue lookups and the retry waits are outside the detector."
+examples = 2
+feature = "tests/features/runtime/sqs_client_transport.feature"
+id = "stress.sqs-contract-open"
+invariant = "An SQS ingestor and emitter can start while their queue service is unreachable and deliver a record through both queues after the service returns."
+invocation = "stress-scenarios"
+scenario = "An SQS ingestor and emitter start while their queue service is unreachable"
 selections = ["deloxide-stress"]
 
 [[workload]]

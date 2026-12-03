@@ -932,6 +932,12 @@ completes, while the owner keeps answering its other commands. The owner never r
 stay responsive either: the work still waits for capacity, and only the other commands stop waiting
 behind it.
 
+The schedule applies an emitter's flush reconfiguration through a watch channel that holds one
+policy per instance. The command completes when it publishes the policy, even during a long
+publish or force flush. An idle emitter wakes on a change and re-arms its cadence for buffered
+records. An emitter that was processing input reads the latest policy before buffering that input.
+The publish already underway keeps its records, prepared payloads and retry state.
+
 New owners serve the two planes from separate tasks. A processor unit still serves both from one
 supervisor loop, which dispatches the unit's input to its branches and handles every
 `ProcessorNodeCommand`. A checkpoint, a handoff and a WASM reset's preparation drain that input
