@@ -2992,6 +2992,10 @@ See the [SQS QUEUE capability and mirror reference](connector-capabilities.md#sq
 `-` and `_`, a FIFO queue's `.fifo` suffix included, preserved exactly as written. The
 `SQS CLIENT` it names declares the keys the [SQS ingestion section](ingestors.md#sqs) lists.
 
+The emitter prepares its client when it opens. Its first resume looks up the queue URL before any
+send. If the service is unreachable during lookup, the emitter retries the lookup on its retry
+policy. An ordinary send failure keeps the same client and queue URL for the retry.
+
 `SEND` is the request shape, and every statement writes it. It belongs to emission alone, as the
 parallel receive belongs to ingestion, and it is independent of the [batching clause](#batching), as
 [Broker and message emitters](#broker-and-message-emitters) describes. `SEND SINGLE` issues one

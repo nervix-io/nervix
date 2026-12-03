@@ -1518,6 +1518,14 @@ presents no client certificate, so the client declares neither a proxy nor a cli
 The SQS-specific declaration tests, generated grammar conformance and one-/three-node public
 declaration scenarios qualify these facts together.
 
+The SQS ingestor and emitter open from plans containing the queue name and the rendered client
+configuration. The emitter's plan also carries the send shape. Each instance builds its SDK
+client through the shared SQS builder at open, using the node resolver from its host handle.
+Its first resume looks up the queue before it receives or sends a message. An unreachable service
+leaves the same instance to retry on its policy, and an ordinary publish failure keeps the emitter's
+client and resolved queue URL. The emitter host evaluates the planned `FIFO GROUP` for each record
+and passes the value to the connector with the record.
+
 `NATS SUBJECT` holds both directions to one subject rule: at most 1,024 UTF-8 bytes of
 `.`-separated tokens, none empty, without whitespace or control characters, kept exactly as
 written. A subscription may write `*` for one token and `>` for every remaining token, each only
