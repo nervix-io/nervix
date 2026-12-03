@@ -200,7 +200,7 @@ the S3, GCS or Azure Blob backend while constructing this plan. The runtime rece
 backend.
 
 NATS ingestors and emitters take the node's executor from their host handle. Both authenticate
-through the same options owner; mounted credentials reads take filesystem worker admission and
+through the same options owner; mounted credentials reads use ordinary blocking I/O and
 charge their temporary bytes before allocation. A connector creates no independent executor at
 startup or reconnect.
 

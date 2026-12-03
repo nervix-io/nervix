@@ -76,7 +76,14 @@ impl LocalExecutionDescription<'_> {
         let runtime = self.runtime;
         let mut lines = Vec::new();
         lines.push("local execution capacity:".to_string());
-        let snapshot = runtime.executor().snapshot();
+        let executor = runtime.executor();
+        let blocking = executor.blocking_capacity();
+        lines.push(format!(
+            "  blocking execution: threads={} connector_permits={}",
+            blocking.threads(),
+            blocking.connector_permits().value(),
+        ));
+        let snapshot = executor.snapshot();
         for (class, workers) in snapshot.worker_classes() {
             lines.push(format!(
                 "  execution workers: class={} workers={}",

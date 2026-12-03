@@ -28,9 +28,7 @@ pub struct ExecutionOverrides {
     pub data_cpu_workers: Option<NonZeroUsize>,
     pub extension_cpu_workers: Option<NonZeroUsize>,
     pub bulk_cpu_workers: Option<NonZeroUsize>,
-    pub consensus_storage_workers: Option<NonZeroUsize>,
-    pub filesystem_storage_workers: Option<NonZeroUsize>,
-    pub connector_storage_workers: Option<NonZeroUsize>,
+    pub connector_blocking_permits: Option<NonZeroUsize>,
     pub management_memory_bytes: Option<ByteUnit>,
     pub commands_memory_bytes: Option<ByteUnit>,
     pub relay_memory_bytes: Option<ByteUnit>,
@@ -56,8 +54,6 @@ pub struct WorkerDefaults {
     data_cpu: NonZeroUsize,
     extension_cpu: NonZeroUsize,
     bulk_cpu: NonZeroUsize,
-    consensus_storage: NonZeroUsize,
-    filesystem_storage: NonZeroUsize,
 }
 
 impl WorkerDefaults {
@@ -158,8 +154,6 @@ impl WorkerDefaults {
             data_cpu: shares[0],
             extension_cpu: shares[1],
             bulk_cpu: shares[2],
-            consensus_storage: NonZeroUsize::MIN,
-            filesystem_storage: NonZeroUsize::new(2).verified("two filesystem workers are nonzero"),
         })
     }
 }
@@ -219,16 +213,6 @@ worker_setting!(
     extension_cpu
 );
 worker_setting!(BulkCpuWorkers, "execution-bulk-cpu-workers", bulk_cpu);
-worker_setting!(
-    ConsensusStorageWorkers,
-    "execution-consensus-storage-workers",
-    consensus_storage
-);
-worker_setting!(
-    FilesystemStorageWorkers,
-    "execution-filesystem-storage-workers",
-    filesystem_storage
-);
 
 macro_rules! memory_setting {
     ($definition:ident, $name:literal, $default:expr, $divisor:expr, $minimum:expr) => {
@@ -467,9 +451,6 @@ pub struct WorkerSettings {
     pub data_cpu_workers: Setting<DataCpuWorkers>,
     pub extension_cpu_workers: Setting<ExtensionCpuWorkers>,
     pub bulk_cpu_workers: Setting<BulkCpuWorkers>,
-    pub consensus_storage_workers: Setting<ConsensusStorageWorkers>,
-    pub filesystem_storage_workers: Setting<FilesystemStorageWorkers>,
-    pub connector_storage_workers: Setting<crate::ConnectorStorageWorkers>,
 }
 
 impl WorkerSettings {
@@ -490,25 +471,12 @@ impl WorkerSettings {
             Setting::<ExtensionCpuWorkers>::resolve(overrides.extension_cpu_workers, &defaults)?;
         let bulk_cpu_workers =
             Setting::<BulkCpuWorkers>::resolve(overrides.bulk_cpu_workers, &defaults)?;
-        let consensus_storage_workers = Setting::<ConsensusStorageWorkers>::resolve(
-            overrides.consensus_storage_workers,
-            &defaults,
-        )?;
-        let filesystem_storage_workers = Setting::<FilesystemStorageWorkers>::resolve(
-            overrides.filesystem_storage_workers,
-            &defaults,
-        )?;
-        let connector_storage_workers =
-            crate::ConnectorStorageWorkers::resolve(overrides.connector_storage_workers)?;
         Ok(Self {
             control_cpu_workers,
             credentials_cpu_workers,
             data_cpu_workers,
             extension_cpu_workers,
             bulk_cpu_workers,
-            consensus_storage_workers,
-            filesystem_storage_workers,
-            connector_storage_workers,
         })
     }
 
@@ -519,9 +487,6 @@ impl WorkerSettings {
             data_cpu: *self.data_cpu_workers.value(),
             extension_cpu: *self.extension_cpu_workers.value(),
             bulk_cpu: *self.bulk_cpu_workers.value(),
-            consensus_storage: *self.consensus_storage_workers.value(),
-            filesystem_storage: *self.filesystem_storage_workers.value(),
-            connector_storage: self.connector_storage_workers,
         }
     }
 }
@@ -530,6 +495,7 @@ impl WorkerSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionSettings {
     pub workers: WorkerSettings,
+    connector_blocking_permits: Option<NonZeroUsize>,
     pub management_memory_bytes: Setting<ManagementMemory>,
     pub commands_memory_bytes: Setting<CommandsMemory>,
     pub relay_memory_bytes: Setting<RelayMemory>,
@@ -582,6 +548,7 @@ impl ExecutionSettings {
             Setting::<CredentialsMemory>::resolve(overrides.credentials_memory_bytes, &memory)?;
         let settings = Self {
             workers,
+            connector_blocking_permits: overrides.connector_blocking_permits,
             management_memory_bytes,
             commands_memory_bytes,
             relay_memory_bytes,
@@ -634,6 +601,7 @@ impl ExecutionSettings {
     pub fn config(&self) -> ExecutionConfig {
         ExecutionConfig {
             workers: self.workers.counts(),
+            connector_blocking_permits: self.connector_blocking_permits,
             budgets: MemoryBudgets {
                 management: *self.management_memory_bytes.value(),
                 commands: *self.commands_memory_bytes.value(),
@@ -674,22 +642,13 @@ impl ExecutionOverrides {
             (DataCpuWorkers::NAME, self.data_cpu_workers),
             (ExtensionCpuWorkers::NAME, self.extension_cpu_workers),
             (BulkCpuWorkers::NAME, self.bulk_cpu_workers),
-            (
-                ConsensusStorageWorkers::NAME,
-                self.consensus_storage_workers,
-            ),
-            (
-                FilesystemStorageWorkers::NAME,
-                self.filesystem_storage_workers,
-            ),
-            (
-                crate::ConnectorStorageWorkers::NAME,
-                self.connector_storage_workers,
-            ),
         ] {
             if let Some(value) = value {
                 validate_count(name, value)?;
             }
+        }
+        if let Some(permits) = self.connector_blocking_permits {
+            crate::ConnectorBlockingPermits::validate(&permits, &permits)?;
         }
         for (name, value) in [
             (ManagementMemory::NAME, self.management_memory_bytes),

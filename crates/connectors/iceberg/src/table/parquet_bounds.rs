@@ -54,6 +54,13 @@ pub(super) fn measured_file_size(batch: &RecordBatch) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    //! Layer: test harness.
+    //! - **Owns.** The registered property that a staging file gives back every row staged in it,
+    //!   and that the measurement is the exact size of the Parquet file those rows encode.
+    //! - **Depends on.** The measurement beside it, the staging owner, Arrow, the Parquet writer,
+    //!   Bolero, `tempfile` and the primitives boundary's shared pointer.
+    //! - **Must not know.** Catalogs, commits, acknowledgements or the host.
+
     use arrow_array::{Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use nervix_primitives::sync::StdArc;

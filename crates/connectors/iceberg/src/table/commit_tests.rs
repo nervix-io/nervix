@@ -1,6 +1,17 @@
 //! What an Iceberg commit charges the bulk memory class for, which staged batches it publishes,
 //! and which staging files hold them, driven through the emitter against Iceberg's in-memory
 //! catalog.
+//!
+//! Layer: test harness.
+//! - **Owns.** The in-memory catalog and the table the fixture emitter commits to, a catalog that
+//!   refuses the first append without applying it, the acknowledgements each test counts, an
+//!   executor whose bulk class holds a chosen capacity, and the commits, encryption keys and
+//!   give-ups each test drives.
+//! - **Depends on.** The emitter beside it, Iceberg's in-memory catalog, its table commits and
+//!   schema types, Arrow, the executor's configuration and reservations, `error-stack`'s frames,
+//!   `futures-util`'s streams and the primitives boundary's atomics.
+//! - **Must not know.** A REST catalog, an object store, when the host commits or the retry policy
+//!   it applies, or another connector implementation.
 
 use ::iceberg::{
     MemoryCatalog, Namespace, NamespaceIdent, TableCommit, TableCreation, TableIdent,

@@ -109,9 +109,10 @@ input.
 MongoDB TLS preparation retains `MongoDbTlsError` beneath the client-initialization context
 and preserves filesystem, executor and native driver causes. Its contexts name the operation and
 certificate/key role without copying PEM contents or configured paths into diagnostic text.
-Native client construction uses filesystem-worker admission before the driver reads or parses
-TLS files. Admission/cancellation stays an initialization failure; a native TLS refusal retains
-the driver's typed cause beneath its configuration context.
+Native client construction is an ordinary blocking call through the node's executor, charged
+before the driver reads or parses TLS files. A refused charge, a failed dispatch or a cancellation
+stays an initialization failure; a native TLS refusal retains the driver's typed cause beneath its
+configuration context.
 Explicit files combined with `tls=false` fail offline under the value-free `addr` key context.
 The registry's `ConnectorDeclarationIssue::MongoDbFieldName` refuses a NUL byte in a mapped BSON
 key at CREATE and ALTER; its debug-formatted key escapes control characters in the diagnostic.
@@ -144,11 +145,11 @@ Reingestor preflight reports `RegistryError::ReingestorParametrizationConflict` 
 output matches an input relay's parametrization. The command error identifies the reingestor,
 the parametrization, and both relay names.
 
-Connector-storage worker capacity crosses the typed node-capability setting boundary before
-executor construction. A claim exceeding the primitive's permit representation returns
-`ExecutionConfigError::WorkerCountTooLarge` with its class, requested count and maximum; the
-nonzero semantic value already excludes an empty pool. Defaults and explicit claims use that
-same validation boundary.
+The connector blocking limit crosses the typed node-capability setting boundary before executor
+construction. A value exceeding the primitive's permit representation returns
+`ExecutionConfigError::ConnectorPermitsTooLarge` with the requested count and maximum. The
+nonzero value excludes an empty semaphore. The derived thread count and its stack claim also pass
+addressability checks before either native pool starts.
 
 Setting construction preserves the definition owner's typed report. `Setting<D>::new` and
 `resolve` run the same validation for explicit and default values against typed context; an
@@ -1329,7 +1330,9 @@ or emitter whose rendered configuration the vocabulary refuses at connection kee
 connector's `MqttClientOptionsError::Configuration`, and a TLS file it cannot read keeps the
 connector contract's `ClientConfigError` beneath `MqttClientOptionsError::TlsFile`, naming the
 file. An ingestor keeps either beneath `MqttTopicIngestorError::ClientConfig`, and an emitter beneath
-`EmitterOpenError::InvalidConfiguration`.
+`EmitterOpenError::InvalidConfiguration`. If the driver refuses the publication topic during emitter
+setup, the same open context keeps the driver's `InvalidTopic` cause. The emitter gives the host
+that refusal as its printable description for `DESCRIBE EMITTER`.
 
 An MQTT client's event loop reports a failed or lost broker connection as an
 `MqttConnectionError`, owned by the connector's connection module. The socket connector hands the
@@ -1353,9 +1356,10 @@ ingestor read acknowledges an oversized publish: they remain beneath `IngestorEr
 ingestor drops the connection. A successfully acknowledged oversized publish is an ordinary
 `IngestorBatch::Oversized` outcome, counted by the host without a diagnostic or codec rejection.
 An emitter's event loop records the connection error as transient or misconfigured according to the
-broker's typed answer. `DESCRIBE EMITTER` shows the reason. The ingestor reports a setup refusal
-beneath `IngestorError::Misconfigured`, including an explicit advertisement that the broker lacks
-shared subscriptions.
+broker's typed answer. `DESCRIBE EMITTER`, the error event and the reconnect log show the full
+report chain. For a failed name lookup, that chain includes the resolver's own reason and the host
+it looked up. The ingestor reports a setup refusal beneath `IngestorError::Misconfigured`, including
+an explicit advertisement that the broker lacks shared subscriptions.
 
 A QoS 1 or 2 publish keeps the driver's `ClientError` when the client refuses to take a record and
 its `PublishNoticeError` when a broker answer leaves the record unresolved. A permission refusal
@@ -1368,6 +1372,9 @@ An MQTT broker's successful `SUBACK` with a grant below the requested QoS fails 
 `IngestorError::Resume`. Both fields are typed quality-of-service levels. The general error
 policy and `DESCRIBE INGESTOR` report those levels without payload or client credentials, in
 acknowledged and `NO ACK` modes alike.
+
+When the driver rejects the request to send `SUBSCRIBE`, `MqttTopicIngestorError::Subscribe` keeps
+the driver's `ClientError` beneath it. The driver's message gives the kind of request failure.
 
 An explicitly refused `SUBACK` keeps `MqttTopicIngestorError::SubscriptionRefused` beneath the
 same resume context. Both subscription refusals require session retirement before another

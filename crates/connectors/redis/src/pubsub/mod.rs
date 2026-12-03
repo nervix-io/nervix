@@ -776,7 +776,7 @@ mod tests {
         connection::{RedisAttemptError, RedisClientError},
         pubsub::{
             counting_redis::{ConnectionCounts, CountingRedis, NO_LOGIN},
-            test_fixture::{Fixture, HeldFileWorkers},
+            test_fixture::Fixture,
         },
     };
 
@@ -1681,7 +1681,7 @@ mod tests {
         let fixture = Fixture::start().await;
         let executor = Executor::default();
         let pool = pool_that_trusts_its_host(&fixture, &executor, "30000").await;
-        let opened_with = executor.snapshot().filesystem_storage.admitted;
+        let opened_with = executor.ordinary_blocking().submitted;
         for connection in 1..=2 {
             let refused = connection_refusal(&pool).await;
             assert!(
@@ -1691,33 +1691,43 @@ mod tests {
                 ),
                 "{refused:?}"
             );
-            let read = executor.snapshot().filesystem_storage.admitted;
+            let read = executor.ordinary_blocking().submitted;
             assert_eq!(read, opened_with + connection);
         }
     }
 
-    #[nervix_primitives::test]
-    async fn a_command_connection_waits_for_a_file_worker_within_connect_timeout() {
-        let fixture = Fixture::start().await;
-        let executor = Executor::default();
-        let pool = pool_that_trusts_its_host(&fixture, &executor, "300").await;
-        let _held = HeldFileWorkers::take(&executor).await;
-        let waited = timeout(Duration::from_secs(10), connection_refusal(&pool))
-            .await
-            .assured("connect_timeout_ms bounds the wait for a worker");
-        assert!(
-            matches!(
-                waited.downcast_ref::<RedisClientError>(),
-                Some(RedisClientError::NotEstablished)
-            ),
-            "{waited:?}"
-        );
-        let elapsed = waited
-            .downcast_ref::<DeadlineElapsed>()
-            .assured("the elapsed deadline stays beneath the connection failure");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
-        assert_eq!(elapsed.bound, Duration::from_millis(300));
-        assert_eq!(elapsed.operation, "preparing TLS for the Redis server");
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_command_connection_waits_for_a_blocking_thread_within_connect_timeout() {
+        use crate::pubsub::test_fixture::HeldBlockingThread;
+
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .assured("the fixture runtime opens");
+        runtime.block_on(async {
+            let fixture = Fixture::start().await;
+            let executor = Executor::default();
+            let pool = pool_that_trusts_its_host(&fixture, &executor, "300").await;
+            let _held = HeldBlockingThread::take(&executor).await;
+            let waited = timeout(Duration::from_secs(10), connection_refusal(&pool))
+                .await
+                .assured("connect_timeout_ms bounds the wait for a worker");
+            assert!(
+                matches!(
+                    waited.downcast_ref::<RedisClientError>(),
+                    Some(RedisClientError::NotEstablished)
+                ),
+                "{waited:?}"
+            );
+            let elapsed = waited
+                .downcast_ref::<DeadlineElapsed>()
+                .assured("the elapsed deadline stays beneath the connection failure");
+            assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+            assert_eq!(elapsed.bound, Duration::from_millis(300));
+            assert_eq!(elapsed.operation, "preparing TLS for the Redis server");
+        });
     }
 
     #[nervix_primitives::test]

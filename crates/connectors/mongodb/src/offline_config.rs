@@ -1,9 +1,20 @@
 //! MongoDB configuration interpretation before a client opens.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Native address/option parsing, the resolved database and pool/TLS-option refusals.
-//! - **Depends on.** The connector contract, vocabulary declarations and MongoDB driver.
-//! - **Must not know.** Models, transaction admission, resource installation or graph execution.
+//!
+//! - **Owns.** The network-free check of a `MONGODB` client's rendered entries, which the server
+//!   runs before a client is committed and the collection emitter and the shared client run again
+//!   as they open: the entries against the client's declared keys, `addr` read as a connection
+//!   string of explicit seeds and never one that needs a lookup, the pool options `POOL SIZE` owns
+//!   refused, the driver's own parse of the options completed in one poll without a runtime, and
+//!   the one database a client writes into, from `database` or else the address's path, with its
+//!   name rule.
+//! - **Depends on.** The `tls_identity` module's merge of the client's TLS files, the connector
+//!   contract's reading of client entries and its offline refusals, the client's vocabulary
+//!   declaration, `error-stack`, `meticulous`, `futures-util`'s one poll, and the `mongodb`
+//!   driver's connection string and options.
+//! - **Must not know.** Models or Plexus, transaction admission, resource installation, a network,
+//!   a file, or graph execution.
 
 #![cfg_attr(
     nervix_lint,
@@ -127,9 +138,13 @@ pub fn validate_client_configuration(
     nervix::layer(harness, reason = "owns native configuration parser evidence")
 )]
 mod tests {
+    //! Checks of a MongoDB client's configuration through its production owner.
+    //!
     //! Layer: test harness.
-    //! - **Owns.** Complete native option and database validation checks.
-    //! - **Depends on.** The production configuration owner and connector vocabulary.
+    //! - **Owns.** Native option, pool option, retry option, database and identity-key checks,
+    //!   each made without a runtime, a lookup or a file.
+    //! - **Depends on.** The production configuration owner, the TLS owner's refusals and the
+    //!   connector vocabulary.
     //! - **Must not know.** Cluster admission or runtime graph execution.
 
     use meticulous::ResultExt as _;
