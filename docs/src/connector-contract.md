@@ -1045,17 +1045,20 @@ A connector runs on the host's asynchronous tasks and never blocks one. Synchron
 itself, such as writing or reading a local file, goes through the node's bounded executor. The
 emitter host supplies it as `EmitterHost::executor`, the ingestor host as `IngestorHost::executor`,
 and the host of a pooled client or a partition inspector as `PooledClientHost::executor` or
-`PartitionInspectorHost::executor`, the same node-owned handle. The connector chooses the storage
-or CPU class of its work and the memory it charges; the executor admits that work beside the rest
-of the node's, and a refusal is the connector's own typed failure. The Iceberg emitter appends to and reads its
-Arrow IPC staging files through ordinary blocking I/O. A staging write the node cannot take now
-fails the publish, which the host retries as it retries any other. A commit charges the bulk memory
-class for every staged byte it reads back before it reads them, or the whole class for a single
-staged batch larger than the class, and takes that charge only when the class has room now, because
-a place in the class's queue would take every byte the class frees and hold the node's other bulk
-work behind the commit. A refusal fails the commit, which keeps its staged rows and
-acknowledgements while the host retries it. The read itself waits for a blocking thread instead of being refused, because nothing could present again the rows the emitter already
-accepted.
+`PartitionInspectorHost::executor`, the same node-owned handle. The connector chooses whether its
+work runs in a CPU class or on the runtime's blocking threads, and the memory it charges; the
+executor admits that work beside the rest of the node's, and a refusal is the connector's own typed
+failure. The Iceberg emitter appends to and reads its Arrow IPC staging files as blocking work, on
+the runtime's shared blocking threads. A staging write waits for its admission to the bulk memory
+class and for a blocking thread, and a write that fails there fails the publish, which the host
+retries as it retries any other. A commit charges the bulk memory class for every staged byte it
+reads back before it reads them, or the whole class for a single staged batch larger than the
+class. When the class has no room for that charge now, the commit waits for it in the class's
+queue, holding nothing of the class, and the emitter shows the wait as its transient status until
+the charge is granted. The charge fails the commit only when the class is closed because the node
+stops, and the commit then keeps its staged rows and acknowledgements while the host retries it.
+The read itself waits for a blocking thread in the same way, because nothing could present again
+the rows the emitter already accepted.
 
 No driver call that parks its thread runs on an asynchronous worker. A connector runs such a call
 through the executor's connector semaphore with a declared deadline, or leaves it to a thread its
@@ -3707,8 +3710,8 @@ all: an append that fails cuts the staging file back to where the carrier's firs
 leaves the host's unresolved rows retryable, and carriers staged before it stay staged. An append
 also cuts off whatever follows the end its emitter recorded, so bytes an interrupted append left
 behind never precede a staged batch. Commit reads back the contiguous span of staged batches each
-load group takes from a staging file, decoding it after the file's schema message, and checks the
-written files' physical row and byte counts before appending them. The property target
+load group takes from a staging file, decoding it after the file's schema message, and with `BATCH`
+checks each written file's physical row and byte counts before appending it. The property target
 `iceberg-staging-file-spans` checks that every span of staged batches reads back exactly what its
 appends wrote and that a refused append leaves the file as before, and
 `iceberg-staged-file-encoding` that rows read back from a staging file count the same Parquet bytes
@@ -4217,33 +4220,127 @@ scheduled, so a capped hint reads shorter there.
   `otel-hex-ids` property compares all bytes and acceptance with an independent per-digit scalar
   decoder for trace, span and parent-span keys, including lowercase, uppercase, mixed case,
   arbitrary UTF-8 text and the exact key and reason of every refusal.
-- **Iceberg emitter.** It stages Arrow data locally through ordinary blocking I/O on the node, prepares
-  data files, and publishes a catalog update once its `COMMIT EACH` cadence, which the host measures
-  from staging, ends or its staged rows reach the maximum commit size. Open loads the declared
-  table from the REST catalog. A REST catalog answers a missing namespace and a missing table alike,
-  so a catalog that does not hold the table is asked for the table's namespace, and the open fails
-  with `EmitterOpenError::MissingExternalEntity` naming the namespace, or the table in a namespace
-  the catalog holds. The host retries that open on the emitter's backoff until an operator
-  provisions what it lacks. Any other catalog failure is `EmitterOpenError::Initialize`, with the
-  catalog's typed error beneath. Open then plans how its commits
-  write the mapped columns into the loaded table, matching them to the table's columns by name and
-  Iceberg type after recursively narrowing UTC nanosecond datetimes to microseconds in the staged
-  schema, and refuses a table whose required column `VALUES` leaves out or maps from an expression
-  that can produce a null. Every commit plans again against the table's current schema and lays each
-  staged batch out as the table's columns, in the table's order, before the Parquet writer, which
-  pairs a batch's columns with a data file's by position: a mapped column lands in the column of its
-  name and an optional column `VALUES` leaves out is written as null. A commit reloads the table
-  before it writes a data file and again before it appends, and refuses a table whose properties
-  declare `encryption.key-id`, whatever its format version: the emitter writes its data files and
-  manifests unencrypted, so such a table receives neither. Staging does not complete an
-  ACK; successful catalog commit does. The emitter retains ACKs and its client while a failed commit is
-  retried. A commit reads its staged batches back in groups the bulk memory class can hold at once,
-  and a single staged batch larger than the class alone, charged with the whole class. It charges
-  each group before reading it, returns the charge once the group's rows are in data files, and
-  appends the data files of every group in one catalog commit. It covers the rows staged when it
-  began and seals their staging file, so the retry of a failed append commits rows staged since then,
-  which a new staging file holds, in a commit of their own instead of acknowledging them unwritten.
-  [Iceberg emission](./emitters.md#iceberg) defines the external commit and duplicate limits.
+- **Iceberg table.** `ICEBERG TABLE` is an emitter; the crate has no ingestor. It implements
+  `EmitterConnector` and `RowEmitter`, and the composition root asserts at compile time that its
+  `KIND` is the vocabulary's table entity. Its plan carries configuration only: the storage backend
+  its object-store client's kind selects, that client's resolved entries, the name and resolved
+  entries of its `ICEBERG_REST` catalog client, the namespace, table and location the statement
+  names, the Arrow schema of the mapped columns in `VALUES` order, each nullable exactly when its
+  expression can produce a null, the optional `BATCH` limits, the `COMMIT EACH` duration and
+  `MAX SIZE`, and the emitter's name, which begins the name of every data file it writes. The
+  composition root makes that plan from the decided `IcebergTableEmitterPlan`. Before a client is
+  committed, the crate's `validate_client_configuration` and `validate_catalog_configuration` run
+  the object store's own property readers over its entries, with no table location, operator or
+  connection. The emitter declares the six services it reaches. `open` takes its node's resolver,
+  outward TLS policy, executor and staging directory. Its writes and commits reach the `metrics`
+  and `status` services through the handle it keeps: a write records how `BATCH` divided a
+  carrier, a commit records each data file it wrote, and a commit that waits for memory shows the
+  wait as the emitter's transient status. A node without its resolver fails the start beneath
+  `EmitterOpenError::Initialize`.
+
+  `open` refuses a mapped column named twice and derives the staged schema, in which every UTC
+  datetime is narrowed from nanoseconds to the microseconds an Iceberg `timestamptz` holds, at
+  every depth. It creates the emitter's own staging directory inside the host's, checks that
+  `LOCATION` is a URL of one of the storage backend's schemes that names a bucket, and for Azure a
+  container and the storage service its scheme names, reads the object-store client's
+  `timeout_ms`, pairs the two clients' properties through the vocabulary's
+  `IcebergCatalogProperties`, builds each client's TLS configuration from its own files, and builds
+  the factory of the object-store operator, whose HTTP client dials through the node's resolver,
+  as [DNS for HTTP and Iceberg](#dns-for-http-and-iceberg) describes. It makes no lookup and no
+  connection. A configuration it cannot use fails the start as
+  `EmitterOpenError::InvalidConfiguration`, beneath which a TLS failure names its client, and the
+  host does not open the emitter again; a staging directory it cannot create, or an object-store
+  HTTP client it cannot build, fails it as `EmitterOpenError::Initialize`, which the host retries.
+  Reading the TLS files and the host's trust store, and creating the staging directory, still run on
+  the host's asynchronous task rather than on the
+  [node's bounded executor](#blocking-work-and-the-nodes-executor).
+
+  The first `resume` reaches the catalog, and `needs_resume` holds until one succeeds. It builds
+  the REST catalog's HTTP client, loads the catalog under its configuration, which it keeps even
+  when a later step fails, and loads the declared table. A REST catalog answers a missing
+  namespace and a missing table alike, so a catalog that does not hold the table is asked for the
+  table's namespace, and the resume fails with `EmitterOpenError::MissingExternalEntity`, which
+  names the namespace, or the table in a namespace the catalog holds. Any other failure of the load
+  is `EmitterOpenError::Initialize`, with the catalog's typed error beneath. The resume then
+  requires the table's registered location to equal `LOCATION`, and plans how its commits write
+  the mapped columns into the loaded table, matching them to the table's columns by name and
+  Iceberg type in the staged schema, and refuses a table whose required column `VALUES` leaves out
+  or maps from an expression that can produce a null; either refusal is
+  `EmitterOpenError::InvalidConfiguration`. All of these failures, and a catalog that cannot be
+  loaded, are beneath `EmitterLifecycleError::Resume`, which is transient: the host shows the
+  failure as the emitter's transient error and resumes the same emitter on its backoff, so the
+  emitter opens once an operator provisions what it lacks. The emitter makes these checks in its
+  resume and has no `verify_entity`, so a missing namespace or table still shows as a transient
+  error and waits the ordinary backoff, where
+  [Verification of provisioned entities](#verification-of-provisioned-entities) reports a missing
+  entity as a misconfiguration and waits the retry policy's maximum delay. Once a resume succeeds,
+  the emitter keeps its catalog and the loaded table for as long as it lives, and nothing clears
+  them: `needs_resume` stays false, every later `resume` answers ready at once, and staged rows
+  outlive every failed commit. It keeps the contract's defaults for `suspend` and `close`.
+
+  The emitter stages its writes and commits them later through the staged-commit hooks of the
+  shared `EmitterLifecycle`, which every emitter has with defaults that stage nothing. The host
+  drives them as [Emitter boundary](#emitter-boundary) describes for any emitter that stages, with
+  no path of its own for Iceberg, so another emitter that stages answers the same hooks.
+  `retains_acknowledgements` answers `true`, so the host hands each carrier's acknowledgements to
+  the emitter with its rows. A publish stages each carrier's selected rows in the staged types,
+  appends them to the open staging file as blocking work, as
+  [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) describes, and
+  keeps the carrier's acknowledgements on its last staged batch, as the Iceberg paragraph of the
+  emitter boundary describes. It answers the staged rows delivered: staging resolves no
+  acknowledgement, and only a successful commit does.
+  `staged_commit` is absent while nothing is staged, and otherwise names the `COMMIT EACH`
+  duration, which the host measures from the staging, or `SizeReached` once the Arrow IPC bytes of
+  the staged batches reach `MAX SIZE`. `staged_messages` counts the staged rows, so a
+  drain waits for their commit, and `pending_acks` hands the host every acknowledgement the
+  emitter retains, which the host keeps alive while a commit and its retries run. `commit`
+  publishes everything staged and acknowledges what it published. `abandon_staged`, which the host
+  calls once `GIVE UP AFTER` has passed since the first failed commit, removes every staged batch
+  with the staging files that held them and hands their acknowledgements back; the data files the
+  abandoned commit already wrote stay in object storage, referenced by no snapshot.
+  `release_staged_as_done`, which a drop calls, acknowledges what the emitter retained and forgets
+  the staged rows, whose files go with the staging directory when the emitter ends. `finish`
+  answers that nothing is held, because a stop commits the staged rows before it finishes the
+  emitter. An emitter that ends with acknowledgements still retained, as after a teardown, rejects
+  them.
+
+  A commit covers the batches staged when it begins and seals the staging file writes append to,
+  so rows staged while it runs or waits for its retry start a file of their own and follow in a
+  commit of their own instead of being acknowledged unwritten. It reads the covered batches back
+  in groups, each the run of consecutive staged batches the bulk memory class can hold together,
+  or a single staged batch larger than the class, charged with the whole class. It charges a group
+  before it reads it, as
+  [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) describes, and
+  returns the charge once the group's rows are in data files. Before it writes a group it reloads
+  the table, refuses a table whose properties declare `encryption.key-id`, whatever its format
+  version, because the emitter writes its data files and manifests unencrypted and such a table
+  receives neither, and plans again against the table's current schema. It lays
+  each staged batch out as the table's columns, in the table's order, because the Parquet writer
+  pairs a batch's columns with a data file's by position: a mapped column lands in the column of
+  its name, and an optional column `VALUES` leaves out is written as null. Without `BATCH` each
+  group's rows go into data files of their own, rolling over at 512 MiB; with `BATCH` each staged
+  segment is one data file. The commit then reloads the table again and appends the data files of
+  every group in one fast-append snapshot, in a single attempt: the catalog library's own commit
+  retries are turned off. The snapshot's summary carries the commit's own identity,
+  `nervix.emitter.append-id`. Before it appends, and after a catalog answer that fails, the commit
+  looks for that identity in the table's history, so a retry never appends the same staged rows
+  twice. A failed commit keeps its staged rows, their acknowledgements, its catalog client and the
+  data files it finished writing, so the host's retry on the emitter's backoff writes only the
+  groups it had not. A commit that publishes reports the rows and staged bytes it published and
+  their latest domain time, with what an earlier attempt published before it failed, and removes
+  each staging file once no staged batch holds it. That removal goes through Tokio's file system,
+  on the runtime's blocking pool outside the executor, and the staging directory, with any staging
+  file still in it, is removed by whichever thread drops the emitter.
+
+  The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
+  because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`
+  with no protocol maximum and no batch transformation, `VALUES` as its body, no headers,
+  envelope, `PROPERTIES`, events or external code, one buffer, the rows staged on disk until a
+  commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what fills it, and three
+  waits: catalog requests, which nothing bounds, and the object store's metadata operations and its
+  reads, writes, lists, copies and deletes, which the storage client's `timeout_ms` bounds, 60 and
+  10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg) defines the public
+  behavior and the external commit and duplicate limits.
 - **RabbitMQ.** `RABBITMQ QUEUE` is an ingestor and an emitter, and `RABBITMQ EXCHANGE` an emitter,
   in one crate. The three share no connection. They share the owner that opens every connection of a
   client, which [DNS for RabbitMQ](#dns-for-rabbitmq) describes, and the owner that reads the

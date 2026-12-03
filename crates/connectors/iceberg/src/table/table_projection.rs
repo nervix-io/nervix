@@ -6,15 +6,18 @@
 //!   refusing a table they cannot be written into, and projecting each staged batch onto that
 //!   schema at every depth: each mapped column into the table column of its name, and a null into
 //!   each optional column `VALUES` leaves out.
-//! - **Depends on.** Arrow arrays and schemas, the `iceberg` crate's schema and its Arrow form, the
-//!   emitter's start and commit errors, and `error-stack`.
+//! - **Depends on.** Arrow arrays, buffers and schemas, the `iceberg` crate's schema and its Arrow
+//!   form, the connector contract's open and write failures, the emitter beside it, whose schema
+//!   check this module implements, the primitives boundary's shared pointer, `ahash`,
+//!   `error-stack`, `meticulous` and `thiserror`.
 //! - **Must not know.** Staging, catalogs, commits, acknowledgements, or the host.
 //!
 //! The Parquet writer pairs a batch's columns with a data file's columns by position, in the
 //! table's column order, while a staged batch carries the mapped columns in `VALUES` order. A
 //! staged batch therefore reaches the writer only as a projection planned against the table lays
-//! it out. The emitter plans one when it opens, which refuses a table the mapped columns cannot be
-//! written into, and again before every commit writes, against the schema the commit finds.
+//! it out. The emitter plans one when its resume loads the table, which refuses a table the mapped
+//! columns cannot be written into, when a write with `BATCH` measures the files its rows would
+//! make, and again before every commit writes, against the schema the commit finds.
 
 #![cfg_attr(
     nervix_lint,
