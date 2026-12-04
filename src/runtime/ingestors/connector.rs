@@ -1086,6 +1086,12 @@ impl RuntimeIngestorHost {
                 self.metrics.clone(),
                 self.runtime.inner.data_plane.ingest_group_idle_flush(),
             );
+            #[cfg(feature = "testing")]
+            self.runtime
+                .inner
+                .fault_injection
+                .hold_payload_decoding_if_armed(&self.domain, &self.ingestor)
+                .await;
             let decode = self.runtime.decode_raw_ingest_payload(
                 &mut collector,
                 &self.codec,
