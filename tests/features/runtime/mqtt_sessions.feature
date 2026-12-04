@@ -505,7 +505,7 @@ Feature: MQTT sessions belong to their declared ingestor
     And the relay subscription does not receive a payload within "1s"
 
   @mqtt_session_ownership
-  @mqtt_source_retirement
+  @mqtt_source_retirement @deloxide_stress
   Scenario Outline: A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes
     Given MQTT is running
     And a stallable MQTT endpoint is configured
@@ -578,7 +578,7 @@ Feature: MQTT sessions belong to their declared ingestor
       | 3            |
 
   @mqtt_session_ownership
-  @mqtt_source_retirement
+  @mqtt_source_retirement @deloxide_stress
   Scenario: A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes
     Given MQTT is running
     And a stallable MQTT endpoint is configured
