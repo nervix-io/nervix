@@ -1665,7 +1665,13 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
 
 #[cfg(feature = "shuttle")]
 mod drop_shuttle {
+    use nervix_model_harness::shuttle::{check_pct, check_random};
+
     use super::*;
+
+    const PCT_DEPTH: usize = 3;
+    const PCT_ITERATIONS: usize = 1_000;
+    const RANDOM_ITERATIONS: usize = 1_000;
 
     /// The production reingestor task, its batch held behind a full data class, while its
     /// drop and the release of the class race the batch from its relay to its route.
@@ -1676,78 +1682,89 @@ mod drop_shuttle {
     /// keeps no job waiting for a worker.
     #[test]
     fn shuttle_a_drop_racing_a_batch_waiting_for_a_data_worker_accounts_for_each_message_once() {
-        nervix_model_harness::shuttle::check_interleavings(|| {
-            shuttle::future::block_on(async {
-                let executor = single_worker_executor();
-                let filled =
-                    FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
-                let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
-                    runtime: Runtime::with_environment(
-                        RuntimeEnvironment::transient(executor.clone()),
-                        RuntimeSettings::default(),
-                    )
-                    .assured("the test executor is valid"),
-                    vm: offloaded_vm_settings(),
-                    flush: FlushPolicy::Immediate,
-                    ..BufferingReingestorSetup::default()
-                });
-                let completion = reingestor.deliver_rows(&[1, 2]).await;
+        // The task's fair `select!` polling requests modeled random data, which a depth-first
+        // search refuses, so random and PCT schedules explore the race.
+        check_random(
+            a_drop_racing_a_batch_waiting_for_a_data_worker,
+            RANDOM_ITERATIONS,
+        );
+        check_pct(
+            a_drop_racing_a_batch_waiting_for_a_data_worker,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
+        );
+    }
 
-                // The drop's own signal, as its coordinator raises it, so no timer of the
-                // coordinator stands in for the task's answer.
-                let key = DomainNodeRef::new(reingestor.domain.clone(), reingestor.node());
-                let (_, signal) = reingestor
-                    .runtime
-                    .inner
-                    .reingestor_discards
-                    .remove(&key)
-                    .assured("the started task subscribed to its reingestor's drop signal");
-                let (answer, mut answers) = mpsc::channel(1);
-                let dropping = nervix_primitives::task::spawn(async move {
-                    signal.send_replace(Some(answer));
-                    let released = answers
-                        .recv()
-                        .await
-                        .assured("the dropped task answers before it ends");
-                    drop(signal);
-                    released
-                });
-                let releasing = nervix_primitives::task::spawn(filled.release());
-
-                let released = dropping.await.assured("the drop's requester ends");
-                releasing.await.assured("the full class is released");
-                let BufferingReingestor {
-                    mut output_rx,
-                    task,
-                    ..
-                } = reingestor;
-                task.into_task()
-                    .await
-                    .assured("the dropped task ends without a panic");
-
-                let mut delivered: u64 = 0;
-                while let Ok(output) = output_rx.try_recv() {
-                    delivered = delivered
-                        .checked_add(output.message_count())
-                        .assured("the fixture delivers two messages");
-                    output.ack_success();
-                }
-                let undelivered = 2_u64
-                    .checked_sub(delivered)
-                    .assured("the route receives at most the two messages the fixture sent");
-                let mut expected = entity_drop::DiscardedWorkCounts::default();
-                expected.add(DiscardedWorkKind::UnprocessedMessages, undelivered);
-                assert_eq!(
-                    released, expected,
-                    "each message reaches the route or is released by the drop, once"
-                );
-                assert_eq!(
-                    completion.wait().await,
-                    AckOutcome::Ack,
-                    "the source hears every message done"
-                );
-                assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    fn a_drop_racing_a_batch_waiting_for_a_data_worker() {
+        shuttle::future::block_on(async {
+            let executor = single_worker_executor();
+            let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+            let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+                runtime: Runtime::with_environment(
+                    RuntimeEnvironment::transient(executor.clone()),
+                    RuntimeSettings::default(),
+                )
+                .assured("the test executor is valid"),
+                vm: offloaded_vm_settings(),
+                flush: FlushPolicy::Immediate,
+                ..BufferingReingestorSetup::default()
             });
+            let completion = reingestor.deliver_rows(&[1, 2]).await;
+
+            // The drop's own signal, as its coordinator raises it, so no timer of the
+            // coordinator stands in for the task's answer.
+            let key = DomainNodeRef::new(reingestor.domain.clone(), reingestor.node());
+            let (_, signal) = reingestor
+                .runtime
+                .inner
+                .reingestor_discards
+                .remove(&key)
+                .assured("the started task subscribed to its reingestor's drop signal");
+            let (answer, mut answers) = mpsc::channel(1);
+            let dropping = nervix_primitives::task::spawn(async move {
+                signal.send_replace(Some(answer));
+                let released = answers
+                    .recv()
+                    .await
+                    .assured("the dropped task answers before it ends");
+                drop(signal);
+                released
+            });
+            let releasing = nervix_primitives::task::spawn(filled.release());
+
+            let released = dropping.await.assured("the drop's requester ends");
+            releasing.await.assured("the full class is released");
+            let BufferingReingestor {
+                mut output_rx,
+                task,
+                ..
+            } = reingestor;
+            task.into_task()
+                .await
+                .assured("the dropped task ends without a panic");
+
+            let mut delivered: u64 = 0;
+            while let Ok(output) = output_rx.try_recv() {
+                delivered = delivered
+                    .checked_add(output.message_count())
+                    .assured("the fixture delivers two messages");
+                output.ack_success();
+            }
+            let undelivered = 2_u64
+                .checked_sub(delivered)
+                .assured("the route receives at most the two messages the fixture sent");
+            let mut expected = entity_drop::DiscardedWorkCounts::default();
+            expected.add(DiscardedWorkKind::UnprocessedMessages, undelivered);
+            assert_eq!(
+                released, expected,
+                "each message reaches the route or is released by the drop, once"
+            );
+            assert_eq!(
+                completion.wait().await,
+                AckOutcome::Ack,
+                "the source hears every message done"
+            );
+            assert_eq!(executor.snapshot().data_cpu.waiting, 0);
         });
     }
 }

@@ -84,6 +84,14 @@ impl FailedMessage<'_> {
 /// its waits it reaches, so work kept beside the token's wait would enlarge the handling of every
 /// node, and work handed to `run_until_cancelled` by value would be kept twice, as that call's
 /// argument and inside the future it awaits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "an arm of each failed row reads the token that ends its waits, without \
+                  synchronization or lifecycle work"
+    )
+)]
 trait ArmDrop: Copy {
     /// The token whose cancellation ends the arm's waits, or `None` where no drop ends them.
     fn token(&self) -> Option<&CancellationToken>;
@@ -107,6 +115,13 @@ impl ArmDrop for &CancellationToken {
 }
 
 /// Releases `shares`, what a dropped node still held of a failed row, as done.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the caller supplies iteration over the acknowledgement sets a dropped node \
+                  still holds of one failed row"
+    )
+)]
 fn release_dropped_row<'a>(shares: impl IntoIterator<Item = &'a AckSet>) -> MessageErrorOutcome {
     for share in shares {
         share.ack_success();

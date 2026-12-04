@@ -522,11 +522,13 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       unprocessed messages (2)
       """
-    And within "15s" Kafka consumer group "drop_waiting_group_{{test_id}}" next offset for topic "drop_waiting_{{test_id}}" partition 0 is "at least 1"
+    When accepted-work CPU places are released on every node
+    Then within "15s" Kafka consumer group "drop_waiting_group_{{test_id}}" next offset for topic "drop_waiting_{{test_id}}" partition 0 is "at least 1"
+    # The source heard both messages done rather than refused: it sent neither of them again.
+    And within "5s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 2
     # The waiting batch is destroyed, not finished once the class frees: the subscription receives
     # neither message.
-    When accepted-work CPU places are released on every node
-    Then the relay subscription does not receive a payload within "3s"
+    And the relay subscription does not receive a payload within "3s"
 
     Examples:
       | cluster_size |
