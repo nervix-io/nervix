@@ -86,27 +86,17 @@ impl FailedRow<'_> {
     }
 }
 
-/// What a drop of the node handling a row does to the waits of the arm that handles it.
+/// What a drop of the node handling a row does to the waits of the arm that handles it: nothing,
+/// for a node no drop ends while its arms wait, or its drop's token ends them.
 ///
-/// The arms of most nodes are never ended by a drop, and each of their waits awaits its work as it
-/// is, so it holds the work and nothing more. A node a drop can destroy while one of its arms waits
-/// ends the wait there, through the drop's token. Each handling is built for one of the two, so a
-/// node no drop ends carries none of what ending a wait takes.
+/// Each handling is built for one of the two. A node no drop ends awaits each wait's work as it is.
+/// Where a token can end a wait, the work waits on the heap: a handling keeps room for whichever of
+/// its waits it reaches, so work kept beside the token's wait would enlarge the handling of every
+/// node, and work handed to `run_until_cancelled` by value would be kept twice, as that call's
+/// argument and inside the future it awaits.
 trait ArmDrop: Copy {
-    /// What a wait answers: the outcome of its work, or, where a drop can end it, that outcome
-    /// once the work ended first and nothing once the drop did.
-    type Answer<T>;
-
-    /// Waits for the work `start` makes, unless the drop comes first: then the work is dropped
-    /// where it waits. Work that ends in the poll that sees the drop keeps its outcome, so a step
-    /// that already took effect is never answered as dropped.
-    fn until_dropped<F: std::future::Future>(
-        self,
-        start: impl FnOnce() -> F,
-    ) -> impl std::future::Future<Output = Self::Answer<F::Output>>;
-
-    /// The outcome `answer` carries, or `None` once the drop ended the wait.
-    fn outcome<T>(answer: Self::Answer<T>) -> Option<T>;
+    /// The token whose cancellation ends the arm's waits, or `None` where no drop ends them.
+    fn token(&self) -> Option<&CancellationToken>;
 }
 
 /// The arms of a node no drop ends while they wait.
@@ -114,38 +104,15 @@ trait ArmDrop: Copy {
 struct NoDrop;
 
 impl ArmDrop for NoDrop {
-    type Answer<T> = T;
-
-    /// The work itself, awaited as it is.
-    fn until_dropped<F: std::future::Future>(
-        self,
-        start: impl FnOnce() -> F,
-    ) -> impl std::future::Future<Output = Self::Answer<F::Output>> {
-        start()
-    }
-
-    fn outcome<T>(answer: T) -> Option<T> {
-        Some(answer)
+    fn token(&self) -> Option<&CancellationToken> {
+        None
     }
 }
 
 /// The arms of a node a drop can destroy while one of them waits, which the drop's token ends.
 impl ArmDrop for &CancellationToken {
-    type Answer<T> = Option<T>;
-
-    async fn until_dropped<F: std::future::Future>(
-        self,
-        start: impl FnOnce() -> F,
-    ) -> Self::Answer<F::Output> {
-        // The work is made where the wait keeps it, and the token's wait borrows it: handed to
-        // `run_until_cancelled` by value, it would be kept twice, as that call's argument and
-        // inside the future the call awaits.
-        let mut work = std::pin::pin!(start());
-        self.run_until_cancelled(work.as_mut()).await
-    }
-
-    fn outcome<T>(answer: Option<T>) -> Option<T> {
-        answer
+    fn token(&self) -> Option<&CancellationToken> {
+        Some(*self)
     }
 }
 
@@ -164,7 +131,7 @@ impl Runtime {
         &self,
         handling: MessageErrorHandling<'_>,
     ) -> impl std::future::Future<Output = MessageErrorOutcome> {
-        self.handle_message_error(handling, NoDrop)
+        self.handle_failed_row(handling, NoDrop)
     }
 
     /// Offers the error of one row to the arms of its route as
@@ -178,10 +145,12 @@ impl Runtime {
         handling: MessageErrorHandling<'_>,
         dropped: &CancellationToken,
     ) -> impl std::future::Future<Output = MessageErrorOutcome> {
-        self.handle_message_error(handling, dropped)
+        self.handle_failed_row(handling, dropped)
     }
 
-    async fn handle_message_error<D: ArmDrop>(
+    /// Counts the error of one row and offers it to the arms of its route, whose waits end as
+    /// `node_drop` decides.
+    async fn handle_failed_row<D: ArmDrop>(
         &self,
         handling: MessageErrorHandling<'_>,
         node_drop: D,
@@ -241,12 +210,17 @@ impl Runtime {
             }
             if let Some(condition) = &arm.condition {
                 let scope = scope.get_or_insert_with(|| failed.scope());
-                let holds = node_drop
-                    .until_dropped(|| scope.holds(self.error_program_run(&failed), condition));
-                // The condition resolves nothing of the row, so a drop that ends its wait finds
-                // the row whole.
-                let Some(held) = D::outcome(holds.await) else {
-                    return release_dropped_row([&failed.message.acks]);
+                let holds = scope.holds(self.error_program_run(&failed), condition);
+                let held = match node_drop.token() {
+                    None => holds.await,
+                    Some(dropped) => {
+                        // The condition resolves nothing of the row, so a drop that ends its wait
+                        // finds the row whole. The program waits on the heap, as `ArmDrop` says.
+                        let Some(held) = dropped.run_until_cancelled(Box::pin(holds)).await else {
+                            return release_dropped_row([&failed.message.acks]);
+                        };
+                        held
+                    }
                 };
                 match held {
                     Ok(true) => {}
@@ -310,13 +284,19 @@ impl Runtime {
                         .pop_front()
                         .verified("the row was split into one share per record the arm sends");
                     let scope = scope.get_or_insert_with(|| failed.scope());
-                    let sending = node_drop.until_dropped(|| {
-                        self.send_error_record(failed, scope, route, share.clone())
-                    });
-                    // A send resolves its share only as its relay takes the record, so a drop that
-                    // ends its wait leaves the share, and every share after it, still the row's.
-                    let Some(sent) = D::outcome(sending.await) else {
-                        return release_dropped_row(std::iter::once(&share).chain(&shares));
+                    let sending = self.send_error_record(failed, scope, route, share.clone());
+                    let sent = match node_drop.token() {
+                        None => sending.await,
+                        Some(dropped) => {
+                            // A send resolves its share only as its relay takes the record, so a
+                            // drop that ends its wait leaves the share, and every share after it,
+                            // still the row's. The send waits on the heap, as `ArmDrop` says.
+                            let Some(sent) = dropped.run_until_cancelled(Box::pin(sending)).await
+                            else {
+                                return release_dropped_row(std::iter::once(&share).chain(&shares));
+                            };
+                            sent
+                        }
                     };
                     if let Err(failure) = sent {
                         shares.push_front(share);

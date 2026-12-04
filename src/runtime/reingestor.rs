@@ -212,18 +212,18 @@ impl ReingestorDrop {
         self.requested.is_cancelled()
     }
 
-    /// Runs the work `start` makes to its end, unless the drop is requested first: then the work
-    /// is dropped where it waits, and nothing is answered. Work that ends in the poll that sees the
-    /// drop keeps its outcome, so a step that already took effect is never released again.
+    /// Runs `work` to its end, unless the drop is requested first: then the work is dropped where
+    /// it waits, and nothing is answered. Work that ends in the poll that sees the drop keeps its
+    /// outcome, so a step that already took effect is never released again.
+    ///
+    /// The caller pins the work where it keeps it, in a block that ends with the cut, and the cut
+    /// borrows it: `run_until_cancelled` takes its work by value, and an `async fn` keeps a future
+    /// handed to it twice, as its argument and inside the future it awaits.
     pub(super) async fn cut<F: std::future::Future>(
         &self,
-        start: impl FnOnce() -> F,
+        work: std::pin::Pin<&mut F>,
     ) -> Option<F::Output> {
-        // The work is made where the cut keeps it, and the token's wait borrows it: handed to
-        // `run_until_cancelled` by value, it would be kept twice, as that call's argument and
-        // inside the future the call awaits.
-        let mut work = std::pin::pin!(start());
-        self.requested.run_until_cancelled(work.as_mut()).await
+        self.requested.run_until_cancelled(work).await
     }
 
     /// Releases every share of `batch` as done and counts its rows as unprocessed messages.
@@ -916,16 +916,17 @@ impl Runtime {
         let mut pending_errors = Vec::new();
         for (output_index, output) in input.routes.iter().enumerate() {
             nervix_primitives::task::consume_budget().await;
-            let evaluation = reingestor_drop.cut(|| {
-                self.evaluate_reingestor_output_events(
+            let evaluated = {
+                let evaluation = std::pin::pin!(self.evaluate_reingestor_output_events(
                     context,
                     &output.route,
                     output_index,
                     batch,
                     &mut scope,
-                )
-            });
-            let Some(evaluated) = evaluation.await else {
+                ));
+                reingestor_drop.cut(evaluation).await
+            };
+            let Some(evaluated) = evaluated else {
                 return ReingestorRouteEvaluation::Dropped;
             };
             let (batches, errors) = match evaluated {
@@ -1277,7 +1278,11 @@ impl Runtime {
         };
         // A reservation takes nothing from the batch, so a drop that ends its wait for room finds
         // the batch whole; a reserved place takes the batch at once.
-        let Some(reserved) = reingestor_drop.cut(|| parametrized_sender.reserve()).await else {
+        let reserved = {
+            let reservation = std::pin::pin!(parametrized_sender.reserve());
+            reingestor_drop.cut(reservation).await
+        };
+        let Some(reserved) = reserved else {
             reingestor_drop.release_batch(forwarded);
             return ReingestorWorkEnd::Dropped;
         };
@@ -1419,9 +1424,17 @@ impl Runtime {
             now: execution_now,
             ack_timing: remote_ack_timing,
         };
-        let execution = reingestor_drop
-            .cut(|| execute_filter_map_plan(run, operation, program, &batch, materialized_values));
-        let execution = match execution.await {
+        let execution = {
+            let execution = std::pin::pin!(execute_filter_map_plan(
+                run,
+                operation,
+                program,
+                &batch,
+                materialized_values
+            ));
+            reingestor_drop.cut(execution).await
+        };
+        let execution = match execution {
             Some(Ok(execution)) => execution,
             Some(Err(error)) => {
                 self.handle_internal_processor_error_for_acks(
@@ -1827,8 +1840,8 @@ impl Runtime {
         // The resolution resolves the batch's shares only as it ends, so a drop that ends its wait
         // finds every one still held, as these copies of them.
         let dependency_error_acks = batch.acks.clone();
-        let resolution = reingestor_drop.cut(|| {
-            self.resolve_materialized_dependencies_for_batch(
+        let resolved = {
+            let resolution = std::pin::pin!(self.resolve_materialized_dependencies_for_batch(
                 MaterializedDomainHandles {
                     routing: &mut *routing,
                     domain_clock,
@@ -1838,9 +1851,10 @@ impl Runtime {
                 &input.materialized_state,
                 batch,
                 wait,
-            )
-        });
-        let resolved = match resolution.await {
+            ));
+            reingestor_drop.cut(resolution).await
+        };
+        let resolved = match resolved {
             Some(Ok(Some(resolved))) => resolved,
             Some(Ok(None)) => return ReingestorWorkEnd::Finished,
             Some(Err(error)) => {
