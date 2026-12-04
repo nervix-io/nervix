@@ -1846,6 +1846,54 @@ mod tests {
         );
     }
 
+    /// An entry the response answers twice keeps its first answer, so no record is delivered
+    /// twice, and neither a repeated answer nor one for an entry the request did not hold names
+    /// the answer the request fails with, nor does an entry failed without a code. The request
+    /// fails for a retry, with every unresolved entry's reason as its message.
+    #[test]
+    fn a_batch_response_that_misnames_its_entries_fails_the_request_without_an_answer() {
+        let records = (0..3)
+            .map(|index| prepared_as(index, 16))
+            .collect::<Vec<_>>();
+        let response =
+            aws_sdk_sqs::operation::send_message_batch::SendMessageBatchOutput::builder()
+                .successful(delivered_entry("m0"))
+                .successful(delivered_entry("m0"))
+                .successful(delivered_entry("m7"))
+                .failed(failed_entry("m1", true, "", None))
+                .failed(failed_entry("m1", true, "AccessDenied", None))
+                .failed(failed_entry("m8", true, "AccessDenied", None))
+                .build()
+                .expect("the test response names every required field");
+        let mut outcome = PerRecordOutcome::empty();
+
+        let unresolved = SqsQueueEmitter::apply_batch_response(&records, &response, &mut outcome)
+            .expect("a misnamed entry fails the request");
+        let outcome = outcome.into_parts();
+
+        assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+        assert!(outcome.rejected.is_empty());
+        assert_eq!(
+            unresolved.reasons,
+            vec![
+                "SQS returned duplicate result for batch entry m0".to_string(),
+                "SQS returned an unknown successful batch entry id 'm7'".to_string(),
+                "SQS batch entry failed with ".to_string(),
+                "SQS returned duplicate result for batch entry m1".to_string(),
+                "SQS returned an unknown failed batch entry id 'm8'".to_string(),
+                "SQS omitted a result for batch entry m2".to_string(),
+            ]
+        );
+        assert!(unresolved.answer.is_none());
+        let failure = unresolved.report(EmitterWriteError::Publish { connector: SQS });
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Publish { connector: SQS }
+        );
+        assert!(failure.downcast_ref::<SqsAnswer>().is_none());
+        assert!(failure.downcast_ref::<ExternalErrorCode>().is_none());
+    }
+
     #[test]
     fn fifo_group_ids_accept_branch_json_and_reject_invalid_values() {
         assert!(SqsQueueEmitter::validate_group_id(r#"{"tenant":"acme"}"#).is_ok());

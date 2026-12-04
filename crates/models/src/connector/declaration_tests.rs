@@ -255,6 +255,34 @@ fn a_declared_class_covers_a_code_with_text_by_its_code_whatever_its_text() {
     );
 }
 
+/// Every text holds an empty fragment, as it does for a declared text alone, so a code declared
+/// with one classifies every answer of its code, an empty text included.
+#[test]
+fn a_code_with_an_empty_fragment_matches_every_text_of_its_code() {
+    let outcomes = [ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::CodeWithText {
+            code: "InvalidParameterValue",
+            text: "",
+        },
+        outcome: ConnectorOutcome::RecordRejection,
+    }];
+    let code = String::from("InvalidParameterValue");
+    for text in ["", "the message body is not accepted"] {
+        let text = String::from(text);
+        assert_eq!(
+            ExternalOutcomeDeclaration::outcome_of(
+                &outcomes,
+                ExternalResponseCode::CodeWithText {
+                    code: &code,
+                    text: &text,
+                },
+            ),
+            Some(ConnectorOutcome::RecordRejection),
+            "{text:?}"
+        );
+    }
+}
+
 #[test]
 fn a_property_value_has_exactly_the_schema_type_its_property_type_names() {
     let expected = [

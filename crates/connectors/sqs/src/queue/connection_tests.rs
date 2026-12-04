@@ -148,6 +148,14 @@ pub(crate) enum QueueAnswer {
     /// A `SendMessageBatch` answer that refuses its one entry as [`Self::RefusedMessage`] refuses
     /// a whole request.
     RefusedEntry,
+    /// A `SendMessage` answer that took the message.
+    Sent,
+    /// A `SendMessageBatch` answer that took its one entry.
+    SentEntry,
+    /// AWS's refusal of a request beyond the rate it takes, which holds the request back for now.
+    Throttled,
+    /// A `SendMessageBatch` answer that fails its one entry on the service's own side.
+    EntryFailedByService,
 }
 
 /// What the service's message repeats of the request, which no report may show.
@@ -206,6 +214,29 @@ impl QueueAnswer {
                 );
                 Self::http_response("200 OK", "", &body)
             }
+            Self::Sent => Self::http_response(
+                "200 OK",
+                "",
+                r#"{"MessageId":"message-1","MD5OfMessageBody":"unchecked"}"#,
+            ),
+            Self::SentEntry => Self::http_response(
+                "200 OK",
+                "",
+                r#"{"Successful":[{"Id":"m0","MessageId":"message-1","MD5OfMessageBody":"unchecked"}],"Failed":[]}"#,
+            ),
+            Self::Throttled => Self::http_response(
+                "400 Bad Request",
+                "x-amzn-query-error: RequestThrottled;Sender\r\n",
+                concat!(
+                    r#"{"__type":"com.amazonaws.sqs#RequestThrottled","#,
+                    r#""message":"Rate exceeded"}"#
+                ),
+            ),
+            Self::EntryFailedByService => Self::http_response(
+                "200 OK",
+                "",
+                r#"{"Successful":[],"Failed":[{"Id":"m0","SenderFault":false,"Code":"InternalError","Message":"We encountered an internal error."}]}"#,
+            ),
         }
     }
 
@@ -1590,6 +1621,88 @@ async fn a_message_the_service_refuses_is_rejected_alike_under_send_single_and_s
             "{send:?}: {}",
             requests[0]
         );
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_message_the_service_takes_is_delivered_under_send_single_and_send_batch() {
+    let fixture = Fixture::start().await;
+    for (send, answer) in [
+        (SqsSend::Single, QueueAnswer::Sent),
+        (SqsSend::Batch, QueueAnswer::SentEntry),
+    ] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 1, answer);
+        let client = SqsQueueEmitter::client_from_config(
+            &client_config(&format!("http://127.0.0.1:{port}")),
+            fixture.dns(),
+        )
+        .await
+        .expect("the emitter client configuration is valid");
+        let mut connector = emitter_of(client, port, send);
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)], "{send:?}");
+        assert!(outcome.rejected.is_empty(), "{send:?}");
+        assert!(
+            outcome.infrastructure_error.is_none(),
+            "{send:?}: {:?}",
+            outcome.infrastructure_error
+        );
+        service.await.expect("the stand-in does not panic");
+    }
+}
+
+/// A send the service holds back for now, or whose one entry it fails on its own side, fails the
+/// publish for the host to retry, keeping the code the service answered with, and the emitter
+/// keeps the queue's URL.
+#[nervix_primitives::test]
+async fn a_send_the_service_holds_back_fails_the_publish_for_a_retry_in_both_modes() {
+    let fixture = Fixture::start().await;
+    for (send, answer, code) in [
+        (SqsSend::Single, QueueAnswer::Throttled, "RequestThrottled"),
+        (SqsSend::Batch, QueueAnswer::Throttled, "RequestThrottled"),
+        (
+            SqsSend::Batch,
+            QueueAnswer::EntryFailedByService,
+            "InternalError",
+        ),
+    ] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 1, answer);
+        let client = SqsQueueEmitter::client_from_config(
+            &client_config(&format!("http://127.0.0.1:{port}")),
+            fixture.dns(),
+        )
+        .await
+        .expect("the emitter client configuration is valid");
+        let mut connector = emitter_of(client, port, send);
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert!(outcome.delivered.is_empty(), "{send:?} {answer:?}");
+        assert!(outcome.rejected.is_empty(), "{send:?} {answer:?}");
+        let failure = outcome
+            .infrastructure_error
+            .expect("a send the service holds back fails the publish");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Publish { connector: SQS },
+            "{send:?} {answer:?}"
+        );
+        assert_eq!(
+            failure
+                .downcast_ref::<ExternalErrorCode>()
+                .map(ExternalErrorCode::as_str),
+            Some(code),
+            "{send:?} {answer:?}"
+        );
+        assert!(
+            !connector.needs_resume(),
+            "{send:?} {answer:?}: the emitter keeps the queue's URL"
+        );
+        service.await.expect("the stand-in does not panic");
     }
 }
 

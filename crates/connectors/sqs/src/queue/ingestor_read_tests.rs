@@ -589,6 +589,37 @@ async fn a_receive_the_service_denies_fails_the_read_as_misconfigured_and_keeps_
 }
 
 #[nervix_primitives::test]
+async fn a_receive_the_service_holds_back_fails_the_read_for_a_retry_and_keeps_the_queue() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::Throttled);
+    let host = fixture.ingestor_host();
+    let mut ingestor = resolved_ingestor(&host, port).await;
+
+    let Err(report) = ingestor
+        .next_batch(&host, batch_request(), &IngestorReadCancellation::new())
+        .await
+    else {
+        panic!("a throttled receive fails the read");
+    };
+
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Read { connector: SQS },
+        "the host retries the read on its ordinary schedule"
+    );
+    assert_eq!(
+        report.downcast_ref::<SqsAnswer>().map(ToString::to_string),
+        Some("SQS ReceiveMessage failed: the queue service answered RequestThrottled".to_string())
+    );
+    assert!(
+        !ingestor.needs_resume(),
+        "a throttled receive keeps the queue's URL"
+    );
+    service.await.expect("the stand-in does not panic");
+}
+
+#[nervix_primitives::test]
 async fn a_receive_from_a_queue_the_service_does_not_have_leaves_the_ingestor_to_look_it_up_again()
 {
     let fixture = Fixture::start().await;
