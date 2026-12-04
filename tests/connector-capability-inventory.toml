@@ -2633,4 +2633,5 @@ capability = "error.external_code"
 entity = "SQS QUEUE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/sqs_emission.feature", scenario = "An SQS emitter whose queue is deleted gives up its row with the queue service's error code" },
+  { feature = "tests/features/runtime/sqs_emission.feature", scenario = "The queue service's refusal of one message rejects its row identically under SEND SINGLE and SEND BATCH" },
 ]

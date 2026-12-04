@@ -475,6 +475,14 @@ pub enum ExternalResponseCode<'a> {
     /// A driver's text when it supplies no typed response code. A declaration names a fragment
     /// to look for in that text.
     Text(&'a str),
+    /// A named code with the text the answer carries beside it, for a code that covers several
+    /// refusals only that text tells apart. A declaration names the code and a fragment to look
+    /// for in the text, in any letter case. A declared [`Code`](Self::Code) classifies every
+    /// answer of its code, whatever text the answer carries.
+    CodeWithText {
+        code: &'a str,
+        text: &'a str,
+    },
 }
 
 impl Display for ExternalResponseCode<'_> {
@@ -483,6 +491,9 @@ impl Display for ExternalResponseCode<'_> {
             Self::Number(number) => Display::fmt(number, formatter),
             Self::Code(code) => formatter.write_str(code),
             Self::Text(text) => write!(formatter, "text containing {text}"),
+            Self::CodeWithText { code, text } => {
+                write!(formatter, "{code} with text containing {text}")
+            }
         }
     }
 }
@@ -496,7 +507,9 @@ pub struct ExternalOutcomeDeclaration {
 
 impl ExternalOutcomeDeclaration {
     /// Returns the first outcome `declared` gives the driver's answer. Named and numeric codes
-    /// compare exactly. A text-only driver matches a declared fragment within its answer.
+    /// compare exactly. A text-only driver matches a declared fragment within its answer. A code
+    /// with text matches a declared code alone, and a declared code with a fragment where the codes
+    /// are equal and the answer's text holds the fragment in any letter case.
     #[inline]
     pub fn outcome_of(
         declared: &[Self],
@@ -507,6 +520,17 @@ impl ExternalOutcomeDeclaration {
                 (ExternalResponseCode::Text(fragment), ExternalResponseCode::Text(text)) => {
                     text.contains(fragment)
                 }
+                (
+                    ExternalResponseCode::Code(declared),
+                    ExternalResponseCode::CodeWithText { code, .. },
+                ) => declared == code,
+                (
+                    ExternalResponseCode::CodeWithText {
+                        code: declared,
+                        text: fragment,
+                    },
+                    ExternalResponseCode::CodeWithText { code, text },
+                ) => declared == code && Self::holds_in_any_case(text, fragment),
                 (declared, actual) => declared == actual,
             };
             if matches {
@@ -514,6 +538,19 @@ impl ExternalOutcomeDeclaration {
             }
         }
         None
+    }
+
+    /// Whether `text` holds `fragment`, whatever the ASCII letter case of either.
+    fn holds_in_any_case(text: &str, fragment: &str) -> bool {
+        if fragment.is_empty() {
+            return true;
+        }
+        for window in text.as_bytes().windows(fragment.len()) {
+            if window.eq_ignore_ascii_case(fragment.as_bytes()) {
+                return true;
+            }
+        }
+        false
     }
 }
 

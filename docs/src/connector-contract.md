@@ -989,16 +989,21 @@ lookup failure. A lookup failure reaches the connector as a cause of the driver'
 where the connector finds the typed `DnsLookupError` and keeps it as the context beneath its
 existing failure: a ClickHouse publish failure, an SQS emitter start or publish failure, and an SQS
 ingestor resume, read or acknowledgement failure. The report's message names the host and the lookup
-failure. An SQS ingestor plan builds its client from configuration and TLS material alone; each
-instance looks its queue up when it first resumes and keeps the queue's URL. A failure there, a
-lookup failure included, is a resume failure, which the host shows as the ingestor's transient error
-and retries on the ingestor's retry policy. A queue the service does not have is the typed
-`SqsQueueIngestorError::MissingQueue`, which names it, whether the service answers with AWS's
-query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or, as ElasticMQ does, only with the
-JSON protocol's error type `QueueDoesNotExist`. Any other failure to reach the service, including a
-certificate that does not name the configured host, is described by every cause of the driver's
-connection error, which describes the connection and never a record; a service's own response keeps
-its existing description. None of these failures rejects a record or acknowledges input. Both
+failure. An SQS ingestor plan builds its client from configuration and TLS material alone. Each ingestor
+and emitter instance looks its queue up as the [verification](#verification-of-provisioned-entities)
+the host runs once it has resumed, and keeps the queue's URL. A lookup that cannot decide whether
+the queue exists, a lookup failure included, is the contract's `EntityVerificationError::Unavailable`,
+which the host shows as the instance's transient error and retries on its retry policy. A queue the
+service does not have is `EntityVerificationError::Missing`, which names it, whether the service
+answers with AWS's query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or, as ElasticMQ
+does, only with the JSON protocol's error type `QueueDoesNotExist`; a lookup the service denies is
+`EntityVerificationError::Refused`, and the host shows either as a misconfiguration. Any other
+failure to reach the service, including a certificate that does not name the configured host, is
+described by every cause of the driver's connection error, which describes the connection and never
+a record. An answer of the service itself is the typed `SqsAnswer`, which names the request and the
+service's code, such as `SQS ReceiveMessage failed: the queue service answered AccessDenied`, and
+never the service's message, which can repeat what the request carried. None of these failures
+rejects a record or acknowledges input. Both
 directions keep the SDK's own retries disabled, so the SDK makes each request once. The host owns
 retry scheduling for resume, read, acknowledgement and publish failures. A request that runs out of
 `timeout_ms` keeps the contract's `DeadlineElapsed` as its innermost cause, naming the request and the key.
@@ -1521,9 +1526,11 @@ declaration scenarios qualify these facts together.
 The SQS ingestor and emitter open from plans containing the queue name and the rendered client
 configuration. The emitter's plan also carries the send shape. Each instance builds its SDK
 client through the shared SQS builder at open, using the node resolver from its host handle.
-Its first resume looks up the queue before it receives or sends a message. An unreachable service
-leaves the same instance to retry on its policy, and an ordinary publish failure keeps the emitter's
-client and resolved queue URL. The emitter host evaluates the planned `FIFO GROUP` for each record
+It looks its queue up, as the host's verification after its first resume, before it receives or
+sends a message. An unreachable service leaves the same instance to retry on its policy. A failed
+request keeps the instance's client and resolved queue URL, except one the service answers with a
+queue it does not have: the instance then looks its queue up again before it receives or sends
+anything more, and settles the messages it already received through the URL they arrived on. The emitter host evaluates the planned `FIFO GROUP` for each record
 and passes the value to the connector with the record.
 
 `NATS SUBJECT` holds both directions to one subject rule: at most 1,024 UTF-8 bytes of
@@ -4936,8 +4943,11 @@ An entity declares the outcomes of its outside system's answers as `ExternalOutc
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
 reads, and an ingestor as its `EXTERNAL_OUTCOMES`. A row maps a numeric status, a named code such as
 SQLSTATE or a Prometheus `errorType`, the name an entity gives a failure that carries no code, such
-as a WebSocket client's `TLS failure`, or identified text where a driver provides only text, as AMQP
-does for a message above RabbitMQ's `max_message_size`. The capability matrix projects these
+as a WebSocket client's `TLS failure`, identified text where a driver provides only text, as AMQP
+does for a message above RabbitMQ's `max_message_size`, or a named code together with identified
+text where one code covers refusals that only the answer's text tells apart, matched in any letter
+case, as SQS's `InvalidParameterValue` names a message's body, attributes or group. The capability
+matrix projects these
 mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 

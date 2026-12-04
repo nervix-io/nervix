@@ -2992,9 +2992,16 @@ See the [SQS QUEUE capability and mirror reference](connector-capabilities.md#sq
 `-` and `_`, a FIFO queue's `.fifo` suffix included, preserved exactly as written. The
 `SQS CLIENT` it names declares the keys the [SQS ingestion section](ingestors.md#sqs) lists.
 
-The emitter prepares its client when it opens. Its first resume looks up the queue URL before any
-send. If the service is unreachable during lookup, the emitter retries the lookup on its retry
-policy. An ordinary send failure keeps the same client and queue URL for the retry.
+The emitter prepares its client when it opens. Before its first send it looks the queue up, which
+verifies that the queue the operator provisioned exists; Nervix never creates it. A queue the
+service does not have names it, such as `SQS queue 'orders' does not exist`, and a lookup the
+service denies names the refusal, such as `access to SQS queue 'orders' was refused: SQS GetQueueUrl
+failed: the queue service answered AccessDenied`. Both are misconfigurations: `DESCRIBE EMITTER`
+shows them on its `misconfigured:` line, and the emitter keeps its records and retries at its retry
+policy's maximum delay. If the service is unreachable during the lookup, the emitter retries the
+lookup on its retry policy. A send failure keeps the same client and queue URL for the retry, except
+a send the service answers with a queue it does not have, after which the emitter looks the queue up
+again before it sends anything more.
 
 `SEND` is the request shape, and every statement writes it. It belongs to emission alone, as the
 parallel receive belongs to ingestion, and it is independent of the [batching clause](#batching), as
@@ -3002,12 +3009,23 @@ parallel receive belongs to ingestion, and it is independent of the [batching cl
 `SendMessage` request per message. `SEND BATCH` groups messages into `SendMessageBatch` requests
 within SQS's fixed limit of ten entries and 1 MiB per request. Both shapes publish in `MODE ACK`,
 the mode every request/response emitter uses: requests are issued sequentially, and a record is
-acknowledged once the service accepts it. A record whose contents the service refuses, and a message
-larger than 1 MiB, counting its attributes and FIFO message group, follow the error arms
-individually: a message larger than SQS takes, whether Nervix measured it or the service answered
-`MessageTooLong`, is `destination_limit`, and every other refusal `refused`. A request or a batch
-entry that fails for any other reason ends the write: the retry resends that record and every record
-the write had not yet sent, never one the service accepted or refused. Nervix checks what SQS
+acknowledged once the service accepts it. What the service's answer means is declared once, in the
+outcomes the [capability reference](connector-capabilities.md#sqs-queue-emit) lists, and is the same
+for `SEND SINGLE` and `SEND BATCH`, whether the service refused a whole `SendMessage` request or one
+entry of a `SendMessageBatch` request. `InvalidMessageContents`, `MessageTooLong` and an
+`InvalidParameterValue` whose message names the message body, a message attribute or the message
+group refuse that one record, which follows the error arms individually with the service's code as
+`error.external_code`: `MessageTooLong` is `destination_limit`, and every other refusal `refused`.
+An `InvalidParameterValue` whose message names deduplication concerns the queue's deduplication
+rather than the record and refuses none. A message larger than 1 MiB, counting its attributes and
+FIFO message group, is `destination_limit` before it is sent. An access the service denies and a
+queue it does not have are misconfigurations, which `DESCRIBE EMITTER` shows on its
+`misconfigured:` line while the emitter retries at its retry policy's maximum delay. Every other
+answer, any answer the service puts down to its own side, and a request that no answer reached are
+transient. A misconfiguration or a transient failure ends the write: the retry resends that record
+and every record the write had not yet sent, never one the service accepted or refused. A whole
+`SendMessageBatch` request the service refuses names no one entry, so its answer ends the write
+whatever its code. Nervix checks what SQS
 refuses before sending: a body that is not UTF-8, a body or attribute value holding a character SQS
 forbids, more than ten attributes, an attribute name SQS does not allow, an empty attribute value,
 and an invalid FIFO message group. More than ten attributes and a message over 1 MiB are

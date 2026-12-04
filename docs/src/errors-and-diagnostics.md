@@ -1511,16 +1511,27 @@ ClickHouse and SQS reach the node resolver through their drivers' own DNS hooks,
 driver the resolver's `DnsLookupError` as the failure of the lookup. The driver carries it as a
 cause of its connection error, and the connector finds it there by type and keeps it as the context
 beneath its existing infrastructure failure: `EmitterWriteError::Publish` for a ClickHouse insert or
-an SQS send, `EmitterOpenError::Initialize` while an SQS emitter looks up its queue, and the
-`SqsQueueIngestorError` of looking its queue up, receiving or deleting beneath the ingestor's `IngestorError`.
-An SQS ingestor looks its queue up when an instance resumes, so that failure is `IngestorError::Resume`
-above the typed lookup failure: a queue the service does not have is `SqsQueueIngestorError::MissingQueue`,
-which names it, and the ingestor host shows the deepest cause as the ingestor's transient error and
-retries it. The failure's message names the host and the lookup failure, which `DESCRIBE EMITTER`
-and `DESCRIBE INGESTOR` show. Any other failure to reach the service, such as a refused connection
-or a certificate that does not name the configured host, is described by every cause of the driver's
-connection error, which describes the connection and carries neither credentials nor a record; a
-response from the service keeps its existing description. None is a record rejection, and none
+an SQS send, the contract's `EntityVerificationError::Unavailable` while an SQS ingestor or emitter
+looks up its queue, and the `SqsQueueIngestorError` of receiving or deleting beneath the ingestor's
+`IngestorError`. An SQS instance looks its queue up as the verification its host runs after a
+resume, so a failed lookup is an `EntityVerificationError`: `Missing`, which names the queue the
+service does not have, and `Refused`, for a lookup the service denies, beneath
+`IngestorError::Misconfigured` or `EmitterLifecycleError::ResumeMisconfigured`, and `Unavailable`
+beneath `IngestorError::Resume` or `EmitterLifecycleError::Resume`. The host shows a missing or
+refused queue as the instance's misconfiguration and an undecided lookup as its transient error,
+and retries both. The failure's message names the host and the lookup failure, which
+`DESCRIBE EMITTER` and `DESCRIBE INGESTOR` show. Any other failure to reach the service, such as a
+refused connection or a certificate that does not name the configured host, is described by every
+cause of the driver's connection error, which describes the connection and carries neither
+credentials nor a record. An answer from the service itself is the typed `SqsAnswer` beneath the
+step it ended, which names the request and the service's code, such as `SQS SendMessage failed: the
+queue service answered AccessDenied`, and never the service's message, which can repeat what the
+request carried. The outcomes the SQS entities declare decide what it means: a record rejection
+fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
+`over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
+or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
+instance look its queue up again before its next request, a lookup that names the queue; anything
+else is the step's transient failure. None of the failures to reach the service is a record rejection, and none
 acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
 service that has not answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.

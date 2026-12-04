@@ -78,6 +78,105 @@ fn external_outcomes_match_borrowed_codes_and_declared_text_fragments() {
 }
 
 #[test]
+fn a_code_with_text_matches_its_code_alone_or_its_code_and_a_fragment_in_any_letter_case() {
+    let outcomes = [
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::CodeWithText {
+                code: "InvalidParameterValue",
+                text: "deduplication",
+            },
+            outcome: ConnectorOutcome::Transient,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::CodeWithText {
+                code: "InvalidParameterValue",
+                text: "message body",
+            },
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Code("AccessDenied"),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+    ];
+    let code = String::from("InvalidParameterValue");
+    let body = String::from("Reason: the MESSAGE Body is not accepted.");
+    assert_eq!(
+        ExternalOutcomeDeclaration::outcome_of(
+            &outcomes,
+            ExternalResponseCode::CodeWithText {
+                code: &code,
+                text: &body,
+            },
+        ),
+        Some(ConnectorOutcome::RecordRejection),
+        "the fragment matches in any letter case"
+    );
+    let both = String::from("the message body names a Deduplication id");
+    assert_eq!(
+        ExternalOutcomeDeclaration::outcome_of(
+            &outcomes,
+            ExternalResponseCode::CodeWithText {
+                code: &code,
+                text: &both,
+            },
+        ),
+        Some(ConnectorOutcome::Transient),
+        "the first declaration whose fragment the text holds decides"
+    );
+    let other = String::from("the delay is not valid for this queue");
+    assert_eq!(
+        ExternalOutcomeDeclaration::outcome_of(
+            &outcomes,
+            ExternalResponseCode::CodeWithText {
+                code: &code,
+                text: &other,
+            },
+        ),
+        None,
+        "a code whose text holds no declared fragment is not classified"
+    );
+    assert_eq!(
+        ExternalOutcomeDeclaration::outcome_of(&outcomes, ExternalResponseCode::Code(&code)),
+        None,
+        "a declared fragment needs the answer's text"
+    );
+    let denied = String::from("AccessDenied");
+    assert_eq!(
+        ExternalOutcomeDeclaration::outcome_of(
+            &outcomes,
+            ExternalResponseCode::CodeWithText {
+                code: &denied,
+                text: &body,
+            },
+        ),
+        Some(ConnectorOutcome::Misconfiguration),
+        "a declared code alone classifies its code whatever text the answer carries"
+    );
+    let throttled = String::from("RequestThrottled");
+    assert_eq!(
+        ExternalOutcomeDeclaration::outcome_of(
+            &outcomes,
+            ExternalResponseCode::CodeWithText {
+                code: &throttled,
+                text: &body,
+            },
+        ),
+        None,
+        "the fragment of another code's declaration does not match"
+    );
+    assert_eq!(
+        ExternalOutcomeDeclaration::outcome_of(&outcomes, ExternalResponseCode::Text(&body)),
+        None,
+        "text without a code matches no code"
+    );
+    assert_eq!(
+        outcomes[0].answer.to_string(),
+        "InvalidParameterValue with text containing deduplication"
+    );
+}
+
+#[test]
 fn a_property_value_has_exactly_the_schema_type_its_property_type_names() {
     let expected = [
         (PropertyType::U8, ParseAsType::U8),

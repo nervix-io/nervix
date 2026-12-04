@@ -9,8 +9,8 @@ use std::{future::Future, net::Ipv4Addr, pin::pin, time::Duration};
 
 use aws_sdk_sqs::types::Message as SqsMessage;
 use nervix_connector::{
-    BrokerIngestorConnector as _, IngestorBatch, IngestorError, IngestorHost, IngestorMessage as _,
-    IngestorReadCancellation,
+    BrokerIngestorConnector as _, IngestorBatch, IngestorConnector as _, IngestorError,
+    IngestorHost, IngestorMessage as _, IngestorReadCancellation,
 };
 use nervix_primitives::{
     net::TcpListener,
@@ -25,9 +25,13 @@ use super::{
     SqsQueueIngestorError, SqsQueueIngestorMessage, SqsQueueIngestorPosition,
     SqsQueueIngestorResult,
 };
-use crate::queue::connection_tests::{
-    Fixture, GENEROUS_BUDGET, QUEUE, RefusedEndpoint, batch_request, client_config, open_ingestor,
-    read_request, silent_service,
+use crate::queue::{
+    address::QueueAddress,
+    answer::SqsAnswer,
+    connection_tests::{
+        Fixture, GENEROUS_BUDGET, QUEUE, QueueAnswer, RefusedEndpoint, batch_request,
+        client_config, loopback, open_ingestor, read_request, silent_service, stand_in,
+    },
 };
 
 /// The body of the one message a stand-in answers a receive with.
@@ -100,7 +104,8 @@ async fn polling_ingestor(host: &IngestorHost, listener: &TcpListener) -> SqsQue
         .port();
     let mut ingestor =
         open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), host).await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     ingestor
 }
 
@@ -299,7 +304,8 @@ async fn a_receive_that_cannot_reach_the_service_fails_the_read() {
     let host = fixture.ingestor_host();
     let mut ingestor =
         open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), &host).await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
 
     let Err(report) = ingestor
         .next_batch(&host, batch_request(), &IngestorReadCancellation::new())
@@ -339,7 +345,8 @@ async fn a_receive_the_service_never_answers_ends_within_timeout_ms_after_its_lo
     });
     let host = fixture.ingestor_host();
     let mut ingestor = open_ingestor(&config, &host).await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     // The service takes the receive and never answers it, holding its connection open.
     let service = nervix_primitives::task::spawn(async move {
         let (mut stream, _) = listener
@@ -422,7 +429,8 @@ impl UnansweredIngestor {
             value: budget.as_millis().to_string(),
         });
         let mut ingestor = open_ingestor(&config, &fixture.ingestor_host()).await;
-        ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+        ingestor.address =
+            QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
         Self {
             ingestor,
             budget,
@@ -538,4 +546,83 @@ async fn a_visibility_change_the_service_never_answers_ends_within_timeout_ms() 
         )),
         "{report:?}"
     );
+}
+
+/// An ingestor instance opened against the stand-in on `port`, whose queue its verification already
+/// resolved.
+async fn resolved_ingestor(host: &IngestorHost, port: u16) -> SqsQueueIngestor {
+    let mut ingestor =
+        open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), host).await;
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor
+}
+
+#[nervix_primitives::test]
+async fn a_receive_the_service_denies_fails_the_read_as_misconfigured_and_keeps_the_queue() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::AccessDenied);
+    let host = fixture.ingestor_host();
+    let mut ingestor = resolved_ingestor(&host, port).await;
+
+    let Err(report) = ingestor
+        .next_batch(&host, batch_request(), &IngestorReadCancellation::new())
+        .await
+    else {
+        panic!("a denied receive fails the read");
+    };
+
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Misconfigured { connector: SQS }
+    );
+    assert_eq!(
+        report.downcast_ref::<SqsAnswer>().map(ToString::to_string),
+        Some("SQS ReceiveMessage failed: the queue service answered AccessDenied".to_string())
+    );
+    assert!(
+        !ingestor.needs_resume(),
+        "a denied receive keeps the queue's URL"
+    );
+    service.await.expect("the stand-in does not panic");
+}
+
+#[nervix_primitives::test]
+async fn a_receive_from_a_queue_the_service_does_not_have_leaves_the_ingestor_to_look_it_up_again()
+{
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::DoesNotExistByType);
+    let host = fixture.ingestor_host();
+    let mut ingestor = resolved_ingestor(&host, port).await;
+
+    let Err(report) = ingestor
+        .next_batch(&host, batch_request(), &IngestorReadCancellation::new())
+        .await
+    else {
+        panic!("a receive from a missing queue fails the read");
+    };
+
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Misconfigured { connector: SQS }
+    );
+    assert!(
+        ingestor.needs_resume(),
+        "the ingestor looks its queue up again before its next receive"
+    );
+    assert_eq!(
+        ingestor.address.received_through(),
+        Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}").as_str()),
+        "the messages received before still settle through the URL they arrived on"
+    );
+    let next = ingestor
+        .next_batch(&host, batch_request(), &IngestorReadCancellation::new())
+        .await;
+    assert!(
+        matches!(next, Ok(IngestorBatch::ResumeRequired)),
+        "a stale address sends no receive"
+    );
+    service.await.expect("the stand-in does not panic");
 }

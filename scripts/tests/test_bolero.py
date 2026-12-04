@@ -306,6 +306,7 @@ class InventoryTests(unittest.TestCase):
             "websocket-retained-metadata",
             "ingest-metadata-projection",
             "sqs-system-metadata",
+            "sqs-service-answers",
             "nats-delivery-metadata",
             "nats-ordered-header-transport",
             "endpoint-request-metadata",
