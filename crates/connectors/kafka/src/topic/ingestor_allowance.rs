@@ -1,5 +1,5 @@
 //! Kafka consumer-group control while the host holds an ingestor's reads back: during its read
-//! allowance hold, and while a payload it read waits for the node's extension workers.
+//! allowance hold, and while a payload it read waits for a data-path permit.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The native fetch pauses taken during a hold and polling the same consumer's group
@@ -134,8 +134,8 @@ impl IngestorReadHold for KafkaTopicIngestor {
 
 impl KafkaTopicIngestor {
     /// Services the held consumer's group until the host stops polling. A hold with a deadline
-    /// needs no service it would end before, and a hold without one, a payload waiting for the
-    /// node's extension workers, is serviced for as long as it lasts.
+    /// needs no service it would end before, and a hold without one, a payload waiting for a
+    /// data-path permit, is serviced for as long as it lasts.
     async fn service_held_group(
         &mut self,
         until: Option<Instant>,

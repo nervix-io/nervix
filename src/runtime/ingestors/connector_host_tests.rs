@@ -20,7 +20,7 @@ use nervix_connector::{
 use nervix_execution::MemoryClass;
 
 use super::{
-    extension_tests::{UnfoldingDomain, WAITING_INTAKE},
+    data_path_tests::{UnfoldingDomain, WAITING_INTAKE},
     *,
 };
 use crate::runtime::{

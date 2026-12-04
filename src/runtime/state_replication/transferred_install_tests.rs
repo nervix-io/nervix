@@ -118,19 +118,24 @@ async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_b
         .assured("the install task joins")
         .assured("the transferred snapshot installs");
 
-    let restored = runtime
+    let prepared = runtime
         .inner
         .restored_materialized_stream_states
         .get(&placement)
-        .assured("the install leaves the opened snapshot for the state it starts");
+        .assured("the install leaves the state it built for the placement that publishes it")
+        .clone();
     assert_eq!(
-        restored.records.len(),
+        ReplicatedMaterializedRelayState::read(&prepared)
+            .records()
+            .len(),
         usize::try_from(RECORDS).assured("a small record count addresses"),
         "every transferred record is restored"
     );
-    assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
-        0,
-        "the install gave back its whole bulk charge"
-    );
+    for class in [MemoryClass::StateRead, MemoryClass::Bulk] {
+        assert_eq!(
+            executor.memory(class).reserved_bytes,
+            0,
+            "the install gave back its whole {class:?} charge"
+        );
+    }
 }

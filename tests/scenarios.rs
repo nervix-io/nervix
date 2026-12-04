@@ -672,7 +672,7 @@ struct ScenarioWorld {
     saved_relocation_plan: Option<String>,
     last_server_error: Option<CapturedServerError>,
     last_auth_attempts_elapsed: Option<Duration>,
-    /// The node whose credentials workers a scenario holds, until it releases them.
+    /// The node whose password permits a scenario holds, until it releases them.
     saturated_credentials_node: Option<String>,
     /// A client connection a scenario began without waiting for it: what the connection's status
     /// command printed, or the error it ended with.
@@ -14767,27 +14767,36 @@ async fn then_accepted_work_window_rows(
     }
 }
 
-#[when(expr = "accepted-work CPU class {string} is full on every node")]
-async fn when_accepted_work_class_full(world: &mut ScenarioWorld, class: String) {
-    let class = match class.as_str() {
-        "data" => nervix_execution::CpuClass::Data,
-        "extension" => nervix_execution::CpuClass::Extension,
-        _ => panic!("accepted-work fixture requires the data or extension class"),
-    };
+/// Holds every worker of the data class, or every permit of the data-path semaphore, on every node.
+#[when(expr = "accepted-work CPU place {string} is full on every node")]
+async fn when_accepted_work_place_full(world: &mut ScenarioWorld, place: String) {
     for node_id in world.cluster().node_ids() {
         nervix_primitives::task::consume_budget().await;
-        nervix_primitives::time::timeout(
-            Duration::from_secs(60),
-            world
-                .fault_injection
-                .occupy_execution(&crate::common::cluster::node_name(&node_id), class),
-        )
-        .await
-        .assured("every worker of the class is held before input is polled");
+        let node = crate::common::cluster::node_name(&node_id);
+        let occupied = async {
+            match place.as_str() {
+                "data" => {
+                    world
+                        .fault_injection
+                        .occupy_execution(&node, nervix_execution::CpuClass::Data)
+                        .await
+                }
+                "data-path" => {
+                    world
+                        .fault_injection
+                        .occupy_semaphore(&node, nervix_execution::CpuSemaphore::DataPath)
+                        .await
+                }
+                _ => panic!("accepted-work fixture requires the data class or the data path"),
+            }
+        };
+        nervix_primitives::time::timeout(Duration::from_secs(60), occupied)
+            .await
+            .assured("every place is held before input is polled");
     }
 }
 
-#[when("accepted-work CPU classes are released on every node")]
+#[when("accepted-work CPU places are released on every node")]
 async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
     let mut executors = Vec::new();
     for node_id in world.cluster().node_ids() {
@@ -14798,12 +14807,17 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
     nervix_primitives::time::timeout(Duration::from_secs(60), async {
         loop {
             nervix_primitives::task::consume_budget().await;
+            // A freed worker takes the job waiting for it itself, so the data class drains whole.
+            // A freed data-path permit is granted to the job waiting for it, which runs once its
+            // task does; a processor input the scenario holds paused keeps its granted permit until
+            // the scenario resumes it. So the data path has drained once every job that started
+            // behind the semaphore has ended.
             if executors.iter().all(|(_, executor)| {
                 let snapshot = executor.snapshot();
+                let data_path = snapshot.semaphore(nervix_execution::CpuSemaphore::DataPath);
                 snapshot.data_cpu.running == 0
                     && snapshot.data_cpu.waiting == 0
-                    && snapshot.extension_cpu.running == 0
-                    && snapshot.extension_cpu.waiting == 0
+                    && data_path.admitted == data_path.completed
             }) {
                 return;
             }
@@ -14822,7 +14836,7 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
     });
 }
 
-/// Keeps every node's held CPU class full for `duration` longer, then releases it as
+/// Keeps every node's held CPU place full for `duration` longer, then releases it as
 /// [`when_accepted_work_class_released`] does.
 ///
 /// The duration is the length of the shortage the scenario imposes, not a wait for anything to
@@ -14830,7 +14844,7 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
 /// shortage several times longer than any retry wait of the work it holds back tells work that
 /// waited apart from work given up while it waited.
 #[when(
-    expr = "accepted-work CPU classes stay full on every node for {string} and are then released"
+    expr = "accepted-work CPU places stay full on every node for {string} and are then released"
 )]
 async fn when_accepted_work_classes_stay_full(world: &mut ScenarioWorld, duration: String) {
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
@@ -23899,23 +23913,23 @@ async fn then_within_duration_describe_emitter_reports_metric_total(
     }
 }
 
-/// Hold every credentials worker on the leader, so the next password the leader is asked to verify
-/// waits for one. The leader is the node the scenario created its user through, so the user is
-/// already visible there.
+/// Hold every permit of the password semaphore on the leader, so the next password the leader is
+/// asked to verify waits for one. The leader is the node the scenario created its user through, so
+/// the user is already visible there.
 #[when("credential verification on the leader node is saturated")]
 async fn when_credential_verification_on_the_leader_node_is_saturated(world: &mut ScenarioWorld) {
     let leader = current_leader_node(world).await;
     let fault_injection = world.fault_injection.clone();
     nervix_primitives::time::timeout(
         Duration::from_secs(60),
-        fault_injection.occupy_execution(
+        fault_injection.occupy_semaphore(
             &crate::common::cluster::node_name(&leader),
-            nervix_execution::CpuClass::Credentials,
+            nervix_execution::CpuSemaphore::Password,
         ),
     )
     .await
     .unwrap_or_else(|error| {
-        panic!("credential verification on '{leader}' never held all its workers: {error}")
+        panic!("credential verification on '{leader}' never held all its permits: {error}")
     });
     world.saturated_credentials_node = Some(leader);
 }
@@ -23936,7 +23950,7 @@ async fn when_the_client_connects_to_the_saturated_node_as_user_with_password(
 }
 
 /// Begin connecting to the saturated node without waiting for the connection: its credentials
-/// wait for a place on the node's credentials worker.
+/// wait for a permit of the node's password semaphore.
 #[when(
     expr = "the client begins connecting to the saturated node as user {string} with password \
             {string}"
@@ -24051,7 +24065,7 @@ async fn then_the_http_mock_eventually_answers_a_poll_with_its_payload(world: &m
 const UNACKNOWLEDGED_SOURCE_INGESTOR: &str = "unacknowledged_source";
 
 /// A transport an ingestor reads in an unacknowledged mode, through a codec whose `ON INGESTION`
-/// transformation unfolds every payload on the node's extension workers.
+/// transformation unfolds every payload behind the node's data-path semaphore.
 #[derive(Clone, Copy, Debug)]
 enum UnacknowledgedSourceFixture {
     Kafka,
@@ -31946,6 +31960,45 @@ async fn given_mongodb_collection_with_unique_user_id_exists(
     prepare_mongodb_collection_schema(world, collection, MongoDbServer::Standalone, true).await;
 }
 
+#[given(expr = "MongoDB has a read-only client {string}")]
+async fn given_mongodb_has_read_only_client(world: &mut ScenarioWorld, username: String) {
+    let username = expand_placeholders(world, &username);
+    let password = "reader";
+    let dependencies = world.dependencies.endpoints();
+    let client = MongoDbServer::Standalone
+        .client(dependencies)
+        .await
+        .assured("the authenticated MongoDB fixture has an administrator client");
+    client
+        .database("admin")
+        .run_command(mongodb_doc! {
+            "createUser": &username,
+            "pwd": password,
+            "roles": [{ "role": "read", "db": "nervix" }],
+        })
+        .await
+        .assured("the fixture administrator can create a uniquely named reader");
+    let address = dependencies
+        .get(MONGODB_ADDR)
+        .assured("MongoDB was started before creating a reader");
+    let mut address = url::Url::parse(address).assured("the fixture provides a MongoDB URL");
+    address
+        .set_username(&username)
+        .assured("the MongoDB URL accepts a username");
+    address
+        .set_password(Some(password))
+        .assured("the MongoDB URL accepts a password");
+    world
+        .placeholders
+        .insert("mongodb_read_only_addr".into(), address.to_string());
+    address
+        .set_password(Some("wrong_password"))
+        .assured("the fixture can configure a deliberately incorrect password");
+    world
+        .placeholders
+        .insert("mongodb_bad_password_addr".into(), address.into());
+}
+
 #[given(expr = "MongoDB replica set collection {string} exists")]
 async fn given_mongodb_replica_set_collection_exists(
     world: &mut ScenarioWorld,
@@ -31999,6 +32052,15 @@ async fn given_mongodb_collection_recording_insert_command_sizes_exists(
         })
         .await
         .expect("failed to enable MongoDB command profiling");
+    client
+        .database("nervix")
+        .run_command(mongodb_doc! {
+            "find": &prepared.name,
+            "limit": 1,
+            "comment": &prepared.name,
+        })
+        .await
+        .assured("the profiler records a marker before the writer starts");
 }
 
 #[given(expr = "MongoDB TLS collection {string} exists")]
@@ -38902,6 +38964,56 @@ async fn then_mongodb_collection_eventually_contains_documents_across_bounded_in
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[then(expr = "MongoDB recorded exactly {int} lookup of the collection")]
+async fn then_mongodb_recorded_exactly_collection_lookups(
+    world: &mut ScenarioWorld,
+    expected: u64,
+) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .assured("the scenario prepared a collection and enabled its profiler");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    // MongoDB 8.2 logs these metadata commands in its slow-query log. Its system.profile
+    // collection records the inserts, but does not contain the collection lookups.
+    let result = client
+        .database("admin")
+        .run_command(mongodb_doc! { "getLog": "global" })
+        .await
+        .assured("the fixture administrator can read the profiling log");
+    let lines = result
+        .get_array("log")
+        .assured("getLog returns its retained entries");
+    let collection = prepared.name.as_str();
+    let mut marked = false;
+    let mut lookups = 0;
+    for line in lines {
+        let Some(line) = line.as_str() else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let command = &entry["attr"]["command"];
+        if command["find"].as_str() == Some(collection)
+            && command["comment"].as_str() == Some(collection)
+        {
+            marked = true;
+        }
+        if marked
+            && command["listCollections"].as_u64() == Some(1)
+            && command["filter"]["name"].as_str() == Some(collection)
+        {
+            lookups += 1;
+        }
+    }
+    assert!(
+        marked,
+        "the profiling log lost the start marker for {collection}"
+    );
+    assert_eq!(lookups, expected, "lookups of collection {}", prepared.name);
 }
 
 #[then(expr = "within {string} the Iceberg table {string} contains a row")]

@@ -743,7 +743,7 @@ use test_fixtures::{
     window_aggregate, window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
+pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
     CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,

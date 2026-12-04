@@ -1106,9 +1106,10 @@ Member values and containers are working values that exist only while the releas
 encoded; the records themselves stay in Arrow batches. The packer holds at most `MAX MESSAGES`
 prepared members in one candidate, even when the members come from successive carriers. For a
 codec with jaq transformations, member preparation, batch transformations and every re-encoding
-run in the same job on the node's extension workers that already runs `ON EMITTING`, so a slow
-program never stalls the emitter task. A node whose extension workers cannot take the job now
-refuses it, and the emitter keeps its rows and retries them as it retries a failed publish. Candidate work is bounded by `MAX MESSAGES` and the
+run in the same job behind the node's data-path semaphore that already runs `ON EMITTING`, so a
+slow program never stalls the emitter task. While every data-path permit is held the job waits for
+one with the rows the emitter already accepted, which holds the emitter back; only a node that is
+stopping refuses it, and the emitter keeps its rows. Candidate work is bounded by `MAX MESSAGES` and the
 encodings above; `MAX SIZE` bounds what is written.
 
 ### Broker and message emitters
@@ -3267,6 +3268,9 @@ ordinary backoff, capped at `MAX`. See the [shared back-off hint rules](connecto
 
 ### OTEL
 
+See [OTEL export outcomes](#otel-export-outcomes) for how the receiver's answer affects one record
+or a request that contains several records.
+
 #### OTEL LOGS
 
 <!-- connector-matrix:emit-otel-logs:start -->
@@ -3562,34 +3566,33 @@ already answered, never sends them again, and never regroups the kept records wi
 arrived later. A receiver therefore sees a duplicate only as a repeat of a request it may already
 hold.
 
-Connection failures, timeouts, lost responses, HTTP `429` and `5xx`, and the gRPC codes the OTLP
-specification lets a client retry — `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`,
-`ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and `DATA_LOSS` — retry with backpressure.
-`Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. Bad IDs, enum strings,
-severity values, numeric ranges, or histogram shapes reject only the affected record through the
-error arms.
+#### OTEL export outcomes
 
-HTTP `400` and gRPC `INVALID_ARGUMENT` refuse what the request carries. A request of one record
-rejects it: the record follows the error arms as a `refused` error of the `publish` operation, with
-the status as `error.external_code`. The receiver's answer to a request of several records names
-none of them, so Nervix sends the records again one at a time, at once and ahead of the requests
-after it, each with the request's resource, scope and observed timestamp. Only a record the
-receiver refuses on its own is rejected; the others are delivered.
+The receiver's answer can affect one record or the whole request, depending on the status and how
+many records the request contains.
 
-HTTP `401`, `403` and `404`, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND` and
-`UNIMPLEMENTED`, and any other status that is neither a server error nor named above refuse the
-client as it is configured. Nervix keeps the records and does not hand them to the error arms:
-`DESCRIBE EMITTER` reports `misconfigured:` with the status, and each retry waits the retry
-policy's `MAX`, until the receiver takes the request or `GIVE UP AFTER` passes. HTTP
-`413 Payload Too Large` for a request of one record rejects that record as `destination_limit`. For
-a request of several records it is such a misconfiguration, and its reason names the emitter's
-`BATCH MAX SIZE`: declare `BATCH` with a `MAX SIZE` the receiver takes. gRPC has no such status; a
-gRPC receiver answers an oversized message with `RESOURCE_EXHAUSTED`, which retries. OTLP
-`partial_success` cannot be retried safely: Nervix acknowledges every record and logs a warning, so
-records rejected by the receiver in that response are lost.
-For a local conversion failure, the rejected record identifies its `otel.<key>` field and gives a
-bounded reason without quoting that field's value. The conversion cause stays in the connector's
-internal report; the failure does not reject other records in the request.
+| Receiver answer or connection result | What happens to the records |
+| --- | --- |
+| Connection failure, timeout, lost response, HTTP `429` or `5xx`, or gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` or `DATA_LOSS` | Nervix retries the request with backpressure. HTTP `Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. |
+| HTTP `400` or gRPC `INVALID_ARGUMENT`, one record | The record follows the error arms as a `refused` error of the `publish` operation. `error.external_code` holds the status. |
+| HTTP `400` or gRPC `INVALID_ARGUMENT`, several records | Nervix sends each record again on its own, immediately and ahead of later requests. Each request keeps the original resource, scope and observed timestamp. The receiver's answer to each separate request determines what happens to that record. |
+| HTTP `413 Payload Too Large`, one record | Nervix rejects the record as `destination_limit` with `error.external_code` set to `413`. |
+| HTTP `413 Payload Too Large`, several records | Nervix keeps the request for retry and reports a misconfiguration that names the emitter's `BATCH MAX SIZE`. Declare `BATCH` with a `MAX SIZE` the receiver accepts. |
+| HTTP `401`, `403` or `404`, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND` or `UNIMPLEMENTED`, or any other non-success status | Nervix keeps the request for retry and reports a misconfiguration. |
+
+For a misconfiguration, `DESCRIBE EMITTER` reports `misconfigured:` with the status. Each retry
+waits the retry policy's `MAX` until the receiver accepts the request or `GIVE UP AFTER` passes.
+An oversized request reported by gRPC as `RESOURCE_EXHAUSTED` follows the retry rule in the first
+row.
+
+An OTLP `partial_success` response can include records the receiver already accepted. Nervix
+acknowledges the whole request and logs a warning. Records the receiver rejected in that response
+are lost.
+
+Local conversion failures such as bad IDs, enum strings, severity values, numeric ranges or
+histogram shapes reject only the affected record through the error arms. The failure identifies
+its `otel.<key>` field and gives a bounded reason without quoting its value. The conversion cause
+stays in the connector's internal report.
 
 ### ClickHouse
 
@@ -4172,17 +4175,21 @@ required: each write carries at most `MAX MESSAGES` documents, which measure at 
 bytes, as [Database writes](#database-writes) describes. A document larger than MongoDB's 16 MiB
 document limit is rejected before the write that would carry it.
 
-Nervix never creates a collection: provision it, with any validator and indexes it needs, before
-the emitter writes to it. Whenever the emitter writes rows, on a flush and again on every retry, it
-first looks the collection up by name in the client's database. The lookup needs no privilege
-beyond those that let the client's user write the collection. A missing collection fails the write
-before any document is sent: every row stays unresolved and is written again on the emitter's
-`RETRY POLICY` backoff, and `DESCRIBE EMITTER` shows `MongoDB target collection is not provisioned`
-as the emitter's [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle) until the collection exists. The lookup and the write are
-separate commands, so a collection dropped between them can be created again by the write, as
-MongoDB creates a missing collection on its first insert.
+Provision the collection, with any validator and indexes it needs, before starting the emitter.
+As it starts, each emitter instance checks for the named collection in the client's database.
+The names-only check can see collections for which the client has privileges. Until the check
+succeeds, the instance stays unready and `DESCRIBE EMITTER` names a missing collection under
+`misconfigured`, for example `collection 'orders' does not exist`. Once verified, writes go
+directly to MongoDB. A command answer of `NamespaceNotFound` (26) makes the instance check again
+before its next write. MongoDB can also create a missing collection on insert or upsert, so a
+collection dropped after verification can be recreated if MongoDB accepts the write.
 
-If an emitter must wait for a connection for either command, `DESCRIBE EMITTER` shows `WAITING`
+A command refusal for authorization or authentication (13 or 18) is also reported under
+`misconfigured`. The emitter waits the `RETRY POLICY` maximum before retrying a
+misconfiguration. An unanswered lookup, network or topology failure, or failed write concern
+uses the ordinary backoff. See [emitter outcomes](metrics-and-observability.md#emitter-outcomes-and-lifecycle).
+
+If an emitter must wait for a connection during verification or a write, `DESCRIBE EMITTER` shows `WAITING`
 and names the shared client. When the driver hands over a connection, the wait clears even if the
 command is still running. See [Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
 
@@ -4291,8 +4298,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | MongoDB error code: a decimal number; for example `11000` |
+| External outcomes | `13`: misconfigured<br>`18`: misconfigured<br>`26`: misconfigured<br>`121`: record rejection<br>`10334`: record rejection<br>`11000`: record rejection |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, the collection lookup and a write: unbounded |
+| Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, verification at open or after a missing namespace answer, and a write: unbounded |
 | Driver limits | A document above the declared BSON document limit is rejected.<br>The driver sends a write, or the collection lookup at open, again by itself: once after a network error or a retryable server error, a write only on a replica set or sharded cluster, and up to twice with its own backoff after an error the server labels as overload. A resent write carries the same transaction number, so the server applies each document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries what the driver leaves unresolved. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -4361,10 +4369,9 @@ file replaces only its counterpart among the URL's TLS options, `tlsCAFile` for 
 `tlsAllowInvalidCertificates`. Without these keys, the URL's own TLS options apply unchanged.
 
 The MongoDB driver reads a combined certificate/key PEM. Nervix prepares that file privately when
-the client opens and retains it for the shared client's lifetime, including all clones; the final
-client drop removes it. The mounted source files remain separate. This preparation and the
-driver's certificate parsing are ordinary blocking file work, which the node runs on its blocking
-threads, apart from the threads that run its graphs. The connector's offline configuration check
+the client opens and retains it until the last handle to the shared client is released. The node
+prepares and removes the file on its blocking threads, where the driver also parses the certificates.
+The mounted source files remain separate. The connector's offline configuration check
 performs no filesystem or network I/O; resource binding keeps its own validation boundary.
 
 ### Iceberg

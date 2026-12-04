@@ -817,7 +817,7 @@ values; a separate permission to read guest-state values will come later.
 The owner renders the description of every entry the page returns on a scratch instance: it
 instantiates the pinned module, initializes it with the branch's configuration, restores the
 committed checkpoint, calls `nervix_describe_state`, validates the sections like emitted output, and
-discards the instance. The render runs on the node's extension workers under the processor's
+discards the instance. The render runs behind the node's data-path semaphore under the processor's
 `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's
 deadline, and charges the
 size of the checkpoint it restores to the node's state-read memory while it runs. It never touches the instance that

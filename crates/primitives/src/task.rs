@@ -37,6 +37,8 @@ pub use shuttle_tokio::task::{
 };
 #[cfg(feature = "shuttle")]
 pub use shuttle_tokio_util::task::TaskTracker;
+#[cfg(feature = "shuttle")]
+pub use shuttle_tokio_util::task::task_tracker::TaskTrackerToken;
 #[cfg(not(feature = "shuttle"))]
 pub use tokio::task::coop::unconstrained;
 #[cfg(not(feature = "shuttle"))]
@@ -44,6 +46,8 @@ pub use tokio::task::{
     AbortHandle, JoinError, JoinHandle, JoinSet, block_in_place, consume_budget, spawn,
     spawn_blocking, yield_now,
 };
+#[cfg(not(feature = "shuttle"))]
+pub use tokio_util::task::task_tracker::TaskTrackerToken;
 #[cfg(not(feature = "shuttle"))]
 pub use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 

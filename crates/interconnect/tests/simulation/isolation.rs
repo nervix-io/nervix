@@ -16,7 +16,7 @@ use std::{
 
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
-use nervix_execution::{ExecutionConfig, ExecutorSnapshot, WorkerCounts};
+use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot, WorkerCounts};
 use nervix_interconnect::{
     ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, RelayAdmissionDecision,
     RelayAdmissionStatus, StreamHandlerError, StreamingResponse, TransferDirection,
@@ -158,15 +158,18 @@ impl InterconnectStreamRequest for ResourceStream {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
 }
 
-/// Worker counts fixed independently of the machine, so every replay admits the same jobs.
+/// Worker and permit counts fixed independently of the machine, so every replay admits the same
+/// jobs.
 fn executor() -> Executor {
     Executor::new(ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: NonZeroUsize::MIN,
-            credentials_cpu: NonZeroUsize::MIN,
             data_cpu: NonZeroUsize::MIN,
-            extension_cpu: NonZeroUsize::MIN,
             bulk_cpu: NonZeroUsize::MIN,
+        },
+        permits: CpuPermitCounts {
+            data_path: NonZeroUsize::MIN,
+            password: NonZeroUsize::MIN,
         },
         connector_blocking_permits: Some(NonZeroUsize::MIN),
         ..ExecutionConfig::default()
@@ -266,15 +269,15 @@ impl HostBounds {
             );
         }
         let executor = &observation.executor;
-        for workers in [
-            executor.control_cpu,
-            executor.credentials_cpu,
-            executor.data_cpu,
-            executor.extension_cpu,
-            executor.bulk_cpu,
-        ] {
+        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
             assert!(
                 workers.running <= workers.workers,
+                "{host}: {observation:?}"
+            );
+        }
+        for (_, permits) in executor.semaphores() {
+            assert!(
+                permits.running <= permits.permits,
                 "{host}: {observation:?}"
             );
         }
@@ -363,15 +366,13 @@ impl Observation {
         assert_eq!(self.transport.relay_attempts, 0, "{host}: {self:?}");
         assert_eq!(self.transport.relay_grants, 0, "{host}: {self:?}");
         let executor = &self.executor;
-        for workers in [
-            executor.control_cpu,
-            executor.credentials_cpu,
-            executor.data_cpu,
-            executor.extension_cpu,
-            executor.bulk_cpu,
-        ] {
+        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
             assert_eq!(workers.running, 0, "{host}: {self:?}");
             assert_eq!(workers.waiting, 0, "{host}: {self:?}");
+        }
+        for (_, permits) in executor.semaphores() {
+            assert_eq!(permits.running, 0, "{host}: {self:?}");
+            assert_eq!(permits.waiting, 0, "{host}: {self:?}");
         }
         for budget in [
             executor.management_memory,

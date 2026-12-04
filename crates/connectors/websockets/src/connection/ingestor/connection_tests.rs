@@ -142,7 +142,7 @@ async fn a_configured_ping_is_written_while_the_ingestor_waits_for_data() {
     assert!(!ingestor.needs_resume());
 }
 
-/// While the host holds the loop, such as while a payload waits for the node's extension workers,
+/// While the host holds the loop, such as while a payload waits for a data-path permit,
 /// the hold hook keeps reading: it answers the server's ping, parks the first data frame and reads
 /// nothing after it. The next read hands the parked frame over before it reads on.
 #[nervix_primitives::test]
