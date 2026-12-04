@@ -2,7 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The connector capability and the checked split of the node's blocking threads.
-//! - **Depends on.** Resolved CPU admission and the primitive's permit representation.
+//! - **Depends on.** Resolved CPU admission, the CPU semaphores' permits and the primitive's permit
+//!   representation.
 //! - **Must not know.** Runtime jobs, storage records, connectors or their deadlines.
 
 use std::num::NonZeroUsize;
@@ -12,7 +13,7 @@ use meticulous::OptionExt as _;
 use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
 use nervix_primitives::sync::Semaphore;
 
-use crate::{ExecutionConfigError, WorkerCounts};
+use crate::{CpuPermitCounts, ExecutionConfigError, WorkerCounts};
 
 #[cfg_attr(
     nervix_lint,
@@ -63,6 +64,8 @@ impl SettingDefinition for ConnectorBlockingPermits {
 }
 
 /// One derived ceiling, split into protected CPU and consensus capacity and shared I/O capacity.
+/// The protected capacity holds every worker class's workers, every CPU semaphore's permits and the
+/// consensus lane, so a job a class or a semaphore admitted always finds a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockingCapacity {
     threads: NonZeroUsize,
@@ -74,10 +77,13 @@ pub struct BlockingCapacity {
 impl BlockingCapacity {
     pub(crate) fn resolve(
         workers: WorkerCounts,
+        permits: CpuPermitCounts,
         connector: Option<NonZeroUsize>,
     ) -> Result<Self, Report<ExecutionConfigError>> {
         let overflow = || Report::new(ExecutionConfigError::UnaddressableBlockingThreads);
-        let cpu = workers.cpu_total().ok_or_else(overflow)?;
+        let classes = workers.cpu_total().ok_or_else(overflow)?;
+        let semaphores = permits.total().ok_or_else(overflow)?;
+        let cpu = classes.checked_add(semaphores).ok_or_else(overflow)?;
         let protected = cpu.checked_add(1).ok_or_else(overflow)?;
         let other = protected
             .checked_add(ORDINARY_IO_SLOTS)

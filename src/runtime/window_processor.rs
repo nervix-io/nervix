@@ -2608,7 +2608,7 @@ mod tests {
             Some(RuntimeValue::I64(1025))
         );
         assert_eq!(window.state.entries.len(), 1025);
-        let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+        let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
         let mut waiting = Box::pin(window.admit(vec![int64([Some(100)])], &[1026]));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         drop(waiting);
@@ -2650,7 +2650,7 @@ mod tests {
             Some(RuntimeValue::I64(30))
         );
         assert_eq!(window.state.entries.len(), 2);
-        let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+        let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
         let mut waiting = Box::pin(window.emit());
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         drop(waiting);

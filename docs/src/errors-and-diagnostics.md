@@ -321,11 +321,16 @@ holds nothing of that class; an open that outgrows its share gives everything ba
 container again within the share it needed. A container another node transferred, whole in memory,
 declares exactly that share, which its open takes first; it then takes the container and its
 decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
-memory. Memory pressure therefore delays a snapshot's read and never fails it or becomes absent or
-corrupt state. The admission failure left is a share larger than its whole class,
-`AdmissionError::ExceedsBudget` beneath `MaterializedSnapshotError::Admission`. A decoder that draws
-from the share of an operation such as a backup's capture or a restore's conversion reports a
-shortfall, which that operation gives everything back for and waits on.
+memory. A stored window's input and argument sections declare their shares the same way, and the
+window takes both as one charge before it opens either section. Memory pressure therefore delays a
+snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
+a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath
+`MaterializedSnapshotError::Admission`, or beneath `WindowSnapshotError::Admission` for a window's
+whole share. A processor whose window the node's state-read memory could never hold logs that
+refusal beneath `WindowProcessorError::RestoreSnapshotEntry` at every restore attempt, and takes no
+input until the pool is large enough; a state inspection of the window answers `reply_too_large`. A
+decoder that draws from the share of an operation such as a backup's capture or a restore's
+conversion reports a shortfall, which that operation gives everything back for and waits on.
 
 Interconnect rkyv decoders take the room their decoding needs together with the encoded input,
 as one charge waited for while the decoder holds nothing else of the class. Their local reports
@@ -2671,7 +2676,11 @@ for good receives a `refused` `publish` error with the server's code, a document
 delivered, and every other document stays unresolved. A write concern the deployment could not
 satisfy is an infrastructure failure the host retries, named with the server's code, such as
 `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and it never
-undoes the documents the server applied, so the retry carries only the rest. An OTLP receiver's
+undoes the documents the server applied, so the retry carries only the rest. MongoDB command
+codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection and makes
+the writer check it before more work is sent. The typed driver cause keeps the external code
+when MongoDB supplied one. Operator diagnostics omit the driver's free-form response text.
+An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host

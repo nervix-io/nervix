@@ -4256,7 +4256,7 @@ selections = ["deloxide-stress"]
 
 
 [[workload]]
-coverage = "Blocking dispatch and exact queued-work ownership while MongoDB prepares a private combined identity and constructs native TLS on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked."
+coverage = "Blocking dispatch and exact queued-work ownership while MongoDB prepares a private combined identity, constructs native TLS and removes the identity at node teardown on one and three nodes. Driver-internal locks, certificate I/O and network waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/mongodb_tls_resource_mounts.feature"
 id = "scenario.mongodb-client-identity"
@@ -4266,7 +4266,7 @@ scenario = "MongoDB emitter inserts over mutual TLS with a mounted client identi
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: blocking dispatch and exact queued-work ownership during MongoDB identity preparation and native TLS construction on one and three nodes. Driver-internal locks, certificate I/O and network waits remain outside the diagnostic claim."
+coverage = "Under scheduling stress: blocking dispatch and exact queued-work ownership during MongoDB identity preparation, native TLS construction and identity removal at node teardown on one and three nodes. Driver-internal locks, certificate I/O and network waits remain outside the diagnostic claim."
 examples = 2
 feature = "tests/features/runtime/mongodb_tls_resource_mounts.feature"
 id = "stress.mongodb-client-identity"
@@ -4296,7 +4296,7 @@ scenario = "A MongoDB emitter reports a wait for the shared pool's only connecti
 selections = ["deloxide-stress", "deloxide-stress-restore"]
 
 [[owner]]
-gap = "The tracked queued-work lock is taken to hand ordinary blocking jobs to a thread or return them to a dropping caller. A caller racing the first native callback is not forced by these public scenarios. The runtime and connector semaphore are external async primitives, so these workloads make no lock-order claim about their internals."
+gap = "The tracked queued-work lock is taken to hand ordinary blocking jobs to a thread or return them to a dropping caller. MongoDB identity removal uses this same handoff after the client ends. A caller racing the first native callback is not forced by these public scenarios. The runtime, cleanup tracker and connector semaphore are external async primitives, so these workloads make no lock-order claim about their internals."
 path = "crates/execution/src/blocking.rs"
 workloads = [
   "scenario.diagnostic-server-processes",
@@ -4309,6 +4309,18 @@ workloads = [
   "stress.mongodb-pool-wait",
   "scenario.materialized-bulk-generations",
   "stress.materialized-bulk-generations",
+]
+
+[[owner]]
+gap = "The tracked hand-off lock is taken once by a job's blocking thread and once by a caller that withdraws the job, whichever comes first. A caller withdrawing its job as a permit frees for it, or as a blocking thread starts it, is not forced by these public scenarios; the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back covers that race. The semaphores, the outcome channel and the dispatch onto blocking threads are async primitives these workloads make no lock-order claim about."
+path = "crates/execution/src/cpu_semaphore.rs"
+workloads = [
+  "scenario.password-credentials",
+  "stress.password-credentials",
+  "scenario.udf-column-builder",
+  "stress.udf-column-builder",
+  "scenario.inferencer-branch-batches",
+  "stress.inferencer-branch-batches",
 ]
 
 [[owner]]
@@ -7248,7 +7260,7 @@ scenario = "Records a promoted inference replica emits are acknowledged to their
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "One- and three-node public authentication reaches the credentials worker admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
+coverage = "One- and three-node public authentication reaches the password semaphore's admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
 examples = 2
 feature = "tests/features/cluster/password_credentials.feature"
 id = "scenario.password-credentials"
@@ -7258,7 +7270,7 @@ scenario = "A committed password policy creates credentials that survive restart
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: One- and three-node public authentication reaches the credentials worker admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
+coverage = "Under scheduling stress: One- and three-node public authentication reaches the password semaphore's admission and consensus credential publication, then user backup, restore, restart and browser session admission. AWS-LC computation, async transport waits and browser internals are untracked."
 examples = 2
 feature = "tests/features/cluster/password_credentials.feature"
 id = "stress.password-credentials"

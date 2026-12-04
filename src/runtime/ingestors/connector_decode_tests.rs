@@ -4,7 +4,7 @@
 //! - **Owns.** Driving the production ingestor host's acknowledged, unacknowledged, poll and retained
 //!   intake with payloads the codec refuses beside payloads it decodes, and the delivery,
 //!   acknowledgement, report and accounting each path promises for them.
-//! - **Depends on.** The production ingestor host, the unfolding domain fixture of the extension
+//! - **Depends on.** The production ingestor host, the unfolding domain fixture of the data-path
 //!   tests, and the runtime's event bus.
 //! - **Must not know.** Broker drivers or the ingestor loops that call the host.
 
@@ -17,7 +17,7 @@ use nervix_connector::{IngestorPollMessage, NoIngestHeaders, RetainedIngestHeade
 use nervix_models::{IngestQuiesceMode, IngestQuiesceOverflow};
 
 use super::{
-    extension_tests::{UnfoldingDomain, WAITING_INTAKE, quiesce_control},
+    data_path_tests::{UnfoldingDomain, WAITING_INTAKE, quiesce_control},
     *,
 };
 

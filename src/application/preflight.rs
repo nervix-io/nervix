@@ -238,6 +238,7 @@ impl Preflight<'_> {
             self.settings.runtime_threads,
             cpu_count,
             config.workers,
+            config.permits,
             config.connector_blocking_permits,
             memory_bytes,
         )

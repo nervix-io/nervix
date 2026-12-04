@@ -409,8 +409,8 @@ pub enum IngestorSettlement {
 pub trait IngestorReadHold: Send {
     /// Drives only session control, without taking a record. The host stops polling this future
     /// when its hold ends: at `until` for a read allowance that returns then, or, for a payload
-    /// waiting for the extension workers, which has no deadline (`None`), once the payload has its
-    /// place. A lifecycle change also interrupts the wait, and the driver ends it by reporting a
+    /// waiting for a data-path permit, which has no deadline (`None`), once the payload has its
+    /// permit. A lifecycle change also interrupts the wait, and the driver ends it by reporting a
     /// failure. Dropping the future must leave an explicit stop, suspend or next read usable.
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError>;
 }
@@ -433,7 +433,7 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     const SETTLEMENT: IngestorSettlement = IngestorSettlement::Batch;
 
     /// Session control the host may need to drive while it holds the loop, during an allowance
-    /// hold or while a payload waits for the extension workers. A transport that stays usable
+    /// hold or while a payload waits for a data-path permit. A transport that stays usable
     /// without it has no work during the hold.
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         None

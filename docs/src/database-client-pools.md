@@ -99,6 +99,9 @@ MongoDB whatever `MIN` is. An emitter keeps the client it was lent for as long a
 retries included, and opens none of its own. If the client cannot open, `DESCRIBE EMITTER` reports
 the client and the cause of the startup failure, and the host tries again for a transient failure,
 such as a deployment that does not answer the `ping`, under the emitter's `RETRY POLICY`.
+The private identity file remains available until the shared client's last handle is released.
+The node's executor then removes the file, including when opening the client fails or is cancelled.
+Node shutdown waits for this cleanup after its emitters have stopped.
 [MongoDB](emitters.md#mongodb) describes the client's address, database and TLS files.
 
 ## Borrowing and waiting

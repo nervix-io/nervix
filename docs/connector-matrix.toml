@@ -113,21 +113,21 @@ properties = "This entity declares no typed PROPERTIES block; any encoded record
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 emit_locator = "The configured client owns the transport address; no separate external entity name is written in this body."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
-mirror = "The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings; this connector declares no OTLP receiver."
+mirror = "The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings. This connector declares no OTLP receiver. On HTTP `413`, Nervix rejects a one-record request and keeps a request with several records for retry as a misconfiguration. See [OTEL export outcomes](emitters.md#otel-export-outcomes)."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."OTEL TRACES"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 emit_locator = "The configured client owns the transport address; no separate external entity name is written in this body."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
-mirror = "The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings; this connector declares no OTLP receiver."
+mirror = "The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings. This connector declares no OTLP receiver. On HTTP `413`, Nervix rejects a one-record request and keeps a request with several records for retry as a misconfiguration. See [OTEL export outcomes](emitters.md#otel-export-outcomes)."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."OTEL METRICS"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 emit_locator = "The configured client owns the transport address; no separate external entity name is written in this body."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
-mirror = "The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings; this connector declares no OTLP receiver."
+mirror = "The OTLP export API accepts typed logs, traces or metrics with value, attribute and resource mappings. This connector declares no OTLP receiver. On HTTP `413`, Nervix rejects a one-record request and keeps a request with several records for retry as a misconfiguration. See [OTEL export outcomes](emitters.md#otel-export-outcomes)."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."CLICKHOUSE TABLE"]

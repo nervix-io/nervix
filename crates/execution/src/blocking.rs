@@ -165,6 +165,29 @@ impl BlockingRuntime {
             crate::workers::QueueOwner::Consensus => task::spawn_blocking(move || while next() {}),
         }
     }
+
+    /// Run one CPU job a semaphore already admitted: on the protected blocking threads, which hold
+    /// a thread for every permit, or, without them, where an admitted CPU worker runs in this build.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "invokes the semaphore owner's callback once on the selected blocking \
+                      primitive. The callback runs the one job its permit admitted."
+        )
+    )]
+    pub(crate) fn dispatch_admitted(&self, job: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+        #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
+        if let Some(protected) = &self.protected {
+            return task::spawn_blocking_on(&protected.handle, job);
+        }
+        let mut job = Some(job);
+        task::spawn_cpu(move || {
+            if let Some(job) = job.take() {
+                job();
+            }
+            false
+        })
+    }
 }
 
 #[derive(Debug, Default, Clone)]

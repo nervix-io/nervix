@@ -2103,8 +2103,8 @@ metadata carries; see [When The Codec Refuses A Payload](./ingestors.md#when-the
 In an acknowledged mode the host gives the refused payload a confirmed root and resolves it at once,
 so its position is acknowledged together with the batch's other positions and a drain or an
 ownership handoff waits for that confirmation, as it waits for a dispatched payload's. In
-`MODE NO ACK` the host drops it. A payload the extension workers have no room to unfold now has not
-been judged, so its whole batch waits for a place, whatever its delivery mode, as the unfolding
+`MODE NO ACK` the host drops it. A payload whose unfolding finds every data-path permit held has not
+been judged, so its whole batch waits for a permit, whatever its delivery mode, as the unfolding
 admission above describes.
 At group execution, the host resolves event timestamps into one Arrow column and tests paced-domain
 admission with one bitmap. It selects the accepted batch and its ACK and metadata sidecars together.
@@ -2162,8 +2162,7 @@ entries.
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
 with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
-behind it until then. The host waits for a place on the node's extension workers to unfold
-retained work. A shutdown or a new quiesce interrupts unfolding and returns the payload to the
+behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a new quiesce interrupts unfolding and returns the payload to the
 front. A payload its codec refuses leaves the buffer as a decode rejection.
 
 HTTP and WebSocket endpoint declarations list their pause-buffer response timings per delivery
@@ -2182,9 +2181,9 @@ batch's positions on the transport, so both the move and the in-place drain wait
 confirmation; see [Confirmed acknowledgements](#confirmed-acknowledgements). An ingestor started on
 the destination node after handoff uses that node's open intake.
 
-Every other payload an ingestor hands over waits for a place too, whatever its delivery mode: a live
-batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected for
-its ingestor to present again because the extension workers are full. Only an endpoint answers a
+Every other payload an ingestor hands over waits for a permit too, whatever its delivery mode: a
+live batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected
+for its ingestor to present again because every data-path permit is held. Only an endpoint answers a
 body its sender still holds with a retryable refusal. A waiting payload holds the ingestor's loop,
 so the ingestor takes nothing further from its transport, and the host keeps driving the
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
@@ -2373,8 +2372,8 @@ An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy: the ent
 whether, and in which delivery modes, its transport keeps what the host has not taken, and the host
 owns the allowance of each execution unit, its waits and its rejections. A connector learns of an
 allowance through the size of the reads it is asked for and the optional `IngestorReadHold`
-session-control hook, which the host also drives while a payload it took waits for a place on the
-node's extension workers.
+session-control hook, which the host also drives while a payload it took waits for a data-path
+permit.
 
 Before every broker read the host asks its services for the read's budget,
 `IngestorLoopServices::read_budget`, given the window its delivery mode leaves: one message under
@@ -2392,9 +2391,8 @@ cadence; a quiesce change or a stop ends the hold, and every turn asks for the b
 
 The host drives that hook during both waits for the allowance, before a read and when the
 allowance is still refilling for a measured payload the host already holds, and while a payload it
-took waits for a place on the node's extension workers. An allowance hold passes its deadline; a
-wait for the extension workers has none, and the host stops polling the hook once the payload has
-its place. The hook services transport control without deciding the outcome of records already
+took waits for a data-path permit. An allowance hold passes its deadline; a wait for a data-path
+permit has none, and the host stops polling the hook once the payload has its permit. The hook services transport control without deciding the outcome of records already
 held by the host. A transport that must read to keep its session, such as a WebSocket client that
 answers pings, parks what it reads in a declared read-ahead that its next read hands over first,
 and reads nothing further once that read-ahead is full. A transport error before a read goes
@@ -2868,7 +2866,7 @@ fails on its side fails the rejection.
 
 RabbitMQ registers `NO ACK` as an automatically acknowledging AMQP consumer, with no `basic.qos`
 request and no later ACK or NACK traffic. Its existing Lapin delivery queue is unbounded without
-broker prefetch, and grows while a payload waits for the node's extension workers. Closing the
+broker prefetch, and grows while a payload waits for a data-path permit. Closing the
 connection drops any auto-acknowledged deliveries it still held, and
 there is no transport position to recover. The gathered batch itself is bounded by the host's
 request: one delivery under `NO ACK` or `ACK SEQUENTIAL`, and at most the parallel maximum otherwise.
@@ -3723,10 +3721,12 @@ options, and refuses explicit files with `tls=false`. Runtime preparation stream
 parts into a private combined PEM as an ordinary blocking call through the node's bounded executor,
 preserving typed I/O causes. Native client construction is another such call: the driver
 synchronously reads TLS files and parses PEM there, before its asynchronous validation ping. Each
-job is charged before it runs, the construction for its prepared envelope; driver-owned TLS,
-client and pool allocations retain their driver contract. The shared client owns that file
-through its last clone; its final drop deletes the file synchronously, on the asynchronous task
-that drops it.
+job is charged before it runs, the construction for its prepared envelope. Driver-owned TLS,
+client and pool allocations retain their driver contract. The shared client owns the file
+through its last clone. The final drop releases it for an ordinary blocking deletion through the
+executor. The connector registers the cleanup before writing the file, so a failed or cancelled
+open also gives it back to the executor. Terminal node teardown waits for these cleanups after
+stopping the graph tasks and before closing the executor.
 The generated path and combined contents
 are not added to stored client configuration. Uploaded resources keep their own storage contract.
 `sentry-prepared-envelopes` checks complete event preservation, defaults, framing and attempt
@@ -4569,8 +4569,10 @@ scheduled, so a capped hint reads shorter there.
   TLS files the driver's constructor cannot use, fail the open as
   `EmitterOpenError::InvalidConfiguration`, which the host does not try again. A failure to write
   the identity file, to run on the executor or to have the `ping` answered fails it beneath
-  `EmitterOpenError::Initialize`, which the host retries on the emitter's `RETRY POLICY`. The
-  client keeps the identity file for as long as any handle of it lives.
+  `EmitterOpenError::Initialize`, which the host retries on the emitter's `RETRY POLICY`. A
+  ping that reaches an authentication or authorization refusal instead fails beneath
+  `EmitterOpenError::DestinationMisconfigured`. The client keeps the identity file for as long
+  as any handle of it lives.
 
   The emitter's `open` takes the lease from its handle, and an emitter whose host leased it no
   client fails beneath `EmitterOpenError::Initialize`, naming the lease. It reads the client's
@@ -4578,15 +4580,15 @@ scheduled, so a capped hint reads shorter there.
   refusing either as `InvalidConfiguration`. It makes no lookup and no connection. The emitter
   keeps its lease for as long as it lives and holds no connection of its own: the driver checks one
   out of the shared client's pools for each command, and opens and replaces connections itself. It
-  therefore keeps the contract's defaults for `resume`, `suspend`, `close`, `needs_resume` and
-  `verify_entity`: it is ready as soon as it opens, a deployment it cannot reach shows as failed
-  writes, and a failed write leaves it ready for the next. `finish` answers that it holds nothing,
-  because MongoDB answers every write before its publish returns.
+  therefore keeps the contract's defaults for `resume`, `suspend`, `close` and `needs_resume`.
+  `verify_entity` checks the configured name among the collections visible to the client.
+  An empty answer or command code 26 reports the missing collection by name. A refused lookup
+  is a misconfiguration. An unanswered lookup remains transient. A successful lookup is retained
+  until a write answers with command code 26, which invalidates it before the next attempt.
+  `finish` answers that it holds nothing, because each publish awaits the driver's write result.
 
-  A write maps each carrier's columns to BSON once, then looks the collection up by name in the
-  client's database, among the collections the client's user is authorized for. A lookup that
-  finds nothing fails the write beneath `EmitterWriteError::Publish` and leaves every row
-  unresolved. The write encodes each row's document in `VALUES` order and rejects alone a row with
+  A write maps each carrier's columns to BSON once and goes directly to MongoDB. It encodes each
+  row's document in `VALUES` order and rejects alone a row with
   a value BSON cannot hold or a document above MongoDB's 16 MiB document limit, while field names
   no BSON document can hold fail the whole write beneath `EmitterWriteError::Misconfigured`. It
   divides the documents into unordered inserts, or under `ON CONFLICT` into unordered bulk writes
@@ -4597,28 +4599,21 @@ scheduled, so a capped hint reads shorter there.
   emitter publishes its wait through the lease, as the pooled-client service describes. MongoDB
   answers for every document of an unordered write, even one that failed: a document it applied
   is delivered, one it refused with code 121, 10334 or 11000 is rejected, and every other one stays
-  unresolved, whether or not the write's write concern failed. A write that leaves a document
-  unresolved, whose write concern failed or that got no answer fails beneath
-  `EmitterWriteError::Publish`, naming the server's code where it gave one, and the publish sends
-  none of its remaining commands. The connector sends nothing again itself: the driver may send a
-  command again, as the entity's driver limits declare, and the host's retry policy sends what a
-  write left unresolved.
+  unresolved, whether or not the write's write concern failed. Command codes 13, 18 and 26
+  fail the request as misconfigured. A write-concern, topology or network failure stays transient.
+  The report retains the typed transport cause and the external code where the server gave one.
+  A failed request stops the rest of the publish. The driver may send a command again as the
+  entity's driver limits declare, and the host's retry policy sends what a write left unresolved.
 
   The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
   `BATCH` with no protocol maximum, no headers, a `VALUES` body of BSON values, the `COLLECTION`
   locator with its name rule and the optional `ON CONFLICT` choices, MongoDB's decimal error codes
-  as its external codes with no outcomes of its own, one buffer, the pool's connections, bounded by
+  with their declared outcomes, one buffer, the pool's connections, bounded by
   `POOL SIZE MAX`, and three waits: a connection's name resolution, TCP and TLS, which the driver's
   `connectTimeoutMS` ends, server selection, which its `serverSelectionTimeoutMS` ends, and the
-  handshake, a pool wait, the collection lookup and a write, which nothing ends. Where it still
-  departs from the contract: a write looks its collection up itself rather than through
-  `verify_entity` after a ready resume, and a missing collection fails that write with a printable
-  reason rather than the typed `MissingExternalEntity` that would name the collection, so the host
-  shows it as a transient error and retries it on the ordinary backoff. Because the lookup and the
-  write are separate commands, a collection dropped between them is created again by the write, as
-  MongoDB creates a missing collection on its first insert. The client's last handle deletes its
-  identity file with a synchronous file deletion on the asynchronous task that lets it go, rather
-  than through the [node's bounded executor](#blocking-work-and-the-nodes-executor).
+  handshake, a pool wait, collection verification and a write, which have no overall command
+  deadline. MongoDB can recreate a collection dropped after verification when it accepts an insert
+  or upsert.
   [MongoDB emission](./emitters.md#mongodb) defines the public behavior.
 - **Redis Pub/Sub.** `REDIS PUBSUB` is an ingestor and an emitter in one crate. They share the owner
   that opens every connection of a client, which [DNS for Redis](#dns-for-redis) describes, and no
@@ -4974,7 +4969,7 @@ scheduled, so a capped hint reads shorter there.
   group, and its quiesce modes that what it reads while paused passes through the quiesce control.
   The start plan carries the signaling protocol its client names as the decision layer planned it,
   and the composition path hands the connector what that plan compiled to. While the host holds its
-  loop, such as while a frame waits for the node's extension workers, the ingestor's hold hook keeps
+  loop, such as while a frame waits for a data-path permit, the ingestor's hold hook keeps
   reading so it answers the peer's pings, parking the first data frame it reads for its next read.
   The ingestor's position carries no external acknowledgement, and its acknowledge and reject operations are
   no-ops; reconnection supplies no durable replay guarantee. The host owns graph intake, routing,
@@ -5131,7 +5126,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `SQS QUEUE` | The ingestor and emitter resolve the configured queue name to its URL. | `sqs:GetQueueUrl` on the queue. [Amazon SQS permissions](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-api-permissions-reference.html) |
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
-| `MONGODB COLLECTION` | No separate check: every write first asks for the authorized collection with the configured name, and a write that finds none fails before it sends a document. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
+| `MONGODB COLLECTION` | The emitter checks for the authorized collection at startup and checks again if a write answers with `NamespaceNotFound`. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
 | `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
@@ -5181,10 +5176,10 @@ resolving labels or looking up a shared registry while recording a payload outco
 Broker read results and scheduled polls are observed once through the host's typed
 `IngestorReadOutcome`. The host counts returned raw payloads and bytes before decoding and only
 times paced polls; internal buffer replay is not another transport read. Neither observation
-changes delivery, cancellation, acknowledgement, error reporting or retry policy. An
-extension-worker unfolding refusal is counted only for an endpoint request the node could not
-unfold at all, because it is stopping or the unfolding needs a charge larger than its whole memory
-class; every other payload, endpoint bodies included, waits for a place, which is not a refusal.
+changes delivery, cancellation, acknowledgement, error reporting or retry policy. An unfolding
+refusal is counted only for an endpoint request the node could not unfold at all, because it is
+stopping or the unfolding needs a charge larger than its whole memory class; every other payload,
+endpoint bodies included, waits for a data-path permit, which is not a refusal.
 The request path records each endpoint request or frame
 once for every ingestor bound to its route, through retained children of that ingestor's unit,
 from the typed outcome that ingestor reached. A route that refuses a request before reading it

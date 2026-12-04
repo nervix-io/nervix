@@ -361,7 +361,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          in-flight commit until the native call ends. Native subscribe, assign, pause, resume and \
          unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.",
         "While the host holds the loop, during a read allowance hold or while a payload waits for \
-         the node's extension workers, a consumer-group ingestor services its group from half of \
+         a data-path permit, a consumer-group ingestor services its group from half of \
          max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes \
          a waiting reader: it pauses fetching and polls through the same control turn. Each job \
          polls once. The driver can discard its own prefetched copies; the next admitted read \

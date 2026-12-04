@@ -59,14 +59,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            credentials_cpu_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
             data_cpu_workers: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.between(1..=8))
@@ -75,7 +67,7 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            extension_cpu_workers: if self.entropy.flag() {
+            bulk_cpu_workers: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.between(1..=8))
                         .verified("generated small counts fit usize"),
@@ -83,7 +75,15 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            bulk_cpu_workers: if self.entropy.flag() {
+            data_path_permits: if self.entropy.flag() {
+                std::num::NonZeroUsize::new(
+                    usize::try_from(self.entropy.boundary_biased(1..=1024))
+                        .verified("the generated data-path permit count fits usize"),
+                )
+            } else {
+                None
+            },
+            password_permits: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.between(1..=8))
                         .verified("generated small counts fit usize"),
@@ -827,22 +827,32 @@ fn assert_blocking_capacity(
         None,
     )
     .assured("the CPU count and connector limit fit the execution settings");
+    let config = execution.config();
     let profile = RuntimeThreadSettings::resolve(
         RuntimeThreadOverrides::default(),
         Some(cpus),
-        execution.config().workers,
+        config.workers,
+        config.permits,
         explicit,
         None,
     )
     .assured("this thread total and the default stack are addressable on supported hosts");
     let blocking = profile.blocking_capacity();
     let cpu_places = usize::try_from(cpus.get()).assured("the generated CPU count fits usize");
+    // The worker classes divide the CPU count, the data-path semaphore has one permit for each
+    // CPU and the password semaphore one, and the consensus lane has one place of its own.
+    let class_and_permit_places = cpu_places
+        .checked_mul(2)
+        .assured("a generated CPU count of at most 1,024 doubles within usize");
+    let protected = class_and_permit_places
+        .checked_add(2)
+        .assured("two places more than twice 1,024 fit usize");
     let permits = blocking.connector_permits().value().get();
     let threads = blocking.threads().get();
     assert_eq!(
         permits,
         explicit.map_or(threads / 2, std::num::NonZeroUsize::get)
     );
-    assert_eq!(threads / 2, 256.max(cpu_places + 3).max(permits));
-    assert!(threads - permits - cpu_places >= 3);
+    assert_eq!(threads / 2, 256.max(protected + 2).max(permits));
+    assert!(threads - permits - protected >= 2);
 }

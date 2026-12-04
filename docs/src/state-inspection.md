@@ -340,7 +340,7 @@ required `nervix_describe_state` export, which writes a `StateDescription`: name
 schema and one Arrow IPC batch. For each branch entry a WASM read returns, the branch's owner
 creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
 restores the branch's committed checkpoint, asks for the description and discards the instance.
-The render runs on the node's extension workers, under the processor's `MAX FUEL`, `MAX MEMORY` and
+The render runs behind the node's data-path semaphore, under the processor's `MAX FUEL`, `MAX MEMORY` and
 `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline. It never runs on the
 live instance, so it cannot change, delay or fail the branch, and the description lags the live
 instance by at most the callback in progress.

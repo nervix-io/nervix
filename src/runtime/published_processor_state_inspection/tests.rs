@@ -11,10 +11,13 @@ use arrow_array::{
     types::{TimestampNanosecondType, UInt64Type},
 };
 use arrow_schema::{DataType, Field};
-use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor};
+use nervix_execution::{
+    ADMISSION_TOKEN_BYTES, ExecutionConfig, Executor, MemoryBudgets, OperationLimits,
+};
 use nervix_models::ParseAsType;
+use ubyte::ByteUnit;
 
-use super::*;
+use super::{capture::open_sealed_window, *};
 use crate::{
     runtime::{
         DeduplicatorKey, WindowProcessorState, test_schema, window_plan,
@@ -383,6 +386,74 @@ async fn a_read_of_several_sealed_windows_runs_again_within_the_share_they_need_
         executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
         0
     );
+}
+
+/// A page waits for the room a sealed window needs, within a larger share if its own lacks it. Only
+/// a window the whole class could not hold is an answer of its own, and the page has it at once.
+#[nervix_primitives::test]
+async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never_hold_it() {
+    let (plan, snapshot, input) = large_window(8, 16 * 1024);
+    let sealed = encode_window_processor_snapshot(&snapshot, 9, &Executor::default())
+        .await
+        .expect("current native window encodes");
+    let generation = StdArc::new(Generation {
+        revision: 9,
+        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
+    });
+    let arguments = WindowArgumentColumns::snapshot_schema(&plan);
+    let schemas = WindowSnapshotSchemas {
+        input: &input,
+        arguments: &arguments,
+    };
+    let executor = Executor::default();
+    let opened = open_sealed_window(&executor, generation.clone(), schemas)
+        .await
+        .expect("the default class holds the window");
+    let kept = executor.memory(MemoryClass::StateRead).reserved_bytes;
+    drop(opened);
+
+    for (capacity, too_large) in [(kept, false), (kept - 1, true)] {
+        let executor = Executor::new(ExecutionConfig {
+            budgets: MemoryBudgets {
+                state_read: ByteUnit::Byte(capacity),
+                ..MemoryBudgets::default()
+            },
+            limits: OperationLimits {
+                relay_encoded_bytes: ByteUnit::Kibibyte(1),
+                relay_decoded_bytes: ByteUnit::Kibibyte(1),
+                relay_scratch_bytes: ByteUnit::Kibibyte(1),
+                ..OperationLimits::default()
+            },
+            ..ExecutionConfig::default()
+        })
+        .expect("a state-read class above two small relay operations is valid");
+        let generation = &generation;
+        let opened = executor
+            .within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
+                state_read
+                    .within_allowance(MemoryClass::RestoreMetadata, 0, |share| async move {
+                        open_sealed_window(&share, generation.clone(), schemas).await
+                    })
+                    .await
+                    .expect("the class holds the window's metadata")
+            })
+            .await
+            .expect("no share larger than the class is asked for");
+        match opened {
+            Ok(window) => {
+                assert!(
+                    !too_large,
+                    "a class of {capacity} bytes opened a window that keeps {kept}"
+                );
+                drop(window);
+            }
+            Err(failure) => assert!(
+                too_large && matches!(failure.current_context(), ProcessorStatePageError::TooLarge),
+                "a class of {capacity} bytes and a window that keeps {kept}: {failure:?}"
+            ),
+        }
+        assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+    }
 }
 
 /// A live window of `rows` retained inputs, each carrying its own `payload` bytes.

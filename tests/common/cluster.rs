@@ -432,9 +432,16 @@ pub(crate) async fn sample_peak_observability_metric(
 }
 
 /// The label names an interconnection series may carry. Every dimension here is a closed set of
-/// values fixed at compile time, so no branch key, peer identity or operation id can widen one.
-const BOUNDED_INTERCONNECTION_LABELS: &[&str] =
-    &["class", "direction", "reason", "outcome", "operation"];
+/// values fixed at compile time, so no branch key, peer identity or operation id can widen one;
+/// `semaphore` names one of the executor's CPU semaphores, `data_path` or `password`.
+const BOUNDED_INTERCONNECTION_LABELS: &[&str] = &[
+    "class",
+    "direction",
+    "reason",
+    "outcome",
+    "operation",
+    "semaphore",
+];
 
 /// The metric name prefixes the interconnection qualification owns.
 const INTERCONNECTION_METRIC_PREFIXES: &[&str] = &[

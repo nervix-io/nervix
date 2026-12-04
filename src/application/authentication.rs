@@ -27,7 +27,7 @@ use hyper::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::UserRecord;
-use nervix_execution::{AdmissionError, CpuClass, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{AdmissionError, CpuSemaphore, ExecutionError, Executor, MemoryClass};
 use nervix_models::{CreateStatement, CreateUser, PasswordCost, PasswordCredential, UserName};
 use thiserror::Error;
 use tonic::{Status, metadata::MetadataMap};
@@ -218,7 +218,7 @@ impl GrpcAuthenticationError {
     }
 }
 
-/// Derive a credential on the isolated credentials worker, under the fixed workspace charge.
+/// Derive a credential behind the password semaphore, under the fixed workspace charge.
 async fn hash_password(
     executor: &Executor,
     password: String,
@@ -232,8 +232,8 @@ async fn hash_password(
         .await
         .map_err(PasswordHashError::from_admission)?;
     let hashed = executor
-        .run_cpu(
-            CpuClass::Credentials,
+        .run_behind(
+            CpuSemaphore::Password,
             reservation,
             move |_charge, cancellation| {
                 cancellation
@@ -328,8 +328,8 @@ async fn verify_password(
         .await
         .map_err(PasswordHashError::from_admission)?;
     let verified = executor
-        .run_cpu(
-            CpuClass::Credentials,
+        .run_behind(
+            CpuSemaphore::Password,
             reservation,
             move |_charge, cancellation| {
                 cancellation
@@ -402,8 +402,8 @@ impl SessionServiceImpl {
     /// Whether `credentials` name a user and that user's password.
     ///
     /// Every name receives the common bounded verification workload captured with its user
-    /// publication. Unknown and invalid names use the same credentials worker and memory charge
-    /// as known names; lower-cost credentials receive padding to that captured work count.
+    /// publication. Unknown and invalid names use the same password semaphore and memory charge as
+    /// known names; lower-cost credentials receive padding to that captured work count.
     async fn authenticate_basic_credentials(
         &self,
         credentials: &BasicAuthCredentials,
@@ -600,7 +600,7 @@ mod tests {
         application::test_fixtures::{
             TestService, build_test_service, build_test_service_with_executor,
         },
-        runtime::{FilledCpuClass, single_worker_executor},
+        runtime::{FilledCpuPlace, single_worker_executor},
     };
 
     #[cfg(feature = "testing")]
@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn passwords_are_hashed_and_verified_on_the_credentials_worker() {
+    async fn passwords_are_hashed_and_verified_behind_the_password_semaphore() {
         let executor = Executor::new(ExecutionConfig {
             budgets: MemoryBudgets {
                 credentials: ByteUnit::Byte(64),
@@ -765,24 +765,25 @@ mod tests {
             PasswordCost::try_from(210000).assured("the test cost is within its definition"),
         )
         .await
-        .expect("the credentials worker hashes the password");
+        .expect("the password semaphore admits the hash");
         let matched =
             verify_password_credential(&executor, password_credential, "secret".to_string())
                 .await
-                .expect("the credentials worker verifies the password");
+                .expect("the password semaphore admits the verification");
 
         assert!(matched);
         let snapshot = executor.snapshot();
-        assert_eq!(snapshot.credentials_cpu.admitted, 2);
-        assert_eq!(snapshot.credentials_cpu.completed, 2);
+        let password = snapshot.semaphore(CpuSemaphore::Password);
+        assert_eq!(password.admitted, 2);
+        assert_eq!(password.completed, 2);
         assert_eq!(snapshot.credentials_memory.granted, 2);
         assert_eq!(snapshot.credentials_memory.reserved_bytes, 0);
         assert_eq!(snapshot.bulk_cpu.admitted, 0);
     }
 
-    /// A node whose credentials worker is busy holds a verification back and judges nothing while
-    /// it waits: no attempt is paced, an abandoned verification is no attempt at all, and the
-    /// credentials are accepted once a worker frees.
+    /// A node whose password permit is held holds a verification back and judges nothing while it
+    /// waits: no attempt is paced, an abandoned verification is no attempt at all, and the
+    /// credentials are accepted once the permit frees.
     #[nervix_primitives::test]
     async fn a_node_without_room_to_verify_credentials_waits_without_judging_them() {
         let executor = single_worker_executor();
@@ -811,7 +812,7 @@ mod tests {
             password: "busy-secret".to_string(),
         };
 
-        let filled = FilledCpuClass::fill(&executor, CpuClass::Credentials).await;
+        let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::Password).await;
         let mut waiting = std::pin::pin!(service.authenticate_basic_credentials(&credentials));
         assert!(
             nervix_primitives::time::timeout(
@@ -820,7 +821,7 @@ mod tests {
             )
             .await
             .is_err(),
-            "a full credentials class holds the verification back instead of refusing it"
+            "a held password permit holds the verification back instead of refusing it"
         );
         // Nothing judged the credentials, so the user is not paced as after a failed attempt.
         assert!(service.inner.authentication_pacing.is_empty().await);
@@ -835,7 +836,7 @@ mod tests {
                 nervix_primitives::time::timeout(std::time::Duration::from_millis(200), abandoned)
                     .await
                     .is_err(),
-                "a name that names no user waits for the worker too"
+                "a name that names no user waits for the permit too"
             );
         }
         assert!(
@@ -854,7 +855,7 @@ mod tests {
     /// The credentials work an executor has done.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct CredentialsWork {
-        /// Jobs the credentials worker admitted.
+        /// Jobs the password semaphore admitted.
         jobs: u64,
         /// Charges the credentials memory granted.
         charges: u64,
@@ -864,7 +865,7 @@ mod tests {
         fn of(executor: &Executor) -> Self {
             let snapshot = executor.snapshot();
             Self {
-                jobs: snapshot.credentials_cpu.admitted,
+                jobs: snapshot.semaphore(CpuSemaphore::Password).admitted,
                 charges: snapshot.credentials_memory.granted,
             }
         }
