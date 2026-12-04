@@ -139,6 +139,21 @@ async fn then_session_is_released(world: &mut ScenarioWorld, client_id: String) 
     );
 }
 
+#[given(expr = "the MQTT broker keeps an empty persistent session for client {string}")]
+async fn given_empty_persistent_session(world: &mut ScenarioWorld, client_id: String) {
+    let client_id = expand_placeholders(world, &client_id);
+    // The first probe opens a persistent session without subscribing. The second confirms
+    // that the broker kept it after the connection ended.
+    assert!(
+        !session_present(world, &client_id).await,
+        "the first probe must create MQTT session '{client_id}'"
+    );
+    assert!(
+        session_present(world, &client_id).await,
+        "the broker must retain MQTT session '{client_id}' without a subscription"
+    );
+}
+
 #[then(expr = "MQTT ingestors in domains {string} and {string} both deliver their input")]
 async fn then_both_domains_deliver(world: &mut ScenarioWorld, first: String, second: String) {
     struct DomainSubscription {

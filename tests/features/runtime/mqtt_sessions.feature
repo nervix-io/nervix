@@ -202,6 +202,34 @@ Feature: MQTT sessions belong to their declared ingestor
       | 3            |
 
   @mqtt_session_ownership
+  Scenario Outline: An MQTT ingestor subscribes before reporting ready when the broker kept an empty session
+    Given MQTT is running
+    And the MQTT broker keeps an empty persistent session for client "empty_{{test_id}}"
+    And a <cluster_size> node nervix cluster is started
+    And an MQTT session ingestor named "events" runs with client id "empty_{{test_id}}"
+    When these Plexus statements are executed
+      """
+      CREATE SUBSCRIPTION session_output TO output;
+      """
+    Then within "60s" DESCRIBE INGESTOR "events" on the leader node contains
+      """
+      ready: true
+      """
+    When MQTT QoS 1 message is published directly to broker topic "session_{{test_id}}"
+      """
+      {"user_id":94}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":94
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @mqtt_session_ownership
   Scenario Outline: A domain rebuilt with an altered MQTT topic applies while the broker cannot clean its shared session, and the replacement retires it before it subscribes
     Given MQTT is running
     And a stallable MQTT endpoint is configured
