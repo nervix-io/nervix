@@ -34,7 +34,7 @@ Feature: Kafka read failures
       """
     Then within "20s" DESCRIBE INGESTOR "fetch_ingestor" on the leader node contains
       """
-      transient error: Message consumption error: MessageSizeTooLarge (Broker: Message size too large)
+      transient error: MessageSizeTooLarge (Broker: Message size too large)
       """
     And within "10s" the relay subscription receives a payload
       """
