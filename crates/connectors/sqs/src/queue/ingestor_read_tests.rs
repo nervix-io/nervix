@@ -7,7 +7,9 @@
 
 use std::{future::Future, net::Ipv4Addr, pin::pin, time::Duration};
 
-use aws_sdk_sqs::types::Message as SqsMessage;
+use aws_sdk_sqs::{
+    error::SdkError, operation::receive_message::ReceiveMessageError, types::Message as SqsMessage,
+};
 use nervix_connector::{
     BrokerIngestorConnector as _, IngestorBatch, IngestorConnector as _, IngestorError,
     IngestorHost, IngestorMessage as _, IngestorReadCancellation,
@@ -284,7 +286,9 @@ async fn a_cancelled_read_waits_for_a_receive_the_service_does_not_answer_only_u
     );
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: SQS }
+        &IngestorError::Read {
+            connector: SQS.keyword()
+        }
     );
     assert!(
         matches!(
@@ -316,7 +320,9 @@ async fn a_receive_that_cannot_reach_the_service_fails_the_read() {
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: SQS }
+        &IngestorError::Read {
+            connector: SQS.keyword()
+        }
     );
     assert!(
         matches!(
@@ -325,6 +331,11 @@ async fn a_receive_that_cannot_reach_the_service_fails_the_read() {
         ),
         "{report:?}"
     );
+    assert!(matches!(
+        report.downcast_ref::<SdkError<ReceiveMessageError>>(),
+        Some(SdkError::DispatchFailure(_))
+    ));
+    assert!(format!("{report:?}").contains("SQS ReceiveMessage failed: dispatch failure"));
 }
 
 #[nervix_primitives::test]
@@ -371,7 +382,9 @@ async fn a_receive_the_service_never_answers_ends_within_timeout_ms_after_its_lo
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: SQS }
+        &IngestorError::Read {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report
@@ -466,7 +479,9 @@ async fn a_delete_the_service_never_answers_ends_within_timeout_ms() {
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Acknowledge { connector: SQS }
+        &IngestorError::Acknowledge {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report
@@ -499,7 +514,9 @@ async fn a_batch_delete_the_service_never_answers_ends_within_timeout_ms() {
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Acknowledge { connector: SQS }
+        &IngestorError::Acknowledge {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report
@@ -533,7 +550,9 @@ async fn a_visibility_change_the_service_never_answers_ends_within_timeout_ms() 
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Reject { connector: SQS }
+        &IngestorError::Reject {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report
@@ -575,7 +594,9 @@ async fn a_receive_the_service_denies_fails_the_read_as_misconfigured_and_keeps_
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Misconfigured { connector: SQS }
+        &IngestorError::Misconfigured {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<SqsAnswer>().map(ToString::to_string),
@@ -605,7 +626,9 @@ async fn a_receive_the_service_holds_back_fails_the_read_for_a_retry_and_keeps_t
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: SQS },
+        &IngestorError::Read {
+            connector: SQS.keyword()
+        },
         "the host retries the read on its ordinary schedule"
     );
     assert_eq!(
@@ -637,7 +660,9 @@ async fn a_receive_from_a_queue_the_service_does_not_have_leaves_the_ingestor_to
 
     assert_eq!(
         report.current_context(),
-        &IngestorError::Misconfigured { connector: SQS }
+        &IngestorError::Misconfigured {
+            connector: SQS.keyword()
+        }
     );
     assert!(
         ingestor.needs_resume(),

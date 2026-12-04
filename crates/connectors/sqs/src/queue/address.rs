@@ -37,17 +37,20 @@
 
 use error_stack::Report;
 use nervix_connector::{EntityVerificationError, EntityVerificationResult, MissingExternalEntity};
-use nervix_models::{ConnectorKind, ExternalOutcomeDeclaration};
+use nervix_models::ExternalOutcomeDeclaration;
 use thiserror::Error;
 
-use crate::queue::connection::{SqsRequest, SqsServiceClient};
+use crate::queue::{
+    SQS,
+    connection::{SqsRequest, SqsServiceClient},
+};
 
 /// What a verification of an SQS queue names the entity it looked for.
 pub(crate) const SQS_QUEUE: &str = "SQS queue";
 
 /// The service answered a lookup without the URL the queue is addressed by.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{connector} queue '{queue}' has no URL", connector = ConnectorKind::Sqs)]
+#[error("{} queue '{queue}' has no URL", SQS)]
 pub(crate) struct MissingSqsQueueUrl {
     queue: String,
 }
@@ -113,7 +116,7 @@ impl QueueAddress {
         let response = match answered {
             Ok(response) => response,
             Err(error) => {
-                let failure = client.failed(SqsRequest::QueueLookup, &error);
+                let failure = client.failed(SqsRequest::QueueLookup, error);
                 let entity = MissingExternalEntity {
                     kind: SQS_QUEUE,
                     name: queue.to_owned(),
