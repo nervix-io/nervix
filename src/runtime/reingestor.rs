@@ -169,9 +169,9 @@ pub(super) enum ReingestorFilter {
 /// A reingestor task's side of the drop that destroys its reingestor.
 ///
 /// The drop reaches the task as a value on the reingestor's discard signal. A forwarder turns that
-/// value into `requested`, the token every wait of the task's work ends at: a wait for a worker or
-/// for memory, for room in a route's entry point or in an error relay, or for required
-/// materialized state. A wait the drop ends releases as done what the work still holds and counts
+/// value into `requested`, the token every wait of the task's work ends at: a wait for a worker, a
+/// data-path permit or memory, for room in a route's entry point or in an error relay, or for
+/// required materialized state. A wait the drop ends releases as done what the work still holds and counts
 /// it in `released`, which the task answers once its work has stopped.
 pub(super) struct ReingestorDrop {
     requested: CancellationToken,
@@ -1399,8 +1399,8 @@ impl Runtime {
     /// error it reports under `operation`, and returns the messages that pass it.
     ///
     /// The predicate's program borrows the batch and resolves none of its shares while it waits
-    /// for a worker or for memory, so a drop that ends the wait finds the batch whole and
-    /// releases it as done.
+    /// for a worker, a data-path permit or memory, so a drop that ends the wait finds the batch
+    /// whole and releases it as done.
     pub(super) async fn filter_reingestor_batch(
         &self,
         context: ReingestorDispatchContext<'_>,

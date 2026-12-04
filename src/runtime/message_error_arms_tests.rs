@@ -644,7 +644,7 @@ async fn a_drop_ends_an_arms_condition_waiting_for_a_data_worker_and_releases_it
         runtime,
         crate::runtime::test_fixtures::offloaded_vm_settings(),
     );
-    let filled = crate::runtime::test_fixtures::FilledCpuClass::fill(
+    let filled = crate::runtime::test_fixtures::FilledCpuPlace::fill(
         &executor,
         nervix_execution::CpuClass::Data,
     )
@@ -681,7 +681,7 @@ async fn a_drop_ends_an_arms_send_and_releases_every_share_it_split_its_row_into
         runtime,
         crate::runtime::test_fixtures::offloaded_vm_settings(),
     );
-    let filled = crate::runtime::test_fixtures::FilledCpuClass::fill(
+    let filled = crate::runtime::test_fixtures::FilledCpuPlace::fill(
         &executor,
         nervix_execution::CpuClass::Data,
     )

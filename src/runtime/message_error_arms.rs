@@ -138,8 +138,8 @@ impl Runtime {
         self.handle_failed_row(handling, dropped)
     }
 
-    /// Counts the error of one row and offers it to the arms of its route, whose waits end as
-    /// `node_drop` decides.
+    /// Offers the error of one row to the arms of its route, whose waits end as `node_drop`
+    /// decides.
     async fn handle_failed_row<D: ArmDrop>(
         &self,
         handling: MessageErrorHandling<'_>,
@@ -174,6 +174,7 @@ impl Runtime {
                 materialized_state: &materialized_state,
                 ingest_metadata: ingest_metadata.as_ref(),
             },
+            node_drop,
         )
         .await
     }
@@ -201,17 +202,19 @@ impl Runtime {
             },
             error,
             remains,
+            NoDrop,
         )
         .await
     }
 
-    async fn handle_raised_message_error(
+    async fn handle_raised_message_error<D: ArmDrop>(
         &self,
         source: MessageErrorSourceContext<'_>,
         arms: Option<ErrorArmsSite>,
         input: MessageErrorProgramInput<'_>,
         error: RaisedMessageError,
         remains: MessageErrorRemains<'_>,
+        node_drop: D,
     ) -> MessageErrorOutcome {
         let MessageErrorSourceContext {
             routing,
@@ -267,7 +270,7 @@ impl Runtime {
                         // The condition resolves nothing of the row, so a drop that ends its wait
                         // finds the row whole. The program waits on the heap, as `ArmDrop` says.
                         let Some(held) = dropped.run_until_cancelled(Box::pin(holds)).await else {
-                            return release_dropped_row([&failed.message.acks]);
+                            return release_dropped_row([failed.input.acks]);
                         };
                         held
                     }

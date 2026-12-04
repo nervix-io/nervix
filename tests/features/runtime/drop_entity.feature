@@ -502,7 +502,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       [{"tenant":"acme","id":"1"},{"tenant":"globex","id":"2"}]
       """
     Then processor "reingestor" "regroup" has accepted its paused input
-    When accepted-work CPU class "data" is full on every node
+    When accepted-work CPU place "data" is full on every node
     And processor "reingestor" "regroup" first polls its paused input
     And processor "reingestor" "regroup" resumes its paused input
     # The batch waits for a data worker, so the source's acknowledgement waits with it.
@@ -525,7 +525,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     And within "15s" Kafka consumer group "drop_waiting_group_{{test_id}}" next offset for topic "drop_waiting_{{test_id}}" partition 0 is "at least 1"
     # The waiting batch is destroyed, not finished once the class frees: the subscription receives
     # neither message.
-    When accepted-work CPU classes are released on every node
+    When accepted-work CPU places are released on every node
     Then the relay subscription does not receive a payload within "3s"
 
     Examples:

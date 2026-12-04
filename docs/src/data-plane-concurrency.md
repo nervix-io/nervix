@@ -986,9 +986,9 @@ tasks. So does data work in that loop, such as a batch dispatched to a branch wh
 which waits for capacity as backpressure.
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
-worker or for memory while its input predicates and its routes' programs run, for room in a route's
-entry point, for an error relay while one of its routes' error arms runs, and for required
-materialized state, and every one of those waits ends at the drop. A step that waits resolves none
+worker, a data-path permit or memory while its input predicates and its routes' programs run, for
+room in a route's entry point, for an error relay while one of its routes' error arms runs, and for
+required materialized state, and every one of those waits ends at the drop. A step that waits resolves none
 of the batch's acknowledgement shares before it ends, and a hand-over to an entry point reserves its
 place before it sends the batch, so the drop finds exactly what the batch still holds and releases
 it as done. It counts each message once while the batch is whole, and each route's share of a

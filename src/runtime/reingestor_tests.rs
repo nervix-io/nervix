@@ -321,7 +321,7 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
     let (signal, drops) = watch::channel(None);
     let (answer, _answers) = mpsc::channel(1);
     let mut reingestor_drop = ReingestorDrop::watching(drops);
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let remote_ack_timing = SharedRemoteAckTiming::default();
     let materialized_values = HashMap::default();
     let filtered = {
@@ -1156,7 +1156,7 @@ async fn a_drop_ends_a_batch_waiting_for_a_data_worker_and_releases_each_message
         flush: FlushPolicy::Immediate,
         ..BufferingReingestorSetup::default()
     });
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let completion = reingestor.deliver_rows(&[1, 2, 3]).await;
     // The filler's queued job and the route program's.
     wait_until_data_jobs_wait(&executor, 2).await;
@@ -1680,7 +1680,7 @@ mod drop_shuttle {
             shuttle::future::block_on(async {
                 let executor = single_worker_executor();
                 let filled =
-                    FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+                    FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
                 let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
                     runtime: Runtime::with_environment(
                         RuntimeEnvironment::transient(executor.clone()),
