@@ -779,7 +779,7 @@ the application refuses admission. Completion, background recovery and follower 
 application do not record those events.
 
 Subscription generations also retain the node's executor and pass it directly to predicate
-evaluation. Executor admission continues to own worker and memory bounds for extension calls.
+evaluation. Executor admission continues to own permit and memory bounds for extension calls.
 The admission benchmark also constructs the current emitter context, resolving its routing,
 metrics mark, status publication and confirmation counter before the timed encoding runs.
 
@@ -3546,8 +3546,8 @@ lifecycle and branch checkpoint announcements with the replica's lifecycle handl
 replica task takes them under the same lock.
 
 Every inferencer owns its native session exclusively in the branch task, with no lock.
-Each admitted batch awaits extension-class executor jobs that the session moves into and comes back
-from, even when the model refuses a message; a job that panics loses the session, and the branch
+Each admitted batch awaits executor jobs behind the data-path semaphore that the session moves into
+and comes back from, even when the model refuses a message; a job that panics loses the session, and the branch
 loads it again for its next batch. The previous tensor generation remains installed until all
 successor state and public output tensors of a message validate; successor tensors move from ONNX
 output handles into the next generation without Arrow decoding. Route timers dispatch the already

@@ -785,8 +785,8 @@ impl RuntimeIngestorHost {
         messages: Vec<IngestorIntakeMessage<'_>>,
         maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
-        // The decision the batch is taken in under. A batch that waits for the node's extension
-        // workers is decided again once a newer one arrives.
+        // The decision the batch is taken in under. A batch that waits for a permit of the node's
+        // data-path semaphore is decided again once a newer one arrives.
         let decided = self.quiesce.observation();
         if self.intake.quiesced.is_decided() && decided.is_quiesced() {
             return self.retain_unacknowledged(messages, maintenance).await;
@@ -1449,9 +1449,9 @@ impl RuntimeIngestorHost {
         payloads.decoded
     }
 
-    /// Records that the ingestor stopped while a payload it took waited for the node's extension
-    /// workers. The payload never entered its ingest group, and its positions stay unconfirmed, so
-    /// a transport that keeps them presents it again.
+    /// Records that the ingestor stopped while a payload it took waited for a permit of the node's
+    /// data-path semaphore. The payload never entered its ingest group, and its positions stay
+    /// unconfirmed, so a transport that keeps them presents it again.
     fn report_stopped_delivery(&self) {
         debug!(
             domain = self.domain.as_str(),
@@ -1790,13 +1790,12 @@ impl RuntimeIngestorHost {
     /// Delivers the oldest payload this instance's quiesce buffer retained, and answers whether it
     /// delivered one.
     ///
-    /// Its sender gave the buffer ownership of a retained payload. Its unfolding waits for a place
-    /// on the node's extension
-    /// workers rather than being refused, and the payload stays retained, counted with its bytes,
-    /// until its messages are accepted into the ingest group. A shutdown or a new quiesce ends
-    /// that wait and leaves the payload at the front of the buffer, so it is delivered first when
-    /// the buffer drains again. A payload its codec refuses leaves the buffer as a decode
-    /// rejection.
+    /// Its sender gave the buffer ownership of a retained payload. Its unfolding waits for a permit
+    /// of the node's data-path semaphore rather than being refused, and the payload stays retained,
+    /// counted with its bytes, until its messages are accepted into the ingest group. A shutdown or
+    /// a new quiesce ends that wait and leaves the payload at the front of the buffer, so it is
+    /// delivered first when the buffer drains again. A payload its codec refuses leaves the buffer
+    /// as a decode rejection.
     #[cfg_attr(
         nervix_lint,
         nervix::context(

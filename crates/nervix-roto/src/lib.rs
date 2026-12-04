@@ -684,15 +684,15 @@ fn base_library() -> impl Registerable {
         }
 
         impl Val<BoolColumnBuilder> {
-            #[cfg_attr(nervix_lint, nervix::context(bounded, reason = "Roto callbacks share the builder required by the external value API", key = "one admitted UDF call column builder", bound = "one synchronous builder transition per callback; the extension executor bounds the admitted call"))]
+            #[cfg_attr(nervix_lint, nervix::context(bounded, reason = "Roto callbacks share the builder required by the external value API", key = "one admitted UDF call column builder", bound = "one synchronous builder transition per callback; the data-path semaphore bounds the admitted call"))]
             fn push(builder: Val<BoolColumnBuilder>, value: bool) {
                 builder.0.0.lock().push(Some(value));
             }
-            #[cfg_attr(nervix_lint, nervix::context(bounded, reason = "Roto callbacks share the builder required by the external value API", key = "one admitted UDF call column builder", bound = "one synchronous builder transition per callback; the extension executor bounds the admitted call"))]
+            #[cfg_attr(nervix_lint, nervix::context(bounded, reason = "Roto callbacks share the builder required by the external value API", key = "one admitted UDF call column builder", bound = "one synchronous builder transition per callback; the data-path semaphore bounds the admitted call"))]
             fn push_null(builder: Val<BoolColumnBuilder>) {
                 builder.0.0.lock().push(None);
             }
-            #[cfg_attr(nervix_lint, nervix::context(bounded, reason = "Roto callbacks share the builder required by the external value API", key = "one admitted UDF call column builder", bound = "one synchronous builder transition per callback; the extension executor bounds the admitted call"))]
+            #[cfg_attr(nervix_lint, nervix::context(bounded, reason = "Roto callbacks share the builder required by the external value API", key = "one admitted UDF call column builder", bound = "one synchronous builder transition per callback; the data-path semaphore bounds the admitted call"))]
             fn finish(builder: Val<BoolColumnBuilder>) -> Val<BoolColumn> {
                 let values = std::mem::take(
                     &mut *builder.0.0.lock()
