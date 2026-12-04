@@ -4457,7 +4457,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
-| External code (`error.external_code`) | Not offered: The emitter writes rows into data files it encodes itself, and the catalog answers a commit rather than a record; its failures reach the emitter as the Iceberg library's error kinds, not as the catalog's own codes. |
+| External code (`error.external_code`) | Iceberg REST, OAuth and object storage: HTTP status or named failure; for example `403` |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`503`: transient<br>`invalid_client`: misconfigured<br>`unauthorized_client`: misconfigured<br>`NamespaceNotFound`: misconfigured<br>`TableNotFound`: misconfigured<br>`LocationMismatch`: misconfigured<br>`IncompatibleSchema`: misconfigured<br>`CredentialInvalid`: misconfigured<br>`PermissionDenied`: misconfigured<br>`ConfigInvalid`: misconfigured<br>`CatalogCommitConflicts`: transient<br>`RateLimited`: transient<br>`Unexpected`: transient |
 | Buffers | records staged on disk until a commit: set by COMMIT EACH ... MAX SIZE; when full, holds back what fills it |
 | Network waits | catalog requests: unbounded<br>object-store metadata operations: stat, directory creation, rename and presign: `timeout_ms`; 1m when omitted<br>object-store reads, writes, lists, copies and deletes: `timeout_ms`; 10s when omitted |
 | Driver limits | None declared. |
@@ -4624,21 +4625,23 @@ The REST catalog is the authority for namespace and table metadata. Nervix does 
 
 #### Iceberg catalog namespace and table
 
-At open, the emitter loads the declared table from the REST catalog. Nervix creates neither the
-namespace nor the table: a catalog that holds no namespace of the declared name, or no table of the
-declared name in a namespace it holds, fails the open with the entity it lacks. A REST catalog
-answers the load of a table in a missing namespace exactly as it answers the load of a missing
-table, so the emitter asks the catalog for the namespace to tell the two apart. `DESCRIBE EMITTER`
-shows the outcome as the emitter's transient error, and the emitter retries the open on its declared
-retry policy, so it opens once an operator provisions what it lacks. Rows its relays deliver
-meanwhile wait for that open, and the emitter commits them once it opens:
+Before it starts writing, the emitter checks the table in the REST catalog. The operator
+provisions the namespace and table. If the REST catalog says the table is missing, the emitter
+checks the namespace to tell which one is absent. `DESCRIBE EMITTER` shows whether it found a
+setup problem or a temporary failure. Rows delivered while the emitter is unready wait for a
+successful check.
 
-| Catalog state | Transient error |
+| Catalog answer | What `DESCRIBE EMITTER` shows |
 | --- | --- |
-| No namespace of the declared name | `ICEBERG namespace 'Analytics.Events' does not exist` |
-| The namespace, without a table of the declared name in it | `ICEBERG table 'orders' does not exist in namespace 'Analytics.Events'` |
-| A catalog that fails the load | `failed to load ICEBERG table 'orders' in namespace 'Analytics.Events'`, followed by the catalog's error |
-| A catalog that does not hold the table, then fails the namespace lookup | `failed to look up ICEBERG namespace 'Analytics.Events'`, followed by the catalog's error |
+| The namespace is missing | `misconfigured: namespace 'Analytics.Events' does not exist` |
+| The namespace exists and the table is missing | `misconfigured: table 'Analytics.Events.orders' does not exist` |
+| The catalog rejects the credentials or refuses access | `misconfigured: access to table 'Analytics.Events.orders' was refused`, with the cause |
+| The lookup cannot reach a verdict during an outage | `transient error: could not verify table 'Analytics.Events.orders'`, with the cause |
+
+A failed namespace lookup names the namespace in place of the table. The emitter waits the maximum
+delay of its retry policy for a misconfiguration and uses ordinary backoff for a temporary failure.
+If the catalog reports an absent destination during a commit, the emitter verifies it again before
+the next write attempt and keeps the staged work.
 
 To move an emitter to a table in another namespace, `ALTER ICEBERG TABLE EMITTER` writes the new
 `NAMESPACE` and that table's `LOCATION` in one statement, such as
@@ -4649,8 +4652,7 @@ entity. The replaced emitter opens the table in the new namespace, which must al
 
 #### Iceberg table schema
 
-At open, the emitter loads the table through the catalog and requires the table's registered
-location to equal `LOCATION`. It then matches the mapped columns to the table's current schema by
+The table check requires the registered location to equal `LOCATION`. It then matches the mapped columns to the table's current schema by
 name, so `VALUES` may list them in any order:
 
 - Every mapped column must exist in the table, and its Iceberg type must equal the table column's
@@ -4664,11 +4666,11 @@ name, so `VALUES` may list them in any order:
 - A table column whose nested values are required, such as a list whose elements are required, must
   be mapped from an expression whose nested values cannot be null either.
 
-A table that breaks one of these rules fails the open before any row is staged. `DESCRIBE EMITTER`
-shows the failure as the emitter's transient error, naming the column, and the emitter retries the
-open on its declared retry policy:
+A table that breaks one of these rules fails verification before any row is staged.
+`DESCRIBE EMITTER` reports `misconfigured` and includes the column and cause. The emitter
+retries at the maximum delay of its policy.
 
-| Failure | Transient error |
+| Failure | Cause |
 | --- | --- |
 | A mapped column the table lacks | `mapped column 'user_id' does not exist in the Iceberg table` |
 | A mapped column of another type | `mapped column 'user_id' has Iceberg type string, but the table requires long` |
@@ -4690,7 +4692,7 @@ Every commit matches the mapped columns against the table's schema as that commi
 same rules, and writes each mapped column into the table column of its name. An optional column
 added to the table after open is written as null. A change after open that breaks one of the rules,
 such as dropping, renaming or retyping a mapped column or adding a required column `VALUES` does not
-map, fails the commit with the transient error that names the column, as it would fail an open.
+map, makes the commit report the misconfiguration and name the column.
 That commit enters the retry path that [Iceberg retries](#iceberg-retries) describes and keeps its
 staged rows and their acknowledgements until the table can take them again or the emitter is
 altered.
@@ -4786,9 +4788,9 @@ The emitter writes nothing else:
   properties declare `encryption.key-id` opens and stages rows, but every commit fails before it
   writes a data file, with `the Iceberg table declares an encryption key, and the emitter writes
   no encrypted files`, and is retried on the declared retry policy, keeping its staged rows and
-  their acknowledgements. A format-version 3 table that declares one fails the open instead, as a
-  catalog that fails the load, because Nervix gives the catalog library no key management client
-  to read it with.
+  their acknowledgements. A format-version 3 table that declares one fails table verification.
+  Its catalog cannot load the table because Nervix gives the catalog library no key management
+  client.
 - **Deletes and upserts.** A commit only appends data files. The emitter writes no equality or
   position deletes, replaces no rows and overwrites no files.
 - **Other catalogs.** The emitter commits through an Iceberg REST catalog, its `ICEBERG_REST`
@@ -4853,12 +4855,12 @@ connection fails or a stop ends the wait. The operator and the initial table's e
 settings are retained across table metadata refreshes; changing those settings requires reopening
 the emitter.
 
-Commit conflicts, a table change after open that the mapped columns cannot be written into, a
-dropped table, and unavailable catalog or object storage are table-level infrastructure failures:
-Nervix reports them in runtime and drain status and retries all affected staged records with the
-declared policy and backpressure. While a failed
-commit waits for its retry, the emitter takes no new input from its relays: a row that reaches a
-relay during the backoff waits upstream, unless a stop drains the relays. The rows a flush stages
+Commit conflicts and outages in the catalog or object store follow the ordinary retry schedule.
+A dropped table, an incompatible schema and refused storage or catalog credentials use the
+policy's maximum delay. Nervix reports these causes in runtime and drain status, retaining the
+affected staged rows and acknowledgements. The catalog commit has no per-record rejection.
+While a failed commit waits for its retry, the emitter takes no new input from its relays. A row
+that reaches a relay during the backoff waits upstream unless a stop drains the relays. The rows a flush stages
 before the retry are therefore input the emitter's `COLLECT FOR` policy held, which comes due
 during the backoff, and the relay input a stop drains. A commit publishes the rows staged when it
 began, so those rows are not in its data files: they start a staging file of their own, and the

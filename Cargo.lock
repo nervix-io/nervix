@@ -4995,8 +4995,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25dd5d1aa2fa92d2c9bc426f72bc16717a27eb73255805beb8845afcca31e58d"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5055,8 +5054,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6adef6989310849467f1d8fdccf4bdb78c736db7c06d302a3b1663a32236373b"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5076,8 +5074,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6de7eea6577fed2290867f7604483e3649297514b873cdac108e0cc7f783c9e1"
+source = "git+https://github.com/nervix-io/iceberg-rust.git?rev=6160dadf2c8aa49a363490ce235da1765168df06#6160dadf2c8aa49a363490ce235da1765168df06"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9112,8 +9109,7 @@ dependencies = [
 [[package]]
 name = "opendal-core"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48dbcef97d3eb7591db2c18d5cae95c836bcce07359b98d98dd6f4e861eb77b7"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "anyhow",
  "asyncband 0.6.7",
@@ -9195,8 +9191,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-azdls"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d564484a8f7d091827e825cfc91ed45bd48e64d262451ee041fe843db81bd8a"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "asyncband 0.6.7",
  "base64 0.23.1",
@@ -9216,8 +9211,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-azure-common"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcc1bfdac4f54d9018c462dd32ad9e2f68fdf584f825c811550c8ffc87894cd"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "http",
  "opendal-core",
@@ -9240,8 +9234,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-gcs"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da1f2a8c975fd22fea01f0409bcb8774f1ac02ad79863a3490098203121555d3"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "async-trait",
  "bytes",
@@ -9261,8 +9254,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-s3"
 version = "0.58.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c64335f9f24ccb62ac36f1d976342b48611a75ba61979813a4f78a4ebd94de42"
+source = "git+https://github.com/nervix-io/opendal.git?rev=49944a395d869c53364df378e512d68036db003c#49944a395d869c53364df378e512d68036db003c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
