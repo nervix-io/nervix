@@ -4354,8 +4354,9 @@ scheduled, so a capped hint reads shorter there.
   The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
   store's permission, signing credential or configuration failure as misconfiguration. The
   OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
-  with the response diagnostics still attached. A commit conflict, an unavailable store and a
-  store that reaches its deadline use the transient class. The emitter keeps the typed driver
+  with the response diagnostics still attached. A commit conflict, an unavailable store, a store
+  that reaches its deadline and every answer the declaration does not name use the transient
+  class. The emitter keeps the typed driver
   cause beneath its report and leaves the retry schedule to the host. A commit failure applies
   to the staged work it covers. It has no per-record rejection.
 
@@ -4416,12 +4417,14 @@ scheduled, so a capped hint reads shorter there.
   The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
   because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`
   with no protocol maximum and no batch transformation, `VALUES` as its body, no headers,
-  envelope, `PROPERTIES`, events or external code, one buffer, the rows staged on disk until a
-  commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what fills it, and three
-  waits: catalog requests, which nothing bounds, and the object store's metadata operations and its
-  reads, writes, lists, copies and deletes, which the storage client's `timeout_ms` bounds, 60 and
-  10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg) defines the public
-  behavior and the external commit and duplicate limits.
+  envelope, `PROPERTIES` or events, an external code, which is the catalog's HTTP status, an OAuth
+  error code of the catalog's token endpoint or the name the catalog library, the object store or
+  its request signer gives a failure, with the outcome it declares for each, one buffer, the rows
+  staged on disk until a commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what
+  fills it, and three waits: catalog requests, which nothing bounds, and the object store's
+  metadata operations and its reads, writes, lists, copies and deletes, which the storage client's
+  `timeout_ms` bounds, 60 and 10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg)
+  defines the public behavior and the external commit and duplicate limits.
 - **RabbitMQ.** `RABBITMQ QUEUE` is an ingestor and an emitter, and `RABBITMQ EXCHANGE` an emitter,
   in one crate. The three share no connection. They share the owner that opens every connection of a
   client, which [DNS for RabbitMQ](#dns-for-rabbitmq) describes, and the owner that reads the
