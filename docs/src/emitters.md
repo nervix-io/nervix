@@ -4194,32 +4194,31 @@ required: each write carries at most `MAX MESSAGES` documents, which measure at 
 bytes, as [Database writes](#database-writes) describes. A document larger than MongoDB's 16 MiB
 document limit is rejected before the write that would carry it.
 
-Provision the collection, with any validator and indexes it needs, before starting the emitter.
-As it starts, each emitter instance checks for the named collection in the client's database.
-The names-only check can see collections for which the client has privileges. Until the check
-succeeds, the instance stays unready and `DESCRIBE EMITTER` names a missing collection under
-`misconfigured`, for example `collection 'orders' does not exist`. Once verified, writes go
-directly to MongoDB. A command answer of `NamespaceNotFound` (26) makes the instance check again
-before its next write. MongoDB can also create a missing collection on insert or upsert, so a
-collection dropped after verification can be recreated if MongoDB accepts the write.
+Provision the collection, with any validator and indexes it needs, before starting the emitter:
+Nervix never creates one. Before an emitter instance becomes ready, it checks that the client's
+database holds a collection of the configured name. The check asks MongoDB only for the names of
+the collections the client's user holds a privilege on, so it needs no privilege beyond one on the
+collection, and a collection the user holds no privilege on reads as missing. Once the check
+succeeds, the instance writes without checking again, until MongoDB answers a write with
+`NamespaceNotFound` (26): the instance then checks the collection again before its next write.
+[MongoDB answers and outcomes](#mongodb-answers-and-outcomes) says what the emitter does with each
+answer and what `DESCRIBE EMITTER` shows. MongoDB itself creates a missing collection when it
+accepts an insert or an upsert, so a collection dropped after the check can be created again by a
+write MongoDB accepts.
 
-A command refusal for authorization or authentication (13 or 18) is also reported under
-`misconfigured`. The emitter waits the `RETRY POLICY` maximum before retrying a
-misconfiguration. An unanswered lookup, network or topology failure, or failed write concern
-uses the ordinary backoff. See [emitter outcomes](metrics-and-observability.md#emitter-outcomes-and-lifecycle).
+If an emitter must wait for a connection during the collection check or a write, `DESCRIBE EMITTER`
+shows `WAITING` and names the shared client. When the driver hands over a connection, the wait
+clears even if the command is still running. See
+[Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
 
-If an emitter must wait for a connection during verification or a write, `DESCRIBE EMITTER` shows `WAITING`
-and names the shared client. When the driver hands over a connection, the wait clears even if the
-command is still running. See [Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
-
-Every write is unordered, and MongoDB's answer to a write says what became of its documents even
-when the write fails, so no separate isolation pass is needed. A document the server applied is
-delivered. A document the server refuses for good — one the collection's validator refuses
+Every write is unordered, and MongoDB's answer to a write says what became of each of its documents
+even when the write fails, so no separate isolation pass is needed. A document the server applied
+is delivered. A document the server refuses for good — one the collection's validator refuses
 (code 121), one too large to store (code 10334) or one that repeats a unique key (code 11000) —
 follows the error arms as a `publish` error naming the code, such as `MongoDB rejected document with
 code 11000`: `destination_limit` for a document too large to store, and `refused` for the others.
-Every other document stays unresolved and is written again on the emitter's `RETRY POLICY` backoff,
-so a retry never carries a document the server applied or refused for good. A write the server never
+Every other document stays unresolved and is written again under the emitter's `RETRY POLICY`, so a
+retry never carries a document the server applied or refused for good. A write the server never
 answered, such as one whose connection failed and whose resend by the driver, described below,
 failed too, leaves every document it carried unresolved, so its retry can store a document twice, as
 [Database writes](#database-writes) describes.
@@ -4392,6 +4391,35 @@ the client opens and retains it until the last handle to the shared client is re
 prepares and removes the file on its blocking threads, where the driver also parses the certificates.
 The mounted source files remain separate. The connector's offline configuration check
 performs no filesystem or network I/O; resource binding keeps its own validation boundary.
+
+#### MongoDB answers and outcomes
+
+MongoDB refuses a command, or one document of a write, with a numeric error code. The emitter
+classifies the codes it declares, which also supply the **External outcomes** row above and in the
+[MONGODB COLLECTION emit table](connector-capabilities.md#mongodb-collection-emit). That row writes
+each code as its number alone, so the table below gives each with the name MongoDB documents it by.
+Every other code, and every failure without an answer from MongoDB, is transient.
+
+| What the emitter met | Outcome | What the emitter does |
+| --- | --- | --- |
+| A collection check that finds no collection of the configured name among those the client's user holds a privilege on | Misconfigured | Stays unready, shows the collection on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as `collection 'orders' does not exist`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A write MongoDB answers with `NamespaceNotFound` (26) | Misconfigured | Keeps the records the write did not settle, shows `collection 'orders' does not exist` on its `misconfigured:` line, and checks the collection again before it writes them again after its `RETRY POLICY`'s `MAX` |
+| A login MongoDB refuses while the client opens, such as for a wrong password | Misconfigured | Keeps its records, shows `failed to open client 'mongodb'` on its `misconfigured:` line, and opens the client again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A collection check MongoDB refuses with `Unauthorized` (13) or `AuthenticationFailed` (18), such as from a client whose `addr` carries no credentials for a server that requires them | Misconfigured | Stays unready, shows the refusal on its `misconfigured:` line, such as `access to collection 'orders' was refused: MongoDB collection lookup request failed: server code 13`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A write MongoDB refuses with `Unauthorized` (13) or `AuthenticationFailed` (18), such as for a user that may read the collection but not write it | Misconfigured | Keeps its records, shows the refusal on its `misconfigured:` line, such as `MongoDB insert_many request failed: server code 13`, with `bulk_write` in place of `insert_many` for an `ON CONFLICT` write, and writes them again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A document MongoDB refuses with `DocumentValidationFailure` (121), because the collection's validator refuses it, or with `DuplicateKey` (11000) | Record rejection | Rejects that record through the error arms, as a `refused` error of the `publish` operation, such as `MongoDB rejected document with code 11000`, with the code as `error.external_code`, and keeps the outcomes of the write's other documents |
+| A document MongoDB refuses with `BSONObjectTooLarge` (10334) | Record rejection | Rejects that record as a `destination_limit` error of the `publish` operation, with `10334` as `error.external_code`, and keeps the outcomes of the write's other documents |
+| A write concern the deployment cannot satisfy | Transient | Delivers the documents the server applied, shows the failure on its `transient error:` line, such as `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and writes the others again on its `RETRY POLICY`'s backoff, as described above |
+| A command or a document MongoDB refuses with any other code | Transient | Keeps the records MongoDB neither applied nor refused for good, shows the failure on its `transient error:` line, such as `MongoDB insert_many request failed`, or, for the collection check, `could not verify collection 'orders'` followed by the server's code, and tries again on its `RETRY POLICY`'s backoff |
+| A client open, collection check or write that gets no answer, such as after a failed server selection or a connection that cannot be opened or is lost, once any resend by the driver failed too | Transient | Keeps its records, shows the failure on its `transient error:` line, such as `could not verify collection 'orders': MongoDB collection lookup request failed: server selection failed`, and tries again on its `RETRY POLICY`'s backoff |
+
+When a configured [`GIVE UP AFTER`](#giving-up) ends the retry of a record, its error carries the
+code of MongoDB's last answer as `error.external_code`: the code of a refused command, of a write
+concern the deployment could not satisfy, such as `100`, or of a document MongoDB refused without
+refusing it for good, and none when that last attempt got no answer.
+
+The user the client logs in as needs a privilege on the collection for the check, permission to
+insert into it, and, under `ON CONFLICT`, permission to update it as well.
 
 ### Iceberg
 
