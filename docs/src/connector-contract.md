@@ -4332,28 +4332,25 @@ scheduled, so a capped hint reads shorter there.
   the host's asynchronous task rather than on the
   [node's bounded executor](#blocking-work-and-the-nodes-executor).
 
-  The first `resume` reaches the catalog, and `needs_resume` holds until one succeeds. It builds
-  the REST catalog's HTTP client, loads the catalog under its configuration, which it keeps even
-  when a later step fails, and loads the declared table. A REST catalog answers a missing
-  namespace and a missing table alike, so a catalog that does not hold the table is asked for the
-  table's namespace, and the resume fails with `EmitterOpenError::MissingExternalEntity`, which
-  names the namespace, or the table in a namespace the catalog holds. Any other failure of the load
-  is `EmitterOpenError::Initialize`, with the catalog's typed error beneath. The resume then
-  requires the table's registered location to equal `LOCATION`, and plans how its commits write
-  the mapped columns into the loaded table, matching them to the table's columns by name and
-  Iceberg type in the staged schema, and refuses a table whose required column `VALUES` leaves out
-  or maps from an expression that can produce a null; either refusal is
-  `EmitterOpenError::InvalidConfiguration`. All of these failures, and a catalog that cannot be
-  loaded, are beneath `EmitterLifecycleError::Resume`, which is transient: the host shows the
-  failure as the emitter's transient error and resumes the same emitter on its backoff, so the
-  emitter opens once an operator provisions what it lacks. The emitter makes these checks in its
-  resume and has no `verify_entity`, so a missing namespace or table still shows as a transient
-  error and waits the ordinary backoff, where
-  [Verification of provisioned entities](#verification-of-provisioned-entities) reports a missing
-  entity as a misconfiguration and waits the retry policy's maximum delay. Once a resume succeeds,
-  the emitter keeps its catalog and the loaded table for as long as it lives, and nothing clears
-  them: `needs_resume` stays false, every later `resume` answers ready at once, and staged rows
-  outlive every failed commit. It keeps the contract's defaults for `suspend` and `close`.
+  The first `resume` builds the REST catalog client and keeps it for subsequent requests.
+  The host calls `verify_entity` before marking the emitter ready. The hook loads the declared
+  table, requires its registered location to equal `LOCATION`, and plans how its commits write
+  the mapped columns into the table. It checks the names, Iceberg types and nullability, including
+  whether `VALUES` supplies every required column. If the table is absent, the hook checks its
+  namespace so the diagnostic says which entity to provision. Permission failures, missing
+  entities and incompatible locations or schemas are misconfigurations. An outage uses the
+  ordinary backoff. The shared
+  [verification contract](#verification-of-provisioned-entities) reports each outcome. The emitter
+  keeps its catalog and retains staged work when a failed catalog write requires re-verifying the
+  destination. It keeps the contract's defaults for `suspend` and `close`.
+
+  The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
+  store's permission, signing credential or configuration failure as misconfiguration. The
+  OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
+  with the response diagnostics still attached. A commit conflict, an unavailable store and a
+  store that reaches its deadline use the transient class. The emitter keeps the typed driver
+  cause beneath its report and leaves the retry schedule to the host. A commit failure applies
+  to the staged work it covers. It has no per-record rejection.
 
   The emitter stages its writes and commits them later through the staged-commit hooks of the
   shared `EmitterLifecycle`, which every emitter has with defaults that stage nothing. The host
@@ -5099,8 +5096,10 @@ entity. Each readiness attempt records one connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
-typed cause names the entity the same way and says that access to it was refused. The host reports
-either misconfiguration in `DESCRIBE` and waits the retry policy's maximum delay. An outage during
+typed cause names the entity the same way and says that access to it was refused. A check that
+finds the entity but cannot use its setup reports the incompatibility and keeps its cause. The
+host reports these cases as misconfiguration in `DESCRIBE` and waits the retry policy's maximum
+delay. An outage during
 lookup leaves the entity's existence unknown and uses the transient retry schedule. `DESCRIBE`
 shows a refused or undecided lookup with the cause beneath it. The same instance retries until the
 lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.

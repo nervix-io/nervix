@@ -1750,11 +1750,20 @@ See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#
 <!-- connector-matrix:emit-kafka-topic:end -->
 
 `TOPIC` uses the same rule as [Kafka ingestion](ingestors.md#kafka): 1 to 249 ASCII letters,
-digits, `.`, `_` and `-`, other than `.` and `..`, produced to exactly as written. `write_header`
-writes the record's headers in the order the program writes them. The emitter declares the
-`KEY`, `PARTITION FROM BRANCH` and `TIMESTAMP` envelope clauses and no `PROPERTIES` block. The `KAFKA CLIENT`
-it names requires `bootstrap.servers` and refuses the Nervix-owned keys the
+digits, `.`, `_` and `-`, other than `.` and `..`, produced to exactly as written. The emitter
+declares the `KEY`, `PARTITION FROM BRANCH` and `TIMESTAMP` envelope clauses and no `PROPERTIES`
+block. The `KAFKA CLIENT` it names requires `bootstrap.servers` and refuses the Nervix-owned keys the
 [Kafka ingestion section](ingestors.md#kafka) lists.
+
+[`write_header`](filter-map-functions.md#header-functions) appends each header in call order. Each
+call with the same name adds another entry, and the emitter preserves the name's spelling and
+case. An ingestor can read those repeated values back in the same order.
+
+Provision the topic before starting the emitter. Nervix checks the topic's metadata before
+marking the emitter ready, both when it starts and when it resumes. The check disables automatic
+creation even when the broker allows it. Kafka brokers support this request flag starting in
+version 0.11. See [Kafka publish outcomes](#kafka-publish-outcomes) for what the emitter reports
+while it waits for the topic to be created.
 
 `TIMESTAMP <expression>` sets the time each record carries as its Kafka `CreateTime`. The
 expression's `DATETIME` counts nanoseconds and a Kafka record time counts whole milliseconds, so
@@ -1822,11 +1831,12 @@ flight, and a producer whose configuration disagrees fails to start.
 a time on each broker connection. `ACK SEQUENTIAL` has one record in flight per instance, so no
 resend reorders it. Which of these to use is the client's choice, and Nervix changes none of them.
 
-An emitter instance has one producer at a time and keeps it. librdkafka connects to its brokers
-again by itself, so after a broker restart or a lost connection the emitter goes on with the same
-producer, and an idempotent one keeps the producer id its broker gave it. While no broker answers,
-the emitter keeps its records under `ACK` and tries again on its `RETRY POLICY`; under `NO ACK` they
-wait in the producer for up to `delivery.timeout.ms`.
+An emitter instance has one producer at a time and keeps it. librdkafka schedules reconnections
+using `reconnect.backoff.ms` and `reconnect.backoff.max.ms`. After a broker restart or a lost
+connection, the emitter goes on with the same producer, and an idempotent one keeps the producer
+id its broker gave it. While no broker answers, the emitter keeps its unresolved records under
+`ACK` and tries its next call on its `RETRY POLICY`. Under `NO ACK`, records already accepted by
+the producer wait there for up to `delivery.timeout.ms`.
 
 librdkafka can end an idempotent producer for good, once it can no longer promise that the broker
 stores each record once and in order. That is so when the broker answers a record out of sequence or
@@ -1856,14 +1866,6 @@ sent before. What idempotence promises therefore holds within one producer:
   the broker answers, whatever `linger.ms` says, and hands over the rest only then. A broker that
   refuses every new producer therefore costs no record the emitter publishes meanwhile.
 
-The emitter checks topic metadata before it sends a record. It asks Kafka for the configured topic
-with automatic creation disabled, even when the broker allows it. Kafka brokers support this
-request flag starting in Kafka 0.11. `DESCRIBE EMITTER` names a
-confirmed missing topic in `misconfigured`. Once the operator creates the topic, verification can
-succeed and the emitter sends the work it is still holding. A refused login or denied access also
-appears under `misconfigured`. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings)
-to correct individual client settings.
-
 When the emitter stops, it flushes what the producer still queues, in both modes and
 regardless of `linger.ms`: a `STOP`, an alteration or ownership move that replaces the emitter, and
 the node's graceful shutdown each give that flush their deadline. Records still awaiting their
@@ -1872,9 +1874,7 @@ delivery report when the deadline passes are lost; `DESCRIBE EMITTER` reports ho
 queue beside them, and a replacement that cannot flush fails and keeps the running emitter. Because
 a record counts until its delivery report arrives, the producer always reports every record.
 `delivery.report.only.error` is reserved for Nervix and refused in the client's `CONFIG` at CREATE.
-A definitive record-specific
-rejection, such as an oversized message, follows the error arms. The flush needs no thread of the
-node's: the producer's own thread makes it, so an emitter whose server does not answer holds up no
+The producer flushes on its own thread, so an emitter whose server does not answer holds up no
 other emitter's last records, and no ingestor. Once the emitter is done with the producer, the node
 destroys it on its connector control workers, never on the task that served the emitter. The
 destruction purges what the producer still holds and waits up to half a
@@ -1882,6 +1882,23 @@ second for librdkafka to report it, so a record the flush could not send by its 
 then. A node that cannot reserve the job that will destroy the producer when the emitter starts
 reports the emitter's transient error and starts the emitter again after its retry delay; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
+
+#### Kafka publish outcomes
+
+Kafka can refuse one record, report a problem with the emitter's setup, or report a failure that
+can be retried. The [Kafka emitter capability reference](connector-capabilities.md#kafka-topic-emit)
+lists the exact driver codes for each declared outcome.
+
+| What happened | What Nervix does |
+| --- | --- |
+| Kafka rejected one record, for example with `MSG_SIZE_TOO_LARGE` or `INVALID_TIMESTAMP` | When the emitter receives that rejection, only that record follows its error arms. The broker's code name appears in `error.external_code`. Other records keep their own delivery outcomes. |
+| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
+| Another driver failure occurred, for example the broker disconnected | The failure is transient. The host uses the emitter's `RETRY POLICY` for its next attempt at unresolved work. |
+
+In `MODE ACK`, the emitter waits for Kafka's delivery report and can act on a broker rejection of
+an individual record. In `MODE NO ACK`, a broker refusal after the producer has accepted and
+Nervix has acknowledged the record can still lose that record. The topic check takes place before
+publishing in either mode.
 
 
 ### Pulsar
@@ -4177,32 +4194,31 @@ required: each write carries at most `MAX MESSAGES` documents, which measure at 
 bytes, as [Database writes](#database-writes) describes. A document larger than MongoDB's 16 MiB
 document limit is rejected before the write that would carry it.
 
-Provision the collection, with any validator and indexes it needs, before starting the emitter.
-As it starts, each emitter instance checks for the named collection in the client's database.
-The names-only check can see collections for which the client has privileges. Until the check
-succeeds, the instance stays unready and `DESCRIBE EMITTER` names a missing collection under
-`misconfigured`, for example `collection 'orders' does not exist`. Once verified, writes go
-directly to MongoDB. A command answer of `NamespaceNotFound` (26) makes the instance check again
-before its next write. MongoDB can also create a missing collection on insert or upsert, so a
-collection dropped after verification can be recreated if MongoDB accepts the write.
+Provision the collection, with any validator and indexes it needs, before starting the emitter:
+Nervix never creates one. Before an emitter instance becomes ready, it checks that the client's
+database holds a collection of the configured name. The check asks MongoDB only for the names of
+the collections the client's user holds a privilege on, so it needs no privilege beyond one on the
+collection, and a collection the user holds no privilege on reads as missing. Once the check
+succeeds, the instance writes without checking again, until MongoDB answers a write with
+`NamespaceNotFound` (26): the instance then checks the collection again before its next write.
+[MongoDB answers and outcomes](#mongodb-answers-and-outcomes) says what the emitter does with each
+answer and what `DESCRIBE EMITTER` shows. MongoDB itself creates a missing collection when it
+accepts an insert or an upsert, so a collection dropped after the check can be created again by a
+write MongoDB accepts.
 
-A command refusal for authorization or authentication (13 or 18) is also reported under
-`misconfigured`. The emitter waits the `RETRY POLICY` maximum before retrying a
-misconfiguration. An unanswered lookup, network or topology failure, or failed write concern
-uses the ordinary backoff. See [emitter outcomes](metrics-and-observability.md#emitter-outcomes-and-lifecycle).
+If an emitter must wait for a connection during the collection check or a write, `DESCRIBE EMITTER`
+shows `WAITING` and names the shared client. When the driver hands over a connection, the wait
+clears even if the command is still running. See
+[Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
 
-If an emitter must wait for a connection during verification or a write, `DESCRIBE EMITTER` shows `WAITING`
-and names the shared client. When the driver hands over a connection, the wait clears even if the
-command is still running. See [Database Client Connection Pools](database-client-pools.md#borrowing-and-waiting).
-
-Every write is unordered, and MongoDB's answer to a write says what became of its documents even
-when the write fails, so no separate isolation pass is needed. A document the server applied is
-delivered. A document the server refuses for good — one the collection's validator refuses
+Every write is unordered, and MongoDB's answer to a write says what became of each of its documents
+even when the write fails, so no separate isolation pass is needed. A document the server applied
+is delivered. A document the server refuses for good — one the collection's validator refuses
 (code 121), one too large to store (code 10334) or one that repeats a unique key (code 11000) —
 follows the error arms as a `publish` error naming the code, such as `MongoDB rejected document with
 code 11000`: `destination_limit` for a document too large to store, and `refused` for the others.
-Every other document stays unresolved and is written again on the emitter's `RETRY POLICY` backoff,
-so a retry never carries a document the server applied or refused for good. A write the server never
+Every other document stays unresolved and is written again under the emitter's `RETRY POLICY`, so a
+retry never carries a document the server applied or refused for good. A write the server never
 answered, such as one whose connection failed and whose resend by the driver, described below,
 failed too, leaves every document it carried unresolved, so its retry can store a document twice, as
 [Database writes](#database-writes) describes.
@@ -4376,6 +4392,35 @@ prepares and removes the file on its blocking threads, where the driver also par
 The mounted source files remain separate. The connector's offline configuration check
 performs no filesystem or network I/O; resource binding keeps its own validation boundary.
 
+#### MongoDB answers and outcomes
+
+MongoDB refuses a command, or one document of a write, with a numeric error code. The emitter
+classifies the codes it declares, which also supply the **External outcomes** row above and in the
+[MONGODB COLLECTION emit table](connector-capabilities.md#mongodb-collection-emit). That row writes
+each code as its number alone, so the table below gives each with the name MongoDB documents it by.
+Every other code, and every failure without an answer from MongoDB, is transient.
+
+| What the emitter met | Outcome | What the emitter does |
+| --- | --- | --- |
+| A collection check that finds no collection of the configured name among those the client's user holds a privilege on | Misconfigured | Stays unready, shows the collection on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as `collection 'orders' does not exist`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A write MongoDB answers with `NamespaceNotFound` (26) | Misconfigured | Keeps the records the write did not settle, shows `collection 'orders' does not exist` on its `misconfigured:` line, and checks the collection again before it writes them again after its `RETRY POLICY`'s `MAX` |
+| A login MongoDB refuses while the client opens, such as for a wrong password | Misconfigured | Keeps its records, shows `failed to open client 'mongodb'` on its `misconfigured:` line, and opens the client again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A collection check MongoDB refuses with `Unauthorized` (13) or `AuthenticationFailed` (18), such as from a client whose `addr` carries no credentials for a server that requires them | Misconfigured | Stays unready, shows the refusal on its `misconfigured:` line, such as `access to collection 'orders' was refused: MongoDB collection lookup request failed: server code 13`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A write MongoDB refuses with `Unauthorized` (13) or `AuthenticationFailed` (18), such as for a user that may read the collection but not write it | Misconfigured | Keeps its records, shows the refusal on its `misconfigured:` line, such as `MongoDB insert_many request failed: server code 13`, with `bulk_write` in place of `insert_many` for an `ON CONFLICT` write, and writes them again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A document MongoDB refuses with `DocumentValidationFailure` (121), because the collection's validator refuses it, or with `DuplicateKey` (11000) | Record rejection | Rejects that record through the error arms, as a `refused` error of the `publish` operation, such as `MongoDB rejected document with code 11000`, with the code as `error.external_code`, and keeps the outcomes of the write's other documents |
+| A document MongoDB refuses with `BSONObjectTooLarge` (10334) | Record rejection | Rejects that record as a `destination_limit` error of the `publish` operation, with `10334` as `error.external_code`, and keeps the outcomes of the write's other documents |
+| A write concern the deployment cannot satisfy | Transient | Delivers the documents the server applied, shows the failure on its `transient error:` line, such as `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and writes the others again on its `RETRY POLICY`'s backoff, as described above |
+| A command or a document MongoDB refuses with any other code | Transient | Keeps the records MongoDB neither applied nor refused for good, shows the failure on its `transient error:` line, such as `MongoDB insert_many request failed`, or, for the collection check, `could not verify collection 'orders'` followed by the server's code, and tries again on its `RETRY POLICY`'s backoff |
+| A client open, collection check or write that gets no answer, such as after a failed server selection or a connection that cannot be opened or is lost, once any resend by the driver failed too | Transient | Keeps its records, shows the failure on its `transient error:` line, such as `could not verify collection 'orders': MongoDB collection lookup request failed: server selection failed`, and tries again on its `RETRY POLICY`'s backoff |
+
+When a configured [`GIVE UP AFTER`](#giving-up) ends the retry of a record, its error carries the
+code of MongoDB's last answer as `error.external_code`: the code of a refused command, of a write
+concern the deployment could not satisfy, such as `100`, or of a document MongoDB refused without
+refusing it for good, and none when that last attempt got no answer.
+
+The user the client logs in as needs a privilege on the collection for the check, permission to
+insert into it, and, under `ON CONFLICT`, permission to update it as well.
+
 ### Iceberg
 
 <!-- connector-matrix:emit-iceberg-table:start -->
@@ -4412,7 +4457,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
-| External code (`error.external_code`) | Not offered: The emitter writes rows into data files it encodes itself, and the catalog answers a commit rather than a record; its failures reach the emitter as the Iceberg library's error kinds, not as the catalog's own codes. |
+| External code (`error.external_code`) | Iceberg REST, OAuth and object storage: HTTP status or named failure; for example `403` |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`503`: transient<br>`invalid_client`: misconfigured<br>`unauthorized_client`: misconfigured<br>`NamespaceNotFound`: misconfigured<br>`TableNotFound`: misconfigured<br>`LocationMismatch`: misconfigured<br>`IncompatibleSchema`: misconfigured<br>`CredentialInvalid`: misconfigured<br>`PermissionDenied`: misconfigured<br>`ConfigInvalid`: misconfigured<br>`CatalogCommitConflicts`: transient<br>`RateLimited`: transient<br>`Unexpected`: transient |
 | Buffers | records staged on disk until a commit: set by COMMIT EACH ... MAX SIZE; when full, holds back what fills it |
 | Network waits | catalog requests: unbounded<br>object-store metadata operations: stat, directory creation, rename and presign: `timeout_ms`; 1m when omitted<br>object-store reads, writes, lists, copies and deletes: `timeout_ms`; 10s when omitted |
 | Driver limits | None declared. |
@@ -4579,21 +4625,23 @@ The REST catalog is the authority for namespace and table metadata. Nervix does 
 
 #### Iceberg catalog namespace and table
 
-At open, the emitter loads the declared table from the REST catalog. Nervix creates neither the
-namespace nor the table: a catalog that holds no namespace of the declared name, or no table of the
-declared name in a namespace it holds, fails the open with the entity it lacks. A REST catalog
-answers the load of a table in a missing namespace exactly as it answers the load of a missing
-table, so the emitter asks the catalog for the namespace to tell the two apart. `DESCRIBE EMITTER`
-shows the outcome as the emitter's transient error, and the emitter retries the open on its declared
-retry policy, so it opens once an operator provisions what it lacks. Rows its relays deliver
-meanwhile wait for that open, and the emitter commits them once it opens:
+Before it starts writing, the emitter checks the table in the REST catalog. The operator
+provisions the namespace and table. If the REST catalog says the table is missing, the emitter
+checks the namespace to tell which one is absent. `DESCRIBE EMITTER` shows whether it found a
+setup problem or a temporary failure. Rows delivered while the emitter is unready wait for a
+successful check.
 
-| Catalog state | Transient error |
+| Catalog answer | What `DESCRIBE EMITTER` shows |
 | --- | --- |
-| No namespace of the declared name | `ICEBERG namespace 'Analytics.Events' does not exist` |
-| The namespace, without a table of the declared name in it | `ICEBERG table 'orders' does not exist in namespace 'Analytics.Events'` |
-| A catalog that fails the load | `failed to load ICEBERG table 'orders' in namespace 'Analytics.Events'`, followed by the catalog's error |
-| A catalog that does not hold the table, then fails the namespace lookup | `failed to look up ICEBERG namespace 'Analytics.Events'`, followed by the catalog's error |
+| The namespace is missing | `misconfigured: namespace 'Analytics.Events' does not exist` |
+| The namespace exists and the table is missing | `misconfigured: table 'Analytics.Events.orders' does not exist` |
+| The catalog rejects the credentials or refuses access | `misconfigured: access to table 'Analytics.Events.orders' was refused`, with the cause |
+| The lookup cannot reach a verdict during an outage | `transient error: could not verify table 'Analytics.Events.orders'`, with the cause |
+
+A failed namespace lookup names the namespace in place of the table. The emitter waits the maximum
+delay of its retry policy for a misconfiguration and uses ordinary backoff for a temporary failure.
+If the catalog reports an absent destination during a commit, the emitter verifies it again before
+the next write attempt and keeps the staged work.
 
 To move an emitter to a table in another namespace, `ALTER ICEBERG TABLE EMITTER` writes the new
 `NAMESPACE` and that table's `LOCATION` in one statement, such as
@@ -4604,8 +4652,7 @@ entity. The replaced emitter opens the table in the new namespace, which must al
 
 #### Iceberg table schema
 
-At open, the emitter loads the table through the catalog and requires the table's registered
-location to equal `LOCATION`. It then matches the mapped columns to the table's current schema by
+The table check requires the registered location to equal `LOCATION`. It then matches the mapped columns to the table's current schema by
 name, so `VALUES` may list them in any order:
 
 - Every mapped column must exist in the table, and its Iceberg type must equal the table column's
@@ -4619,11 +4666,11 @@ name, so `VALUES` may list them in any order:
 - A table column whose nested values are required, such as a list whose elements are required, must
   be mapped from an expression whose nested values cannot be null either.
 
-A table that breaks one of these rules fails the open before any row is staged. `DESCRIBE EMITTER`
-shows the failure as the emitter's transient error, naming the column, and the emitter retries the
-open on its declared retry policy:
+A table that breaks one of these rules fails verification before any row is staged.
+`DESCRIBE EMITTER` reports `misconfigured` and includes the column and cause. The emitter
+retries at the maximum delay of its policy.
 
-| Failure | Transient error |
+| Failure | Cause |
 | --- | --- |
 | A mapped column the table lacks | `mapped column 'user_id' does not exist in the Iceberg table` |
 | A mapped column of another type | `mapped column 'user_id' has Iceberg type string, but the table requires long` |
@@ -4645,7 +4692,7 @@ Every commit matches the mapped columns against the table's schema as that commi
 same rules, and writes each mapped column into the table column of its name. An optional column
 added to the table after open is written as null. A change after open that breaks one of the rules,
 such as dropping, renaming or retyping a mapped column or adding a required column `VALUES` does not
-map, fails the commit with the transient error that names the column, as it would fail an open.
+map, makes the commit report the misconfiguration and name the column.
 That commit enters the retry path that [Iceberg retries](#iceberg-retries) describes and keeps its
 staged rows and their acknowledgements until the table can take them again or the emitter is
 altered.
@@ -4741,9 +4788,9 @@ The emitter writes nothing else:
   properties declare `encryption.key-id` opens and stages rows, but every commit fails before it
   writes a data file, with `the Iceberg table declares an encryption key, and the emitter writes
   no encrypted files`, and is retried on the declared retry policy, keeping its staged rows and
-  their acknowledgements. A format-version 3 table that declares one fails the open instead, as a
-  catalog that fails the load, because Nervix gives the catalog library no key management client
-  to read it with.
+  their acknowledgements. A format-version 3 table that declares one fails table verification.
+  Its catalog cannot load the table because Nervix gives the catalog library no key management
+  client.
 - **Deletes and upserts.** A commit only appends data files. The emitter writes no equality or
   position deletes, replaces no rows and overwrites no files.
 - **Other catalogs.** The emitter commits through an Iceberg REST catalog, its `ICEBERG_REST`
@@ -4808,12 +4855,12 @@ connection fails or a stop ends the wait. The operator and the initial table's e
 settings are retained across table metadata refreshes; changing those settings requires reopening
 the emitter.
 
-Commit conflicts, a table change after open that the mapped columns cannot be written into, a
-dropped table, and unavailable catalog or object storage are table-level infrastructure failures:
-Nervix reports them in runtime and drain status and retries all affected staged records with the
-declared policy and backpressure. While a failed
-commit waits for its retry, the emitter takes no new input from its relays: a row that reaches a
-relay during the backoff waits upstream, unless a stop drains the relays. The rows a flush stages
+Commit conflicts and outages in the catalog or object store follow the ordinary retry schedule.
+A dropped table, an incompatible schema and refused storage or catalog credentials use the
+policy's maximum delay. Nervix reports these causes in runtime and drain status, retaining the
+affected staged rows and acknowledgements. The catalog commit has no per-record rejection.
+While a failed commit waits for its retry, the emitter takes no new input from its relays. A row
+that reaches a relay during the backoff waits upstream unless a stop drains the relays. The rows a flush stages
 before the retry are therefore input the emitter's `COLLECT FOR` policy held, which comes due
 during the backoff, and the relay input a stop drains. A commit publishes the rows staged when it
 began, so those rows are not in its data files: they start a staging file of their own, and the
