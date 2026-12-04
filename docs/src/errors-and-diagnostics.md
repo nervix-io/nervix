@@ -1440,8 +1440,15 @@ shows the broker's server error and reason. `ConsumerBusy` and `ServiceNotReady`
 so at open they leave the instance to its first resume, which reports them; any other refusal fails
 the open. A join that fails without a refusal is `Subscribe` above the driver's error.
 
-A Kafka emitter keeps librdkafka's `KafkaError` beneath `EmitterWriteError::Publish` when a producer
-failure ends admission or a delivery report leaves a confirmed publish's record unresolved.
+A Kafka emitter keeps librdkafka's `KafkaError` when a producer failure ends admission or a
+delivery report leaves a confirmed publish's record unresolved. A setup refusal is
+`EmitterWriteError::Misconfigured` and other unresolved writes are `EmitterWriteError::Publish`.
+The Kafka declaration maps typed driver codes to their outcomes. Where a broker answered the
+record, `error.external_code` keeps librdkafka's name for the answer.
+The emitter uses a metadata request to check the topic before it publishes. A confirmed absence
+names the topic through `EntityVerificationError::Missing`. A refused login or topic access is
+`Refused`. An interrupted lookup is `Unavailable`. The report retains the driver's typed cause
+where available. These outcomes keep staged records available to the host's recovery policy.
 Temporary `QueueFull` applies confirmation-window backpressure in `ACK`; in `NO ACK` it is the
 producer failure that ends the attempt. A payload exceeding the entire native queue byte capacity
 is a record rejection naming the payload bytes and the capacity in either mode. An empty-window
@@ -1465,13 +1472,15 @@ failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
-The named topic is the semantic failure shown in `DESCRIBE INGESTOR` until the operator provisions
-it. Partition watches recognize this variant as an empty topology; other inspection failures keep
-their existing reporting path. A Kafka client's attempt to set a host-owned key, such as
+`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until the operator provisions it.
+Authentication and authorization refusals from the driver also show as `misconfigured`.
+Partition watches recognize `MissingTopic` as an empty topology. A Kafka client's attempt to set
+a host-owned key, such as
 `allow.auto.create.topics` or `delivery.report.only.error`, is
 `ClientConfigSchemaError::Reserved` beneath the registry's client context, naming the domain,
-client and owned key without its configured value. The ingestor and both inspectors enforce `false`
-after pass-through configuration. A key librdkafka reads as another name for a property the
+client and owned key without its configured value. The emitter, ingestor and both inspectors
+enforce `allow.auto.create.topics=false` after pass-through configuration. A key librdkafka reads
+as another name for a property the
 client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
 `ClientConfigSchemaError::DriverAlias`, naming the key and the accepted name. A key written under
 librdkafka's `topic.` prefix is `ClientConfigSchemaError::DriverPrefix`, naming the key and the
@@ -1944,15 +1953,16 @@ client's value is printed. A TLS file that either Iceberg client cannot use stop
 open with `EmitterOpenError::InvalidConfiguration`. Beneath it, `IcebergClientTlsError` names the
 catalog or the object-store client, and the shared `TlsClientConfigError` beneath that names the
 file and the step that failed.
-An Iceberg emitter whose catalog does not hold the declared table stops at open with
-`EmitterOpenError::MissingExternalEntity`: its kind is `namespace` when the catalog holds no
-namespace of the declared name, and `table`, named `<namespace>.<table>`, when it holds the
-namespace without the table. Beneath it, `IcebergTableOpenError::MissingNamespace` or
-`MissingTable` names what the catalog lacks, and its description is the emitter's transient error,
-such as `ICEBERG table 'orders' does not exist in namespace 'Analytics.Events'`. A catalog that fails
-the load, or fails the namespace lookup that tells the two apart, stops the open with
-`EmitterOpenError::Initialize`, with `IcebergTableOpenError::Load` or `NamespaceLookup` above the
-catalog's own typed error.
+An Iceberg emitter verifies its catalog table before it is ready. A missing namespace or table
+uses `EntityVerificationError::Missing`, carrying `namespace` or `table` and the configured
+name. For example, `DESCRIBE EMITTER` shows
+`misconfigured: table 'Analytics.Events.orders' does not exist`. Refused catalog access uses
+`EntityVerificationError::Refused` and a lookup interrupted by an outage uses
+`EntityVerificationError::Unavailable`. Both keep the catalog's typed error. The Nervix Iceberg
+REST driver exposes HTTP status and OAuth error code through a typed `RestResponseError` source.
+It lets the emitter distinguish credential failures from a temporary outage even when the
+catalog uses the same error wording. Object-store failures retain the OpenDAL cause.
+
 An emitter whose connector keeps one value per header name and whose `INVOKE` clause writes one literal
 header name twice is refused with `RegistryError::ReplacedHeaderWrite`, which names the domain, the
 emitter, the emitter's connector and entity, the header as the emitter's
@@ -2182,18 +2192,19 @@ and keeps its `ClientConfigSchemaError` report beneath `EmitterOpenError::Invali
 so an offline refusal retains the offending key and its declared constraint.
 
 The Iceberg emitter plans how its commits write the mapped columns into the table, matching them to
-the table's columns by name, once while opening and again against the table's current schema before
+the table's columns by name during verification and again against the table's current schema before
 each commit writes data files. A plan the table cannot take is an `IcebergColumnError` naming the
 column: a mapped column absent from the table (`Missing`) or of an incompatible Iceberg type
 (`TypeMismatch`, which carries both types), a required table column `VALUES` leaves out
 (`UnmappedRequired`), and a required column mapped from an expression that can produce a null
 (`NullableIntoRequired`), or whose nested values the table requires and the expression can leave
-null (`NullableNestedIntoRequired`). While opening, the error stays beneath
-`EmitterOpenError::InvalidConfiguration`, before staging records; before a commit, beneath
-`EmitterWriteError::Commit`, so the commit keeps its staged rows and their acknowledgements. Either
-way the report attaches the error's own description, which the emitter shows as its transient error
-while it retries. An Arrow schema that Iceberg cannot represent keeps the typed Iceberg conversion
-error beneath `IcebergColumnError::MappedSchema`. The plan compares names and nested types after
+null (`NullableNestedIntoRequired`). During verification the error stays beneath
+`EntityVerificationError::Incompatible`. A mismatch between the registered location and
+`LOCATION` uses the same context and names both locations. Before a commit an incompatible schema
+stays beneath `EmitterWriteError::Misconfigured`, and the commit keeps its staged rows and their
+acknowledgements. `DESCRIBE EMITTER` shows the cause as a misconfiguration. An Arrow schema
+that Iceberg cannot represent keeps the typed Iceberg conversion error beneath
+`IcebergColumnError::MappedSchema`. The plan compares names and nested types after
 narrowing UTC datetimes to microseconds. A commit also refuses a table whose properties declare
 `encryption.key-id` each time it reloads the table, before it writes a data file and again before it
 appends: `IcebergEncryptedTable` stays beneath `EmitterWriteError::Commit`, its description is the
@@ -2201,9 +2212,9 @@ emitter's transient error, and the commit keeps its staged rows and their acknow
 retry.
 
 An Iceberg emitter with `BATCH` also lays out the selected rows against the table schema before
-staging, so a projection failure there remains an `IcebergColumnError` beneath
-`EmitterWriteError::Publish`. Its Parquet size measurement retains the Parquet cause beneath that
-publish error if encoding fails. A successfully measured row whose complete Parquet file exceeds
+staging. An incompatible projection retains its `IcebergColumnError` beneath
+`EmitterWriteError::Misconfigured`. A failed Parquet size measurement retains its Parquet cause
+beneath `EmitterWriteError::Publish`. A successfully measured row whose complete Parquet file exceeds
 the declared `MAX SIZE` is instead a definitive per-row `limit` message error of the `encode`
 operation; the emitter's error arms receive it before the other rows are staged. A data file whose
 physical count or byte length violates a bound after a table schema change is a commit failure:

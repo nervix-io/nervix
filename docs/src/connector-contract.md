@@ -1703,9 +1703,8 @@ consumers and producers it runs, which the client refuses: `group.id`, `auto.off
 commits. The consumer group's `START AT`
 sets `auto.offset.reset`, and domain-offset consumers set it to `earliest`; a client that writes
 that key is refused with the statement clause to use. Consumers disable EOF events and
-topic auto-creation; producers request every delivery report so retained records can be released.
-The producer keeps its topic auto-creation default, so an operator provisions output topics even
-when ingestion guarantees it will not create an input topic. Offline validation creates only a
+topic auto-creation. Producers also disable topic auto-creation and request every delivery report
+so retained records can be released. The operator provisions input and output topics. Offline validation creates only a
 native configuration object; broker reachability, authentication and topic availability remain
 runtime checks.
 
@@ -2319,9 +2318,8 @@ A driver's retries do not stand beneath the cadence. A connector turns off every
 request its driver would repeat by itself, or gives the driver the policy its plan carries, so the
 host never retries on top of a driver that also retries. Where a driver offers neither, the entity's
 driver limits and its manual section state what it repeats and its bound, and the host's wait paces
-only the next call into it. The Kafka ingestor relies on librdkafka to reconnect between
-`reconnect.backoff.ms` and `reconnect.backoff.max.ms`. Those retries are still missing from its
-driver limits. The ZeroMQ PULL declaration lists connecting, including the driver's retries
+only the next call into it. Kafka declares the librdkafka reconnect interval bounds
+`reconnect.backoff.ms` and `reconnect.backoff.max.ms` on both entities. The ZeroMQ PULL declaration lists connecting, including the driver's retries
 after a refused connection, and the handshake as unbounded waits, and the driver limits of both
 ZeroMQ entities state how often the driver retries a refused connection.
 
@@ -3026,20 +3024,20 @@ any of them, and each other partition registers with the next message routed to 
 unavailable partition does not hold the others back.
 
 The Kafka emitter keeps the producer its first resume created for as long as it takes records.
-librdkafka connects to its brokers again by itself, so a later resume has nothing to acquire: after
-a broker restart, a lost connection or a failed publish the emitter publishes through the same
-producer, which keeps the identity its brokers know, such as the producer id of an idempotent one. A
-publish that fails meanwhile is retried as any other, and a broker that comes back answers the
-retry.
+librdkafka reconnects to its brokers on its own. After a broker restart, a lost connection or a
+failed publish, the emitter reuses the producer and its identity, such as its idempotent producer
+ID. Before publishing starts or resumes, verification asks for the topic's metadata with
+automatic creation disabled. A missing topic or a refused login becomes a configuration
+diagnostic. The host's retry policy paces the next attempt.
 
 librdkafka can end an idempotent producer for good, with a fatal error it keeps for that producer.
 Every place it ends a producer in belongs to idempotence or to a transaction, which Nervix never
 begins, so no other producer ends this way. An ended producer takes no record, gives back the ones
 it queued and answers the ones it already sent. The emitter then needs a resume, and a publish that
 fails meanwhile fails under `KafkaProducerEnded`, which keeps the driver's own failure beneath it
-and the code the broker ended the producer with. The emitter describes it with librdkafka's reason:
-`EmitterWriteError::Misconfigured` where the broker refuses the client
-(`CLUSTER_AUTHORIZATION_FAILED`), and `EmitterWriteError::Publish` otherwise.
+and the code the broker ended the producer with. The same Kafka outcome table classifies its cause.
+A setup refusal such as `CLUSTER_AUTHORIZATION_FAILED` becomes `EmitterWriteError::Misconfigured`.
+Other causes of producer termination become `EmitterWriteError::Publish`.
 
 The resume opens another producer from the preparation the emitter keeps. It first lets the ended
 one go, once the broker answered every record the ended one sent. Until then it fails under
@@ -3168,14 +3166,12 @@ batch payload where two members' envelopes differ. A payload shares its members'
 batch they came from rather than copying it, and a retained payload keeps it with its bytes. An
 emitter that writes no envelope carries nothing beside its batches or in its payloads.
 
-Kafka discovers the destination partition count only for `PARTITION FROM BRANCH`, through
-the same producer and one charged blocking job with a connector permit per publish attempt. Executor admission
-and the native metadata wait share the effective native `socket.timeout.ms` budget. Cancellation
-is checked before and after the bounded driver call. Admission, timeout and metadata failures
-remain retryable publish failures; no record was rejected or handed over. Queue retries within
-that attempt reuse the discovered count. Ordinary key or unkeyed publication adds no metadata call. Producer metadata keeps
-librdkafka's existing auto-creation default; the broker may create a missing topic, unlike
-Nervix's consumers, which disable creation.
+Kafka verifies the topic on its retained producer before marking the emitter ready. The
+read-only metadata call runs under a connector permit, and the native call is bounded by the
+client's effective `socket.timeout.ms`. Kafka also reads the destination partition count per
+publish attempt for `PARTITION FROM BRANCH`. Queue retries within that attempt reuse the discovered
+count. Ordinary key or unkeyed publication reuses readiness. Both metadata checks disable
+automatic topic creation.
 
 A record emitter reads its record's `write_header` writes in the form its entity's header model
 declares. `EmitterRecord::headers` holds them, name and text, where the model's values are text,
@@ -4026,8 +4022,8 @@ scheduled, so a capped hint reads shorter there.
   consumer and both partition inspectors after applying the client's pass-through entries. The
   registry refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting
   ever creates a topic. A topic the broker does not have is the typed missing-topic failure, from the
-  subscription's error or from the topic's metadata, and the host shows it as the ingestor's
-  transient error until the topic is provisioned.
+  subscription's error or from the topic's metadata. The host shows it as `misconfigured` until
+  the topic is provisioned.
   Partition inspectors preserve that typed outcome across their admitted control call so their
   watches observe an empty topology until provisioning, then publish the available partitions.
   The consumer settings Nervix owns are reserved in client `CONFIG`. They select the statement's
@@ -4042,11 +4038,11 @@ scheduled, so a capped hint reads shorter there.
   Under `OFFSET BY CONSUMER GROUP` in an `ACK` mode, the ingestor commits the latest offset of each
   partition of an acknowledged batch and waits for the coordinator's answer, one round trip per
   batch, which `ACK PARALLEL` amortizes over the batch. A commit the coordinator refuses fails the
-  acknowledgement with the driver's typed cause, so the host shows it as the ingestor's transient
-  status and rejects the positions. librdkafka keeps retrying a commit it could not send for as
-  long as the group has no reachable coordinator, so the ingestor waits for an answer at most thirty
-  seconds and then fails the acknowledgement the same way. Such a commit stays in flight until
-  librdkafka answers it, and the ingestor's next commit waits for it first, so an instance never
+  acknowledgement with the driver's typed cause, and the host rejects the positions. The declared
+  outcome table classifies setup refusals as misconfigured. librdkafka keeps retrying a commit
+  it could not send for as long as the group has no reachable coordinator. The ingestor waits for
+  an answer at most thirty seconds and then fails the acknowledgement. Such a commit stays in flight
+  until librdkafka answers it, and the ingestor's next commit waits for it first, so an instance never
   holds more than one blocking job with a connector permit on commits. Cancelling an awaiting caller retains
   that same job. In `MODE NO ACK` the driver commits on its
   own cadence, and suspending or closing the ingestor commits what it delivered since.
@@ -4340,28 +4336,25 @@ scheduled, so a capped hint reads shorter there.
   the host's asynchronous task rather than on the
   [node's bounded executor](#blocking-work-and-the-nodes-executor).
 
-  The first `resume` reaches the catalog, and `needs_resume` holds until one succeeds. It builds
-  the REST catalog's HTTP client, loads the catalog under its configuration, which it keeps even
-  when a later step fails, and loads the declared table. A REST catalog answers a missing
-  namespace and a missing table alike, so a catalog that does not hold the table is asked for the
-  table's namespace, and the resume fails with `EmitterOpenError::MissingExternalEntity`, which
-  names the namespace, or the table in a namespace the catalog holds. Any other failure of the load
-  is `EmitterOpenError::Initialize`, with the catalog's typed error beneath. The resume then
-  requires the table's registered location to equal `LOCATION`, and plans how its commits write
-  the mapped columns into the loaded table, matching them to the table's columns by name and
-  Iceberg type in the staged schema, and refuses a table whose required column `VALUES` leaves out
-  or maps from an expression that can produce a null; either refusal is
-  `EmitterOpenError::InvalidConfiguration`. All of these failures, and a catalog that cannot be
-  loaded, are beneath `EmitterLifecycleError::Resume`, which is transient: the host shows the
-  failure as the emitter's transient error and resumes the same emitter on its backoff, so the
-  emitter opens once an operator provisions what it lacks. The emitter makes these checks in its
-  resume and has no `verify_entity`, so a missing namespace or table still shows as a transient
-  error and waits the ordinary backoff, where
-  [Verification of provisioned entities](#verification-of-provisioned-entities) reports a missing
-  entity as a misconfiguration and waits the retry policy's maximum delay. Once a resume succeeds,
-  the emitter keeps its catalog and the loaded table for as long as it lives, and nothing clears
-  them: `needs_resume` stays false, every later `resume` answers ready at once, and staged rows
-  outlive every failed commit. It keeps the contract's defaults for `suspend` and `close`.
+  The first `resume` builds the REST catalog client and keeps it for subsequent requests.
+  The host calls `verify_entity` before marking the emitter ready. The hook loads the declared
+  table, requires its registered location to equal `LOCATION`, and plans how its commits write
+  the mapped columns into the table. It checks the names, Iceberg types and nullability, including
+  whether `VALUES` supplies every required column. If the table is absent, the hook checks its
+  namespace so the diagnostic says which entity to provision. Permission failures, missing
+  entities and incompatible locations or schemas are misconfigurations. An outage uses the
+  ordinary backoff. The shared
+  [verification contract](#verification-of-provisioned-entities) reports each outcome. The emitter
+  keeps its catalog and retains staged work when a failed catalog write requires re-verifying the
+  destination. It keeps the contract's defaults for `suspend` and `close`.
+
+  The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
+  store's permission, signing credential or configuration failure as misconfiguration. The
+  OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
+  with the response diagnostics still attached. A commit conflict, an unavailable store and a
+  store that reaches its deadline use the transient class. The emitter keeps the typed driver
+  cause beneath its report and leaves the retry schedule to the host. A commit failure applies
+  to the staged work it covers. It has no per-record rejection.
 
   The emitter stages its writes and commits them later through the staged-commit hooks of the
   shared `EmitterLifecycle`, which every emitter has with defaults that stage nothing. The host
@@ -5110,13 +5103,15 @@ entity. Each readiness attempt records one connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
-typed cause names the entity the same way and says that access to it was refused. The host reports
-either misconfiguration in `DESCRIBE` and waits the retry policy's maximum delay. An outage during
-lookup leaves the entity's existence unknown and uses the transient retry schedule. `DESCRIBE`
-shows a refused or undecided lookup with the cause beneath it. A lookup that keeps no typed cause
-beneath it, such as an SQS request whose TLS handshake failed, shows the description its connector
-attached to it instead, every cause of the driver's connection error. The same instance retries
-until the lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.
+typed cause names the entity the same way and says that access to it was refused. A check that
+finds the entity but cannot use its setup reports the incompatibility and keeps its cause. The
+host reports these cases as misconfiguration in `DESCRIBE` and waits the retry policy's maximum
+delay. An outage during lookup leaves the entity's existence unknown and uses the transient retry
+schedule. `DESCRIBE` shows a refused, incompatible or undecided lookup with the cause beneath it. A
+lookup that keeps no typed cause beneath it, such as an SQS request whose TLS handshake failed,
+shows the description its connector attached to it instead, every cause of the driver's connection
+error. The same instance retries until the lookup can succeed. An emitter's `GIVE UP AFTER` still
+applies to the work it holds.
 
 An ingestor or an emitter whose `resume` is itself the lookup performs no separate one, and keeps
 the same typed cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer
@@ -5135,7 +5130,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 
 | Entity | Lookup | Permission for the lookup |
 | --- | --- | --- |
-| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
+| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
 | `PULSAR TOPIC` | The ingestor probes a provisioned subscription and looks up partitions when it has an explicit assignment. The emitter opens the producer. | Consume access for the subscription. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
 | `NATS STREAM` | The ingestor reads its durable pull consumer, including its stream and pull configuration. The emitter reads its destination stream. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
 | `RABBITMQ QUEUE` | The ingestor opens a consumer on the named queue. The emitter checks the queue with a passive declaration. | Read access on the ingestor's queue. On RabbitMQ 4.3.1 and later, a passive declaration requires any of `configure`, `write` or `read` on the target. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |

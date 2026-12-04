@@ -72,6 +72,7 @@ impl EmitterRecordAcknowledgementServices for RecordedHandover {
 struct RefusingFirstAppend {
     inner: MemoryCatalog,
     refused: AtomicBool,
+    failure: IcebergErrorKind,
 }
 
 #[async_trait::async_trait]
@@ -162,7 +163,7 @@ impl Catalog for RefusingFirstAppend {
     async fn update_table(&self, commit: TableCommit) -> IcebergResult<Table> {
         if !self.refused.swap(true, Ordering::AcqRel) {
             return Err(IcebergError::new(
-                IcebergErrorKind::Unexpected,
+                self.failure,
                 "the fixture catalog refuses its first append",
             ));
         }
@@ -230,11 +231,18 @@ async fn fixture_emitter(catalog: StdArc<dyn Catalog>, executor: Executor) -> Ic
     let table = create_table(catalog.as_ref()).await;
     IcebergTableEmitter {
         host: nervix_connector_fake::FakeEmitterHost::on(executor.clone()).host(),
+        destination: IcebergCatalogTable {
+            namespace: nervix_models::IcebergNamespace::parse(NAMESPACE)
+                .assured("the fixture namespace is valid"),
+            table: IcebergTableName::parse(TABLE).assured("the fixture table name is valid"),
+            location: table.metadata().location().to_string(),
+        },
         client: Some(IcebergTableEmitterClient {
             catalog,
             table,
             file_name_prefix: "commit-memory".to_string(),
             data_file_sequence: 0,
+            needs_verification: false,
         }),
         prepared: None,
         commit_state: IcebergCommitState::default(),
@@ -678,10 +686,175 @@ async fn a_table_that_declares_an_encryption_key_refuses_the_commit_and_keeps_it
 }
 
 #[nervix_primitives::test]
+async fn verification_names_the_configured_and_registered_locations() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(memory_catalog().await);
+    let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
+    let registered = connector.destination.location.clone();
+    let configured = "memory://warehouse/another-location";
+    connector.destination.location = configured.to_string();
+    connector
+        .client
+        .as_mut()
+        .assured("the fixture has opened its catalog")
+        .needs_verification = true;
+
+    let failure = connector
+        .verify_entity()
+        .assured("the host verifies the destination before marking it ready")
+        .await
+        .expect_err("the catalog points to a different location");
+    assert_eq!(
+        failure.current_context(),
+        &connector.destination.incompatible()
+    );
+    let description = nervix_connector::EntityVerificationError::description(&failure)
+        .assured("the verification has a description");
+    assert!(description.contains(&registered), "{description}");
+    assert!(description.contains(configured), "{description}");
+    assert!(connector.needs_resume());
+}
+
+#[nervix_primitives::test]
+async fn a_missing_table_answer_requires_verification_before_retrying_the_staged_commit() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
+        inner: memory_catalog().await,
+        refused: AtomicBool::new(false),
+        failure: IcebergErrorKind::TableNotFound,
+    });
+    let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
+    let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
+    stage(&mut connector, &[41], &acknowledgements).await;
+    assert!(connector.verify_entity().is_none());
+
+    let failure = connector
+        .commit()
+        .await
+        .expect_err("the catalog answers that the destination is missing");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+    );
+    assert_eq!(
+        failure.downcast_ref::<MissingExternalEntity>(),
+        Some(&connector.destination.table_entity())
+    );
+    assert_eq!(acknowledgements.acknowledged(), 0);
+    assert_eq!(acknowledgements.rejected(), 0);
+    assert!(connector.needs_resume());
+
+    assert_eq!(
+        connector
+            .resume()
+            .await
+            .assured("the catalog remains connected"),
+        EmitterResume::Ready
+    );
+    connector
+        .verify_entity()
+        .assured("the next readiness attempt verifies the table")
+        .await
+        .assured("the catalog holds the provisioned table again");
+    assert!(!connector.needs_resume());
+    assert!(connector.verify_entity().is_none());
+
+    connector
+        .commit()
+        .await
+        .assured("the verified table accepts the retained commit");
+    assert_eq!(committed_user_ids(catalog.as_ref()).await, vec![41]);
+    assert_eq!(acknowledgements.acknowledged(), 1);
+    assert_eq!(acknowledgements.rejected(), 0);
+}
+
+#[nervix_primitives::test]
+async fn verifying_a_table_at_another_location_reports_the_setup_mismatch() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(memory_catalog().await);
+    let mut connector = fixture_emitter(catalog, Executor::default()).await;
+    connector.destination.location = "memory://warehouse/another-location".to_string();
+    connector
+        .client
+        .as_mut()
+        .assured("the fixture has a retained client")
+        .needs_verification = true;
+
+    let failure = connector
+        .verify_entity()
+        .assured("the emitter verifies the destination")
+        .await
+        .expect_err("the catalog and configured locations differ");
+    assert_eq!(
+        failure.current_context(),
+        &connector.destination.incompatible()
+    );
+    assert!(failure.contains::<super::catalog_table::IcebergLocationMismatch>());
+    assert!(connector.needs_resume());
+}
+
+#[nervix_primitives::test]
+async fn verification_after_table_replacement_writes_new_files_from_the_staged_rows() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
+        inner: memory_catalog().await,
+        refused: AtomicBool::new(false),
+        failure: IcebergErrorKind::TableNotFound,
+    });
+    let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
+    let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
+    stage(&mut connector, &[42], &acknowledgements).await;
+    let failure = connector
+        .commit()
+        .await
+        .expect_err("the first append fails after writing its data file");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+    );
+    let preparation = connector
+        .commit_state
+        .preparation
+        .as_ref()
+        .assured("the failed append retains its preparation");
+    assert!(preparation.is_written());
+    let append_id = preparation.append_id();
+
+    catalog
+        .drop_table(&table_ident())
+        .await
+        .assured("the operator drops the missing table");
+    catalog
+        .drop_namespace(table_ident().namespace())
+        .await
+        .assured("the operator replaces its empty namespace");
+    create_table(catalog.as_ref()).await;
+
+    connector
+        .verify_entity()
+        .assured("the missing table requires verification")
+        .await
+        .assured("the replacement has the configured location and schema");
+    let preparation = connector
+        .commit_state
+        .preparation
+        .as_ref()
+        .assured("verification retains the commit identity");
+    assert_eq!(preparation.append_id(), append_id);
+    assert_eq!(preparation.unwritten(), 0..1);
+    assert!(preparation.data_files().is_empty());
+    assert_eq!(connector.staged_rows, 1);
+    assert_eq!(acknowledgements.acknowledged(), 0);
+    connector
+        .commit()
+        .await
+        .assured("the replacement accepts a fresh append");
+    assert_eq!(committed_user_ids(catalog.as_ref()).await, vec![42]);
+    assert_eq!(acknowledgements.acknowledged(), 1);
+}
+
+#[nervix_primitives::test]
 async fn rows_staged_after_a_refused_append_are_written_before_they_are_acknowledged() {
     let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
         inner: memory_catalog().await,
         refused: AtomicBool::new(false),
+        failure: IcebergErrorKind::CatalogCommitConflicts,
     });
     let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
     let observations = nervix_connector_fake::FakeEmitterHost::on(connector.executor.clone());
@@ -778,6 +951,7 @@ async fn a_commit_that_began_seals_its_staging_file_and_later_rows_start_another
     let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
         inner: memory_catalog().await,
         refused: AtomicBool::new(false),
+        failure: IcebergErrorKind::Unexpected,
     });
     let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
     let first = StdArc::new(RecordedAcknowledgements::default());

@@ -52,7 +52,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
-| MongoDB collection names and the lookup before each write, BSON field-name admission, native widths/date precision, conflict filters and upserts, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
+| MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, exact value bindings, duplicate-key actions, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
@@ -383,12 +383,14 @@ current connection, retry and deadline limits.
   explicit files cannot be combined with `tls=false`. A MongoDB client resolves its database from
   `database` or the `addr` path and is refused with neither; `addr` names its hosts with
   `mongodb://`, never `mongodb+srv://`.
-- Provision a MongoDB collection before its emitter writes: every write first looks it up, and a
-  missing one fails the write as a transient error retried on `RETRY POLICY`. `ON CONFLICT` names
-  mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it. Both
-  forms upsert by equality with the target values, so back them with a unique index on exactly
-  those fields; `DO UPDATE` keeps the document's unmapped fields. See
-  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb).
+- Provision a MongoDB collection before its emitter starts: each instance checks for it before it
+  becomes ready, and a missing collection, or one the client's user holds no privilege on, shows
+  the emitter as misconfigured and is checked again after `RETRY POLICY`'s `MAX`. `ON CONFLICT`
+  names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
+  Both forms upsert by equality with the target values, so back them with a unique index on
+  exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See
+  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb) and its
+  [answers and outcomes](../../../../docs/src/emitters.md#mongodb-answers-and-outcomes).
 - Every optional `COLLECT FOR` policy follows the complete relay input list, has a positive
   duration, and is absent when immediate input execution is intended. Correlator sides are checked
   independently; ingestors never declare input collection. Treat the duration as domain-logical
@@ -421,15 +423,17 @@ current connection, retry and deadline limits.
   transient error while the emitter retries.
 - Provision Iceberg table columns with names and types matching the emitter's `VALUES`. A
   required `NAMESPACE` names the catalog namespace independently of the Nervix domain; provision
-  each of its case-preserving dot-separated levels before starting the emitter. Until the catalog
-  holds the namespace and the table, the emitter retries its open and `DESCRIBE EMITTER` names the
-  namespace or the table it lacks. Move an emitter to another namespace with
+  each of its case-preserving dot-separated levels before starting the emitter. The emitter
+  verifies the table before writing. `DESCRIBE EMITTER` reports a missing namespace or table,
+  incompatible location or schema, and refused catalog or storage credentials as
+  `misconfigured`. Read `Emitters` → `Iceberg retries` for how it reports outages and commit
+  conflicts. Move an emitter to another namespace with
   `SET NAMESPACE '...', SET LOCATION '...'` in one `ALTER`, naming that table's `LOCATION`, or with
   `SET TO` restating its complete destination. A
   `DATETIME`, at the top level or inside a `VEC` or `ARRAY`, is written at the containing
   microsecond and needs a `timestamptz` column, not `timestamptz_ns`. A commit writes each mapped
   column into the table column of its name, in any `VALUES` order, and a null into each optional
-  column `VALUES` leaves out. Opening the emitter refuses, before staging records, a mapped column
+  column `VALUES` leaves out. Verification refuses, before staging records, a mapped column
   the table lacks or types differently, a required table column `VALUES` leaves out, and a required
   column, or a column whose nested values are required, mapped from an expression that can produce
   a null, such as an `OPTIONAL` field; wrap it in `coalesce(...)` with a never-null argument. A

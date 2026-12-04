@@ -111,11 +111,12 @@ metadata work. For Postgres the unit is one bounded insert: the metadata lookup 
 its first insert's connection, and an insert the database refuses for one of its rows writes those
 rows one at a time on the same connection before returning it. MySQL likewise keeps one connection
 for a bounded insert and the isolation of any rows it refuses. For Redis the unit is one publish
-and its response. For MongoDB the driver checks a connection out for each command it sends, the
-collection lookup before a write and each insert or bulk-write command, and returns it when the
-command answers. A flush containing several inserts releases capacity between them so other
-emitters can make progress. An emitter waiting out a flush interval or a retry backoff holds no
-connection at all.
+and its response. For MongoDB the driver checks a connection out for each command it sends — the
+collection check, which an emitter instance makes before it becomes ready and again after a write
+MongoDB answered with `NamespaceNotFound`, and each insert or bulk-write command — and returns it
+when the command answers. A flush containing several inserts releases capacity between them so
+other emitters can make progress. An emitter waiting out a flush interval or a retry backoff holds
+no connection at all.
 
 A Postgres or MySQL insert keeps its connection until the insert and any row isolation complete or
 fail, so isolating a rejected row never waits for the pool a second time, whether other emitters
@@ -133,7 +134,7 @@ status: WAITING
 detail: waiting for a connection from client 'postgres_main' for 3s
 ```
 
-MongoDB emitters report `WAITING` while the driver's checkout for a collection lookup, insert or
+MongoDB emitters report `WAITING` while the driver's checkout for a collection check, insert or
 bulk write remains pending. A checkout can wait briefly even when the pool has spare capacity.
 The status clears when the checkout succeeds, fails or is cancelled. Time spent selecting a server
 or waiting for the reply to a command is outside this measurement. Completed waits contribute to
@@ -418,10 +419,10 @@ CREATE POSTGRES CLIENT postgres_main
 
 ## Changing a bound
 
-There is no `ALTER CLIENT`. Change either bound the same way as any other part of a client
-definition: `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction. A client that runtime entities
-reference is replaced together with them, under the existing transactional quiesce contract for
-those entities.
+Change pool bounds with `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction.
+A client that runtime entities reference is replaced together with them under the existing
+transactional quiesce contract. Use
+[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) for individual `CONFIG` entries.
 
 ## ClickHouse connections
 
