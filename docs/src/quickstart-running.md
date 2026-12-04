@@ -107,10 +107,9 @@ docker run -d --name redis -p 6379:6379 redis:7
 If you work from a repository clone, `just deps` starts a complete local dependency stack instead
 ([Developing Nervix](developing-nervix.md#start-local-broker-dependencies)).
 
-Provision external entities before starting a graph. This tutorial creates its Kafka topic
-explicitly before ingesting from it: Nervix's consumers disable topic auto-creation and report a
-missing topic as a transient ingestor failure. Kafka emitters keep librdkafka's producer default, so a
-broker that allows auto-creation can create a missing output topic on the first publish. Do not
-rely on that broker behavior to provision topics with the intended partitions and settings.
+Create your Kafka topics before starting a graph. Nervix disables automatic topic creation for
+Kafka consumers and producers. An emitter checks that its topic exists before sending. If it
+reports a missing topic, check the name and create the topic with the partitions and settings your
+graph needs.
 
 Continue to [Your First Pipeline: Kafka To Redis](./quickstart-first-pipeline.md).

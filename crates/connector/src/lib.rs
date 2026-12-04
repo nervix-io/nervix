@@ -102,7 +102,8 @@ pub use emitter::{
     EmitterWriteError, EmitterWriteResult, HttpRequestEmitter, MappedEmitterCarrier,
     MappedEmitterMember, MappedEmitterRows, PerRecordOutcome, PerRecordOutcomeParts,
     PreparedRowRequest, PropertyValue, RecordDestination, RecordEmitter, RecordEnvelope, RecordKey,
-    RecordProperty, RejectedEmitterMember, RowEmitter, RowRequestEmitter, RowRequestPreparation,
+    RecordProperty, RejectedEmitterMember, RowEmitter, RowRequestDivision, RowRequestEmitter,
+    RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart, RowRequestPreparation,
     TypedRecordHeader,
 };
 pub use emitter_observation::{EmitterPayloadMeasurement, EmitterPayloadObserver};

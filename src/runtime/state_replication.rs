@@ -2041,6 +2041,9 @@ impl Runtime {
             .replicated_materialized_stream_states
             .retain(|placement, _| !matches_entity(placement));
         self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| !matches_entity(placement));
+        self.inner
             .replicated_window_processor_states
             .retain(|placement, _| !matches_entity(placement));
         self.inner
@@ -2600,12 +2603,14 @@ impl Runtime {
         Ok(assignment)
     }
 
-    /// Decode whatever this placement's materialized state should start from, before the state
-    /// itself is built.
+    /// Build whatever this placement's materialized state should start from, before the placement
+    /// itself is built and publishes it.
     ///
     /// Opening a sealed snapshot is bulk work that has to be admitted and charged, so it happens
     /// here, on a path that can wait, rather than inside the synchronous construction that
-    /// publishes the state into the runtime.
+    /// publishes the state into the runtime. The rows give back the memory they were opened in once
+    /// they are the state's, so nothing a placement prepares holds room another one waits for. A
+    /// snapshot moved here replaces whatever the placement prepared before it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2619,23 +2624,19 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        if self
-            .inner
-            .restored_materialized_stream_states
-            .contains_key(placement)
-        {
-            return Ok(());
-        }
         let source = match self.take_transferred_runtime_state_snapshot(placement) {
             // The opening takes the container's state-read share before it charges the container
             // to the bulk class, and it waits for both.
-            Some(snapshot) => RelayContainerSource::Transferred(snapshot.payload),
+            Some(snapshot) => {
+                self.inner
+                    .restored_materialized_stream_states
+                    .remove(placement);
+                RelayContainerSource::Transferred(snapshot.payload)
+            }
             None => {
-                if self
-                    .inner
-                    .replicated_materialized_stream_states
-                    .contains_key(placement)
-                {
+                let prepared = &self.inner.restored_materialized_stream_states;
+                let installed = &self.inner.replicated_materialized_stream_states;
+                if prepared.contains_key(placement) || installed.contains_key(placement) {
                     return Ok(());
                 }
                 let Some(store) = self.inner.state_store.as_ref() else {
@@ -2690,9 +2691,15 @@ impl Runtime {
                 return Err(error.change_context(failure));
             }
         };
+        let state = ReplicatedMaterializedRelayState::restored(
+            self.next_materialized_inspection_instance(),
+            placement.clone(),
+            schema.clone(),
+            restored,
+        );
         self.inner
             .restored_materialized_stream_states
-            .insert(placement.clone(), restored);
+            .insert(placement.clone(), Arc::new(state));
         Ok(())
     }
 
@@ -2713,12 +2720,11 @@ impl Runtime {
         local_node: Option<&ClusterNodeName>,
     ) -> MaterializedRelayStateAssignment {
         let roles = StateReplicationRoles::new(primary_node, replica_nodes, 0);
-        let restored = self
+        let prepared = self
             .inner
             .restored_materialized_stream_states
-            .remove(&placement)
-            .map(|(_, restored)| restored);
-        let state = if restored.is_none()
+            .remove(&placement);
+        let state = if prepared.is_none()
             && let Some(existing) = self
                 .inner
                 .replicated_materialized_stream_states
@@ -2726,12 +2732,14 @@ impl Runtime {
         {
             existing.clone()
         } else {
-            let state = Arc::new(ReplicatedMaterializedRelayState::restored(
-                self.next_materialized_inspection_instance(),
-                placement.clone(),
-                schema,
-                restored,
-            ));
+            let state = match prepared {
+                Some((_, prepared)) => prepared,
+                None => Arc::new(ReplicatedMaterializedRelayState::new(
+                    self.next_materialized_inspection_instance(),
+                    placement.clone(),
+                    schema,
+                )),
+            };
             self.inner
                 .replicated_materialized_stream_states
                 .insert(placement.clone(), state.clone());
@@ -2947,3 +2955,10 @@ mod schedule_installation_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod transferred_install_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod unit_restore_tests;

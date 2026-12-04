@@ -105,7 +105,9 @@ use nervix_server::{
     memory_pressure::MemoryPressureConfig,
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
 };
-use nervix_test_environment::{TestParallelism, TestParallelismArgs, workspace_root};
+use nervix_test_environment::{
+    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs, workspace_root,
+};
 use nervix_wasm::{
     WasmAckSidecar, WasmAckToken, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow,
     WasmRoutedOutput,
@@ -276,6 +278,7 @@ mod paced_replication;
 mod paced_simulation;
 mod password_credentials;
 mod postgres_fixtures;
+mod postgres_rules;
 mod process_cluster;
 mod processor_state_inspection;
 mod pulsar_delivery;
@@ -333,6 +336,7 @@ const DOMAIN_WRITE_LOAD_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMANDS_MEMORY_LABEL: &str = "class=\"commands\"";
 const BULK_MEMORY_LABEL: &str = "class=\"bulk\"";
 const DEPENDENCY_LIFECYCLE_STARTED: &str = "NERVIX_DEPENDENCY_LIFECYCLE_STARTED=";
+const DEPENDENCY_LIFECYCLE_CONTAINERS: usize = 3;
 
 /// What a scenario's own steps did, as its after hook sees it.
 ///
@@ -668,7 +672,7 @@ struct ScenarioWorld {
     saved_relocation_plan: Option<String>,
     last_server_error: Option<CapturedServerError>,
     last_auth_attempts_elapsed: Option<Duration>,
-    /// The node whose credentials workers a scenario holds, until it releases them.
+    /// The node whose password permits a scenario holds, until it releases them.
     saturated_credentials_node: Option<String>,
     /// A client connection a scenario began without waiting for it: what the connection's status
     /// command printed, or the error it ended with.
@@ -2997,6 +3001,12 @@ enum OtlpAnswer {
     /// HTTP `403`, or gRPC `PERMISSION_DENIED`: the receiver refuses this client as it is
     /// configured, which no retry of the same request changes until the receiver is repaired.
     Forbidden,
+    /// HTTP `401`, or gRPC `UNAUTHENTICATED`: the receiver refuses the client's credentials, which
+    /// no retry of the same request changes until they are repaired.
+    Unauthenticated,
+    /// HTTP `413`, or gRPC `RESOURCE_EXHAUSTED`, which a gRPC server answers a message larger than
+    /// it reads with: the request is larger than the receiver takes.
+    TooLarge,
     /// The receiver reads the whole request, then closes the connection without answering.
     LoseResponse,
     /// The receiver reads the whole request, then answers nothing until the client gives up.
@@ -3012,13 +3022,16 @@ impl FromStr for OtlpAnswer {
             "reject" => Ok(Self::Reject),
             "unavailable" => Ok(Self::Unavailable),
             "forbidden" => Ok(Self::Forbidden),
+            "unauthenticated" => Ok(Self::Unauthenticated),
+            "too large" => Ok(Self::TooLarge),
             "lose response" => Ok(Self::LoseResponse),
             "hold response" => Ok(Self::HoldResponse),
             other => match other.strip_prefix("slow down ") {
                 Some(wait) => Self::slow_down(wait),
                 None => Err(format!(
                     "unknown OTLP receiver answer '{other}'; expected accept, reject, \
-                     unavailable, slow down <wait>, forbidden, lose response, or hold response"
+                     unavailable, slow down <wait>, forbidden, unauthenticated, too large, lose \
+                     response, or hold response"
                 )),
             },
         }
@@ -3049,6 +3062,8 @@ impl OtlpAnswer {
                 format!("respond 503; header Retry-After: {}", wait.as_secs())
             }
             Self::Forbidden => "respond 403".to_string(),
+            Self::Unauthenticated => "respond 401".to_string(),
+            Self::TooLarge => "respond 413".to_string(),
             Self::LoseResponse => "lose response".to_string(),
             Self::HoldResponse => "hold response".to_string(),
         };
@@ -3068,6 +3083,8 @@ impl OtlpAnswer {
                 wait,
             },
             Self::Forbidden => GrpcAnswer::Status(tonic::Code::PermissionDenied),
+            Self::Unauthenticated => GrpcAnswer::Status(tonic::Code::Unauthenticated),
+            Self::TooLarge => GrpcAnswer::Status(tonic::Code::ResourceExhausted),
             Self::LoseResponse => GrpcAnswer::LoseResponse,
             Self::HoldResponse => GrpcAnswer::HoldResponse,
         }
@@ -3237,7 +3254,8 @@ async fn given_otlp_receiver_is_running(world: &mut ScenarioWorld, name: String,
 
 /// Each line is one answer, taken by the next Export request in order: `accept`, `reject`,
 /// `unavailable`, `slow down <wait>` with a wait of whole seconds such as `1h`, `forbidden`,
-/// `lose response`, or `hold response`. Requests beyond the script are accepted.
+/// `unauthenticated`, `too large`, `lose response`, or `hold response`. Requests beyond the script
+/// are accepted.
 #[given(expr = "OTLP receiver {string} answers with")]
 async fn given_otlp_receiver_answers_with(
     world: &mut ScenarioWorld,
@@ -3434,6 +3452,122 @@ async fn then_otlp_receiver_captured_these_log_export_requests(
     assert_eq!(
         received, expected,
         "OTLP receiver '{name}' captured other log export requests:\n{listing}"
+    );
+}
+
+/// Decodes every captured request as the logs, traces or metrics Export request its path names and
+/// compares how many records each carries, in order, with one docstring line per request: its log
+/// records, its spans, or the data points of its one metric. Every request must carry exactly one
+/// resource and one scope.
+#[then(expr = "OTLP receiver {string} captured export requests carrying these numbers of records")]
+async fn then_otlp_receiver_captured_export_requests_carrying_record_counts(
+    world: &mut ScenarioWorld,
+    name: String,
+    #[step] step: &Step,
+) {
+    use opentelemetry_proto::tonic::{
+        collector::{
+            logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+            trace::v1::ExportTraceServiceRequest,
+        },
+        metrics::v1::metric,
+    };
+    use otel_prost::Message as _;
+
+    let mut expected = Vec::new();
+    for line in docstring(step)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        match line.parse::<usize>() {
+            Ok(records) => expected.push(records),
+            Err(error) => panic!("'{line}' is not a number of records: {error}"),
+        }
+    }
+    let captured = captured_exports(world, &name);
+    let mut listing = String::new();
+    for export in &captured {
+        listing.push_str(&format!("{export}\n---\n"));
+    }
+    let mut received = Vec::with_capacity(captured.len());
+    for (index, export) in captured.iter().enumerate() {
+        let position = index + 1;
+        let protobuf = export.protobuf();
+        let not_one = |what: &str, count: usize| -> String {
+            format!("OTLP receiver '{name}' request {position} carries {count} {what}, not one")
+        };
+        let records = match export.path() {
+            "/v1/logs" | "/opentelemetry.proto.collector.logs.v1.LogsService/Export" => {
+                let request =
+                    ExportLogsServiceRequest::decode(protobuf.as_slice()).unwrap_or_else(|error| {
+                        panic!(
+                            "OTLP receiver '{name}' request {position} is not a logs Export \
+                             request: {error}\n{export}"
+                        )
+                    });
+                let [resource] = request.resource_logs.as_slice() else {
+                    panic!("{}", not_one("resources", request.resource_logs.len()));
+                };
+                let [scope] = resource.scope_logs.as_slice() else {
+                    panic!("{}", not_one("scopes", resource.scope_logs.len()));
+                };
+                scope.log_records.len()
+            }
+            "/v1/traces" | "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => {
+                let request = ExportTraceServiceRequest::decode(protobuf.as_slice())
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "OTLP receiver '{name}' request {position} is not a traces Export \
+                             request: {error}\n{export}"
+                        )
+                    });
+                let [resource] = request.resource_spans.as_slice() else {
+                    panic!("{}", not_one("resources", request.resource_spans.len()));
+                };
+                let [scope] = resource.scope_spans.as_slice() else {
+                    panic!("{}", not_one("scopes", resource.scope_spans.len()));
+                };
+                scope.spans.len()
+            }
+            "/v1/metrics" | "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export" => {
+                let request = ExportMetricsServiceRequest::decode(protobuf.as_slice())
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "OTLP receiver '{name}' request {position} is not a metrics Export \
+                             request: {error}\n{export}"
+                        )
+                    });
+                let [resource] = request.resource_metrics.as_slice() else {
+                    panic!("{}", not_one("resources", request.resource_metrics.len()));
+                };
+                let [scope] = resource.scope_metrics.as_slice() else {
+                    panic!("{}", not_one("scopes", resource.scope_metrics.len()));
+                };
+                let [metric] = scope.metrics.as_slice() else {
+                    panic!("{}", not_one("metrics", scope.metrics.len()));
+                };
+                match &metric.data {
+                    Some(metric::Data::Gauge(gauge)) => gauge.data_points.len(),
+                    Some(metric::Data::Sum(sum)) => sum.data_points.len(),
+                    Some(metric::Data::Histogram(histogram)) => histogram.data_points.len(),
+                    other => panic!(
+                        "OTLP receiver '{name}' request {position} carries metric data an OTEL \
+                         emitter does not write: {other:?}"
+                    ),
+                }
+            }
+            other => panic!(
+                "OTLP receiver '{name}' request {position} went to {other}, which is no OTLP \
+                 Export request:\n{export}"
+            ),
+        };
+        received.push(records);
+    }
+    assert_eq!(
+        received, expected,
+        "OTLP receiver '{name}' captured export requests carrying other numbers of \
+         records:\n{listing}"
     );
 }
 
@@ -4048,8 +4182,11 @@ fn then_kafka_exposes_host_and_docker_network_benchmark_endpoints(world: &mut Sc
     );
 }
 
-#[then("an ephemeral dependency is cleaned up when its test process is killed")]
-async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
+#[then(
+    "three ephemeral dependencies started together are cleaned up when their test process is \
+     killed"
+)]
+async fn then_parallel_ephemeral_dependencies_are_cleaned_up_when_test_process_is_killed(
     _world: &mut ScenarioWorld,
 ) {
     use tokio::io::AsyncBufReadExt as _;
@@ -4057,7 +4194,6 @@ async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
     let scope = format!("lifecycle-{}", Uuid::now_v7().as_simple());
     let mut child = dependency_lifecycle_helper_command(&scope)
         .env("NERVIX_TESTCONTAINERS_MODE", "ephemeral")
-        .env("TESTCONTAINERS_COMMAND", "keep")
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4068,20 +4204,24 @@ async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
         .take()
         .expect("dependency lifecycle helper stdout should be piped");
     let mut lines = tokio::io::BufReader::new(stdout).lines();
-    let container_id = nervix_primitives::time::timeout(Duration::from_secs(180), async {
-        while let Some(line) = lines
-            .next_line()
-            .await
-            .expect("dependency lifecycle helper stdout should be readable")
-        {
+    let container_ids = nervix_primitives::time::timeout(Duration::from_secs(180), async {
+        let mut container_ids = Vec::with_capacity(DEPENDENCY_LIFECYCLE_CONTAINERS);
+        while container_ids.len() < DEPENDENCY_LIFECYCLE_CONTAINERS {
+            let Some(line) = lines
+                .next_line()
+                .await
+                .expect("dependency lifecycle helper stdout should be readable")
+            else {
+                panic!("dependency lifecycle helper exited before reporting every container");
+            };
             if let Some(container_id) = line.strip_prefix(DEPENDENCY_LIFECYCLE_STARTED) {
-                return container_id.to_string();
+                container_ids.push(container_id.to_string());
             }
         }
-        panic!("dependency lifecycle helper exited before reporting its container")
+        container_ids
     })
     .await
-    .expect("dependency lifecycle helper should start its container before the timeout");
+    .expect("dependency lifecycle helper should start its containers before the timeout");
 
     child
         .kill()
@@ -4097,25 +4237,31 @@ async fn then_ephemeral_dependency_is_cleaned_up_when_test_process_is_killed(
     );
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let remains = TestDependencies::container_exists(&container_id)
-            .await
-            .expect("Docker should report whether the lifecycle container remains");
-        if !remains {
-            return;
-        }
-        if Instant::now() >= deadline {
-            TestDependencies::force_remove_container(&container_id)
+    let mut leaked = Vec::new();
+    for container_id in container_ids {
+        loop {
+            let remains = TestDependencies::container_exists(&container_id)
                 .await
-                .expect("leaked lifecycle reproducer container should be removed");
-            panic!(
-                "ephemeral dependency container {container_id} remained after its process was \
-                 killed\nhelper stderr:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+                .expect("Docker should report whether the lifecycle container remains");
+            if !remains {
+                break;
+            }
+            if Instant::now() >= deadline {
+                TestDependencies::force_remove_container(&container_id)
+                    .await
+                    .expect("leaked lifecycle reproducer container should be removed");
+                leaked.push(container_id);
+                break;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(100)).await;
         }
-        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(
+        leaked.is_empty(),
+        "ephemeral dependency containers {leaked:?} remained after their process was \
+         killed\nhelper stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -14621,27 +14767,36 @@ async fn then_accepted_work_window_rows(
     }
 }
 
-#[when(expr = "accepted-work CPU class {string} is full on every node")]
-async fn when_accepted_work_class_full(world: &mut ScenarioWorld, class: String) {
-    let class = match class.as_str() {
-        "data" => nervix_execution::CpuClass::Data,
-        "extension" => nervix_execution::CpuClass::Extension,
-        _ => panic!("accepted-work fixture requires the data or extension class"),
-    };
+/// Holds every worker of the data class, or every permit of the data-path semaphore, on every node.
+#[when(expr = "accepted-work CPU place {string} is full on every node")]
+async fn when_accepted_work_place_full(world: &mut ScenarioWorld, place: String) {
     for node_id in world.cluster().node_ids() {
         nervix_primitives::task::consume_budget().await;
-        nervix_primitives::time::timeout(
-            Duration::from_secs(60),
-            world
-                .fault_injection
-                .occupy_execution(&crate::common::cluster::node_name(&node_id), class),
-        )
-        .await
-        .assured("every worker of the class is held before input is polled");
+        let node = crate::common::cluster::node_name(&node_id);
+        let occupied = async {
+            match place.as_str() {
+                "data" => {
+                    world
+                        .fault_injection
+                        .occupy_execution(&node, nervix_execution::CpuClass::Data)
+                        .await
+                }
+                "data-path" => {
+                    world
+                        .fault_injection
+                        .occupy_semaphore(&node, nervix_execution::CpuSemaphore::DataPath)
+                        .await
+                }
+                _ => panic!("accepted-work fixture requires the data class or the data path"),
+            }
+        };
+        nervix_primitives::time::timeout(Duration::from_secs(60), occupied)
+            .await
+            .assured("every place is held before input is polled");
     }
 }
 
-#[when("accepted-work CPU classes are released on every node")]
+#[when("accepted-work CPU places are released on every node")]
 async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
     let mut executors = Vec::new();
     for node_id in world.cluster().node_ids() {
@@ -14652,12 +14807,17 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
     nervix_primitives::time::timeout(Duration::from_secs(60), async {
         loop {
             nervix_primitives::task::consume_budget().await;
+            // A freed worker takes the job waiting for it itself, so the data class drains whole.
+            // A freed data-path permit is granted to the job waiting for it, which runs once its
+            // task does; a processor input the scenario holds paused keeps its granted permit until
+            // the scenario resumes it. So the data path has drained once every job that started
+            // behind the semaphore has ended.
             if executors.iter().all(|(_, executor)| {
                 let snapshot = executor.snapshot();
+                let data_path = snapshot.semaphore(nervix_execution::CpuSemaphore::DataPath);
                 snapshot.data_cpu.running == 0
                     && snapshot.data_cpu.waiting == 0
-                    && snapshot.extension_cpu.running == 0
-                    && snapshot.extension_cpu.waiting == 0
+                    && data_path.admitted == data_path.completed
             }) {
                 return;
             }
@@ -14676,7 +14836,7 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
     });
 }
 
-/// Keeps every node's held CPU class full for `duration` longer, then releases it as
+/// Keeps every node's held CPU place full for `duration` longer, then releases it as
 /// [`when_accepted_work_class_released`] does.
 ///
 /// The duration is the length of the shortage the scenario imposes, not a wait for anything to
@@ -14684,7 +14844,7 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
 /// shortage several times longer than any retry wait of the work it holds back tells work that
 /// waited apart from work given up while it waited.
 #[when(
-    expr = "accepted-work CPU classes stay full on every node for {string} and are then released"
+    expr = "accepted-work CPU places stay full on every node for {string} and are then released"
 )]
 async fn when_accepted_work_classes_stay_full(world: &mut ScenarioWorld, duration: String) {
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
@@ -16882,6 +17042,39 @@ async fn then_owner_relay_fanout_has_finished(world: &mut ScenarioWorld, domain:
     .unwrap_or_else(|error| {
         panic!("relay owner fan-out in domain '{domain}' did not finish: {error}")
     });
+}
+
+#[then(expr = "the relay holds the drop batch in domain {string} at {string}")]
+async fn hold_relay_batch_for_drop(world: &mut ScenarioWorld, domain: String, place: String) {
+    let domain = expand_placeholders(world, &domain);
+    match place.as_str() {
+        // The preceding step observed the owner take the batch and pause before fan-out.
+        "the owner" => {}
+        "two remote nodes" => {
+            let faults = &world.fault_injection;
+            faults.pause_remote_relay_dispatch(domain.clone());
+            faults.pause_relay_before_grant(domain.clone());
+            faults.release_relay_before_grant_pause(&domain);
+            faults.release_owner_relay_fanout_pause(&domain);
+            nervix_primitives::time::timeout(
+                Duration::from_secs(30),
+                faults.wait_for_owner_relay_fanout_completion(&domain),
+            )
+            .await
+            .expect("the owner finished handing the batch to both remote nodes");
+            let mut receipts = Vec::new();
+            for (node, rows, _) in faults.capability_relay_admissions(&domain) {
+                receipts.push((node.as_str().to_owned(), rows));
+            }
+            receipts.sort_unstable();
+            assert_eq!(
+                receipts,
+                [(String::from("node-2"), 3), (String::from("node-3"), 3)],
+                "both nodes admitted a copy of the three-message batch and still hold it"
+            );
+        }
+        _ => panic!("unknown place to hold the relay batch: {place}"),
+    }
 }
 
 fn emitter_swap_pause_key(
@@ -23720,23 +23913,23 @@ async fn then_within_duration_describe_emitter_reports_metric_total(
     }
 }
 
-/// Hold every credentials worker on the leader, so the next password the leader is asked to verify
-/// waits for one. The leader is the node the scenario created its user through, so the user is
-/// already visible there.
+/// Hold every permit of the password semaphore on the leader, so the next password the leader is
+/// asked to verify waits for one. The leader is the node the scenario created its user through, so
+/// the user is already visible there.
 #[when("credential verification on the leader node is saturated")]
 async fn when_credential_verification_on_the_leader_node_is_saturated(world: &mut ScenarioWorld) {
     let leader = current_leader_node(world).await;
     let fault_injection = world.fault_injection.clone();
     nervix_primitives::time::timeout(
         Duration::from_secs(60),
-        fault_injection.occupy_execution(
+        fault_injection.occupy_semaphore(
             &crate::common::cluster::node_name(&leader),
-            nervix_execution::CpuClass::Credentials,
+            nervix_execution::CpuSemaphore::Password,
         ),
     )
     .await
     .unwrap_or_else(|error| {
-        panic!("credential verification on '{leader}' never held all its workers: {error}")
+        panic!("credential verification on '{leader}' never held all its permits: {error}")
     });
     world.saturated_credentials_node = Some(leader);
 }
@@ -23757,7 +23950,7 @@ async fn when_the_client_connects_to_the_saturated_node_as_user_with_password(
 }
 
 /// Begin connecting to the saturated node without waiting for the connection: its credentials
-/// wait for a place on the node's credentials worker.
+/// wait for a permit of the node's password semaphore.
 #[when(
     expr = "the client begins connecting to the saturated node as user {string} with password \
             {string}"
@@ -23872,7 +24065,7 @@ async fn then_the_http_mock_eventually_answers_a_poll_with_its_payload(world: &m
 const UNACKNOWLEDGED_SOURCE_INGESTOR: &str = "unacknowledged_source";
 
 /// A transport an ingestor reads in an unacknowledged mode, through a codec whose `ON INGESTION`
-/// transformation unfolds every payload on the node's extension workers.
+/// transformation unfolds every payload behind the node's data-path semaphore.
 #[derive(Clone, Copy, Debug)]
 enum UnacknowledgedSourceFixture {
     Kafka,
@@ -30513,6 +30706,16 @@ fn given_mock_kafka_broker_holds_answers(world: &mut ScenarioWorld) {
         .assured("the mock broker holds its answers");
 }
 
+#[given("the mock Kafka broker supports a temporary leader outage")]
+fn given_mock_kafka_broker_supports_a_leader_outage(world: &mut ScenarioWorld) {
+    world
+        .kafka_mock_broker
+        .as_ref()
+        .assured("the scenario starts its mock broker before configuring a leader outage")
+        .support_leader_outages()
+        .assured("the mock broker supports the fixture's Produce versions");
+}
+
 #[when("the mock Kafka broker releases its answers")]
 fn when_mock_kafka_broker_releases_answers(world: &mut ScenarioWorld) {
     world
@@ -31288,16 +31491,7 @@ impl EmissionTargetFixture {
 
     async fn observe(self, world: &mut ScenarioWorld, destination: String) {
         let observed = match self {
-            Self::Kafka => {
-                world
-                    .cluster()
-                    .ensure_kafka_topic_partitions(&destination, 1)
-                    .await
-                    .unwrap_or_else(|error| {
-                        panic!("failed to create Kafka topic '{destination}': {error}")
-                    });
-                world.cluster().observe_kafka(&destination).await
-            }
+            Self::Kafka => world.cluster().observe_kafka(&destination).await,
             Self::Pulsar => world.cluster().observe_pulsar(&destination).await,
             Self::RabbitMq => {
                 world
@@ -31767,6 +31961,45 @@ async fn given_mongodb_collection_with_unique_user_id_exists(
     prepare_mongodb_collection_schema(world, collection, MongoDbServer::Standalone, true).await;
 }
 
+#[given(expr = "MongoDB has a read-only client {string}")]
+async fn given_mongodb_has_read_only_client(world: &mut ScenarioWorld, username: String) {
+    let username = expand_placeholders(world, &username);
+    let password = "reader";
+    let dependencies = world.dependencies.endpoints();
+    let client = MongoDbServer::Standalone
+        .client(dependencies)
+        .await
+        .assured("the authenticated MongoDB fixture has an administrator client");
+    client
+        .database("admin")
+        .run_command(mongodb_doc! {
+            "createUser": &username,
+            "pwd": password,
+            "roles": [{ "role": "read", "db": "nervix" }],
+        })
+        .await
+        .assured("the fixture administrator can create a uniquely named reader");
+    let address = dependencies
+        .get(MONGODB_ADDR)
+        .assured("MongoDB was started before creating a reader");
+    let mut address = url::Url::parse(address).assured("the fixture provides a MongoDB URL");
+    address
+        .set_username(&username)
+        .assured("the MongoDB URL accepts a username");
+    address
+        .set_password(Some(password))
+        .assured("the MongoDB URL accepts a password");
+    world
+        .placeholders
+        .insert("mongodb_read_only_addr".into(), address.to_string());
+    address
+        .set_password(Some("wrong_password"))
+        .assured("the fixture can configure a deliberately incorrect password");
+    world
+        .placeholders
+        .insert("mongodb_bad_password_addr".into(), address.into());
+}
+
 #[given(expr = "MongoDB replica set collection {string} exists")]
 async fn given_mongodb_replica_set_collection_exists(
     world: &mut ScenarioWorld,
@@ -31820,6 +32053,15 @@ async fn given_mongodb_collection_recording_insert_command_sizes_exists(
         })
         .await
         .expect("failed to enable MongoDB command profiling");
+    client
+        .database("nervix")
+        .run_command(mongodb_doc! {
+            "find": &prepared.name,
+            "limit": 1,
+            "comment": &prepared.name,
+        })
+        .await
+        .assured("the profiler records a marker before the writer starts");
 }
 
 #[given(expr = "MongoDB TLS collection {string} exists")]
@@ -38725,6 +38967,56 @@ async fn then_mongodb_collection_eventually_contains_documents_across_bounded_in
     }
 }
 
+#[then(expr = "MongoDB recorded exactly {int} lookup of the collection")]
+async fn then_mongodb_recorded_exactly_collection_lookups(
+    world: &mut ScenarioWorld,
+    expected: u64,
+) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .assured("the scenario prepared a collection and enabled its profiler");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    // MongoDB 8.2 logs these metadata commands in its slow-query log. Its system.profile
+    // collection records the inserts, but does not contain the collection lookups.
+    let result = client
+        .database("admin")
+        .run_command(mongodb_doc! { "getLog": "global" })
+        .await
+        .assured("the fixture administrator can read the profiling log");
+    let lines = result
+        .get_array("log")
+        .assured("getLog returns its retained entries");
+    let collection = prepared.name.as_str();
+    let mut marked = false;
+    let mut lookups = 0;
+    for line in lines {
+        let Some(line) = line.as_str() else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let command = &entry["attr"]["command"];
+        if command["find"].as_str() == Some(collection)
+            && command["comment"].as_str() == Some(collection)
+        {
+            marked = true;
+        }
+        if marked
+            && command["listCollections"].as_u64() == Some(1)
+            && command["filter"]["name"].as_str() == Some(collection)
+        {
+            lookups += 1;
+        }
+    }
+    assert!(
+        marked,
+        "the profiling log lost the start marker for {collection}"
+    );
+    assert_eq!(lookups, expected, "lookups of collection {}", prepared.name);
+}
+
 #[then(expr = "within {string} the Iceberg table {string} contains a row")]
 async fn then_within_duration_iceberg_table_contains_row(
     world: &mut ScenarioWorld,
@@ -40991,26 +41283,41 @@ fn start_deadlock_diagnostics() {
     }
 }
 
-/// Holds one dependency container open until the parent scenario kills this process.
+/// Holds three independently started dependency containers until the parent kills this process.
 ///
 /// The helper never finishes on its own, so it never produces an outcome: the pending future
 /// carries the caller's return type rather than a value this function could never reach.
 async fn run_dependency_lifecycle_helper(scope: String) -> SuiteOutcome {
-    let mut dependencies = TestDependencies::default();
-    dependencies
-        .start_redis(&scope)
-        .await
-        .expect("lifecycle helper Redis container should start");
-    let container_ids = TestDependencies::suite_container_ids().await;
-    assert_eq!(
-        container_ids.len(),
-        1,
-        "lifecycle helper should own exactly one dependency container"
-    );
-    println!("{DEPENDENCY_LIFECYCLE_STARTED}{}", container_ids[0]);
+    let mut starts = Vec::with_capacity(DEPENDENCY_LIFECYCLE_CONTAINERS);
+    for index in 0..DEPENDENCY_LIFECYCLE_CONTAINERS {
+        let container_scope = format!("{scope}-{index}");
+        starts.push(nervix_primitives::task::spawn(async move {
+            let mut environment =
+                DependencyEnvironment::new(container_scope, ContainerMode::Ephemeral);
+            environment
+                .start_redis()
+                .await
+                .expect("lifecycle helper Redis container should start");
+            environment
+        }));
+    }
+
+    let mut environments = Vec::with_capacity(DEPENDENCY_LIFECYCLE_CONTAINERS);
+    for start in starts {
+        let environment = start
+            .await
+            .expect("a lifecycle helper startup task should finish");
+        let container_ids = environment.container_ids();
+        let [container_id] = container_ids.as_slice() else {
+            panic!("each lifecycle helper environment should own one dependency container");
+        };
+        println!("{DEPENDENCY_LIFECYCLE_STARTED}{container_id}");
+        environments.push(environment);
+    }
     std::io::stdout()
         .flush()
         .expect("lifecycle helper marker should flush");
+    let _environments = environments;
     std::future::pending::<SuiteOutcome>().await
 }
 

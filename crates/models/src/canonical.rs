@@ -990,6 +990,13 @@ impl Statement {
             Self::AlterIngestor(alter) => alter.to_canonical_plexus(),
             Self::AlterReingestor(alter) => alter.to_canonical_plexus(),
             Self::AlterGenerator(alter) => alter.to_canonical_plexus(),
+            Self::AlterClient(alter) => Ok(clause_statement(
+                format!("ALTER CLIENT {}", alter.client.as_str()),
+                vec![Clause::braced(
+                    "SET CONFIG",
+                    config_entry_items(&alter.config)?,
+                )],
+            )),
             Self::AlterPlacement(alter) => alter.to_canonical_plexus(),
             Self::AlterParametrizer(alter) => alter.to_canonical_plexus(),
             Self::Drop(drop) => Ok(format!(

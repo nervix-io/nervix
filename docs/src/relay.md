@@ -407,7 +407,9 @@ Operational notes:
 
 - `STOP` preserves persisted materialized state
 - `START` clears materialized state for the active domain before new execution proceeds
-- after a crash, Nervix restores persisted materialized entries from Fjall
+- after a crash, Nervix restores persisted materialized entries from Fjall, the partitions a node
+  places one after another, so a relay starts however large they are together as long as the node's
+  [state-read memory](sizing.md) holds each of them
 - a backup captures fresh materialized rows, exact schemas, typed branch keys and watermarks;
   `RESTORE ... RESUME` installs them on owners and replicas before generators start, retaining
   the archived domain start generation. A default stopped restore followed by `START` clears them.

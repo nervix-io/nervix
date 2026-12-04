@@ -58,14 +58,14 @@ Feature: Guest-rendered WASM state sections
       """
     And the last WASM state inspection JSON descriptions restored their checkpoints' committed revisions
     And the last WASM state inspection JSON owner of unit 0 is saved as placeholder "read_owner"
-    When extension execution is saturated on every node
+    When data-path execution is saturated on every node
     And these Plexus commands begin executing in the background
       """
       SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
       """
-    Then within "3s" a extension job waits for a place on node "{{read_owner}}"
+    Then within "3s" a data-path job waits for a place on node "{{read_owner}}"
     And the background Plexus execution is still running after "6s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then the background Plexus execution succeeds
     And the last WASM state read reports 2 completed guest sections
     When the CLI executes "SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES FORMAT JSONL;" on node "node-1"

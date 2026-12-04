@@ -132,6 +132,7 @@ pub fn statement_parser<'src>()
         crate::deduplicator::alter_deduplicator_parser().map(Statement::AlterDeduplicator),
         crate::reorderer::alter_reorderer_parser().map(Statement::AlterReorderer),
         crate::emitter::alter_emitter_parser().map(Statement::AlterEmitter),
+        crate::client::alter_client_parser().map(Statement::AlterClient),
         crate::ingestor::alter_ingestor_parser().map(Statement::AlterIngestor),
         crate::reingestor::alter_reingestor_parser().map(Statement::AlterReingestor),
         crate::generator::alter_generator_parser().map(Statement::AlterGenerator),

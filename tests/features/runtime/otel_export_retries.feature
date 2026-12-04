@@ -1,20 +1,26 @@
-Feature: OTEL Export requests through unknown outcomes
+Feature: OTEL Export requests through unknown outcomes and refusals
   An OTEL emitter prepares each OTLP Export request once: its records, resource, scope and observed
   timestamps, within the limits of its batching clause. A request whose outcome the emitter did not
   learn, because the receiver closed the connection before it answered or the request timed out, is
   sent again byte for byte with the same records, after the requests the receiver answered, over
-  both OTLP transports. A request the receiver refused hands every record it carried to the error
-  arms with one shared reference and is never sent again.
+  both OTLP transports. A request of several records the receiver refuses as a whole is sent again
+  one record at a time, ahead of the requests after it, so that only a record the receiver refuses
+  on its own reaches the error arms; the others are delivered. A request of one record the receiver
+  refuses hands its record to the error arms and is never sent again. An answer that refuses the
+  client as it is configured leaves the emitter misconfigured until the receiver takes its request.
 
   @otel_export_retries @emitter_payload_observations
   Scenario Outline: An OTEL Export request whose answer was lost is sent again byte for byte
     Given OTLP receiver "collector" is running for "<protocol>"
-    # The receiver accepts the first request, refuses the second, and closes the connection after
-    # reading the third without answering it. Later requests are accepted.
+    # The receiver accepts the first request and refuses the second, which carries two records. Sent
+    # again one record at a time, it refuses the first of them and accepts the second. It closes the
+    # connection after reading the third request without answering it. Later requests are accepted.
     And OTLP receiver "collector" answers with
       """
       accept
       reject
+      reject
+      accept
       lose response
       """
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -75,25 +81,29 @@ Feature: OTEL Export requests through unknown outcomes
       """
       [{"seq":1,"body":"first-{{test_id}}"},{"seq":2,"body":"second-{{test_id}}"},{"seq":3,"body":"third-{{test_id}}"},{"seq":4,"body":"fourth-{{test_id}}"},{"seq":5,"body":"fifth-{{test_id}}"}]
       """
-    # The retry sends the third request exactly as it was first sent: the same records, resource,
-    # scope and observed timestamps, gzip-compressed the same way. The accepted first request and
-    # the refused second request are not sent again.
-    Then OTLP receiver "collector" eventually receives at least 4 export requests
+    # The refused second request is sent again one record at a time, before the third request,
+    # each record with the resource, scope and observed timestamp the refused request carried. The
+    # retry sends the third request exactly as it was first sent: the same records, resource, scope
+    # and observed timestamps, gzip-compressed the same way. The accepted first request and the
+    # records the receiver answered are not sent again.
+    Then OTLP receiver "collector" eventually receives at least 6 export requests
     And every export request at OTLP receiver "collector" has header "authorization" equal to "Bearer token,part=1%++{{test_id}}"
-    And OTLP receiver "collector" request 4 repeats request 3
+    And OTLP receiver "collector" request 6 repeats request 5
     And OTLP receiver "collector" captured these log export requests
       """
       first-{{test_id}} | second-{{test_id}}
       third-{{test_id}} | fourth-{{test_id}}
+      third-{{test_id}}
+      fourth-{{test_id}}
       fifth-{{test_id}}
       fifth-{{test_id}}
       """
-    And within "30s" the relay subscription receives payloads containing all fragments that share one "error_reference"
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "seq":3 | "error_code":"refused" | "operation":"publish" | "external_code":"<external_code>"
-      "seq":4 | "error_code":"refused" | "operation":"publish" | "external_code":"<external_code>"
       """
-    And OTLP receiver "collector" has captured exactly 4 export requests
+    And OTLP receiver "collector" has captured exactly 6 export requests
+    And the relay subscription does not receive a payload within "2s"
     And within "30s" DESCRIBE EMITTER "retried_logs" on the leader node contains
       """
       batch container: OTLP Export request
@@ -201,6 +211,335 @@ Feature: OTEL Export requests through unknown outcomes
       | 3            | grpc          | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 3             |
       | 1            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 400           |
       | 3            | http/protobuf | METRICS | METRIC 'nervix.test.refused' UNIT '1' DESCRIPTION 'Cucumber refusal' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                      | 400           |
+
+  @otel_export_retries
+  Scenario Outline: An OTEL <signal> Export request of ten records the receiver refuses as a whole rejects only the record it refuses alone, over <protocol> on <cluster_size> nodes
+    Given OTLP receiver "collector" is running for "<protocol>"
+    # The receiver refuses the request that carries all ten records. Sent again one record at a
+    # time, in the order the request carried them, it refuses only the sixth.
+    And OTLP receiver "collector" answers with
+      """
+      reject
+      accept
+      accept
+      accept
+      accept
+      accept
+      reject
+      accept
+      accept
+      accept
+      accept
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE SCHEMA rejected_event (
+        seq I64,
+        error_code STRING,
+        operation STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
+      CREATE VHOST edge otel-isolation-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{otlp_receiver.collector}}',
+        'protocol' = '<protocol>',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL <signal> EMITTER isolated FROM events
+        TO otel_main
+          <metric>
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { <values> }
+          RESOURCE { 'service.name' = 'nervix-cucumber' }
+          SCOPE 'isolation-test' VERSION '1.0' BATCH MAX MESSAGES 10 MAX SIZE 1MiB
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON ANY ERROR SEND TO rejected_events
+          SET seq = input.seq,
+              error_code = error.class,
+              operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
+      START;
+      """
+    And http payload is posted to host "otel-isolation-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1},{"seq":2},{"seq":3},{"seq":4},{"seq":5},{"seq":6},{"seq":7},{"seq":8},{"seq":9},{"seq":10}]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":6 | "error_code":"refused" | "operation":"publish" | "external_code":"<external_code>"
+      """
+    And OTLP receiver "collector" eventually receives at least 11 export requests
+    And OTLP receiver "collector" captured export requests carrying these numbers of records
+      """
+      10
+      1
+      1
+      1
+      1
+      1
+      1
+      1
+      1
+      1
+      1
+      """
+    And the relay subscription does not receive a payload within "2s"
+    And OTLP receiver "collector" has captured exactly 11 export requests
+
+    # The refusals carry the status code of the transport in use: gRPC INVALID_ARGUMENT is 3, and
+    # an HTTP refusal is 400 Bad Request.
+    Examples:
+      | cluster_size | protocol      | signal  | metric                                                                        | values                                                                                                                                                                                    | external_code |
+      | 1            | grpc          | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 3             |
+      | 3            | grpc          | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 3             |
+      | 1            | http/protobuf | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 400           |
+      | 3            | http/protobuf | LOGS    |                                                                               | 'time' = now(), 'body' = 'isolated'                                                                                                                                                       | 400           |
+      | 1            | grpc          | TRACES  |                                                                               | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'isolated', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 3             |
+      | 3            | http/protobuf | TRACES  |                                                                               | 'trace_id' = '0123456789abcdef0123456789abcdef', 'span_id' = '0123456789abcdef', 'name' = 'isolated', 'kind' = 'INTERNAL', 'start_time' = now(), 'end_time' = now(), 'status_code' = 'OK' | 400           |
+      | 1            | http/protobuf | METRICS | METRIC 'nervix.test.isolated' UNIT '1' DESCRIPTION 'Cucumber isolation' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                       | 400           |
+      | 3            | grpc          | METRICS | METRIC 'nervix.test.isolated' UNIT '1' DESCRIPTION 'Cucumber isolation' GAUGE | 'time' = now(), 'value' = input.seq                                                                                                                                                       | 3             |
+
+  @otel_export_retries
+  Scenario Outline: An OTEL receiver that refuses the client's credentials leaves the emitter misconfigured until it takes them, over <protocol> on <cluster_size> nodes
+    Given OTLP receiver "collector" is running for "<protocol>"
+    # The receiver refuses the client's credentials three times, then takes the request.
+    And OTLP receiver "collector" answers with
+      """
+      unauthenticated
+      unauthenticated
+      unauthenticated
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64, body STRING );
+      CREATE SCHEMA failed_event ( seq I64, error_code STRING );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge otel-credentials-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{otlp_receiver.collector}}',
+        'protocol' = '<protocol>',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL LOGS EMITTER authenticated_logs FROM events
+        TO otel_main
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = input.body }
+          RESOURCE { 'service.name' = 'nervix-cucumber' }
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events
+          SET seq = input.seq, error_code = error.class
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    And http payload is posted to host "otel-credentials-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1,"body":"held-{{test_id}}"}]
+      """
+    Then within "30s" DESCRIBE EMITTER "authenticated_logs" on the leader node contains
+      """
+      misconfigured: <refusal>
+      """
+    And OTLP receiver "collector" eventually receives at least 4 export requests
+    And OTLP receiver "collector" request 4 repeats request 1
+    And the relay subscription does not receive a payload within "3s"
+    And within "30s" DESCRIBE EMITTER "authenticated_logs" on the leader node contains
+      """
+      misconfigured: -
+      """
+    And OTLP receiver "collector" has captured exactly 4 export requests
+
+    Examples:
+      | cluster_size | protocol      | refusal                                                         |
+      | 1            | grpc          | OTEL gRPC export failed with non-retryable                      |
+      | 3            | grpc          | OTEL gRPC export failed with non-retryable                      |
+      | 1            | http/protobuf | OTEL HTTP export returned non-retryable status 401 Unauthorized |
+      | 3            | http/protobuf | OTEL HTTP export returned non-retryable status 401 Unauthorized |
+
+  @otel_export_retries
+  Scenario Outline: An OTLP/HTTP receiver that answers 413 to a request of several records leaves the emitter misconfigured, naming its BATCH MAX SIZE, until it takes the request, on <cluster_size> nodes
+    Given OTLP receiver "collector" is running for "http/protobuf"
+    # The receiver answers that the request of ten records is too large twice, then takes it.
+    And OTLP receiver "collector" answers with
+      """
+      too large
+      too large
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE SCHEMA failed_event ( seq I64, error_code STRING );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY failed_events SCHEMA failed_event UNPARAMETRIZED;
+      CREATE VHOST edge otel-batch-bound-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{otlp_receiver.collector}}',
+        'protocol' = 'http/protobuf',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL LOGS EMITTER bounded_logs FROM events
+        TO otel_main
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = 'bounded' }
+          RESOURCE { 'service.name' = 'nervix-cucumber' }
+          BATCH MAX MESSAGES 10 MAX SIZE 1MiB
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON ANY ERROR SEND TO failed_events
+          SET seq = input.seq, error_code = error.class
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
+      START;
+      """
+    And http payload is posted to host "otel-batch-bound-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1},{"seq":2},{"seq":3},{"seq":4},{"seq":5},{"seq":6},{"seq":7},{"seq":8},{"seq":9},{"seq":10}]
+      """
+    Then within "30s" DESCRIBE EMITTER "bounded_logs" on the leader node contains
+      """
+      misconfigured: OTEL HTTP export of 10 records returned non-retryable status 413 Payload Too Large: the receiver takes less than BATCH MAX SIZE 1MiB in one request
+      """
+    And OTLP receiver "collector" eventually receives at least 3 export requests
+    And OTLP receiver "collector" request 3 repeats request 1
+    And OTLP receiver "collector" captured export requests carrying these numbers of records
+      """
+      10
+      10
+      10
+      """
+    And the relay subscription does not receive a payload within "3s"
+    And within "30s" DESCRIBE EMITTER "bounded_logs" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @otel_export_retries
+  Scenario Outline: An OTLP/HTTP receiver that answers 413 to a request of one record rejects that record as larger than it takes, on <cluster_size> nodes
+    Given OTLP receiver "collector" is running for "http/protobuf"
+    And OTLP receiver "collector" answers with
+      """
+      too large
+      """
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE SCHEMA rejected_event (
+        seq I64,
+        error_code STRING,
+        operation STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
+      CREATE VHOST edge otel-too-large-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{otlp_receiver.collector}}',
+        'protocol' = 'http/protobuf',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL LOGS EMITTER large_logs FROM events
+        TO otel_main
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { 'time' = now(), 'body' = 'large' }
+          RESOURCE { 'service.name' = 'nervix-cucumber' }
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO rejected_events
+          SET seq = input.seq,
+              error_code = error.class,
+              operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
+      START;
+      """
+    And http payload is posted to host "otel-too-large-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1}]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1 | "error_code":"destination_limit" | "operation":"publish" | "external_code":"413"
+      """
+    And OTLP receiver "collector" has captured exactly 1 export requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   @otel_export_retries @emitter_payload_observations
   Scenario Outline: An OTEL <signal> emitter resends the same request after the collector loses its answer

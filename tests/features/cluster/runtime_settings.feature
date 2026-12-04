@@ -152,6 +152,7 @@ Feature: Declared data-plane runtime settings
     And node-3 starts with runtime-unacknowledged-poll-batch = 3
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "runtime_groups_{{test_id}}" exists with 1 partitions
+    And Kafka topic "runtime_groups_output_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};

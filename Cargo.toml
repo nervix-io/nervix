@@ -841,7 +841,6 @@ testcontainers = { version = "0.27.3", default-features = false, features = [
   "aws-lc-rs",
   "http_wait",
   "reusable-containers",
-  "watchdog",
 ] }
 thiserror = "2"
 tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats", "use_std"] }
@@ -897,12 +896,22 @@ zeroize = "1.9"
 zeromq = "0.4"
 
 [patch.crates-io]
+# Keep the Iceberg REST catalog's typed status and OAuth error code for connector outcomes.
+iceberg = { git = "https://github.com/nervix-io/iceberg-rust.git", rev = "6160dadf2c8aa49a363490ce235da1765168df06" }
+iceberg-catalog-rest = { git = "https://github.com/nervix-io/iceberg-rust.git", rev = "6160dadf2c8aa49a363490ce235da1765168df06" }
 # rumqttc-v5-next 0.34.0 refuses SUBSCRIBE on a session only the broker remembers. A persistent MQTT
 # ingestor subscribes once at each start on such a session, which may hold no subscription yet, so
 # take the fork's BrokerSessionResumePolicy::AllowBrokerOnlySubscriber. Nervix ingestors publish
 # nothing, so their sessions hold no client packet identifier.
-# Its sibling packages come from the same revision, so the build holds one copy of each.
+# Its sibling packages, below, come from the same revision, so the build holds one copy of each.
 mqttbytes-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+# Preserve typed permission failures from S3, GCS and Azure Data Lake on HTTP 401.
+opendal-core = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-azdls = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-azure-common = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-gcs = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+opendal-service-s3 = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
+# The rumqttc packages of the fork named above, at the same revision.
 rumqttc-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
 rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
 rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }

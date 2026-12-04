@@ -16,11 +16,12 @@ use nervix_execution::Executor;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::{
-    CompileBinding, CompileOptions, CompiledProgram, ExecutionContext, OutputMode, RuntimeError,
+    CompileBinding, CompileOptions, CompiledProgram, ExecutionContext, FunctionExecutionPolicy,
+    FunctionInjector, InjectedResult, OutputMode, RowErrorMask, RowSelection, RuntimeError,
     SMALL_SET_CAPACITY, SemanticScopePolicy, TypedArray, TypedBatch, VmInlineRowLimit,
     compile_program_with_options_for_bindings, execute_program_with_selection_in_context,
     lower_route_construction,
-    program::{Program, SpannedNode},
+    program::{FunctionName, Program, Span, SpannedNode},
 };
 use thiserror::Error;
 
@@ -73,16 +74,107 @@ impl BenchmarkRuntime {
         batch: &TypedBatch,
     ) -> error_stack::Result<TypedBatch, RuntimeError> {
         let context = ExecutionContext::new(Timestamp::from_unix_nanos(0));
+        self.execute_in(program, batch, &context)
+    }
+
+    fn execute_in(
+        &self,
+        program: &Arc<CompiledProgram>,
+        batch: &TypedBatch,
+        context: &ExecutionContext,
+    ) -> error_stack::Result<TypedBatch, RuntimeError> {
         let executed = self
             .runtime
             .block_on(execute_program_with_selection_in_context(
                 &self.executor,
                 program,
                 batch,
-                &context,
+                context,
             ))?;
         Ok(executed.batch)
     }
+}
+
+/// Answers `read_header` with the header name it is given, as operator code the node cannot bound
+/// would, the way every UDF call is: its program is admitted to the executor's place for such code
+/// whatever the batch size, so the benchmark measures that admission and nothing the call computes.
+#[derive(Debug)]
+struct UnboundedEchoInjector;
+
+impl FunctionInjector for UnboundedEchoInjector {
+    fn execution_policy(&self, _function: &FunctionName) -> FunctionExecutionPolicy {
+        FunctionExecutionPolicy::Unbounded
+    }
+
+    fn inject_with_context(
+        &self,
+        _function: &FunctionName,
+        arguments: &[TypedArray],
+        _rows: &RowSelection,
+        _span: Span,
+        _now: Timestamp,
+        _prior_error_rows: RowErrorMask<'_>,
+    ) -> error_stack::Result<InjectedResult, RuntimeError> {
+        let [names] = arguments else {
+            panic!("read_header receives one argument");
+        };
+        Ok(InjectedResult::success(names.clone()))
+    }
+}
+
+fn compile_unbounded_call() -> Arc<CompiledProgram> {
+    let parsed = parse_program("SET route = read_header(input.header_name)")
+        .assured("the unbounded call program parses");
+    let input_schema = StdArc::new(Schema::new(vec![
+        Field::new("header_name", DataType::Utf8, false),
+        Field::new("route", DataType::Utf8, true),
+    ]));
+    let compiled = compile_program_with_options_for_bindings(
+        &parsed,
+        input_schema.clone(),
+        [CompileBinding::writable("input", input_schema)],
+        CompileOptions {
+            allow_header_reads: true,
+            ..CompileOptions::default()
+        },
+    )
+    .assured("the unbounded call program compiles");
+    Arc::new(compiled)
+}
+
+fn unbounded_call_batch(rows: usize) -> TypedBatch {
+    let input_schema = StdArc::new(Schema::new(vec![
+        Field::new("header_name", DataType::Utf8, false),
+        Field::new("route", DataType::Utf8, true),
+    ]));
+    let names = StringArray::from_iter_values((0..rows).map(|row| format!("header-{row}")));
+    let routes = StringArray::from(vec![None::<&str>; rows]);
+    TypedBatch::try_new(
+        input_schema,
+        vec![TypedArray::Utf8(names), TypedArray::Utf8(routes)],
+    )
+    .assured("the unbounded call batch matches its schema")
+}
+
+/// A program whose one call is operator code the node cannot bound, such as a UDF, runs on the
+/// executor's place for such code at every batch size. A single row shows what that admission
+/// costs a call on its own, and 1,024 rows what it costs among the batch's work.
+fn unbounded_call_benches(c: &mut Criterion) {
+    let compiled = compile_unbounded_call();
+    let runtime = benchmark_runtime();
+    let context = ExecutionContext {
+        now: Timestamp::from_unix_nanos(0),
+        injector: Some(Arc::new(Box::new(UnboundedEchoInjector))),
+    };
+    let mut group = c.benchmark_group("execute_program_unbounded_call");
+    for rows in [1, 1_024] {
+        let batch = unbounded_call_batch(rows);
+        group.throughput(Throughput::Elements(rows.arch_into()));
+        group.bench_with_input(BenchmarkId::from_parameter(rows), &batch, |b, batch| {
+            b.iter(|| runtime.execute_in(black_box(&compiled), black_box(batch), &context))
+        });
+    }
+    group.finish();
 }
 
 fn parse_program(source: &str) -> BenchmarkProgramResult<SpannedNode<Program>> {
@@ -3003,6 +3095,7 @@ fn batch_size_sweep_benches(c: &mut Criterion) {
 criterion_group!(
     benches,
     execute_benches,
+    unbounded_call_benches,
     batch_size_sweep_benches,
     conditional_arm_benches,
     numeric_kernel_benches,

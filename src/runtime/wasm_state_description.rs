@@ -4,7 +4,7 @@
 //! - **Owns.** The scratch render of a committed checkpoint for a state inspection: instantiating
 //!   the pinned module, initializing it with the branch's configuration, restoring the committed
 //!   checkpoint, calling `nervix_describe_state`, validating the sections the guest returns and
-//!   discarding the instance, on the node's extension workers under the processor's execution
+//!   discarding the instance, behind the node's data-path semaphore under the processor's execution
 //!   limits and the read's deadline, and the lifecycle diagnostic of every render that fails.
 //! - **Depends on.** Compiled WASM processors, the committed checkpoints this node holds, the
 //!   processor's execution plan and relay schemas, the domain clock, the Arrow IPC scanner and the
@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 
 use arrow_schema::DataType;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, MemoryClass};
+use nervix_execution::{Cancellation, CpuSemaphore, MemoryClass};
 use nervix_models::{
     WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmStateEntryKey,
@@ -96,9 +96,9 @@ pub(crate) enum WasmStateDescriptionError {
     Deadline { budget: Duration },
     #[error("the read stopped waiting for the render")]
     Cancelled,
-    #[error("the node's extension workers did not run the render")]
+    #[error("the node's data-path semaphore did not run the render")]
     Execution,
-    #[error("the render could not start its scheduler on an extension worker")]
+    #[error("the render could not start its scheduler behind the data-path semaphore")]
     Scheduler,
     #[error("the domain clock has no execution time for the render")]
     Clock,
@@ -256,7 +256,7 @@ struct WasmRenderFailure {
     report: Report<WasmInstanceError>,
 }
 
-/// Everything one scratch render takes onto an extension worker.
+/// Everything one scratch render takes onto the blocking thread a data-path permit admits it to.
 struct WasmRenderJob {
     compiled: Arc<CompiledWasmProcessor>,
     limits: nervix_models::WasmProcessorLimits,
@@ -269,8 +269,9 @@ struct WasmRenderJob {
 }
 
 impl WasmRenderJob {
-    /// Runs the render on this extension worker, with a scheduler of its own that drives the
-    /// guest's calls, until it finishes or the read's budget ends it.
+    /// Runs the render on this blocking thread, which a data-path permit admitted, with a
+    /// scheduler of its own that drives the guest's calls, until it finishes or the read's budget
+    /// ends it.
     fn run(
         self,
         cancellation: &Cancellation,
@@ -677,8 +678,8 @@ impl Runtime {
             deadline,
         };
         let rendered = executor
-            .run_cpu(
-                CpuClass::Extension,
+            .run_behind(
+                CpuSemaphore::DataPath,
                 reservation,
                 move |_reservation, cancellation| job.run(cancellation),
             )
@@ -1061,7 +1062,7 @@ mod tests {
         )
     }
 
-    /// Renders `wat`'s guest on the executor's extension workers, as a read does, restoring
+    /// Renders `wat`'s guest behind the executor's data-path semaphore, as a read does, restoring
     /// `committed` when it holds saved state, within `budget`.
     async fn render(
         wat: String,
@@ -1109,13 +1110,13 @@ mod tests {
             .try_reserve(MemoryClass::StateRead, 1)
             .assured("an idle executor admits one byte of state reads");
         executor
-            .run_cpu(
-                CpuClass::Extension,
+            .run_behind(
+                CpuSemaphore::DataPath,
                 reservation,
                 move |_reservation, cancellation| job.run(cancellation),
             )
             .await
-            .assured("the extension workers run the render")
+            .assured("the data-path semaphore admits the render")
     }
 
     /// The sections of a render that must succeed.

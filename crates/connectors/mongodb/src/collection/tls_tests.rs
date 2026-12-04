@@ -1,23 +1,31 @@
+//! Checks of the TLS options a MongoDB client's driver receives and of the private identity file
+//! it reads, through the production configuration and client owners.
+//!
 //! Layer: test harness.
-//! - **Owns.** TLS option preservation, private identity preparation and shared client lifetime evidence.
-//! - **Depends on.** The production MongoDB configuration and client owners.
-//! - **Must not know.** Cluster state, resources or graph execution.
+//! - **Owns.** The driver's TLS options a client's files leave in place or replace, the refusals of
+//!   files beside `tls=false` and of an incomplete identity, the identity file's lifetime across
+//!   the shared client's handles, the causes a failed preparation or a refused CA file keep, and
+//!   the executor the client's construction and file cleanup run on.
+//! - **Depends on.** The production MongoDB configuration and client owners, the connector
+//!   contract's pooled-client host, the node's executor, vocabulary values, the `mongodb` driver's
+//!   TLS options, `meticulous`, `rcgen` for a self-signed identity and `tempfile`'s directories.
+//! - **Must not know.** Cluster state, resources, a reachable server or graph execution.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "tests MongoDB client TLS ownership")
 )]
 
-use std::fs;
+use std::{fs, pin::pin};
 
 use meticulous::ResultExt as _;
 use mongodb::options::{ClientOptions, Tls, TlsOptions};
 use nervix_connector::{PooledClient, PooledClientHost};
-use nervix_execution::{ExecutionConfig, Executor};
+use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
 use nervix_models::{ClientConfigEntry, ClientPoolBounds};
 
 use super::MongoDbClient;
-use crate::tls_identity::{MongoDbClientOptions, MongoDbTlsError};
+use crate::tls_identity::{MongoDbClientOptions, MongoDbTlsError, PreparedMongoDbClient};
 
 fn entry(key: &str, value: impl Into<String>) -> ClientConfigEntry {
     ClientConfigEntry {
@@ -161,7 +169,7 @@ async fn combined_identity_lives_until_the_last_shared_client_is_dropped() {
     assert_eq!(
         executor.ordinary_blocking().submitted,
         before + 1,
-        "the native constructor reads and parses TLS files on the filesystem executor"
+        "the native constructor reads and parses TLS files in one ordinary blocking call"
     );
     let retained = client.clone();
     drop(client);
@@ -169,11 +177,91 @@ async fn combined_identity_lives_until_the_last_shared_client_is_dropped() {
         path.exists(),
         "a retained client still owns its prepared identity"
     );
+    let capacity = executor.memory(MemoryClass::Management).capacity_bytes;
+    let held = executor
+        .reserve(MemoryClass::Management, capacity)
+        .await
+        .assured("the test can hold the whole cleanup budget");
     drop(retained);
+    assert!(
+        path.exists(),
+        "the final drop leaves the file for the executor when cleanup cannot start yet"
+    );
+    let mut cleanup = pin!(executor.wait_for_blocking_cleanups());
+    assert!(
+        futures_util::poll!(cleanup.as_mut()).is_pending(),
+        "node teardown waits while cleanup has no room"
+    );
+    drop(held);
+    cleanup.await;
+    assert_eq!(
+        executor.ordinary_blocking().submitted,
+        before + 2,
+        "the final client drop submits one ordinary blocking call to remove the identity"
+    );
     assert!(
         !path.exists(),
         "the final client drop removes the private identity"
     );
+}
+
+async fn prepare_unusable_identity(executor: &Executor) -> PreparedMongoDbClient {
+    let directory = tempfile::tempdir().assured("test directory is available");
+    let cert_path = directory.path().join("cert.pem");
+    let key_path = directory.path().join("key.pem");
+    fs::write(&cert_path, "not a certificate").assured("certificate file can be written");
+    fs::write(&key_path, "not a key").assured("key file can be written");
+    let config = [
+        entry("tls_cert_file", cert_path.to_string_lossy()),
+        entry("tls_key_file", key_path.to_string_lossy()),
+    ];
+    MongoDbClientOptions::new(ClientOptions::default(), &config)
+        .assured("both identity paths are set")
+        .prepare(executor)
+        .await
+        .assured("preparing the file copies both parts without parsing")
+}
+
+#[nervix_primitives::test]
+async fn abandoning_client_preparation_still_removes_its_identity_on_the_executor() {
+    let executor = executor();
+    let prepared = prepare_unusable_identity(&executor).await;
+    let path = prepared
+        .identity
+        .as_ref()
+        .expect("identity file")
+        .path()
+        .to_path_buf();
+    let before = executor.ordinary_blocking().submitted;
+
+    drop(prepared);
+    executor.wait_for_blocking_cleanups().await;
+
+    assert_eq!(executor.ordinary_blocking().submitted, before + 1);
+    assert!(!path.exists());
+}
+
+#[nervix_primitives::test]
+async fn refusing_native_tls_still_removes_the_prepared_identity_on_the_executor() {
+    let executor = executor();
+    let prepared = prepare_unusable_identity(&executor).await;
+    let path = prepared
+        .identity
+        .as_ref()
+        .expect("identity file")
+        .path()
+        .to_path_buf();
+    let before = executor.ordinary_blocking().submitted;
+
+    let report = match MongoDbClient::from_prepared(prepared, &executor).await {
+        Ok(_) => panic!("the driver should refuse an invalid identity"),
+        Err(report) => report,
+    };
+    assert!(report.downcast_ref::<mongodb::error::Error>().is_some());
+    executor.wait_for_blocking_cleanups().await;
+
+    assert_eq!(executor.ordinary_blocking().submitted, before + 2);
+    assert!(!path.exists());
 }
 
 #[nervix_primitives::test]
@@ -220,7 +308,7 @@ async fn an_explicit_ca_enables_tls_when_the_url_does_not_select_a_mode() {
 }
 
 #[nervix_primitives::test]
-async fn native_tls_file_refusal_retains_its_driver_cause_after_worker_admission() {
+async fn native_tls_file_refusal_retains_its_driver_cause_from_its_blocking_call() {
     let executor = executor();
     let directory = tempfile::tempdir().assured("test directory is available");
     let missing = directory.path().join("missing-ca.pem");
@@ -243,7 +331,7 @@ async fn native_tls_file_refusal_retains_its_driver_cause_after_worker_admission
     assert_eq!(
         executor.ordinary_blocking().submitted,
         1,
-        "CA-only native construction also runs on the filesystem executor"
+        "CA-only native construction also runs as one ordinary blocking call"
     );
 }
 

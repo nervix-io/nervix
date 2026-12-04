@@ -727,7 +727,9 @@ State installation runs inside the apply-models step, after the models published
 stopped schedule, so state is staged under the placements the restored schedule computes for this
 cluster.
 Decoded materialized containers keep their metadata and column charges in the independent
-`state_read` pool until installation consumes them or their last source reader ends. Its capacity
+`state_read` pool until a unit's state is built from them or their last source reader ends. A unit's
+state is built as soon as its container is open, so a relay of several units never keeps one unit's
+charges while the next one opens. Its capacity
 equals the relay budget and counts separately in startup sizing, leaving relay work the capacity
 it needs to evaluate, encode and dispatch while those source columns remain admitted.
 

@@ -1,10 +1,10 @@
-//! The executor each node registers with the fault harness, and the workers and memory a scenario
-//! takes from it.
+//! The executor each node registers with the fault harness, and the workers, permits and memory a
+//! scenario takes from it.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** Each node's registered executor, the CPU workers a scenario occupies and the
-//!   memory it holds.
+//! - **Owns.** Each node's registered executor, the CPU workers and semaphore permits a scenario
+//!   occupies and the memory it holds.
 //! - **Depends on.** The bounded executor's admission and snapshot API, typed node names, and the
 //!   primitive boundary's tasks, atomics and blocking channels.
 //! - **Must not know.** Which product work runs on the executor, how a node sizes its classes, or
@@ -12,7 +12,7 @@
 
 use ahash::HashMap;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{CpuClass, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::{
     Arc,
@@ -23,11 +23,18 @@ use nervix_recovery::Discarded as _;
 
 use super::FaultInjection;
 
-/// One worker a scenario holds. Its job runs until the sender is dropped, which is how the
-/// scenario releases it; nothing is ever sent.
+/// Where a CPU job a scenario holds runs: a worker class, or behind a CPU semaphore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldPlace {
+    Class(CpuClass),
+    Semaphore(CpuSemaphore),
+}
+
+/// One worker or permit a scenario holds. Its job runs until the sender is dropped, which is how
+/// the scenario releases it; nothing is ever sent.
 #[derive(Debug)]
 struct HeldWorker {
-    class: CpuClass,
+    place: HeldPlace,
     _release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
 }
 
@@ -64,6 +71,16 @@ impl FaultInjection {
 
     /// Fill every CPU worker of `class` on `node_id` and return once every occupying job is running.
     pub async fn occupy_execution(&self, node_id: &ClusterNodeName, class: CpuClass) {
+        self.occupy(node_id, HeldPlace::Class(class)).await;
+    }
+
+    /// Hold every permit of `semaphore` on `node_id` and return once every occupying job is
+    /// running.
+    pub async fn occupy_semaphore(&self, node_id: &ClusterNodeName, semaphore: CpuSemaphore) {
+        self.occupy(node_id, HeldPlace::Semaphore(semaphore)).await;
+    }
+
+    async fn occupy(&self, node_id: &ClusterNodeName, place: HeldPlace) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
             None => panic!("node '{node_id}' has not registered its executor"),
@@ -71,9 +88,13 @@ impl FaultInjection {
         let executor = node.executor.clone();
         let holders = node.holders.clone();
         drop(node);
-        let workers = executor.snapshot().cpu_class(class).workers;
+        let snapshot = executor.snapshot();
+        let places = match place {
+            HeldPlace::Class(class) => snapshot.cpu_class(class).workers,
+            HeldPlace::Semaphore(semaphore) => snapshot.semaphore(semaphore).permits,
+        };
         let started = Arc::new(AtomicUsize::new(0));
-        for _ in 0..workers {
+        for _ in 0..places {
             let reservation = executor
                 .try_reserve(MemoryClass::Bulk, 0)
                 .unwrap_or_else(|error| {
@@ -81,37 +102,42 @@ impl FaultInjection {
                 });
             let (holder, held) = nervix_primitives::sync::blocking::mpsc::channel();
             holders.lock().push(HeldWorker {
-                class,
+                place,
                 _release: holder,
             });
             let executor = executor.clone();
             let started = started.clone();
             nervix_primitives::task::spawn(async move {
-                executor
-                    .run_cpu(class, reservation, move |_charge, _cancellation| {
+                let job =
+                    move |_charge: Reservation, _cancellation: &nervix_execution::Cancellation| {
                         started.fetch_add(1, Ordering::AcqRel);
-                        // Park until the scenario drops the holder so occupancy consumes no
-                        // CPU. Nothing is ever sent, so the disconnect is the wake-up rather
-                        // than a failure.
+                        // Park until the scenario drops the holder so occupancy consumes no CPU.
+                        // Nothing is ever sent, so the disconnect is the wake-up rather than a
+                        // failure.
                         held.recv().discarded(
-                            "dropping the holder is how the scenario releases this worker",
+                            "dropping the holder is how the scenario releases this place",
                         );
-                    })
-                    .await
-                    .discarded(
-                        "this job exists to hold a worker until the scenario releases it; its \
-                         outcome is not what the scenario reads",
-                    );
+                    };
+                let ran = match place {
+                    HeldPlace::Class(class) => executor.run_cpu(class, reservation, job).await,
+                    HeldPlace::Semaphore(semaphore) => {
+                        executor.run_behind(semaphore, reservation, job).await
+                    }
+                };
+                ran.discarded(
+                    "this job exists to hold a place until the scenario releases it; its outcome \
+                     is not what the scenario reads",
+                );
             });
         }
-        while started.load(Ordering::Acquire) < workers {
+        while started.load(Ordering::Acquire) < places {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
     }
 
-    /// Release every worker a scenario occupied on `node_id`, of every class. The jobs waiting for
-    /// them then take the freed workers in the order they asked.
+    /// Release every worker and permit a scenario occupied on `node_id`, of every class and
+    /// semaphore. The jobs waiting for them then take the freed places in the order they asked.
     pub fn release_execution(&self, node_id: &ClusterNodeName) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
@@ -123,16 +149,27 @@ impl FaultInjection {
     /// Release the workers of `class` a scenario occupied on `node_id`, keeping its holds of every
     /// other class. The jobs waiting for them then take the freed workers in the order they asked.
     pub fn release_execution_class(&self, node_id: &ClusterNodeName, class: CpuClass) {
+        self.release_place(node_id, HeldPlace::Class(class));
+    }
+
+    /// Release the permits of `semaphore` a scenario occupied on `node_id`, keeping its other
+    /// holds. The jobs waiting for them then take the freed permits in the order they asked.
+    pub fn release_semaphore(&self, node_id: &ClusterNodeName, semaphore: CpuSemaphore) {
+        self.release_place(node_id, HeldPlace::Semaphore(semaphore));
+    }
+
+    fn release_place(&self, node_id: &ClusterNodeName, place: HeldPlace) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
             None => panic!("node '{node_id}' has not registered its executor"),
         };
-        node.holders.lock().retain(|held| held.class != class);
+        node.holders.lock().retain(|held| held.place != place);
     }
 
-    /// Release every worker a scenario occupied on any node, of every class, and all the memory it
-    /// held there. Scenario cleanup calls this before it stops nodes, so a step that failed while a
-    /// class was held never leaves a node's work parked behind its shutdown.
+    /// Release every worker and permit a scenario occupied on any node, of every class and
+    /// semaphore, and all the memory it held there. Scenario cleanup calls this before it stops
+    /// nodes, so a step that failed while a place was held never leaves a node's work parked behind
+    /// its shutdown.
     pub fn release_all_execution(&self) {
         for mut node in self.inner.executions.iter_mut() {
             node.holders.lock().clear();

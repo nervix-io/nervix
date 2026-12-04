@@ -4,9 +4,10 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** The charge of every step that encodes a sealed container, the plan a page that
 //!   carries a container sets aside by and the two places those steps draw their memory from: the
-//!   node's pools, or memory taken one step ahead. Also what opening a relay container takes, by
-//!   the opener's own charge rules: one of a given layout, which a reader admits before it receives
-//!   the container, or one held in memory, which its opener admits before it charges the container.
+//!   node's pools, or memory taken one step ahead. Also what opening a container takes, by the
+//!   opener's own charge rules: a relay container of a given layout, which a reader admits before it
+//!   receives the container, or a container held in memory, which its opener admits before it opens
+//!   the container.
 //! - **Depends on.** The sealed container's frames, header and sections, the Arrow body codec's
 //!   decode charge and the executor's memory classes.
 //! - **Must not know.** Who reads a container, where it is stored, or how its bytes reach another
@@ -117,10 +118,10 @@ impl MaterializedRecordLayout {
     }
 }
 
-/// What opening a relay container takes, by the opener's own charge rules, which its opener admits
+/// What opening a sealed container takes, by the opener's own charge rules, which its opener admits
 /// before any of it is spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) struct RelayOpening {
+pub(in crate::runtime) struct ContainerOpening {
     /// The scratch the container's decoders draw from, one section at a time, giving it back after
     /// each.
     pub(in crate::runtime) scratch: u64,
@@ -131,18 +132,19 @@ pub(in crate::runtime) struct RelayOpening {
     pub(in crate::runtime) metadata: u64,
 }
 
-impl RelayOpening {
-    /// What opening `container`, a relay container held whole in memory, takes on `executor`, read
-    /// in place from its header and the lengths its frames declare, without decoding a section. A
-    /// container whose frames end early, name another section, leave bytes over or pass a bound is
-    /// refused here, as opening it would refuse it.
-    pub(super) fn of_container(
+impl ContainerOpening {
+    /// What opening `container`, a container of `rows` held whole in memory, takes on `executor`,
+    /// read in place from its header and the lengths its frames declare, without decoding a
+    /// section. A container whose frames end early, name another section, leave bytes over or pass
+    /// a bound is refused here, as opening it would refuse it.
+    pub(in crate::runtime) fn of_container(
         executor: &Executor,
         container: &[u8],
+        rows: RestoredRows,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let mut cursor = SliceCursor::new(container);
         let header = cursor.take_header(executor.limits().snapshot_header_bytes.as_u64())?;
-        let mut count = RelayOpeningCount::new(executor, header.records, header.groups)?;
+        let mut count = OpeningCount::new(executor, header.records, header.groups, rows)?;
         for _ in 0..header.groups {
             count.add(cursor.take_group()?)?;
         }
@@ -152,7 +154,7 @@ impl RelayOpening {
 
     /// What the opened rows keep: the share every step of the opening draws the charges it keeps
     /// from.
-    pub(super) fn kept(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
+    pub(in crate::runtime) fn kept(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
         self.sections
             .checked_add(self.metadata)
             .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
@@ -166,10 +168,11 @@ impl RelayOpening {
     }
 }
 
-/// What opening a relay container takes, added up one group at a time by the opener's own charge
-/// rules, so that a declared layout and a container held in memory count alike.
-struct RelayOpeningCount<'a> {
+/// What opening a container takes, added up one group at a time by the opener's own charge rules,
+/// so that a declared layout and a container held in memory count alike.
+struct OpeningCount<'a> {
     executor: &'a Executor,
+    rows: RestoredRows,
     identity_limit: u64,
     section_limit: u64,
     relay_budget: u64,
@@ -181,21 +184,22 @@ struct RelayOpeningCount<'a> {
     sections: u64,
 }
 
-impl<'a> RelayOpeningCount<'a> {
-    /// The count of a container that declares `records` records in `groups` groups, none of which
-    /// it added yet.
+impl<'a> OpeningCount<'a> {
+    /// The count of a container of `rows` that declares `records` records in `groups` groups, none
+    /// of which it added yet.
     fn new(
         executor: &'a Executor,
         records: u64,
         groups: u32,
+        rows: RestoredRows,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let limits = executor.limits();
         let relay_budget = executor.memory(MemoryClass::Relay).capacity_bytes;
-        let layout =
-            MaterializedRecordLayout::of(records, groups, RestoredRows::Relay, relay_budget)?;
+        let layout = MaterializedRecordLayout::of(records, groups, rows, relay_budget)?;
         let metadata = layout.metadata_bytes.max(1);
         Ok(Self {
             executor,
+            rows,
             identity_limit: limits.snapshot_record_bytes.as_u64(),
             section_limit: limits.snapshot_section_bytes.as_u64(),
             relay_budget,
@@ -205,8 +209,8 @@ impl<'a> RelayOpeningCount<'a> {
         })
     }
 
-    /// Adds one group. A section past its bound, or row views past the relay's budget, are refused
-    /// as opening the container would refuse them.
+    /// Adds one group. A section past its bound, or row views past the ceiling of the container's
+    /// rows, are refused as opening the container would refuse them.
     fn add(&mut self, group: SealedGroupLayout) -> Result<(), Report<MaterializedSnapshotError>> {
         let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
         if group.identities > self.identity_limit {
@@ -226,7 +230,10 @@ impl<'a> RelayOpeningCount<'a> {
             .kept_metadata
             .checked_add(identities)
             .ok_or_else(too_large)?;
-        if RestoredRows::Relay.exceeds_ceiling(self.kept_metadata, self.relay_budget) {
+        if self
+            .rows
+            .exceeds_ceiling(self.kept_metadata, self.relay_budget)
+        {
             return Err(too_large());
         }
         self.sections = self
@@ -239,8 +246,8 @@ impl<'a> RelayOpeningCount<'a> {
     }
 
     /// What opening the counted container takes when it is `length` bytes long.
-    fn of_length(self, length: u64) -> RelayOpening {
-        RelayOpening {
+    fn of_length(self, length: u64) -> ContainerOpening {
+        ContainerOpening {
             scratch: RestoredMaterializedSnapshot::decode_scratch_bound(self.executor, length),
             sections: self.sections,
             metadata: self.metadata,
@@ -258,10 +265,10 @@ impl SealedContainerLayout {
         &self,
         executor: &Executor,
         length: u64,
-    ) -> Result<RelayOpening, Report<MaterializedSnapshotError>> {
+    ) -> Result<ContainerOpening, Report<MaterializedSnapshotError>> {
         let groups = u32::try_from(self.groups.len())
             .map_err(|_| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
-        let mut count = RelayOpeningCount::new(executor, self.records, groups)?;
+        let mut count = OpeningCount::new(executor, self.records, groups, RestoredRows::Relay)?;
         for group in &self.groups {
             count.add(*group)?;
         }

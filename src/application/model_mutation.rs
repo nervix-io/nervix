@@ -765,6 +765,20 @@ impl SessionServiceImpl {
                     });
                     mutations.push(RegistryMutation::AlterReingestor(alter));
                 }
+                Statement::AlterClient(alter) => {
+                    applied.push(AppliedModelMutation {
+                        index,
+                        model: ModelName::from(&alter.client),
+                        message: format!(
+                            "altered client '{}' in domain '{}'",
+                            alter.client.as_str(),
+                            domain.as_str()
+                        )
+                        .into(),
+                        dropped: None,
+                    });
+                    mutations.push(RegistryMutation::AlterClient(alter));
+                }
                 Statement::AlterGenerator(alter) => {
                     let model_id = alter.generator.clone();
                     applied.push(AppliedModelMutation {
@@ -2394,6 +2408,7 @@ impl SessionServiceImpl {
                 "label edits run as admitted commands under their execution reference".to_string(),
             ),
             Statement::Create(_)
+            | Statement::AlterClient(_)
             | Statement::AlterSchema(_)
             | Statement::AlterWireJsonSchema(_)
             | Statement::AlterWireCborSchema(_)

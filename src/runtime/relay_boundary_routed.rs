@@ -32,6 +32,7 @@ pub(in crate::runtime) struct RoutedDelivery<'a> {
     pub(in crate::runtime) ack_timing: nervix_models::RemoteAckTiming,
     pub(in crate::runtime) decoded_bytes: u64,
     pub(in crate::runtime) delivery: RelayDelivery,
+    pub(in crate::runtime) first_message: RelayMessagePosition,
     pub(in crate::runtime) domain: &'a DomainName,
     /// The unit of the relay whose owner routes the batch.
     pub(in crate::runtime) unit: Unit,
@@ -54,7 +55,7 @@ pub(in crate::runtime) fn routed_payload(delivery: RoutedDelivery<'_>) -> RelayP
         ack_timing: delivery.ack_timing,
         decoded_bytes: delivery.decoded_bytes,
         delivery: delivery.delivery,
-        kind: RelayPayloadKind::Routed,
+        route: RelayPayloadRoute::Routed(delivery.first_message),
         domain: delivery.domain.clone(),
         relay: delivery.consumer.relay.clone(),
         unit: delivery.unit,
