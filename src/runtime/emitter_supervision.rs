@@ -288,9 +288,20 @@ impl ScheduledEmitterTask {
                 );
             })
             .await;
-        if ended.is_none() {
-            task.abort();
-            (&mut task).join_after_shutdown("dropped emitter").await;
+        match ended {
+            TaskStopOutcome::Finished(_) => {}
+            TaskStopOutcome::Enforced => {
+                task.abort();
+                (&mut task).join_after_shutdown("dropped emitter").await;
+            }
+            TaskStopOutcome::LimitPassed => {
+                warn!(
+                    "dropped emitter task was still ending when the limit of its stop passed; \
+                     ending it"
+                );
+                task.abort();
+                (&mut task).join_after_shutdown("dropped emitter").await;
+            }
         }
         // The loop has ended, so its remaining control handles can close together, and the task
         // has either answered what it released or never will.
@@ -355,8 +366,8 @@ impl ScheduledEmitterTask {
             })
             .await;
         let response = match answered {
-            Some(Ok(response)) => response,
-            Some(Err(_)) => {
+            TaskStopOutcome::Finished(Ok(response)) => response,
+            TaskStopOutcome::Finished(Err(_)) => {
                 clear_emitter_stop_signal(&self.stop_signal, deadline);
                 return Err(ScheduledEmitterStopFailure::new(
                     Report::new(ScheduledEmitterStopError::ResponseDropped),
@@ -364,7 +375,16 @@ impl ScheduledEmitterTask {
                 ));
             }
             // An enforced stop ends the task at once, with what it holds.
-            None => {
+            TaskStopOutcome::Enforced => {
+                self.task.abort();
+                self.task.join_after_shutdown("scheduled emitter").await;
+                return Ok(());
+            }
+            TaskStopOutcome::LimitPassed => {
+                warn!(
+                    "scheduled emitter was still draining for its stop when the limit of its stop \
+                     passed; ending it"
+                );
                 self.task.abort();
                 self.task.join_after_shutdown("scheduled emitter").await;
                 return Ok(());
@@ -386,14 +406,23 @@ impl ScheduledEmitterTask {
             })
             .await;
         match ended {
-            Some(Ok(())) => Ok(()),
-            Some(Err(error)) => {
+            TaskStopOutcome::Finished(Ok(())) => Ok(()),
+            TaskStopOutcome::Finished(Err(error)) => {
                 // A successful stop response means the buffered work and transport drain already
                 // completed. The task has no work left to preserve even if its final join failed.
                 warn!(error = %error, "scheduled emitter task join failed after a successful drain");
                 Ok(())
             }
-            None => {
+            TaskStopOutcome::Enforced => {
+                self.task.abort();
+                self.task.join_after_shutdown("scheduled emitter").await;
+                Ok(())
+            }
+            TaskStopOutcome::LimitPassed => {
+                warn!(
+                    "scheduled emitter was still ending after its drain when the limit of its \
+                     stop passed; ending it"
+                );
                 self.task.abort();
                 self.task.join_after_shutdown("scheduled emitter").await;
                 Ok(())

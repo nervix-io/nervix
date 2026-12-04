@@ -618,21 +618,24 @@ Terminal teardown of an execution no save stopped ends every parametrized route 
 enforced stop ends it: a delivery it still holds, such as one to a peer that is stopping with this
 node, is cut, as the save's cuts are. Its tasks still finish the work in their hands, as a graceful
 stop lets them, so a window or deduplicator branch publishes its state as it stops, but only within
-the limit of the node's termination: the shutdown timeout, counted from the end of the save. A task
-still running when that limit passes is ended at once, and a processor task together with every
-branch task it holds. A branch still waiting for its checkpoint therefore never outlives its node:
-it cannot keep the node's runtime database open past terminal teardown, continue a checkpoint, or
-settle acknowledgements after the node stopped. Its unreleased acknowledgements are negatively
-acknowledged, and a restart finds whatever that checkpoint had already written to the node's
-storage, exactly as after a forced ending.
+the limit of the node's termination: the shutdown timeout, counted from the end of the save. Its
+emitters and its ingestors' sources are waited for within that limit too. A task still running when
+that limit passes is ended at once, and a processor task together with every branch task it holds,
+and each task ended there is reported at `warn`, as [Observability](#observability) describes. A
+branch still waiting for its checkpoint therefore never outlives its node: it cannot keep the node's
+runtime database open past terminal teardown, continue a checkpoint, or settle acknowledgements
+after the node stopped. Its unreleased acknowledgements are negatively acknowledged, and a restart
+finds whatever that checkpoint had already written to the node's storage, exactly as after a forced
+ending.
 
-A deduplicator, window or stateful inferencer branch also has a snapshot task, which writes what
-the branch published last on every snapshot interval and once more as the branch stops. That task
-belongs to the runtime, not to its branch task, because it goes on after it: a branch an enforced
-stop ended before its own stop was reached published nothing as it went, so what it published
-before is the newest state a restart can restore, and the snapshot task still writes it. A branch
-that stops gracefully publishes its state first and waits for that write itself. A branch an
-enforced stop ended does not, so the stop of its domain waits for it instead.
+A deduplicator, window or stateful inferencer branch also has a snapshot task, which writes what the
+branch published last on every snapshot interval and once more as the branch stops. That task
+belongs to the runtime, not to its branch task, because it goes on after it: a branch ended at once,
+by an enforced stop or by the limit of the node's termination, before its own stop was reached
+published nothing as it went, so what it published before is the newest state a restart can restore,
+and the snapshot task still writes it. A branch that stops gracefully publishes its state first and
+waits for that write itself. A branch ended at once does not, so the stop of its domain waits for it
+instead.
 
 The state a node keeps for a scheduled node's placement has a checkpoint writer of the same kind:
 the materialized records of a relay, on its owner and on each replica, the offsets of a Kafka
@@ -1213,13 +1216,14 @@ it has finished the work in its hands and ended, and one still stopping after th
 work it holds; waiting for it` with the domain, the task's kind and its name, or with the relay
 owner, relay state or processor branch wording for those tasks, and waited for further. Here, in
 terminal teardown, the node's termination limits that wait: a task still running once the shutdown
-timeout has passed is ended at once, as [Saving What The Node Holds](#saving-what-the-node-holds)
-describes for an execution no save stopped. An emitter
-finishes its emitter by the deadline its domain's stop gave it, so its own wait ends there. Once the
+timeout has passed is ended at once and reported, as
+[Saving What The Node Holds](#saving-what-the-node-holds) describes for an execution no save
+stopped. An emitter finishes its emitter by the deadline its domain's stop gave it, so its own wait
+ends there, and the node's termination limits that wait too. Once the
 domain's tasks have ended, its stop tells the checkpoint writer of each placement's state to make
 its last write, and waits for those writes and for the last write of each of its deduplicator,
-window and stateful inferencer branches, which a branch an enforced stop ended left to its snapshot
-task, before teardown moves to the next domain.
+window and stateful inferencer branches, which a branch ended at once left to its snapshot task,
+before teardown moves to the next domain.
 
 The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
 own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
@@ -1824,9 +1828,14 @@ task's entity as `ingestor`, its `task_kind` (`scheduled node`, `scheduled emitt
 `reingestor`, `scheduled node placement` or `domain execution`) and the time `waited`, and a relay's
 owner and state tasks and a processor's branch tasks record the same wording for their kind. The
 generators and the reingestors of a domain still stopping at the threshold are recorded at the
-same moment, one record for each. `relay owner task did not stop cleanly` and
+same moment, one record for each. A task terminal teardown ends because the limit of the node's
+termination passed while it was still finishing its work is recorded once at `warn`:
+`stopping task was still finishing the work it holds when the limit of its stop passed; ending it`
+carries the same `domain`, `ingestor` and `task_kind`, an ingestor's source recording the
+`task_kind` `ingestor`. `relay owner task did not stop cleanly` and
 `relay state task did not stop cleanly` carry the `domain`, the `relay` and the `reason` of a relay
-task that failed as it ended.
+task that failed as it ended, or that the limit ended, whose reason then says it
+`was still finishing the work it holds when the limit of its stop passed, and was ended`.
 
 Existing metric families move during shutdown without naming it. Interconnect stream resets count
 `reason="shutdown"`. The ingestor quiesce families change as intake stops, but they carry no cause

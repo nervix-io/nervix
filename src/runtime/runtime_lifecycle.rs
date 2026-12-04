@@ -49,9 +49,11 @@ impl ExecutionsStop {
         self.within_limit(runtime.domain_task_stop(domain))
     }
 
-    /// How the stop waits for the sources of `domain`'s ingestors: gracefully, as every stop does,
-    /// within the limit of the node's termination for terminal teardown.
-    fn source_stop(self, runtime: &Runtime) -> TaskStopWait {
+    /// How the stop waits for a task that holds an outside system's client, an emitter or an
+    /// ingestor's source: gracefully, as every stop does, even when the domain's own stop is
+    /// enforced, since that stop already told the task to end at once, and within the limit of the
+    /// node's termination for terminal teardown.
+    fn client_stop(self, runtime: &Runtime) -> TaskStopWait {
         self.within_limit(runtime.graceful_task_stop())
     }
 
@@ -978,15 +980,17 @@ impl Runtime {
             emitter_finish_deadline,
             route_stop,
             wait,
+            self.graceful_task_stop(),
         )
         .await;
     }
 
     /// Stops `execution` as [`Self::stop_domain_execution`] does, with every parametrized route of a
-    /// reingestor ending as `route_stop` asks and every task but an emitter waited for as `wait`
-    /// asks: the operation that tears the domain down decides both. An enforced stop ends the
-    /// tasks at once; every other teardown waits for each task to finish the work in its hands,
-    /// with no limit of its own, within the limit of the whole operation when it has one.
+    /// reingestor ending as `route_stop` asks, every emitter waited for as `client_wait` asks and
+    /// every other task as `wait` asks: the operation that tears the domain down decides them all.
+    /// An enforced stop ends the internal tasks at once; every other teardown waits for each task to
+    /// finish the work in its hands, with no limit of its own, within the limit of the whole
+    /// operation when it has one.
     async fn stop_domain_execution_ending_routes(
         &self,
         domain: &DomainName,
@@ -994,6 +998,7 @@ impl Runtime {
         emitter_finish_deadline: Instant,
         route_stop: RouteStop,
         wait: TaskStopWait,
+        client_wait: TaskStopWait,
     ) {
         // An enforced stop also gives its emitters no time to finish, and leaves the last snapshot
         // of every branch state as it was.
@@ -1049,11 +1054,12 @@ impl Runtime {
         }
         // An emitter holds its outside system's client. An enforced stop already told it to end at
         // once, its finish deadline passed and its publish on the wire cut, so the task ends
-        // promptly on its own and closes its client: it is waited for, never ended before that.
+        // promptly on its own and closes its client: it is waited for, never ended before that,
+        // unless the limit of the whole operation, such as the node's termination, passes first.
         for (entity, emitter_task) in execution.emitter_tasks {
             Self::await_shutdown_task(
                 emitter_task.task,
-                self.graceful_task_stop(),
+                client_wait,
                 domain,
                 Some(&IngestorName::from(&entity.node.identifier)),
                 "scheduled emitter",
@@ -1230,7 +1236,7 @@ impl Runtime {
             self.stop_domain_ingestors(
                 domain,
                 stop.route_stop(self, domain),
-                stop.source_stop(self),
+                stop.client_stop(self),
             )
             .await;
         }
@@ -1246,6 +1252,7 @@ impl Runtime {
                     emitter_finish_deadline,
                     stop.route_stop(self, domain),
                     stop.task_stop(self, domain),
+                    stop.client_stop(self),
                 )
                 .await;
             }
@@ -1329,7 +1336,8 @@ impl Runtime {
     /// Waits for `task`, to which its stop was already published, as `wait` asks: until it has
     /// finished the work in its hands and ended, for a graceful stop, which reports a task still
     /// stopping after the node's stop report threshold, or not at all, for an enforced stop, which
-    /// ends the task at once.
+    /// ends the task at once. A graceful stop within a limit ends a task still finishing its work
+    /// when the limit passes, and reports the task it ended.
     pub(in crate::runtime) async fn await_shutdown_task(
         mut task: JoinHandle<()>,
         wait: TaskStopWait,
@@ -1348,12 +1356,22 @@ impl Runtime {
                 );
             })
             .await;
+        if let TaskStopOutcome::LimitPassed = &finished {
+            warn!(
+                domain = domain.as_str(),
+                ingestor = ingestor.map(|name| name.as_str()),
+                task_kind,
+                "stopping task was still finishing the work it holds when the limit of its stop \
+                 passed; ending it"
+            );
+        }
         let joined = match finished {
-            Some(joined) => joined,
-            None => {
+            TaskStopOutcome::Finished(joined) => joined,
+            // An enforced stop ends the task at once, as it asked, and reports what it cut; the
+            // limit of a graceful stop ends it at once too, as reported above.
+            TaskStopOutcome::Enforced | TaskStopOutcome::LimitPassed => {
                 task.abort();
                 match task.await {
-                    // The enforced stop ended it, as it asked.
                     Err(error) if error.is_cancelled() => return,
                     joined => joined,
                 }

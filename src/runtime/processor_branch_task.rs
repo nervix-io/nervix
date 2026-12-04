@@ -2318,9 +2318,18 @@ pub(super) async fn stop_processor_branch_task(
             );
         })
         .await;
+    if let TaskStopOutcome::LimitPassed = &stopped {
+        warn!(
+            domain = domain.as_str(),
+            processor = processor.as_str(),
+            scope = %BranchScope::from(key),
+            "processor branch task was still finishing the work it holds when the limit of its \
+             stop passed; ending it"
+        );
+    }
     match stopped {
-        Some(Some(Ok(()))) | Some(None) => {}
-        Some(Some(Err(error))) => {
+        TaskStopOutcome::Finished(Some(Ok(()))) | TaskStopOutcome::Finished(None) => {}
+        TaskStopOutcome::Finished(Some(Err(error))) => {
             warn!(
                 domain = domain.as_str(),
                 processor = processor.as_str(),
@@ -2329,8 +2338,9 @@ pub(super) async fn stop_processor_branch_task(
                 "processor branch task join failed"
             );
         }
-        // An enforced stop ends the branch at once, with what it holds.
-        None => {
+        // An enforced stop ends the branch at once, with what it holds, and so does the limit of
+        // a graceful stop, as reported above.
+        TaskStopOutcome::Enforced | TaskStopOutcome::LimitPassed => {
             let Some(task) = task.or_else(|| entry.task.lock().take()) else {
                 return;
             };

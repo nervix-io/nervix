@@ -433,6 +433,48 @@ async fn terminal_teardown_ends_the_tasks_still_running_when_the_termination_lim
     );
 }
 
+/// An emitter task whose stop never ends, as one whose outside system never answers its close.
+fn unresponsive_emitter() -> ScheduledEmitterTask {
+    let (commands, _) = mpsc::channel(1);
+    ScheduledEmitterTask {
+        commands,
+        flush_policy: watch::channel(FlushPolicy::Immediate).0,
+        stop_signal: watch::channel(None).0,
+        task: unresponsive_task(),
+        discard: super::emitter_supervision::emitter_discard_channel().0,
+    }
+}
+
+/// An emitter, which holds its outside system's client, is waited for as every other task of an
+/// execution no save stopped is, only within the limit of the node's termination: one whose stop
+/// never ends is ended when that limit passes and does not hold the node's termination open.
+#[nervix_primitives::test(start_paused = true)]
+async fn terminal_teardown_ends_an_emitter_still_running_when_the_termination_limit_passes() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let mut execution = idle_execution(&domain);
+    let emitter = named::<EmitterName>("published");
+    execution.emitter_tasks.insert(
+        NodeUnitRef::new(NodeRef::new(ModelKind::Emitter, &emitter), Unit::SINGLE),
+        unresponsive_emitter(),
+    );
+    runtime.inner.executions.insert(domain.clone(), execution);
+    let started = Instant::now();
+
+    timeout(
+        TERMINATION_LIMIT + REACHED_WITHIN,
+        runtime.shutdown_within(started + TERMINATION_LIMIT),
+    )
+    .await
+    .expect("terminal teardown ends an emitter still running once the termination limit passes");
+
+    assert_eq!(
+        started.elapsed(),
+        TERMINATION_LIMIT,
+        "the emitter is ended when the limit of the node's termination passes, and not before"
+    );
+}
+
 #[nervix_primitives::test(start_paused = true)]
 async fn tasks_that_end_on_their_stop_cost_the_stop_nothing() {
     let runtime = Runtime::default();

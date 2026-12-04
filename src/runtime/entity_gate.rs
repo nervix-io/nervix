@@ -44,23 +44,36 @@ pub(in crate::runtime) enum TaskStopWait {
     Now,
 }
 
+/// How a stop that waited for a task as [`TaskStopWait`] asks came out.
+#[derive(Debug)]
+pub(in crate::runtime) enum TaskStopOutcome<T> {
+    /// The task finished the work in its hands and ended, with its output.
+    Finished(T),
+    /// An enforced stop ends the task at once, with what it holds. Its caller ends the task now,
+    /// and the enforced operation reports what it cut.
+    Enforced,
+    /// The limit of the whole operation passed while the task was still finishing the work in its
+    /// hands. Its caller ends the task now, with what it holds, and reports that it did.
+    LimitPassed,
+}
+
 impl TaskStopWait {
     /// Waits for `stopping` as this stop asks. A graceful stop answers its output once it ends,
     /// and reports through `on_slow`, once, a stop that takes longer than its report threshold; one
-    /// within a limit answers `None` once the limit passes first. An enforced stop waits for
-    /// nothing and answers `None`. Its caller ends a task it receives `None` for at once.
+    /// within a limit answers [`TaskStopOutcome::LimitPassed`] once the limit passes first. An
+    /// enforced stop waits for nothing and answers [`TaskStopOutcome::Enforced`].
     pub(in crate::runtime) async fn wait<F: std::future::Future>(
         self,
         stopping: F,
         on_slow: impl FnOnce(Duration),
-    ) -> Option<F::Output> {
+    ) -> TaskStopOutcome<F::Output> {
         let (report_after, limit) = match self {
             Self::Finish { report_after } => (report_after, None),
             Self::FinishWithin {
                 report_after,
                 limit,
             } => (report_after, Some(limit)),
-            Self::Now => return None,
+            Self::Now => return TaskStopOutcome::Enforced,
         };
         tokio::pin!(stopping);
         let limit_passes = async move {
@@ -72,14 +85,14 @@ impl TaskStopWait {
         tokio::pin!(limit_passes);
         nervix_primitives::select! {
             biased;
-            output = &mut stopping => return Some(output),
-            () = &mut limit_passes => return None,
+            output = &mut stopping => return TaskStopOutcome::Finished(output),
+            () = &mut limit_passes => return TaskStopOutcome::LimitPassed,
             () = nervix_primitives::time::sleep(report_after) => on_slow(report_after),
         }
         nervix_primitives::select! {
             biased;
-            output = &mut stopping => Some(output),
-            () = &mut limit_passes => None,
+            output = &mut stopping => TaskStopOutcome::Finished(output),
+            () = &mut limit_passes => TaskStopOutcome::LimitPassed,
         }
     }
 }

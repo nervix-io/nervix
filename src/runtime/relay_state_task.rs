@@ -68,7 +68,8 @@ pub(super) struct RelayStateTask {
 
 impl RelayStateTask {
     /// Stops the state task as `wait` asks: a graceful stop waits for it to apply what its relay
-    /// still delivers and end, and an enforced stop ends it at once.
+    /// still delivers and end, and an enforced stop ends it at once. A task the limit of a graceful
+    /// stop ended is a stop that did not end cleanly.
     pub(super) async fn stop(
         mut self,
         wait: TaskStopWait,
@@ -84,10 +85,21 @@ impl RelayStateTask {
                 );
             })
             .await;
-        let Some(joined) = stopped else {
-            self.task.abort();
-            self.task.join_after_shutdown("relay state").await;
-            return Ok(());
+        let joined = match stopped {
+            TaskStopOutcome::Finished(joined) => joined,
+            // The enforced stop ends it at once, as it asked, and reports what it cut.
+            TaskStopOutcome::Enforced => {
+                self.task.abort();
+                self.task.join_after_shutdown("relay state").await;
+                return Ok(());
+            }
+            TaskStopOutcome::LimitPassed => {
+                self.task.abort();
+                self.task.join_after_shutdown("relay state").await;
+                return Err(Report::new(RelayTaskStopError::LimitPassed {
+                    task: RelayTaskKind::State,
+                }));
+            }
         };
         joined.map_err(|error| {
             Report::new(error).change_context(RelayTaskStopError::Join {

@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests that a relay's owner and state tasks are waited for until they finish
-//!   the work in their hands when a graceful stop ends them, and are ended at once when an enforced
-//!   stop does.
+//!   the work in their hands when a graceful stop ends them, within the limit of the stop's
+//!   operation when it has one, and are ended at once when an enforced stop does.
 //! - **Depends on.** The runtime relay boundary and its relay task handles.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
@@ -133,4 +133,71 @@ async fn an_enforced_relay_task_stop_ends_a_task_that_would_never_end_at_once() 
         .stop(crate::runtime::TaskStopWait::Now)
         .await
         .assured("an enforced stop ends the owner task as it asked");
+}
+
+/// A graceful stop within the limit of its operation, such as a node's terminal teardown, waits for
+/// a relay task until the limit passes, then ends the task still finishing the work in its hands
+/// and reports that it did not stop cleanly, naming the task.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_relay_task_still_finishing_when_its_stop_limit_passes_is_ended_and_reported() {
+    let report_after = Duration::from_millis(10);
+    let limit_after = Duration::from_secs(60);
+    let (state_shutdown, _state_shutdown_rx) = watch::channel(false);
+    let (commands, _command_rx) = mpsc::channel(1);
+    let state = RelayStateTask {
+        shutdown: state_shutdown,
+        unit: Unit::SINGLE,
+        task: nervix_primitives::task::spawn(std::future::pending()),
+        commands,
+    };
+    let started = nervix_primitives::time::Instant::now();
+    let state_error = state
+        .stop(crate::runtime::TaskStopWait::FinishWithin {
+            report_after,
+            limit: started + limit_after,
+        })
+        .await
+        .expect_err("a state task the limit ended did not stop cleanly");
+    assert_eq!(
+        started.elapsed(),
+        limit_after,
+        "the stop waits for the state task until its limit passes, and not longer"
+    );
+    assert!(
+        matches!(
+            state_error.current_context(),
+            RelayTaskStopError::LimitPassed {
+                task: RelayTaskKind::State
+            }
+        ),
+        "the report names the state task the limit ended: {state_error:?}"
+    );
+
+    let (owner_shutdown, _owner_shutdown_rx) = watch::channel(false);
+    let owner = RelayOwnerTask {
+        shutdown: owner_shutdown,
+        task: nervix_primitives::task::spawn(std::future::pending()),
+    };
+    let started = nervix_primitives::time::Instant::now();
+    let owner_error = owner
+        .stop(crate::runtime::TaskStopWait::FinishWithin {
+            report_after,
+            limit: started + limit_after,
+        })
+        .await
+        .expect_err("an owner task the limit ended did not stop cleanly");
+    assert_eq!(
+        started.elapsed(),
+        limit_after,
+        "the stop waits for the owner task until its limit passes, and not longer"
+    );
+    assert!(
+        matches!(
+            owner_error.current_context(),
+            RelayTaskStopError::LimitPassed {
+                task: RelayTaskKind::Owner
+            }
+        ),
+        "the report names the owner task the limit ended: {owner_error:?}"
+    );
 }

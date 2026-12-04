@@ -688,11 +688,17 @@ pub(super) enum RelayTaskKind {
 pub(super) enum RelayTaskStopError {
     #[error("{task} task failed")]
     Join { task: RelayTaskKind },
+    #[error(
+        "{task} task was still finishing the work it holds when the limit of its stop passed, and \
+         was ended"
+    )]
+    LimitPassed { task: RelayTaskKind },
 }
 
 impl RelayOwnerTask {
     /// Stops the owner task as `wait` asks: a graceful stop waits for it to hand on what its buffer
-    /// still holds and end, and an enforced stop ends it at once.
+    /// still holds and end, and an enforced stop ends it at once. A task the limit of a graceful
+    /// stop ended is a stop that did not end cleanly.
     pub(super) async fn stop(
         mut self,
         wait: TaskStopWait,
@@ -706,10 +712,21 @@ impl RelayOwnerTask {
                 );
             })
             .await;
-        let Some(joined) = stopped else {
-            self.task.abort();
-            self.task.join_after_shutdown("relay owner").await;
-            return Ok(());
+        let joined = match stopped {
+            TaskStopOutcome::Finished(joined) => joined,
+            // The enforced stop ends it at once, as it asked, and reports what it cut.
+            TaskStopOutcome::Enforced => {
+                self.task.abort();
+                self.task.join_after_shutdown("relay owner").await;
+                return Ok(());
+            }
+            TaskStopOutcome::LimitPassed => {
+                self.task.abort();
+                self.task.join_after_shutdown("relay owner").await;
+                return Err(Report::new(RelayTaskStopError::LimitPassed {
+                    task: RelayTaskKind::Owner,
+                }));
+            }
         };
         joined.map_err(|error| {
             Report::new(error).change_context(RelayTaskStopError::Join {

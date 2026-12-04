@@ -1962,9 +1962,22 @@ impl Runtime {
                     );
                 })
                 .await;
-            if ended.is_none() {
-                task.abort();
-                task.join_after_shutdown("dropped reingestor").await;
+            match ended {
+                TaskStopOutcome::Finished(_) => {}
+                TaskStopOutcome::Enforced => {
+                    task.abort();
+                    task.join_after_shutdown("dropped reingestor").await;
+                }
+                TaskStopOutcome::LimitPassed => {
+                    warn!(
+                        domain = domain.as_str(),
+                        reingestor = reingestor.identifier.as_str(),
+                        "dropped reingestor task was still ending when the limit of its stop \
+                         passed; ending it"
+                    );
+                    task.abort();
+                    task.join_after_shutdown("dropped reingestor").await;
+                }
             }
         }
         let Some(answers) = answers.as_mut() else {

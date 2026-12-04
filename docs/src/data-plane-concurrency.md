@@ -1430,28 +1430,28 @@ closes after domain drain. It joins every cancelled task before withdrawing repl
 so shutdown releases the task's exact retained state without waiting for a remote dispatch to end.
 
 The snapshot task of a deduplicator or window branch has the runtime as its owner too, because it
-outlives its branch task: once that task is gone, stopped or ended at once by an enforced stop, the
-snapshot task still writes what the branch published last. The checkpoint writer of the state a scheduled
-node's placement keeps, a materialized relay's records, a Kafka ingestor's domain offsets or a
-node's branch-aggregated state, has the same owner, because it makes its last write only after every
-task that changes that state has ended. The placement keeps a handle that holds the writer's task
-and a drop guard over a cancellation token: the domain's stop drops the guard once those tasks have
-ended, a placement dropped without its stop drops it as it goes, and either tells the writer to make
-its last write, while a reassignment that replaces the placement's runtime aborts the task and
-disarms the guard. The owner also counts each task for its domain. A domain's stop, once every task
-of its execution has ended and every checkpoint writer has been told, waits for that domain's count
-to reach zero, so a write a branch an enforced stop ended left behind and every checkpoint writer's
-last write finish before the stop completes, and it waits for no other domain's tasks. A stopping runtime
-then closes the owner, which tells every task still waiting for its branch or its placement to make
-that write, and joins every one of them before it closes the announcement owner. Nothing is
-cancelled: these waits are what keep the node's storage from being released under a write, so they
-last as long as the slowest of those writes. The owner is a task tracker, a cancellation token and a
-concurrent map from each domain with snapshot tasks to a tracker of its own, closed as it is created
-so that a wait returns as soon as it counts nothing. A branch reaches the map once, when its task
-starts, and a placement once for each checkpoint writer it starts, and each counts its task while it
-holds the domain's entry; a domain's stop reads the entry, releases it before it waits, and removes
-it only while it counts nothing, so it never removes a tracker a starting task joins. No lock is
-held across a wait.
+outlives its branch task: once that task is gone, stopped, or ended at once by an enforced stop or
+by the limit of the node's termination, the snapshot task still writes what the branch published
+last. The checkpoint writer of the state a scheduled node's placement keeps, a materialized relay's
+records, a Kafka ingestor's domain offsets or a node's branch-aggregated state, has the same owner,
+because it makes its last write only after every task that changes that state has ended. The
+placement keeps a handle that holds the writer's task and a drop guard over a cancellation token:
+the domain's stop drops the guard once those tasks have ended, a placement dropped without its stop
+drops it as it goes, and either tells the writer to make its last write, while a reassignment that
+replaces the placement's runtime aborts the task and disarms the guard. The owner also counts each
+task for its domain. A domain's stop, once every task of its execution has ended and every
+checkpoint writer has been told, waits for that domain's count to reach zero, so a write a branch
+ended at once left behind and every checkpoint writer's last write finish before the stop completes,
+and it waits for no other domain's tasks. A stopping runtime then closes the owner, which tells
+every task still waiting for its branch or its placement to make that write, and joins every one of
+them before it closes the announcement owner. Nothing is cancelled: these waits are what keep the
+node's storage from being released under a write, so they last as long as the slowest of those
+writes. The owner is a task tracker, a cancellation token and a concurrent map from each domain with
+snapshot tasks to a tracker of its own, closed as it is created so that a wait returns as soon as it
+counts nothing. A branch reaches the map once, when its task starts, and a placement once for each
+checkpoint writer it starts, and each counts its task while it holds the domain's entry; a domain's
+stop reads the entry, releases it before it waits, and removes it only while it counts nothing, so
+it never removes a tracker a starting task joins. No lock is held across a wait.
 
 The announcement, the progress and the announcer's handover change together under a short lock
 that belongs to the one placement and is never held across an await. The placement's originator,
