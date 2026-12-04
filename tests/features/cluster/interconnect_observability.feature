@@ -20,6 +20,15 @@ Feature: Interconnection observability
       """
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_job_queue_seconds_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_job_work_seconds_total"
+    And node "<node_id>" observability metric "nervix_execution_permits" with labels eventually reaches at least 1
+      """
+      semaphore="data_path"
+      """
+    And node "<node_id>" observability metric "nervix_execution_permits" with labels eventually reaches at least 1
+      """
+      semaphore="password"
+      """
+    And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_permit_wait_seconds_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_node_scheduler_delay_seconds_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_consensus_log_retained_bytes"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_consensus_snapshot_pinned_generations"

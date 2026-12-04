@@ -13,7 +13,10 @@ use meticulous::OptionExt as _;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
 
-use super::{AcknowledgementKeepalive, BranchKey, RecordMetadataColumns};
+use super::{
+    AcknowledgementKeepalive, BranchKey, RecordMetadataColumns,
+    relay_held_messages::RelayMessageHold,
+};
 use crate::{
     metrics::DeliveryObservation,
     runtime_ack::AckSet,
@@ -34,6 +37,9 @@ pub(crate) struct RelayRecordBatch {
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) metadata: RecordMetadataColumns,
     pub(super) acks: Vec<AckSet>,
+    /// Lives across the owner buffer, dispatch and runtime consumer queues. The consumer drops
+    /// its share of this hold when it takes the batch.
+    pub(super) relay_hold: Option<Arc<RelayMessageHold>>,
 }
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -173,6 +179,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata: self.metadata.slice(offset, length),
             acks: self.acks[offset..end].to_vec(),
+            relay_hold: None,
         })
     }
     /// The Arrow rows the batch carries.
@@ -295,6 +302,7 @@ impl RelayRecordBatch {
             batch,
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -336,6 +344,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -367,6 +376,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -413,6 +423,7 @@ impl RelayRecordBatch {
             batch,
             metadata,
             acks,
+            ..
         } = self;
         let batch = match batch.take(rows) {
             Ok(batch) => batch,
@@ -450,6 +461,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata,
             acks: select(acks, rows),
+            relay_hold: None,
         })
     }
 
@@ -539,6 +551,7 @@ impl RelayRecordBatch {
             batch: Arc::new(reordered_batch),
             metadata,
             acks: reorder_owned_values(acks, row_order),
+            relay_hold: None,
         })
     }
 
@@ -668,6 +681,7 @@ impl RelayRecordBatch {
             batch: Arc::new(concatenated),
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -678,6 +692,7 @@ impl RelayRecordBatch {
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
             acks: vec![AckSet::empty(); self.acks.len()],
+            relay_hold: None,
         }
     }
 
@@ -688,6 +703,7 @@ impl RelayRecordBatch {
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
             acks: self.acks.iter().map(AckSet::attached).collect::<Vec<_>>(),
+            relay_hold: None,
         }
     }
 
@@ -702,7 +718,13 @@ impl RelayRecordBatch {
                 .iter()
                 .map(|acks| acks.attached_for_receivers(receivers))
                 .collect::<Vec<_>>(),
+            relay_hold: self.relay_hold.clone(),
         }
+    }
+
+    pub(super) fn leave_relay(mut self) -> Self {
+        self.relay_hold = None;
+        self
     }
 
     pub(super) fn into_attached_fanout(self, output_count: usize) -> Vec<Self> {
@@ -851,6 +873,7 @@ pub(super) fn build_stream_record_batch_preserving_acks(
         batch,
         metadata: RecordMetadataColumns::from_rows(metadata),
         acks,
+        relay_hold: None,
     })
 }
 

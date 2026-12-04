@@ -1,18 +1,16 @@
-//! SQS ingestor and emitter connector.
+//! SQS queue emitter and the public entry points for the queue connector.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The SQS client a configuration declares, built once for both directions, and the
-//!   connections it makes, queue-URL lookup, long polling and message deletion on the ingestor
-//!   side, protocol validation of each message body, typed attribute, FIFO group, deduplication
-//!   id and delay, request batching, and the outcome of the queue service's answer to a whole
-//!   request or one entry of a batch, by the outcomes the emitter declares.
-//! - **Depends on.** The connector contract, vocabulary values, `error-stack`, Tokio, the node
-//!   resolver, the kernel crate's XML character check, and the AWS SQS SDK with its Smithy HTTP
-//!   client.
+//! - **Owns.** Opening the emitter from its plan, looking its queue URL up as the host's
+//!   verification, validating message bodies, attributes and envelopes, grouping records into SQS
+//!   requests, and reporting per-record outcomes, with the queue service's answer to a whole
+//!   request or one batch entry classified by the outcomes the emitter declares.
+//! - **Depends on.** The connector contract, vocabulary values, the shared SQS client builder,
+//!   the kernel crate's XML character check and the AWS SQS SDK.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation. A FIFO message group, a deduplication id and every attribute value
-//!   arrive already evaluated for their record, so the expressions behind them stay with the host.
+//!   connector implementation. The host evaluates the attribute and envelope values before
+//!   handing the records to the emitter.
 
 #![cfg_attr(
     nervix_lint,

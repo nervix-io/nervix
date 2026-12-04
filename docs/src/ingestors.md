@@ -320,7 +320,7 @@ the allowance cannot admit yet:
   cause `rejected`.
 
 A held transport keeps what it holds within its own bounds, as under any other hold of the loop;
-see [When The Extension Workers Are Full](#when-the-extension-workers-are-full). A `SYSLOG
+see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A `SYSLOG
 LISTENER` stays bound: TCP and TLS senders wait once its frame queue is full, while the kernel drops
 UDP datagrams beyond the socket's receive buffer. A Kafka ingestor using
 `OFFSET BY CONSUMER GROUP` stays in its group through a rate-limit hold. Once half of the
@@ -594,7 +594,7 @@ time. Bounds are per instance, and an endpoint has an independent buffer on ever
 A payload stays in its buffer, counted in the buffered records and bytes and within `MAX SIZE`,
 until its messages enter their ingest group, and overflow never discards it while it drains. Its
 sender was already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
-transformation finds the node's extension workers full, the payload waits for them rather than
+transformation finds every data-path permit held, the payload waits for one rather than
 being refused, ahead of work that asks after it, and nothing behind it drains first. A new quiesce
 or a shutdown ends that wait and leaves the payload at the front of the buffer. A payload its codec
 refuses leaves the buffer as a decode rejection; see
@@ -657,39 +657,40 @@ The node counts the payloads its ingestor consumed this way in
 `last decode rejection:`, the latest rejection on the node that runs the ingestor, or `-` before
 the first.
 
-A payload that waits for the node's extension workers to unfold it has not been judged by its
-codec, so it is not a decode rejection; see [When The Extension Workers Are Full](#when-the-extension-workers-are-full).
+A payload that waits for a data-path permit to unfold it has not been judged by its
+codec, so it is not a decode rejection; see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 An endpoint ingestor in `MODE NO ACK` accepts a body its codec refuses and reports it the same way, including a body
 its quiesce buffer retained.
 
-## When The Extension Workers Are Full
+## When Every Data-Path Permit Is Held
 
 A codec with an `ON INGESTION` transformation [unfolds](schemas-and-codecs.md#unfolding-payloads)
-every payload on the node's extension workers. When every worker is busy, a payload a source handed
-over waits for one and is never refused: a busy node delivers late, and it never drops what it was
-handed.
+every payload behind the node's data-path semaphore, which also admits UDF calls, model runs and
+WASM state renders, one permit for each CPU by default. When every permit is held, a payload a
+source handed over waits for one and is never refused: a busy node delivers late, and it never drops
+what it was handed.
 
 - An ingestor's payload, acknowledged or not, waits in its host before it is decoded. The ingestor
   takes nothing further from its source while it waits, so the wait reaches the transport as
   backpressure, and the payloads behind it stay with the transport, in order. An acknowledged batch
   is not rejected and presented again, and its `ACK TIMEOUT` starts only once it is dispatched.
-- A payload that `BUFFER` retained waits for a place when its buffer drains; see
+- A payload that `BUFFER` retained waits for a permit when its buffer drains; see
   [Quiesce Modes](#quiesce-modes).
 - A paced ingestor's poll waits the same way. Waiting delays the next poll, and the domain cadence
   coalesces the occurrences it missed into one poll at the newest due instant.
-- An [endpoint ingestor](#http-endpoint-and-websockets-endpoint)'s HTTP body waits for a place too,
-  for as long as its request lasts: its sender still holds the body and waits for the answer, and a
-  sender that gives up the request gives up the place. Only a node that is stopping, or a body
+- An [endpoint ingestor](#http-endpoint-and-websockets-endpoint)'s HTTP body waits for a permit
+  too, for as long as its request lasts: its sender still holds the body and waits for the answer,
+  and a sender that gives up the request gives up its place in line. Only a node that is stopping, or a body
   whose unfolding needs a charge larger than its whole memory class, is answered 503 without
   `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the sender to
   send again. A WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for
-  a place like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts as
+  a permit like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts as
   work its ingestor admitted, so a drain, an ownership handoff and a graceful stop wait for it, and
   it ends unprocessed only when its ingestor's intake ends.
 
 While a payload waits, its ingestor keeps its transport within the transport's own bounds:
 
-| Entity | While a payload waits for a place |
+| Entity | While a payload waits for a permit |
 | --- | --- |
 | `HTTP REQUEST`, `PROMETHEUS QUERY` | Nothing is read. The next poll is delayed. |
 | `NATS SUBJECT` | The client keeps its connection and reads the subscription, holding up to 65,536 messages before it drops the newest as a slow consumer. |
@@ -704,9 +705,9 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `WEBSOCKETS CONNECTION` | The connection keeps reading, so the client answers the server's pings and writes its own on their cadence, and it parks the first data frame it reads. Once a frame is parked it reads nothing further, so a server that pings with a deadline shorter than the rest of the wait closes the connection until the ingestor reconnects. |
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
-drain and an ownership handoff wait for a payload that waits for a place, as for any other work in
+drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
 motion, because the payload counts as work its ingestor admitted. When the ingestor stops before
-the payload has its place, the payload is not delivered and its positions stay unconfirmed, so a
+the payload has its permit, the payload is not delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
@@ -1560,8 +1561,8 @@ body.
 
 A poll delivers at most one payload, which enters the graph as an intake batch of its own. The next
 poll waits until that payload has entered the graph or, while a `BUFFER` quiesce holds the ingestor,
-has been handed to its buffer. A poll whose `ON INGESTION` unfolding finds the node's extension
-workers full waits for them; see [When The Extension Workers Are Full](#when-the-extension-workers-are-full).
+has been handed to its buffer. A poll whose `ON INGESTION` unfolding finds every data-path permit
+held waits for one; see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 
 `SUSPEND` skips polls and leaves a gap. `BUFFER` keeps polling on the declared cadence and delivers
 retained payloads in order after resume. It retains each payload whole: `MAX SIZE` counts the bytes
@@ -1662,7 +1663,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Acknowledgement confirmation | answered |
 | Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a record conversion report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches: driver default, queued.min.messages 100000 per partition, queued.max.messages.kbytes 65536; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof and allow.auto.create.topics.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution has two workers per node by default. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.<br>While the host holds the loop, during a read allowance hold or while a payload waits for the node's extension workers, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>receive.message.max.bytes 100000000 |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof and allow.auto.create.topics.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution has two workers per node by default. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>receive.message.max.bytes 100000000 |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-ingest).
@@ -2247,8 +2248,8 @@ a parallel read. Neither replaces consumer prefetch. These are consumer controls
 no delivery acknowledgements or rejections. RabbitMQ considers a delivery complete when it sends
 it, so connection loss, broker restart or a stopped consumer can lose a delivery the graph has not
 processed. Lapin's existing delivery queue has no bound in this mode; a publisher that outpaces the
-host can grow that queue, and so does a payload that waits for the node's extension workers; see
-[When The Extension Workers Are Full](#when-the-extension-workers-are-full). Use an acknowledged
+host can grow that queue, and so does a payload that waits for a data-path permit; see
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). Use an acknowledged
 mode when the broker must retain unprocessed deliveries.
 
 `ACK SEQUENTIAL` uses a prefetch of one. `ACK PARALLEL MAX n` uses a prefetch of `n` per instance,
@@ -2275,7 +2276,7 @@ The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` a
 For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
 shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
 expired, it shows
-`RabbitMQ queue '<name>' does not exist` on that line. The instance waits the longest delay in its
+`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance waits the longest delay in its
 retry cadence before each new attempt, starting with the first failure. A failure such as a lost
 connection, an expired deadline or an unclassified reply is transient and uses the ordinary
 schedule. See [retry cadence](#retry-cadence).
@@ -3279,7 +3280,8 @@ to direct redeliveries to a retry relay. The values remain attached to their exa
 ingest grouping and an in-flight receive completed during quiesce.
 
 Each ingestor instance prepares its client locally when it opens and looks up its queue on its
-first resume. It keeps the queue's URL from then on, suspensions included. The ingestor
+first resume. It keeps the queue's URL from then on, suspensions included, until the service
+answers that the queue does not exist. The ingestor
 resolves the host of its client's `endpoint` through the node's asynchronous resolver each time it
 opens a connection, and dials the answers as [Dialling The
 Answers](name-resolution.md#dialling-the-answers) describes for Smithy's client. Every request is
@@ -3556,8 +3558,8 @@ The samples of one response enter the graph in intake batches of at most 1024 sa
 batch is decoded and routed as its own group, so a large vector is never taken in as one batch of
 any size. The remaining samples wait while a batch is routed, and the next query waits until every
 sample of the current one has entered the graph or, while a `BUFFER` quiesce holds the ingestor,
-has been handed to its buffer. A query whose `ON INGESTION` unfolding finds the node's extension
-workers full waits for them; see [When The Extension Workers Are Full](#when-the-extension-workers-are-full).
+has been handed to its buffer. A query whose `ON INGESTION` unfolding finds every data-path permit
+held waits for one; see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 
 `SUSPEND` skips queries and leaves a gap in the series. `BUFFER` keeps querying at the declared
 cadence and delivers retained results in order after resume. It retains each intake batch as one
@@ -3794,7 +3796,7 @@ CREATE HTTP ENDPOINT INGESTOR acknowledged
 | --- | --- | --- | --- |
 | 200 | `completed` | `none` | The payload's graph acknowledgement root completed under the declared error arms and general error policy. |
 | 400 | `processing_failed` | `rejected` | The codec or local route construction refused the input. |
-| 503 | `not_admitted` | `busy` | The response window or pause buffer is full, or the node could not unfold the payload at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. A full extension class holds the payload back instead. |
+| 503 | `not_admitted` | `busy` | The response window or pause buffer is full, or the node could not unfold the payload at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. Every data-path permit held holds the payload back instead. |
 | 503 | `not_admitted` | `suspended` | Intake is quiesced, or the deadline or intake ended while the payload was still waiting to enter the graph. |
 | 503 | `processing_failed` | `rejected` | Downstream negatively acknowledged admitted work. |
 | 503 | `processing_failed` | `ack_timeout` | The absolute response deadline expired after admission. |
@@ -3821,11 +3823,11 @@ A codec refusal becomes a decode rejection consumed by `ON GENERAL ERROR`; it al
 WebSocket data frames receive no per-frame graph-completion reply in this mode; signaling replies
 still follow their protocol. Under `RESPOND AFTER RESUME`, an unacknowledged HTTP request waits
 until resume, it disconnects, or the intake ends. A request still waiting when the domain stops
-receives HTTP 503 and its body is discarded. A fresh HTTP body the extension workers cannot unfold
-yet waits for a place for as long as its request lasts, a fresh WebSocket frame waits for a place,
-its connection reading nothing further meanwhile, and buffered payloads retain their place until
-workers can take them. See
-[When The Extension Workers Are Full](#when-the-extension-workers-are-full) and
+receives HTTP 503 and its body is discarded. A fresh HTTP body whose unfolding finds every
+data-path permit held waits for one for as long as its request lasts, a fresh WebSocket frame waits
+for one, its connection reading nothing further meanwhile, and buffered payloads retain their place
+until a permit frees. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held) and
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Quiesce is enforced independently on every serving node. `REJECT` refuses new requests and

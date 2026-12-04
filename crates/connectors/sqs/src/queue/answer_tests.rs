@@ -360,8 +360,10 @@ impl DeclaredAnswers {
                     codes.push(code);
                     fragments.push(text);
                 }
-                ExternalResponseCode::Number(_) | ExternalResponseCode::Text(_) => {
-                    panic!("SQS answers carry a code, never only a number or a text")
+                ExternalResponseCode::Number(_)
+                | ExternalResponseCode::Class(_)
+                | ExternalResponseCode::Text(_) => {
+                    panic!("SQS declarations name a code, never a number, a class or only a text")
                 }
             }
         }
@@ -424,6 +426,7 @@ fn expected_outcome(
                 }
                 None => false,
             },
+            ExternalResponseCode::Class(class) => code.starts_with(class),
             ExternalResponseCode::Number(_) | ExternalResponseCode::Text(_) => false,
         };
         if matches {

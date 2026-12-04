@@ -175,8 +175,8 @@ Feature: Database emitter batches
       | cluster_size | connector_body | three_rows | one_byte_less | client                                                                                                                                   | target        | emitter_kind       | container            |
       | 1            | ClickHouse     | 69B        | 68B           | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | JSONEachRow insert   |
       | 3            | ClickHouse     | 69B        | 68B           | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | JSONEachRow insert   |
-      | 1            | Postgres       | 242B       | 241B          | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |
-      | 3            | Postgres       | 242B       | 241B          | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |
+      | 1            | Postgres       | 762B       | 761B          | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |
+      | 3            | Postgres       | 762B       | 761B          | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |
       | 1            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | parameterized insert |
       | 3            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | parameterized insert |
       | 1            | MongoDB        | 147B       | 146B          | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | BSON bulk write      |
@@ -218,7 +218,7 @@ Feature: Database emitter batches
           "seq" = input.seq,
           "note" = CASE WHEN input.note = 'huge' THEN repeat('x', 1000) ELSE input.note END
         }
-        BATCH MAX MESSAGES 10 MAX SIZE 600B
+        BATCH MAX MESSAGES 10 MAX SIZE <max_size>
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
@@ -231,10 +231,11 @@ Feature: Database emitter batches
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
-    # The four rows do not fit 600 bytes together, so the write is halved. The first half fails on
-    # the poison row and is written again row by row; the huge row alone is still over 600 bytes.
+    # The four rows do not fit MAX SIZE together, so the write is halved. The first half fails on
+    # the poison row and is written again row by row; the huge row alone is still over MAX SIZE.
     # The database's own code names its refusal of the poison row; the emitter refused the huge row
-    # itself, so no database gave it a code.
+    # itself, so no database gave it a code. A Postgres insert also measures the column-type check
+    # it carries, about 700 bytes for one row, so its limit is the larger one.
     And http payload is posted to host "database-rejections-{{test_id}}.example.com" path "/events"
       """
       [{"seq":1,"note":"healthy_a"},{"seq":2,"note":"poison"},{"seq":3,"note":"huge"},{"seq":4,"note":"healthy_b"}]
@@ -242,7 +243,7 @@ Feature: Database emitter batches
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
       "seq":2 | "error_code":"refused" | "error_operation":"publish" | "external_code":"<external_code>"
-      "seq":3 | "error_code":"limit" | "error_operation":"encode" | MAX SIZE 600B | "no_external_code":true
+      "seq":3 | "error_code":"limit" | "error_operation":"encode" | MAX SIZE <max_size> | "no_external_code":true
       """
     And the "<connector_body>" batch table "rejecting_{{test_id}}" eventually holds exactly these rows
       """
@@ -272,15 +273,15 @@ Feature: Database emitter batches
       """
 
     Examples:
-      | cluster_size | connector_body | client                                                                                                                                   | target        | emitter_kind       | external_code       |
-      | 1            | ClickHouse     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT |
-      | 3            | ClickHouse     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT |
-      | 1            | Postgres       | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               |
-      | 3            | Postgres       | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               |
-      | 1            | MySQL          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        |
-      | 3            | MySQL          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        |
-      | 1            | MongoDB        | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 |
-      | 3            | MongoDB        | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 |
+      | cluster_size | connector_body | max_size | client                                                                                                                                   | target        | emitter_kind       | external_code       |
+      | 1            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT |
+      | 3            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT |
+      | 1            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               |
+      | 3            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               |
+      | 1            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        |
+      | 3            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        |
+      | 1            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 |
+      | 3            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 |
 
   @emitter_batch_databases @database_batch_conflicts
   Scenario Outline: A <connector_body> conflict policy resolves a key repeated inside one batch

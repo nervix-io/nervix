@@ -1,10 +1,10 @@
-//! Payloads whose `ON INGESTION` unfolding the node's extension workers cannot take now, which wait
-//! for a place whatever their source.
+//! Payloads whose `ON INGESTION` unfolding finds every data-path permit held, which wait for a
+//! permit whatever their source.
 //!
 //! Layer: test harness.
-//! - **Owns.** Driving the production ingestor host's poll and batch intake into a full extension
-//!   class, and the delivery, quiesce decisions, stop, transport service and work accounting of a
-//!   payload that waits.
+//! - **Owns.** Driving the production ingestor host's poll and batch intake into a fully held
+//!   data-path semaphore, and the delivery, quiesce decisions, stop, transport service and work
+//!   accounting of a payload that waits.
 //! - **Depends on.** The production ingestor host and composition path, the endpoint ingestor
 //!   fixture that installs the domain, the scripted connector of each entity, and a single-worker
 //!   executor.
@@ -22,7 +22,7 @@ use nervix_connector_fake::{
     FakeNatsSubject, FakePulsarTopic, FakeRabbitMqQueue, FakeRedisPubSub, FakeSqsQueue,
     FakeSyslogListener, FakeWebsocketsConnection, FakeZeroMqPull,
 };
-use nervix_execution::CpuClass;
+use nervix_execution::CpuSemaphore;
 use nervix_models::{
     CreateSchema, IngestQuiesceMode, IngestQuiesceOverflow, ParseAsType, SchemaField,
 };
@@ -58,8 +58,9 @@ const HELD_TRANSPORT_POLICY: ParsedRetryPolicy = ParsedRetryPolicy {
     max_backoff: Duration::from_millis(40),
 };
 
-/// A running domain whose endpoint ingestor `event_source` unfolds every payload on the extension
-/// workers of a single-worker executor, and a subscriber to the relay `events` it feeds.
+/// A running domain whose endpoint ingestor `event_source` unfolds every payload behind the
+/// data-path semaphore of a single-worker executor, and a subscriber to the relay `events` it
+/// feeds.
 pub(super) struct UnfoldingDomain {
     pub(super) runtime: Runtime,
     executor: Executor,
@@ -244,8 +245,8 @@ impl UnfoldingDomain {
             .assured("a running ingestor holds its quiesce control")
     }
 
-    /// Waits until a payload's unfolding reaches the full extension class. It charges the
-    /// payload's memory before it asks the class for a place, and the fill charges none.
+    /// Waits until a payload's unfolding reaches the fully held data-path semaphore. It charges the
+    /// payload's memory before it asks the semaphore for a permit, and the fill charges none.
     async fn reach_unfolding(&self) {
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -257,7 +258,7 @@ impl UnfoldingDomain {
             }
         })
         .await
-        .expect("the payload's unfolding reaches the full extension class");
+        .expect("the payload's unfolding reaches the fully held data-path semaphore");
     }
 
     /// The `user_id` of every row the relay delivers until `rows` have arrived.
@@ -268,7 +269,7 @@ impl UnfoldingDomain {
             let batch =
                 nervix_primitives::time::timeout(Duration::from_secs(10), self.delivered.recv())
                     .await
-                    .expect("the payload is delivered once the extension workers have room")
+                    .expect("the payload is delivered once a data-path permit frees")
                     .expect("the relay keeps its subscriber while the ingestor runs");
             for row in 0..batch.batch.batch().num_rows() {
                 user_ids.push(
@@ -298,18 +299,18 @@ fn poll_of(user_id: i64) -> IngestorPoll {
     }
 }
 
-/// A paced ingestor has already moved past the poll it hands the host, so when the extension
-/// workers cannot take the poll's unfolding, the poll waits for them instead of being refused and
-/// lost. Once they have room, it is delivered.
+/// A paced ingestor has already moved past the poll it hands the host, so when every data-path
+/// permit is held, the poll's unfolding waits for one instead of the poll being refused and lost.
+/// Once a permit frees, it is delivered.
 #[nervix_primitives::test]
-async fn a_poll_waits_for_the_extension_workers_when_the_node_cannot_unfold_it() {
+async fn a_poll_waits_for_a_data_path_permit_when_the_node_cannot_unfold_it() {
     let mut fixture = UnfoldingDomain::start().await;
     let mut errors = fixture.runtime.events().subscribe();
     let (_shutdown_tx, shutdown) = watch::channel(false);
     let quiesce = fixture.quiesce();
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let polled = nervix_primitives::task::spawn(async move {
         let intake = host.intake_poll(poll_of(7), NonZeroUsize::MIN).await;
         (host, intake)
@@ -336,13 +337,13 @@ async fn a_poll_waits_for_the_extension_workers_when_the_node_cannot_unfold_it()
     );
     assert!(
         errors.recv().now_or_never().is_none(),
-        "a poll waiting for the extension workers is not reported as an ingestor error"
+        "a poll waiting for a data-path permit is not reported as an ingestor error"
     );
 
     filled.release().await;
     let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
         .await
-        .expect("the poll is unfolded once the extension workers have room")
+        .expect("the poll is unfolded once a data-path permit frees")
         .expect("the polling task does not panic");
     assert!(
         matches!(intake, Ok(true)),
@@ -358,18 +359,18 @@ async fn a_poll_waits_for_the_extension_workers_when_the_node_cannot_unfold_it()
     fixture.finish().await;
 }
 
-/// An ingestor hands the host an unacknowledged batch it cannot present again, so when the
-/// extension workers cannot take the batch's unfolding, the batch waits for them instead of being
-/// refused and lost, and counts meanwhile as work its unit admitted.
+/// An ingestor hands the host an unacknowledged batch it cannot present again, so when every
+/// data-path permit is held, the batch's unfolding waits for one instead of the batch being refused
+/// and lost, and the batch counts meanwhile as work its unit admitted.
 #[nervix_primitives::test]
-async fn an_unacknowledged_batch_waits_for_the_extension_workers() {
+async fn an_unacknowledged_batch_waits_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let mut errors = fixture.runtime.events().subscribe();
     let (_shutdown_tx, shutdown) = watch::channel(false);
     let quiesce = fixture.quiesce();
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let payload = br#"{"user_id":7}"#.to_vec();
         let intake = host
@@ -389,7 +390,7 @@ async fn an_unacknowledged_batch_waits_for_the_extension_workers() {
     fixture.reach_unfolding().await;
     assert!(
         errors.recv().now_or_never().is_none(),
-        "a batch waiting for the extension workers is not reported as an ingestor error"
+        "a batch waiting for a data-path permit is not reported as an ingestor error"
     );
     assert_eq!(
         fixture.admitted_work(),
@@ -400,7 +401,7 @@ async fn an_unacknowledged_batch_waits_for_the_extension_workers() {
     filled.release().await;
     let (host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the batch is unfolded once the extension workers have room")
+        .expect("the batch is unfolded once a data-path permit frees")
         .expect("the intake task does not panic");
     assert!(
         matches!(intake, Ok(())),
@@ -429,18 +430,18 @@ impl IngestorReadHold for RecordingHold {
     }
 }
 
-/// A batch waiting for the extension workers holds its ingestor's loop, so the host keeps the
+/// A batch waiting for a data-path permit holds its ingestor's loop, so the host keeps the
 /// transport's session serviced for as long as the batch waits, with no deadline, and takes the
-/// batch in once the workers have room.
+/// batch in once a data-path permit frees.
 #[nervix_primitives::test]
-async fn the_host_services_the_transport_while_a_batch_waits_for_the_extension_workers() {
+async fn the_host_services_the_transport_while_a_batch_waits_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let (_shutdown_tx, shutdown) = watch::channel(false);
     let quiesce = fixture.quiesce();
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
     let (services, mut serviced) = watch::channel(Vec::new());
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let mut hold = RecordingHold { services };
         let payload = br#"{"user_id":7}"#.to_vec();
@@ -468,13 +469,13 @@ async fn the_host_services_the_transport_while_a_batch_waits_for_the_extension_w
     assert_eq!(
         *serviced.borrow(),
         vec![None],
-        "a batch waiting for the extension workers holds the transport with no deadline"
+        "a batch waiting for a data-path permit holds the transport with no deadline"
     );
 
     filled.release().await;
     let (_host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the batch is unfolded once the extension workers have room")
+        .expect("the batch is unfolded once a data-path permit frees")
         .expect("the intake task does not panic");
     assert!(matches!(intake, Ok(())), "{intake:?}");
     assert_eq!(
@@ -519,17 +520,17 @@ pub(super) fn quiesce_control(
     Arc::new(IngestorQuiesceControl::new(mode, metrics, labels))
 }
 
-/// The ingestor stopping ends a batch's wait for the extension workers at once, and the intake ends
-/// as stopped, so its loop leaves the batch's positions unconfirmed for a transport that keeps
-/// them to present again. Nothing of the batch stays behind.
+/// The ingestor stopping ends a batch's wait for a data-path permit at once, and the intake ends as
+/// stopped, so its loop leaves the batch's positions unconfirmed for a transport that keeps them to
+/// present again. Nothing of the batch stays behind.
 #[nervix_primitives::test]
-async fn the_ingestor_stopping_ends_a_batch_waiting_for_the_extension_workers() {
+async fn the_ingestor_stopping_ends_a_batch_waiting_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let (shutdown_tx, shutdown) = watch::channel(false);
     let quiesce = fixture.quiesce();
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let intake = take_in_unacknowledged(&mut host, 7).await;
         (host, intake)
@@ -538,7 +539,7 @@ async fn the_ingestor_stopping_ends_a_batch_waiting_for_the_extension_workers() 
     shutdown_tx.send_replace(true);
     let (host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the stop ends the wait while the extension class is still full")
+        .expect("the stop ends the wait while every data-path permit is still held")
         .expect("the intake task does not panic");
     let stopped = intake.expect_err("the stop ends the intake");
     assert!(stopped.current_context().stopped(), "{stopped:#}");
@@ -553,16 +554,16 @@ async fn the_ingestor_stopping_ends_a_batch_waiting_for_the_extension_workers() 
     fixture.finish().await;
 }
 
-/// A poll waits for the extension workers the same way, and the ingestor stopping ends that wait,
-/// and the intake, at once.
+/// A poll waits for a data-path permit the same way, and the ingestor stopping ends that wait, and
+/// the intake, at once.
 #[nervix_primitives::test]
-async fn the_ingestor_stopping_ends_a_poll_waiting_for_the_extension_workers() {
+async fn the_ingestor_stopping_ends_a_poll_waiting_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let (shutdown_tx, shutdown) = watch::channel(false);
     let quiesce = fixture.quiesce();
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let polled = nervix_primitives::task::spawn(async move {
         let intake = host.intake_poll(poll_of(7), NonZeroUsize::MIN).await;
         (host, intake)
@@ -571,7 +572,7 @@ async fn the_ingestor_stopping_ends_a_poll_waiting_for_the_extension_workers() {
     shutdown_tx.send_replace(true);
     let (host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
         .await
-        .expect("the stop ends the wait while the extension class is still full")
+        .expect("the stop ends the wait while every data-path permit is still held")
         .expect("the polling task does not panic");
     let stopped = intake.expect_err("the stop ends the intake");
     assert!(stopped.current_context().stopped(), "{stopped:#}");
@@ -584,11 +585,11 @@ async fn the_ingestor_stopping_ends_a_poll_waiting_for_the_extension_workers() {
     fixture.finish().await;
 }
 
-/// A new quiesce whose mode buffers what arrives takes over a batch waiting for the extension
-/// workers: the buffer retains it, counted with its bytes, and it is delivered when the buffer
-/// drains after resume.
+/// A new quiesce whose mode buffers what arrives takes over a batch waiting for a data-path permit:
+/// the buffer retains it, counted with its bytes, and it is delivered when the buffer drains after
+/// resume.
 #[nervix_primitives::test]
-async fn a_new_buffering_quiesce_retains_a_batch_waiting_for_the_extension_workers() {
+async fn a_new_buffering_quiesce_retains_a_batch_waiting_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let quiesce = quiesce_control(
         &fixture,
@@ -602,7 +603,7 @@ async fn a_new_buffering_quiesce_retains_a_batch_waiting_for_the_extension_worke
         .host(quiesce.clone(), shutdown, WAITING_INTAKE)
         .await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let intake = take_in_unacknowledged(&mut host, 7).await;
         (host, intake)
@@ -611,7 +612,7 @@ async fn a_new_buffering_quiesce_retains_a_batch_waiting_for_the_extension_worke
     quiesce.engage(IngestorQuiesceCause::EntityHold);
     let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the new quiesce ends the wait while the extension class is still full")
+        .expect("the new quiesce ends the wait while every data-path permit is still held")
         .expect("the intake task does not panic");
     assert!(matches!(intake, Ok(())), "{intake:?}");
     assert_eq!(quiesce.counters().buffered_records, 1);
@@ -629,10 +630,10 @@ async fn a_new_buffering_quiesce_retains_a_batch_waiting_for_the_extension_worke
     fixture.finish().await;
 }
 
-/// A new quiesce whose mode drops what arrives drops a batch waiting for the extension workers,
-/// and counts it as that mode counts every payload it drops.
+/// A new quiesce whose mode drops what arrives drops a batch waiting for a data-path permit, and
+/// counts it as that mode counts every payload it drops.
 #[nervix_primitives::test]
-async fn a_new_dropping_quiesce_drops_a_batch_waiting_for_the_extension_workers() {
+async fn a_new_dropping_quiesce_drops_a_batch_waiting_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let quiesce = quiesce_control(&fixture, IngestQuiesceMode::Drop);
     let (_shutdown_tx, shutdown) = watch::channel(false);
@@ -640,7 +641,7 @@ async fn a_new_dropping_quiesce_drops_a_batch_waiting_for_the_extension_workers(
         .host(quiesce.clone(), shutdown, WAITING_INTAKE)
         .await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let intake = take_in_unacknowledged(&mut host, 7).await;
         (host, intake)
@@ -649,7 +650,7 @@ async fn a_new_dropping_quiesce_drops_a_batch_waiting_for_the_extension_workers(
     quiesce.engage(IngestorQuiesceCause::EntityHold);
     let (host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the new quiesce ends the wait while the extension class is still full")
+        .expect("the new quiesce ends the wait while every data-path permit is still held")
         .expect("the intake task does not panic");
     assert!(matches!(intake, Ok(())), "{intake:?}");
     assert_eq!(quiesce.counters().dropped_total, 1);
@@ -664,10 +665,10 @@ async fn a_new_dropping_quiesce_drops_a_batch_waiting_for_the_extension_workers(
 }
 
 /// A new quiesce that suspends the ingestor still lets a payload it already handed over dispatch,
-/// so a poll waiting for the extension workers waits on through it and is delivered once they
-/// have room.
+/// so a poll waiting for a data-path permit waits on through it and is delivered once a permit
+/// frees.
 #[nervix_primitives::test]
-async fn a_poll_waiting_for_the_extension_workers_waits_on_through_a_suspending_quiesce() {
+async fn a_poll_waiting_for_a_data_path_permit_waits_on_through_a_suspending_quiesce() {
     let mut fixture = UnfoldingDomain::start().await;
     let quiesce = quiesce_control(&fixture, IngestQuiesceMode::Suspend);
     let (_shutdown_tx, shutdown) = watch::channel(false);
@@ -675,7 +676,7 @@ async fn a_poll_waiting_for_the_extension_workers_waits_on_through_a_suspending_
         .host(quiesce.clone(), shutdown, WAITING_INTAKE)
         .await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let polled = nervix_primitives::task::spawn(async move {
         let intake = host.intake_poll(poll_of(7), NonZeroUsize::MIN).await;
         (host, intake)
@@ -685,7 +686,7 @@ async fn a_poll_waiting_for_the_extension_workers_waits_on_through_a_suspending_
     filled.release().await;
     let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
         .await
-        .expect("the poll is unfolded once the extension workers have room")
+        .expect("the poll is unfolded once a data-path permit frees")
         .expect("the polling task does not panic");
     assert!(matches!(intake, Ok(true)), "{intake:?}");
     host.flush()
@@ -699,10 +700,10 @@ async fn a_poll_waiting_for_the_extension_workers_waits_on_through_a_suspending_
     fixture.finish().await;
 }
 
-/// A new quiesce whose mode buffers what arrives takes over a poll waiting for the extension
-/// workers, and the poll drains from the buffer once the workers have room.
+/// A new quiesce whose mode buffers what arrives takes over a poll waiting for a data-path permit,
+/// and the poll drains from the buffer once a data-path permit frees.
 #[nervix_primitives::test]
-async fn a_new_buffering_quiesce_retains_a_poll_waiting_for_the_extension_workers() {
+async fn a_new_buffering_quiesce_retains_a_poll_waiting_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let quiesce = quiesce_control(
         &fixture,
@@ -716,7 +717,7 @@ async fn a_new_buffering_quiesce_retains_a_poll_waiting_for_the_extension_worker
         .host(quiesce.clone(), shutdown, WAITING_INTAKE)
         .await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let polled = nervix_primitives::task::spawn(async move {
         let intake = host.intake_poll(poll_of(7), NonZeroUsize::MIN).await;
         (host, intake)
@@ -725,7 +726,7 @@ async fn a_new_buffering_quiesce_retains_a_poll_waiting_for_the_extension_worker
     quiesce.engage(IngestorQuiesceCause::EntityHold);
     let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
         .await
-        .expect("the new quiesce ends the wait while the extension class is still full")
+        .expect("the new quiesce ends the wait while every data-path permit is still held")
         .expect("the polling task does not panic");
     assert!(matches!(intake, Ok(false)), "{intake:?}");
     assert_eq!(quiesce.counters().buffered_records, 1);
@@ -743,8 +744,8 @@ async fn a_new_buffering_quiesce_retains_a_poll_waiting_for_the_extension_worker
 }
 
 /// An ingestor whose input bypasses the quiesce control dispatches what it already read whatever
-/// the quiesce decides, so a batch waiting for the extension workers waits again through a new
-/// quiesce and is delivered once they have room.
+/// the quiesce decides, so a batch waiting for a data-path permit waits again through a new quiesce
+/// and is delivered once a permit frees.
 #[nervix_primitives::test]
 async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_new_quiesce() {
     let mut fixture = UnfoldingDomain::start().await;
@@ -761,7 +762,7 @@ async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_
         )
         .await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let intake = take_in_unacknowledged(&mut host, 7).await;
         (host, intake)
@@ -771,7 +772,7 @@ async fn a_batch_whose_ingestor_bypasses_the_quiesce_control_waits_on_through_a_
     filled.release().await;
     let (_host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the batch is unfolded once the extension workers have room")
+        .expect("the batch is unfolded once a data-path permit frees")
         .expect("the intake task does not panic");
     assert!(matches!(intake, Ok(())), "{intake:?}");
     assert_eq!(
@@ -802,16 +803,16 @@ async fn take_in_acknowledged(
     .await
 }
 
-/// An acknowledged batch the extension workers cannot unfold now waits for them, counting meanwhile
-/// as work its unit admitted, and is delivered and acknowledged once they have room.
+/// An acknowledged batch whose unfolding finds every data-path permit held waits for one, counting
+/// meanwhile as work its unit admitted, and is delivered and acknowledged once a permit frees.
 #[nervix_primitives::test]
-async fn an_acknowledged_batch_waits_for_the_extension_workers() {
+async fn an_acknowledged_batch_waits_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let quiesce = fixture.quiesce();
     let (_shutdown_tx, shutdown) = watch::channel(false);
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let intake = take_in_acknowledged(&mut host, 7).await;
         (host, intake)
@@ -822,7 +823,7 @@ async fn an_acknowledged_batch_waits_for_the_extension_workers() {
     filled.release().await;
     let (host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the batch is unfolded once the extension workers have room")
+        .expect("the batch is unfolded once a data-path permit frees")
         .expect("the intake task does not panic");
     let mut acknowledgement = intake.expect("the acknowledged batch is taken in");
     assert_eq!(
@@ -838,17 +839,17 @@ async fn an_acknowledged_batch_waits_for_the_extension_workers() {
     fixture.finish().await;
 }
 
-/// The ingestor stopping ends an acknowledged batch's wait for the extension workers at once, and
-/// the intake ends as stopped, so its loop leaves the batch's positions unconfirmed for its
-/// transport to present again.
+/// The ingestor stopping ends an acknowledged batch's wait for a data-path permit at once, and the
+/// intake ends as stopped, so its loop leaves the batch's positions unconfirmed for its transport
+/// to present again.
 #[nervix_primitives::test]
-async fn the_ingestor_stopping_ends_an_acknowledged_batch_waiting_for_the_extension_workers() {
+async fn the_ingestor_stopping_ends_an_acknowledged_batch_waiting_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let quiesce = fixture.quiesce();
     let (shutdown_tx, shutdown) = watch::channel(false);
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let intake = take_in_acknowledged(&mut host, 7).await;
         (host, intake)
@@ -857,7 +858,7 @@ async fn the_ingestor_stopping_ends_an_acknowledged_batch_waiting_for_the_extens
     shutdown_tx.send_replace(true);
     let (host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the stop ends the wait while the extension class is still full")
+        .expect("the stop ends the wait while every data-path permit is still held")
         .expect("the intake task does not panic");
     let stopped = match intake {
         Ok(_) => panic!("the stop ends the intake before the batch is dispatched"),
@@ -870,12 +871,11 @@ async fn the_ingestor_stopping_ends_an_acknowledged_batch_waiting_for_the_extens
     fixture.finish().await;
 }
 
-/// A new quiesce whose mode buffers what arrives takes over an acknowledged batch waiting for the
-/// extension workers: the buffer retains its message, which leaves the batch nothing to wait on,
-/// and the message is delivered when the buffer drains after resume.
+/// A new quiesce whose mode buffers what arrives takes over an acknowledged batch waiting for a
+/// data-path permit: the buffer retains its message, which leaves the batch nothing to wait on, and
+/// the message is delivered when the buffer drains after resume.
 #[nervix_primitives::test]
-async fn a_new_buffering_quiesce_takes_over_an_acknowledged_batch_waiting_for_the_extension_workers()
- {
+async fn a_new_buffering_quiesce_takes_over_an_acknowledged_batch_waiting_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let quiesce = quiesce_control(
         &fixture,
@@ -889,7 +889,7 @@ async fn a_new_buffering_quiesce_takes_over_an_acknowledged_batch_waiting_for_th
         .host(quiesce.clone(), shutdown, WAITING_INTAKE)
         .await;
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let intake = take_in_acknowledged(&mut host, 7).await;
         (host, intake)
@@ -898,7 +898,7 @@ async fn a_new_buffering_quiesce_takes_over_an_acknowledged_batch_waiting_for_th
     quiesce.engage(IngestorQuiesceCause::EntityHold);
     let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the new quiesce ends the wait while the extension class is still full")
+        .expect("the new quiesce ends the wait while every data-path permit is still held")
         .expect("the intake task does not panic");
     let mut acknowledgement = intake.expect("the buffer takes the batch's message over");
     assert_eq!(
@@ -960,7 +960,7 @@ async fn an_acknowledged_batch_stays_outstanding_until_its_ingestor_settles_it()
 
     let mut acknowledgement = take_in_acknowledged(&mut host, 7)
         .await
-        .expect("the extension workers have room for the batch");
+        .expect("a data-path permit have room for the batch");
     assert_eq!(
         fixture.delivered_user_ids(1).await,
         vec![Some(RuntimeValue::I64(7))]
@@ -1012,11 +1012,11 @@ macro_rules! for_every_composed_intake {
     }};
 }
 
-/// Whatever an entity declares of its intake, what its unit reads waits for the extension workers
-/// when they cannot unfold it now, counting meanwhile as work its unit admitted, and is delivered
-/// once they have room.
+/// Whatever an entity declares of its intake, what its unit reads waits for a data-path permit when
+/// every permit is held, counting meanwhile as work its unit admitted, and is delivered once a
+/// permit frees.
 #[nervix_primitives::test]
-async fn what_a_composed_unit_reads_waits_for_the_extension_workers_whatever_its_entity_declares() {
+async fn what_a_composed_unit_reads_waits_for_a_data_path_permit_whatever_its_entity_declares() {
     async fn check(entity: nervix_models::IngestorEntityKind, intake: IngestorIntakePolicy) {
         let mut fixture = UnfoldingDomain::start().await;
         let mut errors = fixture.runtime.events().subscribe();
@@ -1024,7 +1024,7 @@ async fn what_a_composed_unit_reads_waits_for_the_extension_workers_whatever_its
         let quiesce = fixture.quiesce();
         let mut host = fixture.host(quiesce, shutdown, intake).await;
 
-        let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+        let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
         let taken_in = nervix_primitives::task::spawn(async move {
             let intake = take_in_unacknowledged(&mut host, 7).await;
             (host, intake)
@@ -1037,7 +1037,7 @@ async fn what_a_composed_unit_reads_waits_for_the_extension_workers_whatever_its
         let (mut host, intake) =
             nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
                 .await
-                .expect("the batch is unfolded once the extension workers have room")
+                .expect("the batch is unfolded once a data-path permit frees")
                 .expect("the intake task does not panic");
         assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
         host.flush().await.expect("the open group flushes");
@@ -1053,7 +1053,7 @@ async fn what_a_composed_unit_reads_waits_for_the_extension_workers_whatever_its
     for_every_composed_intake!(check);
 }
 
-/// A pause that meets what a unit reads while it waits for the extension workers ends the wait of an
+/// A pause that meets what a unit reads while it waits for a data-path permit ends the wait of an
 /// entity that declares a buffering mode, whose buffer retains it, and never that of an entity that
 /// only suspends, not even under memory pressure.
 #[nervix_primitives::test]
@@ -1079,7 +1079,7 @@ async fn a_pause_meets_a_composed_units_waiting_intake_as_its_entity_declares() 
         let (_shutdown_tx, shutdown) = watch::channel(false);
         let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
 
-        let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+        let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
         let taken_in = nervix_primitives::task::spawn(async move {
             let intake = take_in_unacknowledged(&mut host, 7).await;
             (host, intake)
@@ -1090,7 +1090,7 @@ async fn a_pause_meets_a_composed_units_waiting_intake_as_its_entity_declares() 
             let (mut host, intake) =
                 nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
                     .await
-                    .expect("the pause ends the wait while the extension class is still full")
+                    .expect("the pause ends the wait while every data-path permit is still held")
                     .expect("the intake task does not panic");
             assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
             assert_eq!(quiesce.counters().buffered_records, 1, "{entity}");
@@ -1104,7 +1104,7 @@ async fn a_pause_meets_a_composed_units_waiting_intake_as_its_entity_declares() 
             let (mut host, intake) =
                 nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
                     .await
-                    .expect("the batch is unfolded once the extension workers have room")
+                    .expect("the batch is unfolded once a data-path permit frees")
                     .expect("the intake task does not panic");
             assert!(matches!(intake, Ok(())), "{entity}: {intake:?}");
             host.flush().await.expect("the open group flushes");
@@ -1161,9 +1161,9 @@ fn assert_serviced_on_the_cadence(services: &[Instant], status: &IngestorStatus)
     assert_eq!(retry.outcome, ConnectorOutcome::Transient);
 }
 
-/// A failed service of the transport judged nothing of the batch that waits for the extension
-/// workers, so the batch waits on and the host services the transport again on the ingestor's retry
-/// cadence, showing each failure with the wait before the next service.
+/// A failed service of the transport judged nothing of the batch that waits for a data-path permit,
+/// so the batch waits on and the host services the transport again on the ingestor's retry cadence,
+/// showing each failure with the wait before the next service.
 #[nervix_primitives::test]
 async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_and_shown() {
     let mut fixture = UnfoldingDomain::start().await;
@@ -1173,7 +1173,7 @@ async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_a
     let status = host.status.clone();
     let (services, mut serviced) = watch::channel(Vec::new());
 
-    let filled = FilledCpuClass::fill(&fixture.executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let mut hold = FailingHold { services };
         let payload = br#"{"user_id":7}"#.to_vec();
@@ -1204,7 +1204,7 @@ async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_a
     filled.release().await;
     let (_host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), taken_in)
         .await
-        .expect("the batch is unfolded once the extension workers have room")
+        .expect("the batch is unfolded once a data-path permit frees")
         .expect("the intake task does not panic");
     assert!(
         matches!(intake, Ok(())),

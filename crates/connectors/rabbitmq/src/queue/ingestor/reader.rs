@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Gathering a requested batch, its physical deadline, cancellation handover, and a
 //!   transport failure deferred until every gathered delivery has reached the host.
-//! - **Depends on.** The connector read contract, the primitive clock, and the consumer stream.
+//! - **Depends on.** The connector read contract, the primitive clock, the consumer stream, and the
+//!   crate's answer owner for the typed cause of a failed receive.
 //! - **Must not know.** Graphs, acknowledgement trees, placement, or Plexus Models.
 
 #![cfg_attr(
@@ -22,6 +23,7 @@ use nervix_primitives::{
 use super::{
     RabbitMqQueueIngestorError, RabbitMqQueueIngestorMessage, RabbitMqQueueIngestorResult,
 };
+use crate::answer::BrokerAnswer;
 
 pub(super) struct RabbitMqBatchReader<S> {
     stream: S,
@@ -104,9 +106,10 @@ where
     ) -> RabbitMqQueueIngestorResult<Delivery> {
         match received {
             Some(Ok(delivery)) => Ok(delivery),
-            Some(Err(cause)) => {
-                Err(Report::new(cause).change_context(RabbitMqQueueIngestorError::Receive))
-            }
+            Some(Err(cause)) => Err(BrokerAnswer::cause_beneath(
+                cause,
+                RabbitMqQueueIngestorError::Receive,
+            )),
             None => Err(Report::new(RabbitMqQueueIngestorError::ConsumerClosed)),
         }
     }

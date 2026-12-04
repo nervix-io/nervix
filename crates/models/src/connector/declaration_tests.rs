@@ -77,6 +77,54 @@ fn external_outcomes_match_borrowed_codes_and_declared_text_fragments() {
     }
 }
 
+/// A declared class covers every code that begins with it, a code declared before its class
+/// decides first, and a class names nothing but the codes of that class.
+#[test]
+fn a_declared_class_covers_the_codes_it_begins_and_yields_to_a_code_declared_first() {
+    let declaration = ExternalCodeDeclaration {
+        space: "fixture SQLSTATE",
+        form: "five characters",
+        example: "23505",
+        outcomes: &[
+            ExternalOutcomeDeclaration {
+                answer: ExternalResponseCode::Code("23P01"),
+                outcome: ConnectorOutcome::Misconfiguration,
+            },
+            ExternalOutcomeDeclaration {
+                answer: ExternalResponseCode::Class("23"),
+                outcome: ConnectorOutcome::RecordRejection,
+            },
+        ],
+    };
+    for code in ["23000", "23505", "23514"] {
+        let code = String::from(code);
+        assert_eq!(
+            declaration.outcome_of(ExternalResponseCode::Code(&code)),
+            Some(ConnectorOutcome::RecordRejection),
+            "{code}"
+        );
+    }
+    let first = String::from("23P01");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Code(&first)),
+        Some(ConnectorOutcome::Misconfiguration)
+    );
+    for answer in ["22023", "2", "3"] {
+        let answer = String::from(answer);
+        assert_eq!(
+            declaration.outcome_of(ExternalResponseCode::Code(&answer)),
+            None,
+            "{answer}"
+        );
+    }
+    let text = String::from("23505");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::Text(&text)),
+        None
+    );
+    assert_eq!(ExternalResponseCode::Class("23").to_string(), "class 23");
+}
+
 #[test]
 fn a_code_with_text_matches_its_code_alone_or_its_code_and_a_fragment_in_any_letter_case() {
     let outcomes = [
@@ -173,6 +221,37 @@ fn a_code_with_text_matches_its_code_alone_or_its_code_and_a_fragment_in_any_let
     assert_eq!(
         outcomes[0].answer.to_string(),
         "InvalidParameterValue with text containing deduplication"
+    );
+}
+
+/// A declared class covers a code with text by the code it carries, whatever the text.
+#[test]
+fn a_declared_class_covers_a_code_with_text_by_its_code_whatever_its_text() {
+    let declaration = ExternalCodeDeclaration {
+        space: "fixture SQLSTATE",
+        form: "five characters",
+        example: "23505",
+        outcomes: &[ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Class("23"),
+            outcome: ConnectorOutcome::RecordRejection,
+        }],
+    };
+    let detail = String::from("duplicate key value violates unique constraint");
+    let covered = String::from("23505");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::CodeWithText {
+            code: &covered,
+            text: &detail,
+        }),
+        Some(ConnectorOutcome::RecordRejection)
+    );
+    let outside = String::from("22023");
+    assert_eq!(
+        declaration.outcome_of(ExternalResponseCode::CodeWithText {
+            code: &outside,
+            text: &detail,
+        }),
+        None
     );
 }
 

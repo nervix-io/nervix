@@ -303,15 +303,13 @@ impl RelayStateRun {
                 };
                 match self.moves.as_mut() {
                     Some(moves) => {
-                        moves
-                            .answer_holder(
-                                &self.runtime,
-                                &mut self.state,
-                                &mut self.branches,
-                                request,
-                                now,
-                            )
-                            .await;
+                        moves.answer_holder(
+                            &self.runtime,
+                            &mut self.state,
+                            &mut self.branches,
+                            request,
+                            now,
+                        );
                     }
                     None => {
                         let subject = RemoteOperationSubject::entity(
@@ -319,10 +317,7 @@ impl RelayStateRun {
                             ModelKind::Relay,
                             ModelName::from(&self.relay),
                         );
-                        request
-                            .response
-                            .send(Err(RemoteOperationFailure::not_ready(subject)))
-                            .means_peer_left("partition claimant");
+                        request.reject(RemoteOperationFailure::not_ready(subject));
                     }
                 }
                 ControlFlow::Continue(())

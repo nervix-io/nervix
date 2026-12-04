@@ -2,16 +2,15 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The queue-URL lookup each instance makes as the host's verification once it
-//!   resumes, and again after the service answered with a queue it does not have, long polling,
-//!   gathering a batch of up to the ten messages one receive returns, the deadline a receive keeps
-//!   beyond its long poll and how a receive in flight completes when the host cancels a read,
-//!   message attributes as ingest headers, checked system metadata and its borrowed projection,
-//!   deleting messages in batches once they are acknowledged, making rejected messages visible
-//!   again at once, and the outcome the ingestor declares for the service's answer to each of
-//!   these requests.
-//! - **Depends on.** The connector contract, the SQS client both directions build, typed client
-//!   configuration entries, `error-stack`, Tokio, the node resolver, and the AWS SQS SDK.
+//! - **Owns.** Opening the ingestor from its plan, looking its queue URL up as the host's
+//!   verification once it resumes and again after the service answers that the queue does not
+//!   exist, long polling and gathering up to ten messages across receives. A cancelled read
+//!   returns the messages already gathered, including any returned by its in-flight receive. The
+//!   ingestor projects message attributes and checked system metadata, uses receipt handles to
+//!   delete acknowledged messages or make rejected messages visible again, and classifies the
+//!   service's answer to each request by the outcomes the ingestor declares.
+//! - **Depends on.** The connector contract, the shared SQS client builder, typed client
+//!   configuration entries, `error-stack`, Tokio and the AWS SQS SDK.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(

@@ -841,8 +841,8 @@ instance that processes input. For each branch entry the read returns, the owner
 creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
 restores the branch's committed checkpoint with `nervix_load_state`, calls `nervix_describe_state`,
 and discards the instance. The scratch instance runs under the processor's `MAX FUEL`,
-`MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline, on the
-node's extension workers.
+`MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline, behind
+the node's data-path semaphore.
 It requests no timeouts that are ever delivered, and `nervix_request_state_reset` is refused there.
 The description reflects the committed checkpoint, which lags the live instance by at most the
 callback in progress. [State Inspection](./state-inspection.md#the-guests-description) describes
@@ -857,7 +857,7 @@ A render that fails reports the `state description` stage, or the stage of the o
 before it, in the branch's entry of the inspection, in the [diagnostic shape](#failure-diagnostics).
 It never latches the live instance, fails a checkpoint, applies `ON GLOBAL ERROR` or reaches a
 session as a runtime error. A failure before the guest's initialization, such as the node's
-extension workers or state-read memory refusing the render, is the `instantiation` stage. These
+data-path semaphore or state-read memory refusing the render, is the `instantiation` stage. These
 are `state description` failures:
 
 - a payload that is not a valid `StateDescription`;
@@ -1079,7 +1079,7 @@ another node reaches the session unchanged.
 | Stage | What failed |
 | --- | --- |
 | `module compilation` | Resolving, reading, or compiling the pinned module file. |
-| `instantiation` | Creating the branch store, instantiating the module, or resolving its exports; for a state inspection's scratch instance, also preparing it, such as the extension workers or state-read memory refusing the render. |
+| `instantiation` | Creating the branch store, instantiating the module, or resolving its exports; for a state inspection's scratch instance, also preparing it, such as the data-path semaphore or state-read memory refusing the render. |
 | `initialization` | `nervix_init`. The saved state revision appears when the instance was about to restore state. |
 | `snapshot envelope decoding` | `nervix_load_state` rejected the saved bytes with `-7`. |
 | `application state restoration` | `nervix_load_state` rejected the saved application state with `-8`. |

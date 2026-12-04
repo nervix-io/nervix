@@ -848,7 +848,7 @@ mod worker_admission_checks {
     /// for exactly as long as it does.
     #[nervix_primitives::test]
     async fn a_job_that_finds_every_worker_busy_waits_for_one_and_its_owner_is_told() {
-        let pool = test_pool(CpuClass::Extension, NonZeroUsize::MIN);
+        let pool = test_pool(CpuClass::Data, NonZeroUsize::MIN);
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let occupied = HeldWorker::new(&pool);
@@ -913,7 +913,7 @@ mod worker_admission_checks {
     /// A job a free worker takes at once is not a wait for capacity: its owner is never told.
     #[nervix_primitives::test]
     async fn a_job_a_free_worker_takes_at_once_is_not_counted_as_waiting() {
-        let pool = test_pool(CpuClass::Extension, NonZeroUsize::MIN);
+        let pool = test_pool(CpuClass::Data, NonZeroUsize::MIN);
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let charge = executor

@@ -819,7 +819,7 @@ mod framing_tests {
             .charge_owned(MemoryClass::Relay, section.bytes)
             .await
             .assured("the relay budget holds a three-row body");
-        let filled = crate::runtime::FilledCpuClass::fill(&executor, CpuClass::Data).await;
+        let filled = crate::runtime::FilledCpuPlace::fill(&executor, CpuClass::Data).await;
         let mut decoding = Box::pin(schema.decode_arrow_body(
             &executor,
             input,

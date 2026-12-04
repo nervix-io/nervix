@@ -89,6 +89,21 @@ certificate that names another host, and the node opens the pool again on that e
 `RETRY POLICY`. [Redis Pub/Sub](emitters.md#redis-pubsub) describes how each command connection is
 resolved and secured, and [what a login Redis refuses means](emitters.md#redis-answers-and-outcomes).
 
+The pools of a MongoDB client are its driver's own, one for each server, inside the one driver
+client the node opens for the named client and lends to its local emitters. The node opens that
+client for the first local emitter that starts, before that emitter opens, with the client's
+rendered configuration and mounted files: it prepares the private identity file a client's
+`tls_cert_file` and `tls_key_file` become, builds the driver's client with `POOL SIZE` as the bounds
+of each server's pool, and asks the deployment for one `ping`, so opening the client contacts
+MongoDB whatever `MIN` is. An emitter keeps the client it was lent for as long as it runs, its
+retries included, and opens none of its own. If the client cannot open, `DESCRIBE EMITTER` reports
+the client and the cause of the startup failure, and the host tries again for a transient failure,
+such as a deployment that does not answer the `ping`, under the emitter's `RETRY POLICY`.
+The private identity file remains available until the shared client's last handle is released.
+The node's executor then removes the file, including when opening the client fails or is cancelled.
+Node shutdown waits for this cleanup after its emitters have stopped.
+[MongoDB](emitters.md#mongodb) describes the client's address, database and TLS files.
+
 ## Borrowing and waiting
 
 A borrower holds a connection only while it performs an external operation or its necessary
