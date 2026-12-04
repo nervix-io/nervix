@@ -80,7 +80,7 @@ macro_rules! impl_client_resource_versions {
 impl_client_resource_versions! {
     CreateClientKafka {};
     CreateClientPulsar {};
-    CreateClientHttp {};
+    CreateClientHttp { max_requests };
     CreateClientSentry {};
     CreateClientOtel {};
     CreateClientPrometheus {};
@@ -90,7 +90,7 @@ impl_client_resource_versions! {
     CreateClientZeroMq {};
     CreateClientSqs {};
     CreateClientSyslog {};
-    CreateClientClickHouse {};
+    CreateClientClickHouse { max_requests };
     CreateClientS3 {};
     CreateClientGcs {};
     CreateClientAzureBlob {};

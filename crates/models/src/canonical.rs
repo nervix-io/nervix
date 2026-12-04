@@ -25,18 +25,18 @@ use meticulous::OptionExt as _;
 use thiserror::Error;
 
 use crate::{
-    AckWindow, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter, AlterEmitterOperation,
-    AlterGenerator, AlterGeneratorOperation, AlterIngestor, AlterIngestorOperation, AlterJunction,
-    AlterParametrizer, AlterParametrizerOperation, AlterPlacement, AlterPlacementOperation,
-    AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation, AlterReorderer,
-    AlterReordererOperation, AlterSchema, AlterSchemaOperation, AlterWireSchema,
-    AlterWireSchemaOperation, Assignment, AssignmentTarget, AssignmentTargetScope, AvroType,
-    Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator, CborType,
-    ClientConfigEntry, ClientIngestMode, ClientResourceMount, CodecEncodingRule,
-    CodecJaqTransformations, CodecName, CodecWireFormat, CorrelationTimeoutAction,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    AckWindow, AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation,
+    AlterEmitter, AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
+    AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
+    AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
+    AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
+    AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation, Assignment, AssignmentTarget,
+    AssignmentTargetScope, AvroType, Backup, BackupCapture, BackupResources, BackupScope,
+    BinaryOperator, CborType, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
+    CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
+    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
@@ -990,13 +990,7 @@ impl Statement {
             Self::AlterIngestor(alter) => alter.to_canonical_plexus(),
             Self::AlterReingestor(alter) => alter.to_canonical_plexus(),
             Self::AlterGenerator(alter) => alter.to_canonical_plexus(),
-            Self::AlterClient(alter) => Ok(clause_statement(
-                format!("ALTER CLIENT {}", alter.client.as_str()),
-                vec![Clause::braced(
-                    "SET CONFIG",
-                    config_entry_items(&alter.config)?,
-                )],
-            )),
+            Self::AlterClient(alter) => alter.to_canonical_plexus(),
             Self::AlterPlacement(alter) => alter.to_canonical_plexus(),
             Self::AlterParametrizer(alter) => alter.to_canonical_plexus(),
             Self::Drop(drop) => Ok(format!(
@@ -1710,10 +1704,27 @@ pub fn alter_avro_wire_schema_to_canonical_plexus(
     alter_wire_schema_to_plexus("AVRO", alter)
 }
 
-/// Pool clauses after a connector-headed client name, before its mount and configuration.
+impl AlterClient {
+    fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let clause = match &self.operation {
+            AlterClientOperation::SetConfig(config) => {
+                Clause::braced("SET CONFIG", config_entry_items(config)?)
+            }
+            AlterClientOperation::SetMaxRequests(maximum) => {
+                Clause::line(format!("SET MAX REQUESTS {maximum}"))
+            }
+        };
+        Ok(clause_statement(
+            format!("ALTER CLIENT {}", self.client.as_str()),
+            vec![clause],
+        ))
+    }
+}
+
+/// Capacity clauses after a connector-headed client name, before its mount and configuration.
 ///
 /// A pool-capable client always declares both bounds in the order its grammar accepts.
-macro_rules! client_pool_clauses {
+macro_rules! client_capacity_clauses {
     ($client:expr, unpooled) => {
         Vec::new()
     };
@@ -1723,6 +1734,12 @@ macro_rules! client_pool_clauses {
             $client.pool.minimum(),
             $client.pool.maximum(),
         ))]
+    };
+    ($client:expr, request_limit) => {
+        match $client.max_requests {
+            Some(maximum) => vec![Clause::line(format!("MAX REQUESTS {maximum}"))],
+            None => Vec::new(),
+        }
     };
 }
 
@@ -1734,7 +1751,7 @@ macro_rules! impl_standard_client_canonical {
                     Ok(entity_labels::append_labels(self.configuration_to_canonical_plexus()?, &self.labels))
                 }
                 fn configuration_to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-                    let mut clauses = client_pool_clauses!(self, $pooling);
+                    let mut clauses = client_capacity_clauses!(self, $pooling);
                     if let Some(mount) = self.mount.as_ref() {
                         clauses.push(Clause::line(format!(
                             "MOUNT {} VERSION {}",
@@ -1757,7 +1774,7 @@ macro_rules! impl_standard_client_canonical {
 impl_standard_client_canonical! {
     CreateClientKafka => unpooled;
     CreateClientPulsar => unpooled;
-    CreateClientHttp => unpooled;
+    CreateClientHttp => request_limit;
     CreateClientSentry => unpooled;
     CreateClientOtel => unpooled;
     CreateClientPrometheus => unpooled;
@@ -1770,7 +1787,7 @@ impl_standard_client_canonical! {
     CreateClientAzureBlob => unpooled;
     CreateClientIcebergRest => unpooled;
     CreateClientSyslog => unpooled;
-    CreateClientClickHouse => unpooled;
+    CreateClientClickHouse => request_limit;
     CreateClientRedis => pooled;
     CreateClientPostgres => pooled;
     CreateClientMySql => pooled;

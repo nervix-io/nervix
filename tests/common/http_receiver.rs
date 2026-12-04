@@ -1320,6 +1320,11 @@ impl HttpReceiver {
         self.state.release.send_replace(Some(response));
     }
 
+    /// Holds the next scripted group after all previously held requests have answered.
+    pub(crate) fn hold_responses_again(&self) {
+        self.state.release.send_replace(None);
+    }
+
     pub(crate) fn captured(&self) -> Vec<CapturedRequest> {
         self.state.captured.lock().clone()
     }

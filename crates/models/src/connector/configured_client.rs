@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use crate::{
     ClientConfigSchema, ClientConfigSchemaError, ClientConfigSide, ClientName, ConnectorKind,
-    Model, OptionDeclaration, ResourceName,
+    Model, OptionDeclaration, OptionForm, OptionPresence, OptionValue, ResourceName,
 };
 
 #[derive(
@@ -36,21 +36,33 @@ pub struct ClientConfigEntry {
     pub value: String,
 }
 
-/// Changes the named entries on the client that already has this name.
+/// Changes the named client in the current domain.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct AlterClient {
     pub client: ClientName,
-    pub config: Vec<ClientConfigEntry>,
+    pub operation: AlterClientOperation,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum AlterClientOperation {
+    SetConfig(Vec<ClientConfigEntry>),
+    SetMaxRequests(NonZeroU32),
 }
 
 impl fmt::Debug for AlterClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let settings: Vec<_> = self.config.iter().map(|entry| &entry.key).collect();
-        formatter
-            .debug_struct("AlterClient")
-            .field("client", &self.client)
-            .field("settings", &settings)
-            .finish()
+        let mut debug = formatter.debug_struct("AlterClient");
+        debug.field("client", &self.client);
+        match &self.operation {
+            AlterClientOperation::SetConfig(config) => {
+                let settings: Vec<_> = config.iter().map(|entry| &entry.key).collect();
+                debug.field("settings", &settings);
+            }
+            AlterClientOperation::SetMaxRequests(maximum) => {
+                debug.field("max_requests", maximum);
+            }
+        }
+        debug.finish()
     }
 }
 
@@ -69,37 +81,82 @@ pub enum AlterClientError {
     EmptyPatch { client: ClientName },
     #[error("duplicate client config key '{key}' in ALTER CLIENT '{client}'")]
     DuplicateKey { client: ClientName, key: String },
+    #[error(
+        "MAX REQUESTS is only available on HTTP and ClickHouse clients, but '{client}' is \
+         {connector}"
+    )]
+    RequestLimitUnsupported {
+        client: ClientName,
+        connector: ConnectorKind,
+    },
 }
 
 impl<Version> Model<Version> {
-    /// Updates just the written keys. The registry validates the resulting client along with
+    /// Applies the written operation. The registry validates the resulting client along with
     /// the final candidate graph before it can be installed.
     pub fn apply_client_alter(
         &mut self,
         alter: &AlterClient,
     ) -> error_stack::Result<(), AlterClientError> {
-        if !self
-            .configured_client()
-            .is_some_and(|client| client.name == &alter.client)
-        {
+        let Some(client) = self.configured_client() else {
+            return Err(Report::new(AlterClientError::WrongClient {
+                client: alter.client.clone(),
+            }));
+        };
+        if client.name != &alter.client {
             return Err(Report::new(AlterClientError::WrongClient {
                 client: alter.client.clone(),
             }));
         }
-        if alter.config.is_empty() {
+        let connector = client.connector;
+        match &alter.operation {
+            AlterClientOperation::SetConfig(config) => {
+                self.patch_client_config(&alter.client, config)
+            }
+            AlterClientOperation::SetMaxRequests(maximum) => {
+                match self {
+                    Self::ClientHttp(client) => client.max_requests = Some(*maximum),
+                    Self::ClientClickHouse(client) => client.max_requests = Some(*maximum),
+                    _ => {
+                        return Err(Report::new(AlterClientError::RequestLimitUnsupported {
+                            client: alter.client.clone(),
+                            connector,
+                        }));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The maximum number of requests this configured client may run together on one node.
+    pub fn client_max_requests(&self) -> Option<NonZeroU32> {
+        match self {
+            Self::ClientHttp(client) => client.max_requests,
+            Self::ClientClickHouse(client) => client.max_requests,
+            _ => None,
+        }
+    }
+
+    fn patch_client_config(
+        &mut self,
+        client: &ClientName,
+        entries: &[ClientConfigEntry],
+    ) -> error_stack::Result<(), AlterClientError> {
+        if entries.is_empty() {
             return Err(Report::new(AlterClientError::EmptyPatch {
-                client: alter.client.clone(),
+                client: client.clone(),
             }));
         }
 
         let mut remaining = BTreeMap::new();
-        for entry in &alter.config {
+        for entry in entries {
             if remaining.insert(entry.key.as_str(), &entry.value).is_some() {
                 return Err(Report::new(ClientConfigSchemaError::DuplicateKey {
                     key: entry.key.clone(),
                 })
                 .change_context(AlterClientError::DuplicateKey {
-                    client: alter.client.clone(),
+                    client: client.clone(),
                     key: entry.key.clone(),
                 }));
             }
@@ -113,7 +170,7 @@ impl<Version> Model<Version> {
             }
         }
         // Preserve the order of the existing entries and append new keys in the order written.
-        for entry in &alter.config {
+        for entry in entries {
             if remaining.contains_key(entry.key.as_str()) {
                 config.push(entry.clone());
             }
@@ -247,6 +304,21 @@ pub struct ClientDeclaration {
     pub options: &'static [OptionDeclaration],
 }
 
+impl ClientDeclaration {
+    pub fn supports_request_limit(self) -> bool {
+        self.options.contains(&MAX_REQUESTS_OPTION)
+    }
+}
+
+pub(crate) const MAX_REQUESTS_OPTION: OptionDeclaration = OptionDeclaration {
+    keywords: "MAX REQUESTS",
+    presence: OptionPresence::Optional { default: None },
+    form: OptionForm::Value {
+        value: OptionValue::Count,
+        example: "MAX REQUESTS 16",
+    },
+};
+
 /// A borrowed view of the client fields shared by every configured connector kind.
 pub struct ConfiguredClientRef<'a, Version> {
     pub connector: ConnectorKind,
@@ -281,6 +353,25 @@ macro_rules! configured_client {
         $(#[$meta:meta])*
         $Connector:ident: unpooled, config $Owner:ident, $Client:ident => $Config:ident
     ) => {
+        $crate::connector::configured_client::configured_client!(
+            @unpooled $(#[$meta])* $Connector, $Owner, $Client => $Config,
+            [], &[]
+        );
+    };
+    (
+        $(#[$meta:meta])*
+        $Connector:ident: request_limit, config $Owner:ident, $Client:ident => $Config:ident
+    ) => {
+        $crate::connector::configured_client::configured_client!(
+            @unpooled $(#[$meta])* $Connector, $Owner, $Client => $Config,
+            [max_requests: Option<::std::num::NonZeroU32>],
+            &[$crate::connector::configured_client::MAX_REQUESTS_OPTION]
+        );
+    };
+    (
+        @unpooled $(#[$meta:meta])* $Connector:ident, $Owner:ident, $Client:ident => $Config:ident,
+        [$($extra:ident: $ty:ty),*], $options:expr
+    ) => {
         $(#[$meta])*
         #[derive(
             Debug,
@@ -296,12 +387,13 @@ macro_rules! configured_client {
         pub struct $Client<Version = u64> {
             pub labels: $crate::EntityLabels,
             pub name: $crate::ClientName,
+            $(pub $extra: $ty,)*
             pub mount: Option<$crate::ClientResourceMount<Version>>,
             pub config: Vec<$crate::ClientConfigEntry>,
         }
 
         $crate::connector::configured_client::configured_client!(
-            @connector $Connector: Unpooled, $Owner, $Client => $Config
+            @connector $Connector: Unpooled, $Owner, $Client => $Config, $options
         );
     };
     (
@@ -329,10 +421,10 @@ macro_rules! configured_client {
         }
 
         $crate::connector::configured_client::configured_client!(
-            @connector $Connector: Pooled, $Owner, $Client => $Config
+            @connector $Connector: Pooled, $Owner, $Client => $Config, &[]
         );
     };
-    (@connector $Connector:ident: $Pooling:ident, $Owner:ident, $Client:ident => $Config:ident) => {
+    (@connector $Connector:ident: $Pooling:ident, $Owner:ident, $Client:ident => $Config:ident, $options:expr) => {
         pub type $Config = $crate::ClientConfigEntry;
 
         impl<Version> $Client<Version> {
@@ -343,7 +435,7 @@ macro_rules! configured_client {
             pub const DECLARATION: $crate::ClientDeclaration = $crate::ClientDeclaration {
                 pooling: $crate::ClientPooling::$Pooling,
                 config: $Owner,
-                options: &[],
+                options: $options,
             };
         }
     };
