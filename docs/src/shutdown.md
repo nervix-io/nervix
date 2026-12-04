@@ -1203,27 +1203,30 @@ their health interval for it ended. A stop that already took that long waits not
 node with no live peer does not wait.
 
 A node that saved what it holds has already stopped every domain's execution, so runtime teardown
-finds none to stop; one that did not, because it never ran domain work, stops whatever it still
-runs the same way. Stopping a domain's execution goes one domain at a time. Before it publishes the
-domain's stop, it gives every emitter the deadline by which the emitter finishes its emitter once
-the stop ends its task: the domain drain timeout from that moment, the same for every domain. It then publishes the domain's stop to its processors,
-emitters, generators, reingestors, and the placement tasks that replicate state at once, and then
-waits for the domain's tasks kind by kind: relay owners and materialized relay state, each of which
-is told to stop when its turn comes, then processors, emitters, generators, reingestors, and the
-placement tasks that replicate state. No task has a stop limit of its own: each is waited for until
-it has finished the work in its hands and ended, and one still stopping after the node's
-`--runtime-stop-report-after` is reported once at `warn`, as `stopping task is still finishing the
-work it holds; waiting for it` with the domain, the task's kind and its name, or with the relay
-owner, relay state or processor branch wording for those tasks, and waited for further. Here, in
-terminal teardown, the node's termination limits that wait: a task still running once the shutdown
-timeout has passed is ended at once and reported, as
-[Saving What The Node Holds](#saving-what-the-node-holds) describes for an execution no save
-stopped. An emitter finishes its emitter by the deadline its domain's stop gave it, so its own wait
-ends there, and the node's termination limits that wait too. Once the
-domain's tasks have ended, its stop tells the checkpoint writer of each placement's state to make
-its last write, and waits for those writes and for the last write of each of its deduplicator,
-window and stateful inferencer branches, which a branch ended at once left to its snapshot task,
-before teardown moves to the next domain.
+finds none to stop; one that did not, because it never ran domain work, stops whatever it still runs
+the same way. Runtime teardown first closes the node's intake, as the save does when there is one,
+so the node admits no new work and a relay delivery that waits for the replacement of an owner that
+left the cluster, which it waits for only while its node runs on, ends at once: its rows are what
+terminal teardown cuts, and a generator or route flushing into such a relay as it stops never waits
+for a peer that has stopped. Stopping a domain's execution goes one domain at a time. Before it
+publishes the domain's stop, it gives every emitter the deadline by which the emitter finishes its
+emitter once the stop ends its task: the domain drain timeout from that moment, the same for every
+domain. It then publishes the domain's stop to its processors, emitters, generators, reingestors,
+and the placement tasks that replicate state at once, and then waits for the domain's tasks kind by
+kind: relay owners and materialized relay state, each of which is told to stop when its turn comes,
+then processors, emitters, generators, reingestors, and the placement tasks that replicate state. No
+task has a stop limit of its own: each is waited for until it has finished the work in its hands and
+ended, and one still stopping after the node's `--runtime-stop-report-after` is reported once at
+`warn`, as `stopping task is still finishing the work it holds; waiting for it` with the domain, the
+task's kind and its name, or with the relay owner, relay state or processor branch wording for those
+tasks, and waited for further. Here, in terminal teardown, the node's termination limits that wait:
+a task still running once the shutdown timeout has passed is ended at once and reported, as [Saving
+What The Node Holds](#saving-what-the-node-holds) describes for an execution no save stopped. An
+emitter finishes its emitter by the deadline its domain's stop gave it, so its own wait ends there,
+and the node's termination limits that wait too. Once the domain's tasks have ended, its stop tells
+the checkpoint writer of each placement's state to make its last write, and waits for those writes
+and for the last write of each of its deduplicator, window and stateful inferencer branches, which a
+branch ended at once left to its snapshot task, before teardown moves to the next domain.
 
 The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
 own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's

@@ -475,6 +475,56 @@ async fn terminal_teardown_ends_an_emitter_still_running_when_the_termination_li
     );
 }
 
+/// A task that ends once its node stops taking new work, as a relay delivery that waits for the
+/// replacement of an owner that left the cluster ends once its node is stopping.
+fn task_ending_once_the_intake_closes(runtime: &Runtime) -> JoinHandle<()> {
+    let mut intake = runtime.inner.local_intake.subscribe();
+    nervix_primitives::task::spawn(async move {
+        intake
+            .wait_for(|intake| *intake == LocalIntake::Closed)
+            .await
+            .discarded("a closed intake and an ended runtime both end the wait");
+    })
+}
+
+/// Terminal teardown closes the node's intake before it stops the executions, as the save does
+/// when the node has one. A relay delivery that waits for the replacement of an owner that left
+/// the cluster waits only while its node runs on, so a task flushing into such a relay as it stops
+/// ends as the termination begins, instead of holding it until its limit.
+#[nervix_primitives::test(start_paused = true)]
+async fn terminal_teardown_closes_the_intake_first_so_waits_for_departed_owners_end() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    let mut execution = idle_execution(&domain);
+    for index in 0..SLOW_TASKS {
+        let generator = named::<GeneratorName>(&format!("produce_{index}"));
+        execution.generator_tasks.insert(
+            NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &generator), Unit::SINGLE),
+            GeneratorTask::standing_for(task_ending_once_the_intake_closes(&runtime)),
+        );
+    }
+    runtime.inner.executions.insert(domain.clone(), execution);
+    let started = Instant::now();
+
+    timeout(
+        TERMINATION_LIMIT + REACHED_WITHIN,
+        runtime.shutdown_within(started + TERMINATION_LIMIT),
+    )
+    .await
+    .expect("terminal teardown ends within its test deadline");
+
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "the tasks waiting for their node to stop taking work end as its termination begins, \
+         not at its limit"
+    );
+    assert!(
+        runtime.local_intake_is_closed(),
+        "a terminating node takes no new work"
+    );
+}
+
 #[nervix_primitives::test(start_paused = true)]
 async fn tasks_that_end_on_their_stop_cost_the_stop_nothing() {
     let runtime = Runtime::default();

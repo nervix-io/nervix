@@ -1261,9 +1261,10 @@ impl Runtime {
     }
 
     /// Stops every domain's execution and the runtime services behind them, waiting for each task
-    /// until it has ended. A node that saved what it holds already stopped its executions; any
-    /// other execution stops here as a completed stop's teardown stops it, with its emitters
-    /// finishing within the domain drain timeout.
+    /// until it has ended. The node's intake closes first, if no save closed it already. A node
+    /// that saved what it holds already stopped its executions; any other execution stops here as
+    /// a completed stop's teardown stops it, with its emitters finishing within the domain drain
+    /// timeout.
     pub(crate) async fn shutdown(&self) {
         self.stop_executions_and_services(ExecutionsStop::TerminalTeardown { limit: None })
             .await;
@@ -1278,6 +1279,12 @@ impl Runtime {
     }
 
     async fn stop_executions_and_services(&self, executions: ExecutionsStop) {
+        // The node's termination admits no new work, as its save does when it has one. Closing
+        // the intake first also ends every relay delivery still waiting for the replacement of an
+        // owner that left the cluster, which it waits for only while this node runs on, so no task
+        // the teardown waits for goes on waiting for a peer that has stopped: what such a delivery
+        // holds is what terminal teardown cuts.
+        self.close_local_intake();
         Box::pin(self.stop_domain_executions(self.emitter_finish_deadline(), executions)).await;
         self.publish_stop_step(RuntimeStopStep::SnapshotWrites);
         // Every branch task has ended, having finished its work or at once as an enforced stop or

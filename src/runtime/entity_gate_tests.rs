@@ -708,8 +708,18 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
     );
     assert_eq!(
         quiesced.cause(),
+        Some(IngestorQuiesceCause::Shutdown),
+        "the terminating node closed its intake, so its ingestor stays quiesced for its stop"
+    );
+    assert!(
+        quiesced.release(IngestorQuiesceCause::Shutdown),
+        "the node's closed intake quiesced the ingestor for its stop"
+    );
+    assert_eq!(
+        quiesced.cause(),
         None,
-        "the ended lease releases the ingestor it quiesced"
+        "the ended lease released the ingestor it quiesced: with the stop's own reason set aside, \
+         nothing holds it"
     );
 
     runtime
