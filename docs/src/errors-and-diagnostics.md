@@ -935,8 +935,8 @@ causes of its own connection error, where `DnsLookupError::find_in` recovers it.
 emitter, RabbitMQ, Syslog, WebSocket, Redis, MQTT, ClickHouse, SQS and the native session client keep
 it beneath their own failure, as the paragraphs below describe. HTTP polling and Prometheus keep the
 Reqwest error and its causes beneath their own failure, so their diagnostics name the lookup failure
-as well, though no scenario asserts it. Sentry, OTEL and Iceberg report their failed request, export
-or catalog call without it, so their diagnostics do not name the lookup failure.
+as well, though no scenario asserts it. Iceberg keeps the failed lookup beneath its catalog or
+object-store error and shows the host and reason in `DESCRIBE EMITTER`.
 
 During cluster startup, a node that has recovered Raft peer endpoints logs a failed lookup of its
 configured bootstrap host at `warn` and continues with the recovered seeds. A node without recovered
@@ -974,10 +974,12 @@ the entity declares no such event. The typed event identity stays beneath the co
 context; this refuses construction and answers for no record. Successfully recording a declared
 event changes no publish, intake or acknowledgement outcome.
 
-An Iceberg object-store failure retains its OpenDAL cause beneath the external Iceberg error.
-When the storage client sets `timeout_ms`, that error also names the configured millisecond bound
-as configuration context. The host reports the failed commit and its declared reconnect backoff; one
-storage failure consumes one host attempt. Catalog requests keep their separate failure path.
+An Iceberg object-store failure names the operation, such as opening a writer or finishing a
+write. The typed `IcebergEmitterError::ObjectStore` stays in the Iceberg driver's source chain
+with the original OpenDAL error beneath it. When the storage client sets `timeout_ms`, the error
+also names the configured millisecond bound. A data-file write failure names the step beneath the
+failed commit and keeps the storage detail, such as the service's HTTP status. The host uses the
+declared backoff. One storage failure consumes one host attempt.
 
 The connector helper errors for OTEL, Syslog, WebSocket signaling, Postgres, MySQL and ClickHouse
 carry `error_stack::Report` from the failing operation. A caller adds context at a connector or
@@ -1962,7 +1964,10 @@ name. For example, `DESCRIBE EMITTER` shows
 `EntityVerificationError::Unavailable`. Both keep the catalog's typed error. The Nervix Iceberg
 REST driver exposes HTTP status and OAuth error code through a typed `RestResponseError` source.
 It lets the emitter distinguish credential failures from a temporary outage even when the
-catalog uses the same error wording. Object-store failures retain the OpenDAL cause.
+catalog uses the same error wording. An `IcebergEmitterError` identifies the operation beneath
+the host's open, lifecycle, verification or write error. A failure to create the staging
+directory retains the filesystem error. A failure to read or append staged batches retains the
+stage's own error report.
 
 An emitter whose connector keeps one value per header name and whose `INVOKE` clause writes one literal
 header name twice is refused with `RegistryError::ReplacedHeaderWrite`, which names the domain, the

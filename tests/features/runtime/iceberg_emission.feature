@@ -13,7 +13,8 @@ Feature: Iceberg emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands are executed
+    When the DNS fixture answers "iceberg-catalog.nervix.test" with "name not found"
+    And these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
@@ -48,10 +49,21 @@ Feature: Iceberg emission
       ON GENERAL ERROR LOG;
       START;
       """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      resolving 'iceberg-catalog.nervix.test' failed: the name does not exist
+      """
+    Given the Iceberg endpoints are published under fixture DNS
+    When the DNS fixture answers "iceberg-objects.nervix.test" with "name not found"
     And MQTT message is published to topic "iceberg_dns_in_{{test_id}}"
       """
       {"user_id":42}
       """
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+      """
+      resolving 'iceberg-objects.nervix.test' failed: the name does not exist
+      """
+    Given the Iceberg endpoints are published under fixture DNS
     Then the Iceberg table "dns_notifications_{{test_id}}" eventually contains a row
       """
       {"user_id":42}
@@ -167,6 +179,10 @@ Feature: Iceberg emission
     And within "20s" DESCRIBE EMITTER "iceberg_output" on the leader node contains
       """
       misconfigured: failed to commit Iceberg staged batches
+      """
+    And the last command output contains
+      """
+      failed to write Iceberg data files
       """
     And the last command output contains
       """
