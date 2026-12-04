@@ -1563,7 +1563,9 @@ cause of the driver's connection error, which describes the connection and carri
 credentials nor a record. An answer from the service itself is the typed `SqsAnswer` beneath the
 step it ended, which names the request and the service's code, such as `SQS SendMessage failed: the
 queue service answered AccessDenied`, and never the service's message, which can repeat what the
-request carried. The outcomes the SQS entities declare decide what it means: a record rejection
+request carried. The report keeps the original SDK error as an opaque attachment, so code can
+inspect it by type while neither normal display nor debug output exposes the raw service response.
+The outcomes the SQS entities declare decide what it means: a record rejection
 fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
 `over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
 or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
@@ -1572,6 +1574,15 @@ else is the step's transient failure. None of the failures to reach the service 
 acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
 service that has not answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.
+
+An SQS batch send keeps typed reasons for entries that failed, results that were duplicated or named
+an unknown entry, and entries with no result. A failed entry with a code is shown with its request
+identifier, as in `SQS batch entry m2 failed with ServiceUnavailable`. An unknown identifier that
+cannot be read as an entry number is described without printing the service's raw text. The
+first coded unresolved entry supplies `error.external_code` unless a later entry reports a
+misconfiguration, which takes precedence. Confirmed records and definite refusals settle once.
+If a publish has no resolved queue URL, or the SDK refuses to build an entry, the connector returns
+a typed publish failure and leaves the unsent records for the host.
 
 An SQS receive whose system attribute cannot be represented in its declared metadata type reports
 `SqsQueueIngestorError::SystemAttribute` with the typed attribute name beneath `IngestorError::Read`.
@@ -1590,8 +1601,10 @@ last, which `DESCRIBE EMITTER` shows. An SQS client whose keys its connections c
 `InvalidSqsClientKey`, which names the key, above its cause: the contract's `ClientConfigError` for
 a missing key, an unreadable file or an invalid deadline, `TlsClientConfigError::ParseCaCertificate`
 or `AddCaCertificate` for a `tls_ca_file` rustls cannot take as a trust store, and `EmptyCaFile` for
-one without a certificate. The ingestor reports it as `SqsQueueIngestorError::ClientConfig`, the
-emitter as `EmitterOpenError::InvalidConfiguration`, and `CREATE SQS CLIENT`, which reads the client
+one without a certificate. Parse and trust-store failures retain the underlying error in the report
+without displaying the file's contents. The ingestor reports it as
+`SqsQueueIngestorError::ClientConfig`, the emitter as `EmitterOpenError::InvalidConfiguration`, and
+`CREATE SQS CLIENT`, which reads the client
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
 names only the key.
 

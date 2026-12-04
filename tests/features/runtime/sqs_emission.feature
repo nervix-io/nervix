@@ -981,6 +981,63 @@ Feature: SQS emission
       | 1            | BATCH  |
       | 3            | BATCH  |
 
+  Scenario Outline: An SQS batch send names the entry a temporary service failure leaves to retry
+    Given SQS is running
+    And SQS is reached through an answer script
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "batch_retry_{{test_id}}" is observed
+    When the SQS answer script refuses the message carrying "retry-this-record" with "InternalError" and the message "The service could not send retry-this-record"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (note STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (note string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge sqs-batch-retry-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE EMITTER retried FROM events
+        TO sqs_main QUEUE 'batch_retry_{{test_id}}' SEND BATCH
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "sqs-batch-retry-{{test_id}}.example.com" path "/events"
+      """
+      {"note":"retry-this-record"}
+      """
+    Then within "30s" DESCRIBE EMITTER "retried" on the leader node contains
+      """
+      transient error: SQS batch entry m0 failed with InternalError
+      """
+    When the SQS answer script passes every request
+    Then within "30s" the observed broker receives payloads
+      """
+      "note":"retry-this-record"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Nervix never creates the queue: the emitter names the queue it could not find as a
   # misconfiguration until the operator creates it, then sends what it held.
   @sqs_missing_queue

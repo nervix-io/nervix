@@ -972,10 +972,11 @@ not base64 or on a certificate rustls does not take as a trust anchor, so the co
 `tls_ca_file` first, with the same parser and root store. A section it cannot parse is
 `TlsClientConfigError::ParseCaCertificate`, a certificate rustls refuses is `AddCaCertificate`, and
 a file without a certificate, which would trust no service, is `EmptyCaFile`, each beneath
-`InvalidSqsClientKey` naming `tls_ca_file`. The same parse runs offline when `CREATE SQS CLIENT`
-admits the client. The SDK signs each request with SigV4 for the configured endpoint before the
-connector resolves its host, so the signature, the `Host` header and the certificate check all name
-that host, whichever address accepted the connection. The SDK's default 3.1-second connect timeout,
+`InvalidSqsClientKey` naming `tls_ca_file`. The report retains the original parser or trust-store
+error by type without exposing certificate file contents. The same parse runs offline when
+`CREATE SQS CLIENT` admits the client. The SDK signs each request with SigV4 for the configured
+endpoint before the connector resolves its host, so the signature, the `Host` header and the
+certificate check all name that host, whichever address accepted the connection. The SDK's default 3.1-second connect timeout,
 and the operation and attempt timeouts `timeout_ms` sets for every request of both directions,
 include the lookup; a receive's start after the long poll of at most one second it asks the service
 to hold it for. The client names static credentials, with `session_token` where they are temporary ones, and its
@@ -1003,7 +1004,8 @@ failure to reach the service, including a certificate that does not name the con
 described by every cause of the driver's connection error, which describes the connection and never
 a record. An answer of the service itself is the typed `SqsAnswer`, which names the request and the
 service's code, such as `SQS ReceiveMessage failed: the queue service answered AccessDenied`, and
-never the service's message, which can repeat what the request carried. None of these failures
+never the service's message, which can repeat what the request carried. The original SDK failure
+is retained for diagnosis without rendering its raw service response. None of these failures
 rejects a record or acknowledges input. Both
 directions keep the SDK's own retries disabled, so the SDK makes each request once. The host owns
 retry scheduling for resume, read, acknowledgement and publish failures. A request that runs out of
@@ -1547,6 +1549,10 @@ the connection and deadline contract.
 The host owns intake and retry scheduling. On emission it evaluates the planned `FIFO GROUP`,
 message attributes and envelope values and passes them with the record. The emitter validates
 those values against SQS limits, sends the selected request shape and reports per-record outcomes.
+In a batch answer, the first recognized result for each entry decides its outcome. Nervix settles
+confirmed or definitively refused records once and leaves the rest for the host to retry. A
+temporary failure names the affected entry and the service's code. Repeated results, unknown
+entries and omitted results have distinct diagnostics.
 The ingestor keeps the receipt handle SQS assigns to each received message. It uses that handle to
 delete an acknowledged message or to make a rejected message visible again.
 
