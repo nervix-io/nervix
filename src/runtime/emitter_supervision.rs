@@ -297,10 +297,7 @@ impl ScheduledEmitterTask {
         drop(commands);
         drop(flush_policy);
         drop(stop_signal);
-        match released.await {
-            Ok(released) => Some(released),
-            Err(_) => None,
-        }
+        released.await.ok()
     }
 
     /// Gives the task the deadline by which it finishes its emitter once terminal teardown ends it.

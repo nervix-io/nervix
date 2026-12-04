@@ -1227,8 +1227,12 @@ impl Runtime {
             self.publish_stop_step(RuntimeStopStep::Ingestors {
                 domain: domain.clone(),
             });
-            self.stop_domain_ingestors(domain, stop.route_stop(self, domain), stop.source_stop(self))
-                .await;
+            self.stop_domain_ingestors(
+                domain,
+                stop.route_stop(self, domain),
+                stop.source_stop(self),
+            )
+            .await;
         }
         for domain in &domains {
             self.publish_stop_step(RuntimeStopStep::Execution {

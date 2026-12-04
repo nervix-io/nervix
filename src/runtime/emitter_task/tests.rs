@@ -1111,11 +1111,10 @@ async fn stop_drain_with_emitter(
 
 #[nervix_primitives::test(start_paused = true)]
 async fn a_stop_keeps_the_finish_answer_given_on_its_deadline() {
-    let mut connector =
-        EmitterConnectorState::opened(Box::new(DeadlineFinishEmitter {
-            overrun: false,
-            unsent: true,
-        }));
+    let mut connector = EmitterConnectorState::opened(Box::new(DeadlineFinishEmitter {
+        overrun: false,
+        unsent: true,
+    }));
     let deadline = Instant::now() + Duration::from_secs(1);
 
     match stop_drain_with_emitter(&mut connector, deadline).await {

@@ -371,8 +371,14 @@ impl Runtime {
         unit: Unit,
         route_stop: RouteStop,
     ) -> error_stack::Result<(), RuntimeError> {
-        self.stop_ingestor_unit_waiting(domain, ingestor, unit, route_stop, self.graceful_task_stop())
-            .await
+        self.stop_ingestor_unit_waiting(
+            domain,
+            ingestor,
+            unit,
+            route_stop,
+            self.graceful_task_stop(),
+        )
+        .await
     }
 
     /// Stops one locally running unit of `ingestor` as [`Self::stop_ingestor_unit`] does, waiting

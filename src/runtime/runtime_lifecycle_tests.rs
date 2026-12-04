@@ -316,10 +316,7 @@ async fn a_dropped_reingestor_waits_for_its_tasks_to_end_not_for_answers_an_ende
 {
     let runtime = Runtime::default();
     let domain = domain("default");
-    let reingestor = NodeRef::new(
-        ModelKind::Reingestor,
-        &named::<ReingestorName>("reroute"),
-    );
+    let reingestor = NodeRef::new(ModelKind::Reingestor, named::<ReingestorName>("reroute"));
     let (signal, mut asked) = watch::channel(None);
     runtime.inner.reingestor_discards.insert(
         DomainNodeRef::new(domain.clone(), reingestor.clone()),

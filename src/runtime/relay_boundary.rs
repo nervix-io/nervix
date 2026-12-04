@@ -2932,6 +2932,10 @@ mod tests;
 #[path = "relay_boundary_keepalive_tests.rs"]
 mod keepalive_tests;
 
+#[cfg(test)]
+#[path = "relay_task_stop_tests.rs"]
+mod task_stop_tests;
+
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]
 mod reroute_tests;
