@@ -5624,6 +5624,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/nats/src/answer/__fuzz__/answer__tests__bolero_refusal_notices_keep_their_text_and_the_outcome_each_entity_declares/corpus"
+domain_version = 1
+features = []
+id = "nats-refusal-notices"
+invariant = "Every notice in which a NATS server refuses a publish, or a subscription with or without a queue group, reads back as the server wrote it and has exactly the outcome each NATS entity declares for it: a misconfiguration for the entity that publishes or subscribes that way, and none of its answers for an entity that does not."
+manifest = "Cargo.toml"
+max_input_bytes = 40
+package = "nervix-connector-nats"
+random_iterations = 256
+source = "crates/connectors/nats/src/answer/tests.rs"
+test = "answer::tests::bolero_refusal_notices_keep_their_text_and_the_outcome_each_entity_declares"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/nats/src/stream/__fuzz__/stream__emitter__tests__bolero_jetstream_answers_keep_their_code_and_the_outcome_the_emitter_declares/corpus"
+domain_version = 1
+features = []
+id = "nats-jetstream-answers"
+invariant = "Every JetStream error the driver's parser reads keeps its error code as the emitter's external code and has exactly the outcome the NATS STREAM emitter declares for that code: a message above its stream's maximum is over the destination limit, a missing stream or another stream's subject is a misconfiguration, and every other code is transient."
+manifest = "Cargo.toml"
+max_input_bytes = 24
+package = "nervix-connector-nats"
+random_iterations = 256
+source = "crates/connectors/nats/src/stream/emitter.rs"
+test = "stream::emitter::tests::bolero_jetstream_answers_keep_their_code_and_the_outcome_the_emitter_declares"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/models/src/connector/__fuzz__/connector__nats__tests__bolero_nats_subjects_preserve_subscription_and_publication_bounds/corpus"
 domain_version = 1
 features = []

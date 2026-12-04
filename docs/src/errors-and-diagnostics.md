@@ -1673,15 +1673,21 @@ A NATS ingestor whose client loses its connection to the server reports
 received, and each reconnect that fails reports `NatsSubjectIngestorError::Connect` beneath
 `IngestorError::Resume`; the ingestor host shows the deepest cause as the ingestor's transient error.
 The driver's `ConnectError` remains beneath `Connect`, so a peer that closes before its initial
-INFO message is reported as `expected INFO, got nothing`. The driver's ordered header decoder
+INFO message is reported as `expected INFO, got nothing`. A login the server refuses is
+`NatsAnswer::LoginRefused` beneath `Connect` in place of the driver's error, and a subscription it
+refuses ends the read with the server's notice as `NatsAnswer::Refused` beneath
+`NatsSubjectIngestorError::Subscribe`; both are beneath `IngestorError::Misconfigured`. The driver's ordered header decoder
 keeps invalid UTF-8, header-name, header-value and checked-offset conversion failures as typed
 causes under `io::Error`; these remain transport failures, separate from projected delivery-field
-failures. A NATS STREAM ingestor reports the
-server's answer that its stream or consumer does not exist as
-`NatsStreamIngestorError::MissingStream` or `MissingConsumer` beneath `IngestorError::Resume`,
-naming the stream and the consumer, and a consumer it cannot read as declared as `PushConsumer` or
-`AcknowledgementPolicy`; a lookup that learned nothing keeps the driver's `ConsumerInfoError`
-beneath `VerifyConsumer`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
+failures. A NATS STREAM ingestor's consumer lookup is its verification: the server's answer that its stream
+or consumer does not exist is `EntityVerificationError::Missing` naming it, a lookup the server
+refuses is `Refused` with the server's `NatsAnswer` notice beneath it, and one that learned nothing
+keeps the driver's `ConsumerInfoError` beneath `Unavailable`, each beneath
+`NatsStreamIngestorError::VerifyConsumer`; a consumer it cannot read as declared is `PushConsumer` or
+`AcknowledgementPolicy`. All but `Unavailable` are beneath `IngestorError::Misconfigured`, the rest
+beneath `IngestorError::Resume`. A pull request, an acknowledgement or an inbox subscription the
+server refuses with a notice ends the step with the `NatsAnswer` beneath
+`NatsStreamIngestorError::Refused`, beneath `IngestorError::Misconfigured`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
 holding the server's status and the description it gave, if any, beneath `IngestorError::Read`, and a lost connection is `ConnectionLost`.
 An acknowledgement or a negative acknowledgement the server does not answer keeps the client's
 `RequestError` beneath `Acknowledge` or `NegativelyAcknowledge`, and one without a connection to
@@ -1689,15 +1695,27 @@ send it on is `Disconnected`. A pull release that reaches the client's `timeout_
 `DeadlineElapsed` beneath `NatsStreamIngestorError::Release`, reported through
 `IngestorError::Suspend` or `IngestorError::Close`. Those lifecycle reports also preserve a lost
 connection or the driver's typed inbox-drain or flush failure. A
-NATS STREAM opening reports `EmitterOpenError::MissingExternalEntity` with the stream name if its
-lookup finds no stream; its public emitter status uses that typed error's value-free display text
-to name the missing stream. Other lookup failures keep the driver's typed cause beneath `Initialize`.
-A stream publish whose subject the named stream does not capture is a per-record `refused` rejection.
-Other NATS JetStream publish failures keep the driver's `PublishError` beneath `EmitterWriteError::Publish` when the
-client does not take a record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the
-connector's description of the failure for the emitter's transient error. A message above the
-server's `max_payload` becomes a record rejection with class `refused` and operation `publish`, and a
-missed `ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+NATS STREAM emitter's `verify_entity` reports `EntityVerificationError::Missing` with the stream
+name if its lookup finds no stream, `Refused` with the server's `NatsAnswer` notice beneath it if the
+server refuses the lookup, and `Unavailable` with the driver's typed cause beneath it otherwise; its
+public emitter status uses the verification's value-free display text. A publish no stream answers,
+and a `PubAck` with JetStream error code 10060, keep the driver's `PublishError` beneath
+`NatsStreamPublishError::NotTaken`, which names the stream and the subject, beneath
+`EmitterWriteError::Misconfigured`, with the code attached where the answer carried one; a publish
+the server refuses keeps its `NatsAnswer` beneath `NatsStreamPublishError::Refused`. Either makes the
+emitter look its stream up again before it publishes more. Other NATS JetStream publish failures keep
+the driver's `PublishError` beneath `EmitterWriteError::Publish` when the client does not take a
+record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the connector's
+description of the failure for the emitter's transient error. A message above the server's
+`max_payload`, or a `PubAck` with JetStream error code 10054, becomes a record rejection with class
+`destination_limit` and operation `publish`, the latter carrying its code, and a missed
+`ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+
+A NATS server's refusal is the typed `NatsAnswer`: `LoginRefused` for a refused login, which every
+NATS entity's resume keeps beneath its connection failure as a misconfiguration, and `Refused` with
+the server's notice for a refused publish or subscription, which the declared outcomes match by its
+text because the driver gives it no code. A Core NATS write the server refused fails as
+`EmitterWriteError::Misconfigured` with the notice beneath it.
 
 A ZeroMQ ingestor keeps the driver's `ZmqError` as the typed cause of its `ZeroMqPullIngestorError`. `Bind`
 and `Connect` name the configured address and sit beneath `IngestorError::Resume`, and `Receive` sits

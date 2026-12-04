@@ -2894,6 +2894,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured |
 | Buffers | messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the subscription's flush: unbounded<br>a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
 | Driver limits | None declared. |
@@ -2929,13 +2930,24 @@ included, whichever direction it serves; a `nats://` address uses TLS only when 
 announces that it requires it. The client verifies the server's certificate against the
 platform's native roots, or only against `tls_ca_file` when it is set, and presents
 `tls_cert_file` with `tls_key_file` as its client certificate.
-An unreadable or malformed credentials file is a configuration failure; a broker refusing the
-identity is a connection failure reported by the boundary's existing general error policy and
-retry cadence. Nervix does not create accounts or users on the broker.
+An unreadable or malformed credentials file is a configuration failure. A server that refuses the
+client's login answers `Authorization Violation`, which makes every NATS ingestor and emitter of the
+client misconfigured: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Authorization
+Violation`, and the instance waits the `MAX` of its [retry cadence](#retry-cadence) between
+attempts until an operator repairs the client's identity. A server that lets the client log in can still refuse its user a
+subject or a JetStream request; it answers that only with a notice that names the subject, and
+each ingestor shows the notice as misconfigured too, as described below. Nervix does not create
+accounts or users on the broker.
 
 Core NATS retains no backlog, so `SUSPEND` is unavailable to `NATS SUBJECT`. A quiesced instance remains a member of
 its queue group and keeps receiving its share; that share is buffered or discarded rather than
 shifted to other members.
+
+A server that refuses the client's user the subscription delivers nothing to it and says so in a
+notice of its own. The notice ends the subscription once the messages received before it were
+read: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Permissions Violation for
+Subscription to "<subject>" using queue "<queue group>"`, and the instance subscribes again after
+the `MAX` of its [retry cadence](#retry-cadence).
 
 A lost connection to the server ends the instance's subscription, and so does a server that stops
 answering the client's pings, once two of them go unanswered. Messages the client received before
@@ -2983,6 +2995,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
 | Buffers | deliveries a pull request brought ahead of the host: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
 | Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
@@ -2998,10 +3011,13 @@ and accepts no `INSTANCES` clause.
 
 The instance connects, looks the consumer up, and refuses a consumer it cannot read as it declares:
 a push consumer, which delivers to a subject of its own, and a consumer whose acknowledgement policy
-is not explicit, which would not wait for each message's own acknowledgement. A stream or consumer
-that does not exist is reported by name as the ingestor's transient error, such as `NATS consumer
-'nervix' of stream 'orders' does not exist`, and the instance looks again on its `RETRY POLICY`
-until an operator provisions it.
+is not explicit, which would not wait for each message's own acknowledgement. Each of these is the
+setup's: a stream or consumer that does not exist is reported by name, such as `misconfigured: NATS
+consumer 'nervix' does not exist`, a lookup the server refuses the client's user is reported as
+`misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice, and the
+instance looks again at its `RETRY POLICY`'s `MAX` until an operator repairs the setup. A refused pull
+request, acknowledgement or subscription to the inbox the deliveries arrive on ends the instance's
+pull as misconfigured too, after the deliveries it already received were read.
 
 The instance pulls its deliveries. One pull request at a time asks for as many deliveries as the
 delivery mode lets wait on their acknowledgement, one under `ACK SEQUENTIAL` and `MAX` under

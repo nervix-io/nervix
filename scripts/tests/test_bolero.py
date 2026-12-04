@@ -309,6 +309,8 @@ class InventoryTests(unittest.TestCase):
             "sqs-service-answers",
             "nats-delivery-metadata",
             "nats-ordered-header-transport",
+            "nats-refusal-notices",
+            "nats-jetstream-answers",
             "endpoint-request-metadata",
             "websocket-client-config",
             "mqtt-client-config",

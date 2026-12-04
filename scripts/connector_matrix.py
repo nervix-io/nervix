@@ -217,9 +217,7 @@ def entity_rows(row, side, notes):
             ("PROPERTIES keys and exact types", "\n".join(row["properties"]) or absent(notes, row, "properties")),
             ("External code (`error.external_code`)", external_code_text(row, notes)),
         ])
-        external_code = row["external_code"]
-        outcomes = external_code["outcomes"] if external_code is not None else []
-        rows.extend(outcome_rows(outcomes, row["answers"]))
+        rows.extend(outcome_rows(row["external_outcomes"], row["answers"]))
         rows.extend(bounds_rows(row["bounds"]))
         contract = row["value_contract"]
         if contract is not None:
