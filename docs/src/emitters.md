@@ -1750,11 +1750,20 @@ See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#
 <!-- connector-matrix:emit-kafka-topic:end -->
 
 `TOPIC` uses the same rule as [Kafka ingestion](ingestors.md#kafka): 1 to 249 ASCII letters,
-digits, `.`, `_` and `-`, other than `.` and `..`, produced to exactly as written. `write_header`
-writes the record's headers in the order the program writes them. The emitter declares the
-`KEY`, `PARTITION FROM BRANCH` and `TIMESTAMP` envelope clauses and no `PROPERTIES` block. The `KAFKA CLIENT`
-it names requires `bootstrap.servers` and refuses the Nervix-owned keys the
+digits, `.`, `_` and `-`, other than `.` and `..`, produced to exactly as written. The emitter
+declares the `KEY`, `PARTITION FROM BRANCH` and `TIMESTAMP` envelope clauses and no `PROPERTIES`
+block. The `KAFKA CLIENT` it names requires `bootstrap.servers` and refuses the Nervix-owned keys the
 [Kafka ingestion section](ingestors.md#kafka) lists.
+
+[`write_header`](filter-map-functions.md#header-functions) appends each header in call order. Each
+call with the same name adds another entry, and the emitter preserves the name's spelling and
+case. An ingestor can read those repeated values back in the same order.
+
+Provision the topic before starting the emitter. Nervix checks the topic's metadata before
+marking the emitter ready, both when it starts and when it resumes. The check disables automatic
+creation even when the broker allows it. Kafka brokers support this request flag starting in
+version 0.11. See [Kafka publish outcomes](#kafka-publish-outcomes) for what the emitter reports
+while it waits for the topic to be created.
 
 `TIMESTAMP <expression>` sets the time each record carries as its Kafka `CreateTime`. The
 expression's `DATETIME` counts nanoseconds and a Kafka record time counts whole milliseconds, so
@@ -1822,11 +1831,12 @@ flight, and a producer whose configuration disagrees fails to start.
 a time on each broker connection. `ACK SEQUENTIAL` has one record in flight per instance, so no
 resend reorders it. Which of these to use is the client's choice, and Nervix changes none of them.
 
-An emitter instance has one producer at a time and keeps it. librdkafka connects to its brokers
-again by itself, so after a broker restart or a lost connection the emitter goes on with the same
-producer, and an idempotent one keeps the producer id its broker gave it. While no broker answers,
-the emitter keeps its records under `ACK` and tries again on its `RETRY POLICY`; under `NO ACK` they
-wait in the producer for up to `delivery.timeout.ms`.
+An emitter instance has one producer at a time and keeps it. librdkafka schedules reconnections
+using `reconnect.backoff.ms` and `reconnect.backoff.max.ms`. After a broker restart or a lost
+connection, the emitter goes on with the same producer, and an idempotent one keeps the producer
+id its broker gave it. While no broker answers, the emitter keeps its unresolved records under
+`ACK` and tries its next call on its `RETRY POLICY`. Under `NO ACK`, records already accepted by
+the producer wait there for up to `delivery.timeout.ms`.
 
 librdkafka can end an idempotent producer for good, once it can no longer promise that the broker
 stores each record once and in order. That is so when the broker answers a record out of sequence or
@@ -1856,14 +1866,6 @@ sent before. What idempotence promises therefore holds within one producer:
   the broker answers, whatever `linger.ms` says, and hands over the rest only then. A broker that
   refuses every new producer therefore costs no record the emitter publishes meanwhile.
 
-The emitter checks topic metadata before it sends a record. It asks Kafka for the configured topic
-with automatic creation disabled, even when the broker allows it. Kafka brokers support this
-request flag starting in Kafka 0.11. `DESCRIBE EMITTER` names a
-confirmed missing topic in `misconfigured`. Once the operator creates the topic, verification can
-succeed and the emitter sends the work it is still holding. A refused login or denied access also
-appears under `misconfigured`. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings)
-to correct individual client settings.
-
 When the emitter stops, it flushes what the producer still queues, in both modes and
 regardless of `linger.ms`: a `STOP`, an alteration or ownership move that replaces the emitter, and
 the node's graceful shutdown each give that flush their deadline. Records still awaiting their
@@ -1872,9 +1874,7 @@ delivery report when the deadline passes are lost; `DESCRIBE EMITTER` reports ho
 queue beside them, and a replacement that cannot flush fails and keeps the running emitter. Because
 a record counts until its delivery report arrives, the producer always reports every record.
 `delivery.report.only.error` is reserved for Nervix and refused in the client's `CONFIG` at CREATE.
-A definitive record-specific
-rejection, such as an oversized message, follows the error arms. The flush needs no thread of the
-node's: the producer's own thread makes it, so an emitter whose server does not answer holds up no
+The producer flushes on its own thread, so an emitter whose server does not answer holds up no
 other emitter's last records, and no ingestor. Once the emitter is done with the producer, the node
 destroys it on its connector control workers, never on the task that served the emitter. The
 destruction purges what the producer still holds and waits up to half a
@@ -1882,6 +1882,23 @@ second for librdkafka to report it, so a record the flush could not send by its 
 then. A node that cannot reserve the job that will destroy the producer when the emitter starts
 reports the emitter's transient error and starts the emitter again after its retry delay; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
+
+#### Kafka publish outcomes
+
+Kafka can refuse one record, report a problem with the emitter's setup, or report a failure that
+can be retried. The [Kafka emitter capability reference](connector-capabilities.md#kafka-topic-emit)
+lists the exact driver codes for each declared outcome.
+
+| What happened | What Nervix does |
+| --- | --- |
+| Kafka rejected one record, for example with `MSG_SIZE_TOO_LARGE` or `INVALID_TIMESTAMP` | When the emitter receives that rejection, only that record follows its error arms. The broker's code name appears in `error.external_code`. Other records keep their own delivery outcomes. |
+| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
+| Another driver failure occurred, for example the broker disconnected | The failure is transient. The host uses the emitter's `RETRY POLICY` for its next attempt at unresolved work. |
+
+In `MODE ACK`, the emitter waits for Kafka's delivery report and can act on a broker rejection of
+an individual record. In `MODE NO ACK`, a broker refusal after the producer has accepted and
+Nervix has acknowledged the record can still lose that record. The topic check takes place before
+publishing in either mode.
 
 
 ### Pulsar

@@ -1675,8 +1675,11 @@ See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#
 a string literal of 1 to 255 bytes without control characters, passed to Kafka as written, and
 requires `START AT EARLIEST` or `START AT LATEST`. The ingestor names `ON QUIESCE SUSPEND`, the
 only quiesce mode it declares: the topic keeps its records after they are read, so a suspended
-ingestor resumes from its position, within the topic's retention. It reads a record's headers
-through `read_header` and `read_headers`.
+ingestor resumes from its position, within the topic's retention.
+
+Kafka keeps headers in the order the producer wrote them, including repeated names. Header names
+match exactly, including letter case. [`read_header`](filter-map-functions.md#header-functions)
+returns the first value for a name, and `read_headers` returns all values for that name in order.
 
 The record's metadata also exposes its key as `metadata.key` (`BYTES`), its broker timestamp as
 `metadata.timestamp` (`DATETIME`), its timestamp kind as `metadata.timestamp_type` (`STRING`), and
@@ -1775,9 +1778,15 @@ A Kafka ingestor never creates the topic it reads. Every consumer Nervix runs fo
 `allow.auto.create.topics` to `false`, whatever the broker allows, and `CREATE KAFKA CLIENT` refuses a
 Kafka client whose `CONFIG` sets that key. Provision the topic before the ingestor starts. Until it
 exists, `DESCRIBE INGESTOR` reports `misconfigured: KAFKA topic '<topic>' does not exist`, and the
-ingestor starts reading once the topic is created. A refused login also appears under
-`misconfigured`. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the
-client's credentials.
+ingestor starts reading once the topic is created. A refused login, denied access to the topic or
+consumer group, or an unknown partition also appears under `misconfigured`. Use
+[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+The [Kafka ingestor capability reference](connector-capabilities.md#kafka-topic-ingest) lists the
+exact driver codes for these setup problems.
+
+Other Kafka driver failures, such as an interrupted connection, are transient. librdkafka uses
+`reconnect.backoff.ms` and `reconnect.backoff.max.ms` to schedule its own attempts to reconnect to
+the broker. Nervix's retry policy paces its next call after a read failure.
 
 Only `OFFSET BY CONSUMER GROUP '<group>'` joins a broker-managed group and commits offsets to it.
 That group belongs to the operator: dropping the ingestor leaves its committed offsets on Kafka
@@ -1805,11 +1814,12 @@ written.
 Under `OFFSET BY CONSUMER GROUP` in an ACK mode, the ingestor commits each acknowledged batch's
 positions and reports progress for the batch only once the group's coordinator answered the commit.
 That costs one commit round trip per batch, which `ACK PARALLEL` spreads over every message of a
-batch. A commit the broker refuses, or does not answer within thirty seconds, is the ingestor's
-transient status in `DESCRIBE INGESTOR`, and the ingestor reads the batch again, so its output can
-repeat; the status clears once a later commit is answered. A graceful stop's save and an ownership
-move wait for the answer to every commit of the work they drain, the move within its entity gate
-deadline.
+batch. When a commit fails, `DESCRIBE INGESTOR` shows the outcome. A setup refusal, such as denied
+access to the consumer group, appears as `misconfigured`. A commit the broker has not answered
+within thirty seconds appears as a transient error. After a failed commit the ingestor reads the
+batch again, so its output can repeat. The status clears once a later commit is answered. A
+graceful stop's save and an ownership move wait for the answer to every commit of the work they
+drain, the move within its entity gate deadline.
 
 Under `OFFSET BY CONSUMER GROUP`, a consumer that stops heartbeating without leaving its group,
 because its node was killed, paused or cut off from the broker, keeps its partitions until the group
