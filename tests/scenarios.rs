@@ -14625,6 +14625,7 @@ fn accepted_input_processor(
         "correlator" => nervix_models::ModelKind::Correlator,
         "inferencer" => nervix_models::ModelKind::Inferencer,
         "wasm" => nervix_models::ModelKind::WasmProcessor,
+        "reingestor" => nervix_models::ModelKind::Reingestor,
         _ => panic!("unsupported accepted-input processor kind {kind}"),
     };
     nervix_models::DomainNodeRef::node_in(domain, kind, junction)
