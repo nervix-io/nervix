@@ -516,8 +516,8 @@ async fn terminal_teardown_closes_the_intake_first_so_waits_for_departed_owners_
     assert_eq!(
         started.elapsed(),
         Duration::ZERO,
-        "the tasks waiting for their node to stop taking work end as its termination begins, \
-         not at its limit"
+        "the tasks waiting for their node to stop taking work end as its termination begins, not \
+         at its limit"
     );
     assert!(
         runtime.local_intake_is_closed(),
