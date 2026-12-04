@@ -3036,33 +3036,43 @@ parallel receive belongs to ingestion, and it is independent of the [batching cl
 `SendMessage` request per message. `SEND BATCH` groups messages into `SendMessageBatch` requests
 within SQS's fixed limit of ten entries and 1 MiB per request. Both shapes publish in `MODE ACK`,
 the mode every request/response emitter uses: requests are issued sequentially, and a record is
-acknowledged once the service accepts it. What the service's answer means is declared once, in the
-outcomes the [capability reference](connector-capabilities.md#sqs-queue-emit) lists, and is the same
-for `SEND SINGLE` and `SEND BATCH`, whether the service refused a whole `SendMessage` request or one
-entry of a `SendMessageBatch` request. `InvalidMessageContents`, `MessageTooLong` and an
-`InvalidParameterValue` whose message names the message body, a message attribute or the message
-group refuse that one record, which follows the error arms individually with the service's code as
-`error.external_code`: `MessageTooLong` is `destination_limit`, and every other refusal `refused`.
-An `InvalidParameterValue` whose message names deduplication concerns the queue's deduplication
-rather than the record and refuses none. A message larger than 1 MiB, counting its attributes and
-FIFO message group, is `destination_limit` before it is sent. An access the service denies and a
-queue it does not have are misconfigurations, which `DESCRIBE EMITTER` shows on its
-`misconfigured:` line while the emitter retries at its retry policy's maximum delay. Every other
-answer, any answer the service puts down to its own side, and a request that no answer reached are
-transient. A misconfiguration or a transient failure ends the write: the retry resends that record
-and every record the write had not yet sent, never one the service accepted or refused. A whole
-`SendMessageBatch` request the service refuses names no one entry, so its answer ends the write
-whatever its code. Nervix checks what SQS
-refuses before sending: a body that is not UTF-8, a body or attribute value holding a character SQS
-forbids, more than ten attributes, an attribute name SQS does not allow, an empty attribute value,
-and an invalid FIFO message group. More than ten attributes and a message over 1 MiB are
-`destination_limit`; each of the others is a value SQS cannot hold, a `validation` error of the
-`publish` operation. A later `write_header` of a name replaces the earlier value, so the ten are
-counted after repeated names keep their last value: eleven writes of ten names make a message SQS
-accepts. SQS accepts the characters of the XML 1.0 `Char` production: tab, line feed, carriage
-return, U+0020 to U+D7FF, U+E000 to U+FFFD and U+10000 to U+10FFFF. Every other C0 control and the
-noncharacters U+FFFE and U+FFFF are forbidden, while the other noncharacters fall inside those
-ranges and are sent.
+acknowledged once the service accepts it.
+
+One [SQS emitter outcome table](connector-capabilities.md#sqs-queue-emit) covers both send shapes.
+Nervix uses the first matching row for a refused request or batch entry. It matches the service
+code exactly and compares any required text fragments regardless of letter case. For
+`InvalidParameterValue`, a mention of deduplication takes precedence over a mention of the body,
+attributes or message group. It makes the answer transient.
+
+A refusal of one message follows the error arms for that record. This applies to a `SendMessage`
+refusal or a failed entry in a `SendMessageBatch` reply when the table classifies it as a record
+rejection. The error operation is `publish` and `error.external_code` carries the SQS code.
+`MessageTooLong` gives `error.code = 'destination_limit'`. The other record rejections in the table
+give `error.code = 'refused'`.
+
+A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient. A
+refusal of a whole `SendMessageBatch` ends the write. A code the table lists as a record rejection
+is transient in that case because the response identifies no individual record. A batch reply
+also ends the write if it omits a result or returns an entry ID that is unknown or repeated. When
+a missing queue or denied access is classified as a misconfiguration, it appears on the
+`misconfigured:` line of `DESCRIBE EMITTER`. A misconfiguration makes the emitter use the retry
+policy's maximum delay, including when it occurs in just one unresolved batch entry.
+
+The retry sends records still awaiting an outcome, including ones the write had yet to send. If
+SQS accepts the first of three messages, refuses the second with `InvalidMessageContents` and
+omits the third, Nervix acknowledges the first, sends the second through the error arms and
+retries the third.
+
+Before sending either request shape, Nervix checks each record locally. A message over 1 MiB,
+counting its body, attributes and FIFO message group, or with more than ten distinct attributes is
+rejected with `destination_limit`. An invalid UTF-8 body, forbidden body or attribute characters,
+invalid attribute names or values, or an invalid FIFO group or deduplication ID are examples of
+`validation` rejections. Both classes report the `publish` operation and leave `error.external_code`
+empty. A later `write_header` of a name replaces the earlier value, so eleven writes of ten names
+count as ten attributes. SQS accepts the characters of the XML 1.0 `Char` production, which
+includes tab, line feed, carriage return, U+0020 to U+D7FF, U+E000 to U+FFFD and U+10000 to U+10FFFF.
+Every other C0 control and the noncharacters U+FFFE and U+FFFF are forbidden, while the other
+noncharacters fall inside those ranges and are sent.
 
 `write_header` writes message attributes, and the value's exact type decides the attribute's data
 type: a `STRING` is a `String` attribute, a `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64` or `I64`

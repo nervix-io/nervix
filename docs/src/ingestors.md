@@ -3314,24 +3314,24 @@ Without `tls_ca_file` the client trusts the platform's native roots; with it, th
 CA alone. Either way it connects directly: an SQS client takes no proxy, and ignores the
 `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables of its node. A missing
 name, a silent name server, an unreachable answer or a service that does not answer within
-`timeout_ms` fails the queue lookup, a poll, or a deletion. The AWS SDK makes each request once, so
-a failed lookup or poll is at once a transient ingestor failure that `DESCRIBE INGESTOR` shows, such as
-`could not verify SQS queue 'orders': the SQS queue lookup did not finish within timeout_ms 5s`. The
-ingestor host schedules retries using the ingestor's `RETRY POLICY`, so an ingestor started while
-the service is unreachable consumes once the service answers.
+`timeout_ms` fails the queue lookup, a poll, or a deletion. The AWS SDK makes each request once. A
+request that fails without a service answer is a transient failure that `DESCRIBE INGESTOR` shows,
+such as `could not verify SQS queue 'orders': the SQS queue lookup did not finish within timeout_ms 5s`.
+The ingestor host schedules retries using the ingestor's `RETRY POLICY`, so an ingestor started
+while the service is unreachable consumes once the service answers.
 
-The service's own answers mean what the outcomes the `SQS QUEUE` ingestor declares say, listed in
-the [capability reference](connector-capabilities.md#sqs-queue-ingest): a queue the service does not
-have and an access it denies are misconfigurations, and every other answer is transient, as is any
-answer the service puts down to its own side. A queue that does not exist fails the lookup with its
-name, such as `SQS queue 'orders' does not exist`, and a lookup the service denies names the
-refusal, such as `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the queue
-service answered AccessDenied`. A poll, a deletion or a visibility change the service denies names
-its request in the same way, such as `SQS ReceiveMessage failed: the queue service answered
-AccessDenied`. `DESCRIBE INGESTOR` shows each on its `misconfigured:` line, and the host retries at
-the `RETRY POLICY`'s maximum delay until the operator creates the queue or grants the access; Nervix
-never creates the queue. A request the service answers with a queue it does not have, such as a poll
-after the queue was deleted, makes the instance look its queue up again before it receives
+The [SQS ingestor outcome table](connector-capabilities.md#sqs-queue-ingest) classifies service
+refusals of queue lookups, receives, deletes and visibility changes. A lookup recognizes a
+missing-queue code directly and names the queue, as in `SQS queue 'orders' does not exist`. For
+other refusals, Nervix treats a fault the service attributes to itself as transient, even if the
+code matches a row in the table. Unlisted codes are also transient. The table classifies denied
+access and a missing queue as misconfigurations. For example, an access refusal on a poll reports
+`SQS ReceiveMessage failed: the queue service answered AccessDenied`. An access refusal on a lookup
+also names the queue, as in `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the
+queue service answered AccessDenied`. `DESCRIBE INGESTOR` shows misconfigurations on its
+`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operator
+provisions the queue or grants access. A missing-queue code in a refusal of a whole receive, delete
+or visibility change request also makes the instance look up its queue again before it receives
 anything more.
 
 Under `ACK SEQUENTIAL` each poll is a `ReceiveMessage` for one message with all of its attributes,
@@ -3345,27 +3345,30 @@ batch. The batch's messages then wait on their acknowledgements together. The se
 message it returns from every other receive until the queue's visibility timeout ends, and the
 ingestor deletes a batch's messages only once the batch is acknowledged, with one
 `DeleteMessageBatch` request for each ten of them and one `DeleteMessage` request for a message
-left alone, as every `ACK SEQUENTIAL` batch is, so a failed lookup or poll never removes a message
-from the queue.
+left alone, as every `ACK SEQUENTIAL` batch is.
 
 A batch whose acknowledgement fails or does not arrive within the mode's `ACK TIMEOUT` is rejected:
 one `ChangeMessageVisibilityBatch` request for each ten of its messages makes them visible again at
 once, and the ingestor polls again after its `RETRY POLICY` delay, so it receives them again then
 instead of after the queue's visibility timeout. Under `INSTANCES` greater than one, another
-instance can receive them sooner. A rejected message whose receipt handle no longer holds it
-invisible needs no change, because it was deleted or its visibility timeout already ended. A
-deletion that fails, or one the service does not carry out for a message, is an error that
-`DESCRIBE INGESTOR` shows, transient unless the service denied the access or named the queue
-missing, and the batch is then rejected in the same way, so its messages are received again, as
-duplicates if the graph had already processed them. A visibility change that fails is an error of
-the same kind; the ingestor does not repeat it, and such a message becomes visible again once its
-visibility timeout ends. Deleting needs the client's credentials to allow
-`sqs:DeleteMessage`, and rejecting needs `sqs:ChangeMessageVisibility`, so credentials without the
-latter fail each rejection this way. A queue whose visibility timeout is shorter than the mode's
-`ACK TIMEOUT` can also hand a message that still awaits its acknowledgement to another receive. A
-message the service returns without the receipt handle that settles it, or with a system attribute
-that fails its check, stays out of the batch and fails the next poll with a typed error, after the
-batch's other messages reach the relay; it becomes visible again once its visibility timeout ends.
+instance can receive them sooner.
+
+A successful `DeleteMessageBatch` request can still report individual deletes that failed. The
+acknowledgement then fails with a typed error that reports how many deletes failed and the first
+failure code. The host rejects the batch. Messages still on the queue can be received again,
+including messages the graph already processed. For a batch visibility change, Nervix treats a
+failed entry marked as the sender's fault as a sign that its receipt handle no longer keeps the
+message hidden. It reports entries marked as service faults as a typed visibility change failure.
+A message that stays hidden after a failed visibility change becomes visible when the queue's
+visibility timeout expires. Deleting needs `sqs:DeleteMessage`, and rejecting needs
+`sqs:ChangeMessageVisibility`. A queue whose visibility timeout is shorter than the mode's
+`ACK TIMEOUT` can also hand a message that still awaits its acknowledgement to another receive.
+
+A receive can return a message without the receipt handle needed to delete it, or with an invalid
+system attribute. Nervix leaves that message on the queue and reports a typed read error that
+identifies the missing handle or names the invalid attribute. If the read gathered other messages,
+it hands them to the host before reporting the error on the next read. The invalid message
+becomes visible again when its visibility timeout expires.
 
 Suspension stops polling. Messages wait in the queue only for its configured retention period, and
 the ingestor resumes by polling past anything the service expired. A poll still waiting when the
