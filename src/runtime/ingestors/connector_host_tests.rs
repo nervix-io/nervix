@@ -252,6 +252,7 @@ async fn a_connector_takes_what_its_composer_prepared_for_its_entity_through_its
     let prepared = fixture.connector_host(IngestorEntityServices {
         domain_offsets: Some(DomainOffsets::new(ScriptedOffsets)),
         signaling_protocol: Some(Box::new(Arc::new(CompiledProtocol("signals")))),
+        session_retirement: None,
     });
     let offsets = prepared
         .handle()

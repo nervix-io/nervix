@@ -111,6 +111,7 @@ impl RuntimeAdmission {
                 state.revision,
                 &state.domains,
                 &state.domain_clock_authorities,
+                &state.mqtt_session_retirements,
                 &planned,
             )
             .await;
@@ -338,6 +339,7 @@ mod tests {
             schedule: ClusterSchedule::default(),
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
         };
         admission
             .apply_planned_cluster_state(&runtime, &local, &current)
@@ -367,6 +369,7 @@ mod tests {
             )]),
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
         };
         admission
             .apply_planned_cluster_state(&runtime, &local, &stale)

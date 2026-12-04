@@ -1,9 +1,10 @@
-//! The committed schedule of every domain: one record of its Models and one record per unit.
+//! The committed schedule of every domain: one record of its Models, one record per unit, and the
+//! MQTT session retirements a write of its Models left owed.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The stored shape of both record kinds, the one write that changes them together,
-//!   their generations, and the recovery check that every unit stands beside the Models that
-//!   schedule its node.
+//! - **Owns.** The stored shape of the three record kinds, the one write that changes them together,
+//!   their generations, the payment of an owed retirement, and the recovery check that every unit
+//!   stands beside the Models that schedule its node.
 //! - **Depends on.** The schedule vocabulary and the keyed consensus records.
 //! - **Must not know.** What a change read, who may make it, or how a node applies it.
 
@@ -21,8 +22,8 @@ use error_stack::{Report, ResultExt as _};
 use fjall::Keyspace;
 use nervix_models::{
     ClusterSchedule, DomainName, DomainNodeUnitRef, DomainPlacement, DomainSchedule, DomainWrites,
-    ModelsWrite, NodeRef, NodeUnitRef, RecordGeneration, ScheduledDomain, ScheduledUnit,
-    UnitRecord, UnitWrite,
+    ModelsWrite, NodeRef, NodeUnitRef, OwedSessionRetirements, RecordGeneration, ScheduledDomain,
+    ScheduledUnit, UnitRecord, UnitWrite,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,15 @@ const MODELS_TAG: u8 = b's';
     )
 )]
 const UNIT_TAG: u8 = b'U';
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "stored owed MQTT session retirements sit under this record-family tag byte in \
+                  the persisted consensus state keyspace"
+    )
+)]
+const SESSION_RETIREMENTS_TAG: u8 = b'M';
 
 /// The committed Models of one domain, under a generation that rises with every write of them. A
 /// domain left without Models keeps the record, so one generation never names two writes.
@@ -80,6 +90,14 @@ impl StoredUnder<DomainName> for ModelsRecord {
 /// is.
 impl StoredUnder<DomainNodeUnitRef> for UnitRecord {
     fn is_stored_under(&self, _: &DomainNodeUnitRef) -> bool {
+        true
+    }
+}
+
+/// The owed retirements of a domain name only units of that domain's ingestors, which every reader
+/// keys by unit alone.
+impl StoredUnder<DomainName> for OwedSessionRetirements {
+    fn is_stored_under(&self, _: &DomainName) -> bool {
         true
     }
 }
@@ -119,6 +137,9 @@ pub(crate) struct ScheduleRecords {
     models: Records<DomainName, ModelsRecord>,
     /// Each domain's units by their identity. A domain without units has no entry.
     units: Records<DomainName, Records<NodeUnitRef, UnitRecord>>,
+    /// The MQTT session retirements each domain's ingestor instances owe. A domain that owes none
+    /// has no entry.
+    session_retirements: Records<DomainName, OwedSessionRetirements>,
 }
 
 impl ScheduleRecords {
@@ -160,6 +181,51 @@ impl ScheduleRecords {
             .flat_map(|units| units.iter())
     }
 
+    /// The MQTT session retirements every domain's ingestor instances owe, by domain.
+    pub(crate) fn owed_session_retirements(
+        &self,
+    ) -> std::collections::BTreeMap<DomainName, OwedSessionRetirements> {
+        (&self.session_retirements).into()
+    }
+
+    /// Records that the ingestor instance `unit` of `domain` paid the retirement it owed since
+    /// `generation`. Returns whether that debt was owed: a payment of a debt a later write replaced,
+    /// or one recorded already, changes nothing.
+    pub(crate) fn pay_session_retirement(
+        &mut self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        generation: RecordGeneration,
+    ) -> bool {
+        let Some(owed) = self.session_retirements.get(domain) else {
+            return false;
+        };
+        let mut owed = owed.clone();
+        if !owed.pay(unit, generation) {
+            return false;
+        }
+        self.put_session_retirements(domain, owed);
+        true
+    }
+
+    /// Leaves `domain` owing `owed`, as writes of its Models could have, for a generated state.
+    #[cfg(test)]
+    pub(crate) fn owe_session_retirements_of(
+        &mut self,
+        domain: &DomainName,
+        owed: OwedSessionRetirements,
+    ) {
+        self.put_session_retirements(domain, owed);
+    }
+
+    fn put_session_retirements(&mut self, domain: &DomainName, owed: OwedSessionRetirements) {
+        if owed.is_empty() {
+            self.session_retirements.remove(domain);
+        } else {
+            self.session_retirements.insert(domain.clone(), owed);
+        }
+    }
+
     /// Where the units of `domain` run.
     fn placement(&self, domain: &DomainName) -> DomainPlacement {
         self.units(domain)
@@ -193,8 +259,12 @@ impl ScheduleRecords {
                     }));
                 }
                 written.write_models(domain, Some((**schedule).clone()));
+                written.owe_session_retirements(self, domain);
             }
-            ModelsWrite::Clear => written.write_models(domain, None),
+            ModelsWrite::Clear => {
+                written.write_models(domain, None);
+                written.owe_session_retirements(self, domain);
+            }
         }
         for (unit, write) in &writes.units {
             match write {
@@ -225,6 +295,24 @@ impl ScheduleRecords {
                 schedule,
             },
         );
+    }
+
+    /// Records what the ingestor instances of `domain` owe their broker sessions once its Models
+    /// changed from those `preceding` holds to these, under the generation of that write.
+    fn owe_session_retirements(&mut self, preceding: &Self, domain: &DomainName) {
+        let Some(generation) = self.models_generation(domain) else {
+            return;
+        };
+        let owed = match self.session_retirements.get(domain) {
+            Some(owed) => owed.clone(),
+            None => OwedSessionRetirements::default(),
+        };
+        let owed = owed.after_models(
+            preceding.schedule(domain),
+            self.schedule(domain),
+            generation,
+        );
+        self.put_session_retirements(domain, owed);
     }
 
     fn place_unit(&mut self, domain: &DomainName, unit: &NodeUnitRef, placed: &ScheduledUnit) {
@@ -285,8 +373,15 @@ impl ScheduleRecords {
     }
 
     /// Refuses recovered records no change could have left: a unit without Models that schedule its
-    /// node.
+    /// node, or a debt of a domain without Models.
     pub(crate) fn check_recovered(&self) -> io::Result<()> {
+        for domain in self.session_retirements.keys() {
+            if self.schedule(domain).is_none() {
+                return Err(crate::durable_batch::storage_report_io(Report::new(
+                    StorageFailure::InvalidState,
+                )));
+            }
+        }
         for domain in self.units.keys() {
             self.check_units(domain)
                 .change_context(StorageFailure::InvalidState)
@@ -299,6 +394,7 @@ impl ScheduleRecords {
         let mut records = Self {
             models: Records::load(MODELS_TAG, sm)?,
             units: Records::default(),
+            session_retirements: Records::load(SESSION_RETIREMENTS_TAG, sm)?,
         };
         let units: Records<DomainNodeUnitRef, UnitRecord> = Records::load(UNIT_TAG, sm)?;
         for (key, record) in units.iter() {
@@ -314,6 +410,7 @@ impl ScheduleRecords {
         for units in self.units.values() {
             records = records.checked_add(units.len())?;
         }
+        records = records.checked_add(self.session_retirements.len())?;
         Some(records)
     }
 
@@ -326,7 +423,13 @@ impl ScheduleRecords {
         self.models
             .write_changes(&preceding.models, MODELS_TAG, batch, sm)?;
         self.units
-            .write_member_changes(&preceding.units, UNIT_TAG, stored_unit, batch, sm)
+            .write_member_changes(&preceding.units, UNIT_TAG, stored_unit, batch, sm)?;
+        self.session_retirements.write_changes(
+            &preceding.session_retirements,
+            SESSION_RETIREMENTS_TAG,
+            batch,
+            sm,
+        )
     }
 }
 

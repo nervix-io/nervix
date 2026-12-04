@@ -12,7 +12,8 @@ use std::{any::Any, collections::BTreeMap, net::SocketAddr, time::Duration};
 use meticulous::OptionExt as _;
 use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, DomainOffsets, IngestorHost,
-    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, UndeclaredConnectorEvent,
+    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, SessionRetirement,
+    UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
@@ -50,6 +51,7 @@ pub struct FakeIngestorHost {
     dns: Option<DnsResolver>,
     tls_policy: OutwardTlsPolicy,
     domain_offsets: Option<DomainOffsets>,
+    session_retirement: Option<SessionRetirement>,
     /// A trait object takes the standard reference count, because the boundary's `Arc` cannot be
     /// coerced to one.
     signaling_protocol: Option<StdArc<dyn Any + Send + Sync>>,
@@ -68,6 +70,7 @@ impl Default for FakeIngestorHost {
             dns: None,
             tls_policy: OutwardTlsPolicy::default(),
             domain_offsets: None,
+            session_retirement: None,
             signaling_protocol: None,
             listener_bind_addr: None,
             declared_events: DeclaredEvents::NONE,
@@ -123,6 +126,12 @@ impl FakeIngestorHost {
     /// This host, keeping `offsets` as the domain-owned offsets of its ingestor.
     pub fn with_domain_offsets(mut self, offsets: DomainOffsets) -> Self {
         self.domain_offsets = Some(offsets);
+        self
+    }
+
+    /// This host, handing its instance `retirement` as what it owes its broker session.
+    pub fn with_session_retirement(mut self, retirement: SessionRetirement) -> Self {
+        self.session_retirement = Some(retirement);
         self
     }
 
@@ -265,6 +274,10 @@ impl IngestorHostServices for FakeIngestorHost {
 
     fn domain_offsets(&self) -> Option<DomainOffsets> {
         self.domain_offsets.clone()
+    }
+
+    fn session_retirement(&self) -> Option<SessionRetirement> {
+        self.session_retirement.clone()
     }
 
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)> {
