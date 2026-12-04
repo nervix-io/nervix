@@ -130,6 +130,7 @@ impl Runtime {
                 revision,
                 domains,
                 domain_clock_authorities,
+                &BTreeMap::new(),
                 &revision_plan,
             )
             .await;
@@ -153,6 +154,7 @@ impl Runtime {
         revision: u64,
         domains: &BTreeMap<DomainName, DomainState>,
         domain_clock_authorities: &BTreeMap<DomainName, DomainClockAuthority>,
+        mqtt_session_retirements: &BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
         let mut application = self.inner.schedule_application.lock().await;
@@ -162,6 +164,9 @@ impl Runtime {
 
         Box::pin(self.capture_stop_teardowns(domains)).await;
         self.sync_committed_domains(revision, domains, domain_clock_authorities);
+        // An MQTT instance this application starts reads what it owes its broker session from
+        // the same committed state.
+        self.sync_mqtt_session_retirements(mqtt_session_retirements);
         // A failed application records nothing, so the same revision is applied again rather than
         // being suppressed as one this node already holds.
         Box::pin(self.apply_cluster_schedule_locked(
@@ -566,16 +571,6 @@ impl Runtime {
                     self.hold_ingestor_swap(domain, entity, Some(local_node_id))
                         .await;
                 }
-                // An instance that leaves this node while it still owes its MQTT session a
-                // retirement here has that session retired before it goes, while the swap can
-                // still fail and hold the move.
-                Box::pin(self.settle_released_mqtt_session_retirements(
-                    domain,
-                    &IngestorName::from(&entity.identifier),
-                    revision,
-                    Some(local_node_id),
-                ))
-                .await?;
             }
 
             self.activate_prepared_forced_ownership_recovery_state(
@@ -1143,15 +1138,7 @@ impl Runtime {
         };
         // Nothing of the swap can fail any more, so the inputs it replaced give up what they kept
         // at their brokers, before the revision publishes and its ingestors start.
-        Box::pin(self.retire_swapped_ingestor_inputs(
-            domain,
-            installed.as_deref(),
-            &revision,
-            entities,
-            local_node_id,
-            &mut retiring_ingestors,
-        ))
-        .await;
+        Box::pin(self.retire_swapped_ingestor_inputs(entities, &mut retiring_ingestors)).await;
         let mut routing_published = false;
         if let Some(mut execution) = self.inner.executions.get_mut(domain) {
             if let Some(local_node_id) = local_node_id {

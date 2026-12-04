@@ -82,18 +82,20 @@ installers a single winner, replacement, teardown, and observers.
 MQTT input retirement is a cold lifecycle path. It snapshots locally owned typed entrypoint
 plans from the installed execution, releases the registry guard, stops the ingestor tasks, and
 then performs replacement preparation and network cleanup; an entity swap cleans the preceding
-sessions only once nothing else of it can fail, and a domain rebuild retires them best-effort and
-records the retirement each replacement instance it starts owes its session. Each connection has one
-mutable owner; simultaneous attempts are bounded by the declared ingestor instance count, in a
-rebuild by the instances of every ingestor it replaces on that node, which retire at once. The
-`MqttSessionRetirement` a replacement instance carries is one flag on its own allocation: the
-instance completes it from its own task once subscribed, and the host completes it before any
-instance starts, or reads it when it starts the unit's next instance or settles it before a move,
-after the previous instance's task ended. It publishes nothing else, so its relaxed loads and stores
-make no ordering claim. The node keeps the flags in `RuntimeInner::mqtt_session_retirements`, one
-entry per domain and ingestor, which only schedule application writes and which a unit start reads
-once; no record, batch or acknowledgement path reaches it, and no guard is held across a
-retirement's connection. Matching session
+sessions only once nothing else of it can fail, and a domain rebuild retires them best-effort. Each
+connection has one mutable owner; simultaneous attempts are bounded by the declared ingestor
+instance count, in a rebuild by the instances of every ingestor it replaces on that node, which
+retire at once. What an instance owes its session is committed cluster state, which the node reads
+into `RuntimeInner::mqtt_session_retirements` with each runtime state schedule application applies:
+the committed debts by domain, what this node retired or paid of them by instance unit, and the
+payments its instances wait to have recorded, one per instance unit. A unit start reads its own
+instance's debt once and puts it behind the unit's host handle, whose `session_retirement` service
+the instance takes once when it opens; whether it still owes the retirement is a field of the
+instance alone, so no flag is shared with the host. An instance that retired its session leaves its payment in the
+map and waits for its answer; the application's payment task, woken through a `Notify`, takes every
+waiting payment, commits each through the leader and answers it. No record, batch or
+acknowledgement path reaches the map, and no guard is held across a retirement's connection or a
+payment's commit. Matching session
 identities keep their broker state across instance-count changes. The public drop, topic-change
 and unavailable-endpoint scenarios are registered for active, order and stressed lifecycle
 diagnostics. MQTT sockets, asynchronous waits and concurrent-map internals remain outside the

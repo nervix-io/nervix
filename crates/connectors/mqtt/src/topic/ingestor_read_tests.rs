@@ -13,20 +13,25 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector as _, IngestorBatch, IngestorBatchRequest, IngestorConnector as _,
     IngestorError, IngestorHost, IngestorMessage as _, IngestorReadCancellation,
-    RetainedIngestMetadata, RetainedIngestMetadataValue,
+    RetainedIngestMetadata, RetainedIngestMetadataValue, SessionRetirement,
+    SessionRetirementRecordError, SessionRetirementServices,
 };
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_models::{ClientConfigEntry, MqttClientConfig, MqttQos, MqttSession};
 use nervix_primitives::{
-    sync::mpsc,
+    sync::{
+        StdArc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Instant, sleep, timeout},
 };
 use rumqttc::{Publish, QoS, SubscribeReasonCode};
 
 use super::{
-    GatherPublishOutcome, MqttReadAheadSettings, MqttSessionRetirement, MqttTopicIngestor,
-    MqttTopicIngestorError, MqttTopicIngestorMessage, MqttTopicIngestorPlan,
-    MqttTopicIngestorResult, MqttTopicIngestorSettings, PublishRead, PublishReadOutcome,
+    GatherPublishOutcome, MqttReadAheadSettings, MqttTopicIngestor, MqttTopicIngestorError,
+    MqttTopicIngestorMessage, MqttTopicIngestorPlan, MqttTopicIngestorResult,
+    MqttTopicIngestorSettings, PublishRead, PublishReadOutcome,
 };
 use crate::topic::{
     scripted_broker::{ScriptedBroker, ScriptedConnection},
@@ -1560,17 +1565,156 @@ async fn answer_retirement(broker: &ScriptedBroker) {
     cleanup.expect_session_expiry_zero().await;
 }
 
+/// The host's record of an instance's retirements: how many it recorded, and whether it refuses the
+/// next one.
+#[derive(Debug, Default)]
+struct RetirementLedger {
+    recorded: AtomicU64,
+    refuses: AtomicBool,
+}
+
+impl RetirementLedger {
+    fn recorded(&self) -> u64 {
+        self.recorded.load(Ordering::Relaxed)
+    }
+}
+
+/// The host side of a retirement, recording into the ledger a check reads.
+struct LedgerRecord(StdArc<RetirementLedger>);
+
+#[async_trait::async_trait]
+impl SessionRetirementServices for LedgerRecord {
+    async fn record_retired(&self) -> Result<(), Report<SessionRetirementRecordError>> {
+        if self.0.refuses.swap(false, Ordering::Relaxed) {
+            return Err(Report::new(SessionRetirementRecordError));
+        }
+        self.0.recorded.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// The handle of an instance on a node whose resolver is `fixture`'s, whose host hands it a
+/// retirement it owes, made by the host already when `retired_by_host`, and the ledger it records
+/// into.
+fn owing_host(
+    fixture: &DnsFixture,
+    retired_by_host: bool,
+) -> (IngestorHost, StdArc<RetirementLedger>) {
+    let ledger = StdArc::new(RetirementLedger::default());
+    let record = LedgerRecord(ledger.clone());
+    let retirement = if retired_by_host {
+        SessionRetirement::retired_by_host(record)
+    } else {
+        SessionRetirement::owed(record)
+    };
+    let host = FakeIngestorHost::default()
+        .with_dns(fixture.dns.clone())
+        .with_session_retirement(retirement)
+        .host();
+    (host, ledger)
+}
+
+/// Whether `ingestor` still owes its session the retirement its host handed it.
+fn owes_retirement(ingestor: &MqttTopicIngestor) -> bool {
+    match &ingestor.retirement {
+        Some(retirement) => retirement.is_outstanding(),
+        None => false,
+    }
+}
+
 #[nervix_primitives::test]
-async fn an_instance_owing_its_session_a_retirement_retires_it_before_it_first_subscribes() {
+async fn an_instance_owing_its_session_a_retirement_records_it_before_it_first_subscribes() {
     let fixture = DnsFixture::start().await;
-    let host = resolving_host(&fixture);
+    let (host, ledger) = owing_host(&fixture, false);
     let broker = ScriptedBroker::start().await;
-    let retirement = MqttSessionRetirement::outstanding();
-    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
-        .with_first_connection_retirement(retirement.clone());
+    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
     let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
+
+    let retirement_and_grant = async {
+        answer_retirement(&broker).await;
+        let mut replacement = broker.accept_persistent_session().await;
+        let (packet_type, body) = replacement.read_packet().await;
+        assert_eq!(packet_type, 8, "the instance subscribes its filter");
+        assert_eq!(
+            ledger.recorded(),
+            1,
+            "the retirement is recorded before the instance subscribes"
+        );
+        replacement.write(&[0x90, 4, body[0], body[1], 0, 1]).await;
+        replacement
+    };
+    let (result, _replacement) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), retirement_and_grant)
+    })
+    .await
+    .assured("retirement and the first subscription complete within the observation budget");
+    result.assured("the instance subscribes once it retired its session and recorded it");
+    assert!(!ingestor.needs_resume());
+    assert!(!owes_retirement(&ingestor));
+    assert_eq!(ledger.recorded(), 1);
+}
+
+#[nervix_primitives::test]
+async fn an_instance_whose_host_retired_its_session_records_it_without_retiring_again() {
+    let fixture = DnsFixture::start().await;
+    let (host, ledger) = owing_host(&fixture, true);
+    let broker = ScriptedBroker::start().await;
+    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
+        .await
+        .assured("opening does not connect");
+
+    // The first connection keeps its session: the host retired it, so a clean start would only
+    // repeat that.
+    let grant = async {
+        let mut connection = broker.accept_persistent_session().await;
+        let (packet_type, body) = connection.read_packet().await;
+        assert_eq!(packet_type, 8, "the instance subscribes its filter");
+        assert_eq!(
+            ledger.recorded(),
+            1,
+            "the record comes before the subscription"
+        );
+        connection.write(&[0x90, 4, body[0], body[1], 0, 1]).await;
+        connection
+    };
+    let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), grant)
+    })
+    .await
+    .assured("the first subscription completes within the observation budget");
+    result.assured("the instance records the host's retirement and subscribes");
+    assert!(!owes_retirement(&ingestor));
+}
+
+#[nervix_primitives::test]
+async fn a_retirement_the_host_could_not_record_is_retired_again_with_nothing_subscribed() {
+    let fixture = DnsFixture::start().await;
+    let (host, ledger) = owing_host(&fixture, false);
+    let broker = ScriptedBroker::start().await;
+    ledger.refuses.store(true, Ordering::Relaxed);
+    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
+        .await
+        .assured("opening does not connect");
+
+    let (result, ()) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), answer_retirement(&broker))
+    })
+    .await
+    .assured("the retirement ends within the observation budget");
+    let error = result.expect_err("an unrecorded retirement fails the resume before it subscribes");
+    assert!(matches!(
+        error.downcast_ref::<MqttTopicIngestorError>(),
+        Some(MqttTopicIngestorError::RecordRetirement { instance: 0 })
+    ));
+    assert!(owes_retirement(&ingestor));
+    assert!(matches!(
+        ingestor.connection,
+        super::MqttIngestorConnection::RetiringSubscription
+    ));
 
     let retirement_and_grant = async {
         answer_retirement(&broker).await;
@@ -1582,104 +1726,18 @@ async fn an_instance_owing_its_session_a_retirement_retires_it_before_it_first_s
         tokio::join!(ingestor.resume(&host), retirement_and_grant)
     })
     .await
-    .assured("retirement and the first subscription complete within the observation budget");
-    result.assured("the instance subscribes once it retired its session");
-    assert!(!ingestor.needs_resume());
-    assert!(
-        !retirement.is_outstanding(),
-        "a subscribed instance owes its session nothing more"
-    );
-}
-
-#[nervix_primitives::test]
-async fn an_instance_whose_session_owes_no_retirement_subscribes_on_its_first_connection() {
-    let fixture = DnsFixture::start().await;
-    let host = resolving_host(&fixture);
-    let broker = ScriptedBroker::start().await;
-    let retirement = MqttSessionRetirement::outstanding();
-    retirement.complete();
-    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
-        .with_first_connection_retirement(retirement.clone());
-    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
-        .await
-        .assured("opening does not connect");
-
-    let grant = async {
-        let mut connection = broker.accept_persistent_session().await;
-        connection.grant_subscription().await;
-        connection
-    };
-    let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
-        tokio::join!(ingestor.resume(&host), grant)
-    })
-    .await
-    .assured("the first subscription completes within the observation budget");
-    result.assured("the instance subscribes on its first connection");
-    assert!(!retirement.is_outstanding());
-}
-
-#[nervix_primitives::test]
-async fn a_session_retirement_an_instance_could_not_finish_passes_to_the_next_instance() {
-    let fixture = DnsFixture::start().await;
-    let host = resolving_host(&fixture);
-    let broker = ScriptedBroker::start().await;
-    let retirement = MqttSessionRetirement::outstanding();
-    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
-        .with_first_connection_retirement(retirement.clone());
-    let mut first = MqttTopicIngestor::open(plan.clone(), &host, 0)
-        .await
-        .assured("opening does not connect");
-
-    // The broker closes the cleanup connection before CONNACK, so the session may still hold the
-    // preceding subscription.
-    let closed = async {
-        let _connection = broker.accept_without_reply().await;
-    };
-    let (result, ()) = timeout(OBSERVATION_BUDGET, async {
-        tokio::join!(first.resume(&host), closed)
-    })
-    .await
-    .assured("the failed cleanup ends within the observation budget");
-    assert!(
-        result.is_err(),
-        "a peer that closes before CONNACK cannot confirm retirement"
-    );
-    assert!(retirement.is_outstanding());
-    first
-        .close()
-        .await
-        .assured("closing an instance always succeeds");
-
-    let mut next = MqttTopicIngestor::open(plan, &host, 0)
-        .await
-        .assured("opening does not connect");
-    assert!(matches!(
-        next.connection,
-        super::MqttIngestorConnection::RetiringSubscription
-    ));
-    let retirement_and_grant = async {
-        answer_retirement(&broker).await;
-        let mut replacement = broker.accept_persistent_session().await;
-        replacement.grant_subscription().await;
-        replacement
-    };
-    let (result, _replacement) = timeout(OBSERVATION_BUDGET, async {
-        tokio::join!(next.resume(&host), retirement_and_grant)
-    })
-    .await
     .assured("retirement and the subscription complete within the observation budget");
-    result.assured("the next instance retires the session and subscribes");
-    assert!(!retirement.is_outstanding());
+    result.assured("the instance retires the session again, records it and subscribes");
+    assert!(!owes_retirement(&ingestor));
+    assert_eq!(ledger.recorded(), 1);
 }
 
 #[nervix_primitives::test]
-async fn a_subscription_setup_lost_after_retirement_retires_the_session_again() {
+async fn a_subscription_setup_lost_after_the_record_subscribes_on_the_session_it_left() {
     let fixture = DnsFixture::start().await;
-    let host = resolving_host(&fixture);
+    let (host, ledger) = owing_host(&fixture, false);
     let broker = ScriptedBroker::start().await;
-    let retirement = MqttSessionRetirement::outstanding();
-    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN)
-        .with_first_connection_retirement(retirement.clone());
+    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
     let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
@@ -1701,25 +1759,25 @@ async fn a_subscription_setup_lost_after_retirement_retires_the_session_again() 
         result.is_err(),
         "a setup that ends without SUBACK fails the resume"
     );
-    assert!(retirement.is_outstanding());
-    assert!(matches!(
-        ingestor.connection,
-        super::MqttIngestorConnection::RetiringSubscription
-    ));
+    assert!(
+        !owes_retirement(&ingestor),
+        "the record was made before the setup"
+    );
 
-    let retirement_and_grant = async {
-        answer_retirement(&broker).await;
-        let mut replacement = broker.accept_persistent_session().await;
-        replacement.grant_subscription().await;
-        replacement
+    // The next attempt never retires the session again: the broker kept the empty session, and the
+    // instance subscribes in it.
+    let kept_and_granted = async {
+        let mut kept = broker.accept_retained_session().await;
+        kept.grant_subscription().await;
+        kept
     };
-    let (result, _replacement) = timeout(OBSERVATION_BUDGET, async {
-        tokio::join!(ingestor.resume(&host), retirement_and_grant)
+    let (result, _kept) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), kept_and_granted)
     })
     .await
-    .assured("retirement and the subscription complete within the observation budget");
-    result.assured("the instance retires the session again and subscribes");
-    assert!(!retirement.is_outstanding());
+    .assured("the subscription on the kept session completes within the observation budget");
+    result.assured("the instance subscribes in the session it left empty");
+    assert_eq!(ledger.recorded(), 1);
 }
 
 /// A NO ACK ingestor instance subscribing to `events` at QoS 1 through `addr`, whose client

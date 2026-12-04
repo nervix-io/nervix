@@ -2669,7 +2669,11 @@ through a clean connection, unsubscription and session expiry zero. Cleanup fail
 retained subscription cannot turn the rejection into a successful resume. Suspension preserves that
 pending retirement. Permission granted later permits a fresh subscription attempt. An accepted
 persistent session keeps its original grant across reconnects; changing the filter or QoS retires
-that session.
+that session. Each start of a persistent instance (a domain `START`, a node start, a move or a
+failover) subscribes once to its filter even when the broker kept its session, so a session the
+broker kept without the subscription still delivers the filter. The publishes the broker sends
+before it answers are kept and read in order, and a refused or lower grant fails readiness as above.
+Reconnects within one start resume the session without subscribing again.
 
 After connection setup completes, if a quiesce change cancels the wait for a subscription grant,
 the ingestor retains that pending exchange and continues it on resume. Earlier connection waits
@@ -2796,10 +2800,13 @@ once the broker answers, so it never reads what the broker queued for the preced
 same holds for every changed session of a change that rebuilds the domain: each node tries once, for
 at most five seconds, to clean the preceding sessions, and a broker that does not answer delays the
 change by no more than that. Its silence is then the transient error of each instance that must
-retire its session first. Until an instance has retired its session, that retirement outlives a
-`STOP` and `START` of the domain, and a relocation, drain or other move that keeps the session
-retires it on the node it leaves first, waiting for the broker as a node that has not prepared the
-move does.
+retire its session first. The cluster records, with the alteration itself, which instances still
+owe their sessions that retirement, so it outlives a `STOP` and `START` of the domain, a restart of
+the node that runs the instance, a relocation or drain and a failover: whichever node runs the
+instance next retires the session before it subscribes. An instance records through the cluster
+that it retired its session and subscribes only once that record is committed, so no later start
+retires a session it already subscribed in. A later alteration that changes the topic or QoS again
+owes the retirement again; one that drops the ingestor or makes its session clean owes none.
 
 `SUSPEND` is valid only with `SESSION PERSISTENT` at `QOS 1` or `QOS 2`. CREATE refuses any other
 pairing with `MQTT ON QUIESCE SUSPEND requires SESSION PERSISTENT and QOS 1 or 2`, underlining

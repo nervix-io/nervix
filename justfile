@@ -4980,9 +4980,10 @@ validate-dns-dependencies:
         exit 1
     fi
     # MQTT dials each resolved address with rumqttc's own per-address dialer from rumqttc-core,
-    # and the driver still completes TLS on the stream, on AWS-LC alone.
+    # and the driver still completes TLS on the stream, on AWS-LC alone. The workspace patches
+    # rumqttc to the nervix-io fork, so the package names its git source before its features.
     graph="$(cargo tree --package nervix-connector-mqtt --edges normal --format '{p} {f}' --prefix none)"
-    if ! rg -q '^rumqttc-v5-next v[^ ]+ (.*,)?use-rustls-aws-lc(,|$)' <<< "${graph}" || \
+    if ! rg -q '^rumqttc-v5-next v[^ ]+ (\([^)]*\) )?(.*,)?use-rustls-aws-lc(,|$)' <<< "${graph}" || \
         rg -q '^rustls v[^ ]+ (.*,)?ring(,|$)' <<< "${graph}"; then
         echo "nervix-connector-mqtt lacks rumqttc's AWS-LC TLS path" >&2
         exit 1

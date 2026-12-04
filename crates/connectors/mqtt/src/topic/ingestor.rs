@@ -39,8 +39,10 @@
     nervix::host_services(
         dns,
         metrics,
-        reason = "the MQTT topic ingestor dials its broker through its node's resolver and \
-                  records the publishes its read-ahead has no room for"
+        session_retirement,
+        reason = "the MQTT topic ingestor dials its broker through its node's resolver, records \
+                  the publishes its read-ahead has no room for and records the retirement it owes \
+                  the session it resumes"
     )
 )]
 
@@ -65,7 +67,7 @@ use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestRowHeaders,
     IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
     IngestorMessage, IngestorReadAheadOverflow, IngestorReadCancellation, IngestorResult,
-    IngestorResume, optional_client_config_value,
+    IngestorResume, SessionRetirement, optional_client_config_value,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
@@ -74,10 +76,7 @@ use nervix_models::{
     MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE, MqttBroker, MqttClientConfig, MqttQos, MqttSession,
 };
 use nervix_primitives::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Instant, timeout, timeout_at},
 };
 use rumqttc::{
@@ -167,6 +166,9 @@ pub enum MqttTopicIngestorError {
     RetirementDeadline { budget: Duration },
     #[error("failed to retire {connector} ingestor instance {instance}", connector = ConnectorKind::Mqtt)]
     RetireInstance { instance: u64 },
+    /// The host's failure to record the retirement is beneath.
+    #[error("failed to record that {connector} ingestor instance {instance} retired its broker session", connector = ConnectorKind::Mqtt)]
+    RecordRetirement { instance: u64 },
 }
 
 type MqttTopicIngestorResult<T> = Result<T, Report<MqttTopicIngestorError>>;
@@ -352,38 +354,47 @@ impl MqttTopicIngestorSessions<'_> {
     }
 }
 
-/// A broker session an instance retires before it first connects, because the session may still
-/// hold a subscription its plan no longer declares.
+/// A broker session an instance retires before it first subscribes, because the session may still
+/// hold a subscription a preceding input of its ingestor declared.
 ///
-/// The host keeps one for each instance of a replacement whose broker session the preceding input
-/// used with another subscription, and hands it to every unit it starts for that instance until an
-/// instance has retired the session and subscribed in its place. An instance that stops before
-/// then leaves the retirement outstanding for the next one.
-#[derive(Debug, Clone)]
-pub struct MqttSessionRetirement {
-    /// Whether no instance has retired the session yet. The flag publishes nothing else: an
-    /// instance completes it from its own task, and the host reads it when it starts the unit's
-    /// next instance, after the previous instance's task ended.
-    outstanding: Arc<AtomicBool>,
+/// The instance takes it from its host once, when it opens. It retires the session, records that
+/// through the host before it subscribes, and then owes nothing more: a session it creates later
+/// holds at most its own subscription. An instance that stops before the record leaves the
+/// retirement owed to the next start, which retires the session again with nothing subscribed.
+#[derive(Debug)]
+struct MqttSessionRetirement {
+    /// Whether the instance has not recorded the retirement yet.
+    outstanding: bool,
+    owed: SessionRetirement,
 }
 
 impl MqttSessionRetirement {
-    /// A session no instance has retired yet.
-    pub fn outstanding() -> Self {
+    fn new(owed: SessionRetirement) -> Self {
         Self {
-            outstanding: Arc::new(AtomicBool::new(true)),
+            outstanding: true,
+            owed,
         }
     }
 
-    /// Whether an instance must still retire the session before it connects.
-    pub fn is_outstanding(&self) -> bool {
-        self.outstanding.load(Ordering::Relaxed)
+    /// Whether the instance must still record the retirement before it subscribes.
+    fn is_outstanding(&self) -> bool {
+        self.outstanding
     }
 
-    /// Records that the session holds no subscription its plan does not declare: an instance
-    /// retired it and subscribed, or the host retired it before an instance connected.
-    pub fn complete(&self) {
-        self.outstanding.store(false, Ordering::Relaxed);
+    /// Whether the instance must retire the session itself before it records the retirement.
+    fn needs_retirement(&self) -> bool {
+        self.outstanding && !self.owed.is_retired_by_host()
+    }
+
+    /// Records that instance `instance` retired the session, and owes nothing more once the record
+    /// is durable.
+    async fn record_retired(&mut self, instance: u64) -> MqttTopicIngestorResult<()> {
+        self.owed
+            .record_retired()
+            .await
+            .change_context(MqttTopicIngestorError::RecordRetirement { instance })?;
+        self.outstanding = false;
+        Ok(())
     }
 }
 
@@ -509,9 +520,6 @@ pub struct MqttTopicIngestorPlan {
     qos: QoS,
     acknowledgement: IngestorAcknowledgement,
     client_id_conflict: Option<MqttClientIdError>,
-    /// The retirement the executing unit's instance owes its broker session before it first
-    /// connects, absent when it owes none.
-    first_connection_retirement: Option<MqttSessionRetirement>,
 }
 
 /// One instance's client and the event loop that carries its session, before a driver owns the
@@ -650,14 +658,6 @@ enum GatherPublishOutcome {
 }
 
 impl MqttTopicIngestorPlan {
-    /// Makes the executing unit's instance retire its broker session before it first connects
-    /// while `retirement` is outstanding, and complete `retirement` once the instance has
-    /// subscribed in its place.
-    pub fn with_first_connection_retirement(mut self, retirement: MqttSessionRetirement) -> Self {
-        self.first_connection_retirement = Some(retirement);
-        self
-    }
-
     pub fn new(settings: MqttTopicIngestorSettings) -> Self {
         let MqttTopicIngestorSettings {
             instances,
@@ -685,7 +685,6 @@ impl MqttTopicIngestorPlan {
             },
             acknowledgement: IngestorAcknowledgement::of(acknowledgement_window, read_ahead),
             client_id_conflict,
-            first_connection_retirement: None,
         }
     }
 
@@ -1074,6 +1073,9 @@ pub struct MqttTopicIngestor {
     /// resolves once for the executing unit. Every connection of the instance keeps a clone.
     read_ahead_overflow: IngestorReadAheadOverflow,
     connection: MqttIngestorConnection,
+    /// The retirement the instance owes its broker session before it first subscribes, as its host
+    /// handed it when it opened, absent when it owes none.
+    retirement: Option<MqttSessionRetirement>,
     /// Whether the broker granted this start's subscription. Until it did, a kept session may hold
     /// none, so a connection that resumes one subscribes.
     subscribed: bool,
@@ -1137,7 +1139,7 @@ impl MqttTopicIngestor {
     /// setup created may hold no subscription, so the next attempt retires it again instead of
     /// resuming it.
     fn phase_after_lost_setup(&self) -> MqttIngestorConnection {
-        if let Some(retirement) = &self.plan.first_connection_retirement
+        if let Some(retirement) = &self.retirement
             && retirement.is_outstanding()
         {
             return MqttIngestorConnection::RetiringSubscription;
@@ -1264,9 +1266,11 @@ impl IngestorConnector for MqttTopicIngestor {
                 connector: ConnectorKind::Mqtt.keyword(),
             })?;
             // A session the preceding input left with another subscription is retired before the
-            // first connection, through the phase a refused subscription retires its session in.
-            let connection = match &plan.first_connection_retirement {
-                Some(retirement) if retirement.is_outstanding() => {
+            // first connection, through the phase a refused subscription retires its session in,
+            // unless the host retired it already.
+            let retirement = host.session_retirement().map(MqttSessionRetirement::new);
+            let connection = match &retirement {
+                Some(retirement) if retirement.needs_retirement() => {
                     MqttIngestorConnection::RetiringSubscription
                 }
                 Some(_) | None => MqttIngestorConnection::Disconnected,
@@ -1277,6 +1281,7 @@ impl IngestorConnector for MqttTopicIngestor {
                 dns,
                 read_ahead_overflow,
                 connection,
+                retirement,
                 subscribed: false,
                 replay: VecDeque::new(),
             })
@@ -1309,9 +1314,18 @@ impl IngestorConnector for MqttTopicIngestor {
                     .retire(host, self.instance_index)
                     .await
                     .map_err(MqttTopicIngestorError::report_resume)?;
-                // Keep retirement debt through the cancellable connection phase, until its
-                // subscription exchange is published below. A cancelled replacement may have
-                // left another empty persistent session behind.
+            }
+            // The session is gone and nothing has subscribed since, so the debt is paid. It is
+            // recorded before the subscription: a start that came after the record and retired
+            // again would discard what the subscription queued. A session this instance creates
+            // and leaves empty is subscribed in by the next start.
+            if let Some(retirement) = &mut self.retirement
+                && retirement.is_outstanding()
+            {
+                retirement
+                    .record_retired(self.instance_index)
+                    .await
+                    .map_err(MqttTopicIngestorError::report_resume)?;
             }
             let mut connection = self
                 .plan
@@ -1382,10 +1396,6 @@ impl IngestorConnector for MqttTopicIngestor {
             }
             connection => connection,
         };
-        // A subscribed instance owes its broker session nothing more, whichever phase it began in.
-        if let Some(retirement) = &self.plan.first_connection_retirement {
-            retirement.complete();
-        }
         Ok(IngestorResume::Ready)
     }
 
