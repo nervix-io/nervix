@@ -165,7 +165,7 @@ Feature: SQS ingestion
       """
     Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
       """
-      transient error: failed to resolve SQS queue 'outage_{{test_id}}'
+      transient error: could not verify SQS queue 'outage_{{test_id}}'
       """
     When the TCP forwarder at "127.0.5.1" restarts
     And SQS message is published to queue "outage_{{test_id}}"
@@ -186,7 +186,8 @@ Feature: SQS ingestion
       | 1            |
       | 3            |
 
-  Scenario Outline: An SQS ingestor created for a queue that does not exist reports the queue by name
+  @sqs_missing_queue
+  Scenario Outline: An SQS ingestor created for a queue that does not exist shows the queue as misconfigured by name and consumes once the operator creates it
     Given SQS is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -214,11 +215,154 @@ Feature: SQS ingestion
           UNPARAMETRIZED
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
       """
-      transient error: SQS queue 'missing_{{test_id}}' does not exist
+      misconfigured: SQS queue 'missing_{{test_id}}' does not exist
+      """
+    When the operator creates SQS queue "missing_{{test_id}}"
+    And SQS message is published to queue "missing_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+    And within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The answer script answers the denied action as AWS refuses an access it denies, so the ingestor
+  # meets the refusal either where it looks its queue up or where it receives from it.
+  @sqs_access_denied
+  Scenario Outline: An SQS ingestor the queue service denies access to shows the refusal as misconfigured and consumes once access returns
+    Given SQS is running
+    And SQS is reached through an answer script
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "denied_{{test_id}}" exists
+    When the SQS answer script denies access to every "<action>" request
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_scripted_endpoint}}',
+        'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key',
+        'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE INGESTOR sqs_in
+        FROM sqs_main QUEUE 'denied_{{test_id}}' INSTANCES 1
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: <refusal>
+      """
+    When the SQS answer script passes every request
+    And SQS message is published to queue "denied_{{test_id}}"
+      """
+      {"user_id":7}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":7
+      """
+    And within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size | action         | refusal                                                                                                               |
+      | 1            | GetQueueUrl    | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 3            | GetQueueUrl    | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
+      | 1            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+      | 3            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+
+  # A receive the service answers with a missing queue makes the ingestor look its queue up again,
+  # which names the queue it cannot find until the operator creates it again.
+  @sqs_missing_queue
+  Scenario Outline: An SQS ingestor whose queue is deleted shows the queue as misconfigured by name and consumes once the operator creates it again
+    Given SQS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And SQS queue "deleted_{{test_id}}" exists
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE SQS CLIENT sqs_main CONFIG {
+        'endpoint' = '{{sqs_endpoint}}',
+        'region' = 'us-east-1',
+        'access_key_id' = 'scenario-key',
+        'secret_access_key' = 'scenario-secret'
+      };
+      CREATE SQS QUEUE INGESTOR sqs_in
+        FROM sqs_main QUEUE 'deleted_{{test_id}}' INSTANCES 1
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And SQS message is published to queue "deleted_{{test_id}}"
+      """
+      {"user_id":1}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":1
+      """
+    When SQS queue "deleted_{{test_id}}" is deleted
+    Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: SQS queue 'deleted_{{test_id}}' does not exist
+      """
+    When the operator creates SQS queue "deleted_{{test_id}}"
+    And SQS message is published to queue "deleted_{{test_id}}"
+      """
+      {"user_id":2}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":2
+      """
+    And within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
+      """
+      misconfigured: -
       """
 
     Examples:

@@ -89,7 +89,7 @@ Feature: SQS client transport
       """
     Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
       """
-      transient error: failed to resolve SQS queue 'contract_in_{{test_id}}'
+      transient error: could not verify SQS queue 'contract_in_{{test_id}}'
       """
     When the TCP forwarder at "127.0.5.1" restarts
     And SQS message is published to queue "contract_in_{{test_id}}"

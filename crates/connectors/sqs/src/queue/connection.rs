@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Reading the declared endpoint, region, credentials, request deadline and TLS trust
 //!   into the SDK client, including checking its CA file. Installing the node resolver for new
-//!   connections and reporting request failures with typed lookup and deadline causes.
+//!   connections and reporting request failures with typed lookup and deadline causes and the
+//!   queue service's answer.
 //! - **Depends on.** The node resolver, the connector contract's client keys, deadlines and TLS
 //!   failures, rustls's certificate parser, the AWS SDK's configuration loader and its Smithy HTTP
 //!   client, and the SDK's request errors.
@@ -47,7 +48,7 @@ use aws_credential_types::Credentials;
 use aws_sdk_sqs::{
     Client as SqsClient,
     config::{Builder as SqsConfigBuilder, Region, SharedHttpClient},
-    error::SdkError,
+    error::{ProvideErrorMetadata, SdkError},
 };
 use aws_smithy_http_client::{
     Builder,
@@ -64,6 +65,8 @@ use nervix_models::{ClientConfigEntry, ConnectorKind};
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, pem::PemObject as _};
 use thiserror::Error;
+
+use crate::queue::answer::SqsAnswer;
 
 /// The key that names a client's CA file.
 const TLS_CA_FILE: &str = "tls_ca_file";
@@ -220,7 +223,7 @@ impl SqsServiceClient {
         error: &'a SdkError<E, R>,
     ) -> FailedRequest<'a>
     where
-        E: Error + 'static,
+        E: Error + ProvideErrorMetadata + 'static,
         R: Debug + 'static,
     {
         let elapsed = match error {
@@ -311,7 +314,7 @@ pub(crate) enum SqsRequest {
 
 impl SqsRequest {
     /// The operation a failure's description leads with.
-    fn failure(self) -> &'static str {
+    pub(crate) fn failure(self) -> &'static str {
         match self {
             Self::QueueLookup => "SQS GetQueueUrl failed",
             Self::Receive => "SQS ReceiveMessage failed",
@@ -346,6 +349,8 @@ pub(crate) struct FailedRequest<'a> {
     unanswered: bool,
     /// The client's `timeout_ms`, when running out of it is what ended the request.
     elapsed: Option<DeadlineElapsed>,
+    /// What the queue service refused the request with, when it answered with a code.
+    answer: Option<SqsAnswer>,
 }
 
 impl<'a> FailedRequest<'a> {
@@ -355,7 +360,7 @@ impl<'a> FailedRequest<'a> {
         elapsed: Option<DeadlineElapsed>,
     ) -> Self
     where
-        E: Error + 'static,
+        E: Error + ProvideErrorMetadata + 'static,
         R: Debug + 'static,
     {
         let unanswered = matches!(
@@ -367,12 +372,19 @@ impl<'a> FailedRequest<'a> {
             error,
             unanswered,
             elapsed,
+            answer: SqsAnswer::of_request(request, error),
         }
     }
 
     /// The failed lookup of the endpoint host, when resolving it is what failed the request.
     pub(crate) fn lookup_failure(&self) -> Option<&'a DnsLookupError> {
         DnsLookupError::find_in(self.error)
+    }
+
+    /// What the queue service refused the request with, absent where no answer named a code, such
+    /// as a request no response answered.
+    pub(crate) fn answer(&self) -> Option<&SqsAnswer> {
+        self.answer.as_ref()
     }
 
     /// The failure described for an operator.
@@ -400,8 +412,9 @@ impl<'a> FailedRequest<'a> {
     }
 
     /// A report of `context` for this failure, whose message leads with the request. A failed
-    /// lookup of the endpoint host, and a `timeout_ms` the request ran out of, stay the report's
-    /// typed cause, and its message names the host or the deadline.
+    /// lookup of the endpoint host, a `timeout_ms` the request ran out of, and the service's answer
+    /// stay the report's typed cause, and its message names the host, the deadline or the
+    /// service's code. The answer's code also stays beside it as `error.external_code`.
     pub(crate) fn report<C: Context>(&self, context: C) -> Report<C> {
         let operation = self.request.failure();
         if let Some(lookup) = self.lookup_failure() {
@@ -413,6 +426,9 @@ impl<'a> FailedRequest<'a> {
             return Report::new(elapsed)
                 .change_context(context)
                 .attach_printable(format!("{operation}: {elapsed}"));
+        }
+        if let Some(answer) = &self.answer {
+            return answer.report(context);
         }
         Report::new(context).attach_printable(format!("{operation}: {}", self.description()))
     }

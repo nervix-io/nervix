@@ -426,8 +426,10 @@ current connection, retry and deadline limits.
   each of its case-preserving dot-separated levels before starting the emitter. The emitter
   verifies the table before writing. `DESCRIBE EMITTER` reports a missing namespace or table,
   incompatible location or schema, and refused catalog or storage credentials as
-  `misconfigured`. Read `Emitters` → `Iceberg retries` for how it reports outages and commit
-  conflicts. Move an emitter to another namespace with
+  `misconfigured`. Read `Emitters` → `Iceberg answers and outcomes` for the outcome of every
+  catalog and object-store answer, and `Iceberg retries` for how it retries. An Azure `LOCATION`
+  without its container or storage service, or a client TLS file the emitter cannot read, stops
+  it at open until the emitter is replaced. Move an emitter to another namespace with
   `SET NAMESPACE '...', SET LOCATION '...'` in one `ALTER`, naming that table's `LOCATION`, or with
   `SET TO` restating its complete destination. A
   `DATETIME`, at the top level or inside a `VEC` or `ARRAY`, is written at the containing

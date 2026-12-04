@@ -990,16 +990,21 @@ lookup failure. A lookup failure reaches the connector as a cause of the driver'
 where the connector finds the typed `DnsLookupError` and keeps it as the context beneath its
 existing failure: a ClickHouse publish failure, an SQS emitter start or publish failure, and an SQS
 ingestor resume, read or acknowledgement failure. The report's message names the host and the lookup
-failure. An SQS ingestor plan builds its client from configuration and TLS material alone; each
-instance looks its queue up when it first resumes and keeps the queue's URL. A failure there, a
-lookup failure included, is a resume failure, which the host shows as the ingestor's transient error
-and retries on the ingestor's retry policy. A queue the service does not have is the typed
-`SqsQueueIngestorError::MissingQueue`, which names it, whether the service answers with AWS's
-query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or, as ElasticMQ does, only with the
-JSON protocol's error type `QueueDoesNotExist`. Any other failure to reach the service, including a
-certificate that does not name the configured host, is described by every cause of the driver's
-connection error, which describes the connection and never a record; a service's own response keeps
-its existing description. None of these failures rejects a record or acknowledges input. Both
+failure. An SQS ingestor plan builds its client from configuration and TLS material alone. Each ingestor
+and emitter instance looks its queue up as the [verification](#verification-of-provisioned-entities)
+the host runs once it has resumed, and keeps the queue's URL. A lookup that cannot decide whether
+the queue exists, a lookup failure included, is the contract's `EntityVerificationError::Unavailable`,
+which the host shows as the instance's transient error and retries on its retry policy. A queue the
+service does not have is `EntityVerificationError::Missing`, which names it, whether the service
+answers with AWS's query-compatible code `AWS.SimpleQueueService.NonExistentQueue` or, as ElasticMQ
+does, only with the JSON protocol's error type `QueueDoesNotExist`; a lookup the service denies is
+`EntityVerificationError::Refused`, and the host shows either as a misconfiguration. Any other
+failure to reach the service, including a certificate that does not name the configured host, is
+described by every cause of the driver's connection error, which describes the connection and never
+a record. An answer of the service itself is the typed `SqsAnswer`, which names the request and the
+service's code, such as `SQS ReceiveMessage failed: the queue service answered AccessDenied`, and
+never the service's message, which can repeat what the request carried. None of these failures
+rejects a record or acknowledges input. Both
 directions keep the SDK's own retries disabled, so the SDK makes each request once. The host owns
 retry scheduling for resume, read, acknowledgement and publish failures. A request that runs out of
 `timeout_ms` keeps the contract's `DeadlineElapsed` as its innermost cause, naming the request and the key.
@@ -1530,11 +1535,14 @@ declaration scenarios qualify these facts together.
 The SQS ingestor and emitter open from plans containing the queue name and the rendered client
 configuration. The emitter's plan also carries the send shape. At open, each instance builds its
 own SDK client through the shared builder, using the node resolver from its host handle. The first
-request to SQS is the queue lookup at resume. The instance must resolve the existing queue's URL
-before it can receive or send messages, and it keeps that URL once the lookup succeeds. If the
-service is unreachable, the host retries on the entity's policy using the same instance. An
-ordinary publish failure keeps the emitter's client and resolved URL. See
-[DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) for the connection and deadline contract.
+request to SQS is the queue lookup, the host's verification after the instance's first resume. The
+instance must resolve the existing queue's URL before it can receive or send messages, and it keeps
+that URL once the lookup succeeds. If the service is unreachable, the host retries on the entity's
+policy using the same instance. A failed request keeps the instance's client and resolved URL,
+except one the service answers with a queue it does not have: the instance then looks its queue up
+again before it receives or sends anything more, and settles the messages it already received
+through the URL they arrived on. See [DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) for
+the connection and deadline contract.
 
 The host owns intake and retry scheduling. On emission it evaluates the planned `FIFO GROUP`,
 message attributes and envelope values and passes them with the record. The emitter validates
@@ -4348,8 +4356,9 @@ scheduled, so a capped hint reads shorter there.
   The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
   store's permission, signing credential or configuration failure as misconfiguration. The
   OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
-  with the response diagnostics still attached. A commit conflict, an unavailable store and a
-  store that reaches its deadline use the transient class. The emitter keeps the typed driver
+  with the response diagnostics still attached. A commit conflict, an unavailable store, a store
+  that reaches its deadline and every answer the declaration does not name use the transient
+  class. The emitter keeps the typed driver
   cause beneath its report and leaves the retry schedule to the host. A commit failure applies
   to the staged work it covers. It has no per-record rejection.
 
@@ -4410,12 +4419,14 @@ scheduled, so a capped hint reads shorter there.
   The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
   because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`
   with no protocol maximum and no batch transformation, `VALUES` as its body, no headers,
-  envelope, `PROPERTIES`, events or external code, one buffer, the rows staged on disk until a
-  commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what fills it, and three
-  waits: catalog requests, which nothing bounds, and the object store's metadata operations and its
-  reads, writes, lists, copies and deletes, which the storage client's `timeout_ms` bounds, 60 and
-  10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg) defines the public
-  behavior and the external commit and duplicate limits.
+  envelope, `PROPERTIES` or events, an external code, which is the catalog's HTTP status, an OAuth
+  error code of the catalog's token endpoint or the name the catalog library, the object store or
+  its request signer gives a failure, with the outcome it declares for each, one buffer, the rows
+  staged on disk until a commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what
+  fills it, and three waits: catalog requests, which nothing bounds, and the object store's
+  metadata operations and its reads, writes, lists, copies and deletes, which the storage client's
+  `timeout_ms` bounds, 60 and 10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg)
+  defines the public behavior and the external commit and duplicate limits.
 - **RabbitMQ.** `RABBITMQ QUEUE` is an ingestor and an emitter, and `RABBITMQ EXCHANGE` an emitter,
   in one crate. The three share no connection. They share the owner that opens every connection of a
   client, which [DNS for RabbitMQ](#dns-for-rabbitmq) describes, and the owner that reads the
@@ -5074,8 +5085,11 @@ a SQLSTATE or a Prometheus `errorType`, a class of named codes that every code b
 belongs to, such as SQLSTATE class `23`, which a code the entity declares on its own row precedes,
 the name an entity gives a failure that carries no code, such as a WebSocket client's
 `TLS failure`, or identified text where a driver provides only text, as AMQP does for a message
-above RabbitMQ's `max_message_size`. The capability matrix projects these
-mappings as `External outcomes`. The connector classifies the answer where it still has the
+above RabbitMQ's `max_message_size`. A row may also name a code together with identified text,
+matched in any letter case, where one code covers refusals that only the answer's text tells
+apart, as SQS's `InvalidParameterValue` names a message's body, attributes or group; a row naming
+the code alone, or its class, covers every answer of that code whatever its text. The capability
+matrix projects these mappings as `External outcomes`. The connector classifies the answer where it still has the
 transport type. Runtime scheduling, inspection and metrics consume that typed classification.
 
 An entity whose transport carries no answer at all declares `ExternalAnswers::None` as its
@@ -5100,10 +5114,12 @@ its configured name. When it refuses the lookup itself, such as for a user witho
 typed cause names the entity the same way and says that access to it was refused. A check that
 finds the entity but cannot use its setup reports the incompatibility and keeps its cause. The
 host reports these cases as misconfiguration in `DESCRIBE` and waits the retry policy's maximum
-delay. An outage during
-lookup leaves the entity's existence unknown and uses the transient retry schedule. `DESCRIBE`
-shows a refused or undecided lookup with the cause beneath it. The same instance retries until the
-lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.
+delay. An outage during lookup leaves the entity's existence unknown and uses the transient retry
+schedule. `DESCRIBE` shows a refused, incompatible or undecided lookup with the cause beneath it. A
+lookup that keeps no typed cause beneath it, such as an SQS request whose TLS handshake failed,
+shows the description its connector attached to it instead, every cause of the driver's connection
+error. The same instance retries until the lookup can succeed. An emitter's `GIVE UP AFTER` still
+applies to the work it holds.
 
 An ingestor or an emitter whose `resume` is itself the lookup performs no separate one, and keeps
 the same typed cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer
