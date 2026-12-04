@@ -37,7 +37,7 @@ use rkyv::{
 
 use super::{
     PoolClass, RelayAdmissionStatus, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RelayPayloadKind, TransportError,
+    RelayPayloadRoute, TransportError,
 };
 
 #[cfg_attr(
@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x74, 0xa3, 0x9c, 0x4d, 0x49, 0xe1, 0xf2, 0xe6, 0xb9, 0x9a, 0x45, 0xa6, 0xcb, 0x4c, 0xce, 0x2d,
-    0xce, 0xb6, 0x5f, 0xf5, 0x00, 0xd2, 0x70, 0x70, 0xdb, 0x0c, 0x46, 0x20, 0x21, 0x05, 0xfc, 0x01,
+    0x41, 0x98, 0xe2, 0xb8, 0x28, 0xb1, 0xf1, 0xd6, 0xe7, 0x57, 0x61, 0x3e, 0x18, 0x41, 0xf3, 0xac,
+    0x55, 0xd7, 0xcc, 0xf0, 0x6e, 0x4f, 0x2d, 0x18, 0xb1, 0x46, 0x64, 0x88, 0xce, 0xd5, 0x3c, 0x33,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -191,7 +191,7 @@ impl<T> Decoded<T> {
 pub(crate) struct RelayMetadata {
     pub(crate) ack_timing: nervix_models::RemoteAckTiming,
     pub(crate) decoded_bytes: u64,
-    pub(crate) kind: RelayPayloadKind,
+    pub(crate) route: RelayPayloadRoute,
     pub(crate) domain: nervix_models::DomainName,
     pub(crate) relay: nervix_models::RelayName,
     pub(crate) unit: nervix_models::Unit,
@@ -206,7 +206,7 @@ impl RelayMetadata {
         Self {
             ack_timing: payload.ack_timing,
             decoded_bytes: payload.decoded_bytes,
-            kind: payload.kind,
+            route: payload.route,
             domain: payload.domain.clone(),
             relay: payload.relay.clone(),
             unit: payload.unit,
@@ -226,7 +226,7 @@ impl RelayMetadata {
             ack_timing: self.ack_timing,
             decoded_bytes: self.decoded_bytes,
             delivery,
-            kind: self.kind,
+            route: self.route,
             domain: self.domain,
             relay: self.relay,
             unit: self.unit,

@@ -2514,7 +2514,7 @@ async fn run_processor_branch_task(
                         events.record();
                         runtime_handle.inner.fault_injection
                             .run_accepted_processor_input(
-                                branch.owner.node.in_domain(&domain),
+                                &branch.owner.node.in_domain(&domain),
                                 branch.execute_processor_input(&processor, &relay, batch),
                             )
                             .await;

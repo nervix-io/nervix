@@ -2530,6 +2530,13 @@ scenarios = [
 
 [[capability]]
 capability = "error.external_code"
+entity = "ICEBERG TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/iceberg_emission.feature", scenario = "Iceberg emitter distinguishes refused catalog access from a catalog outage" },
+]
+
+[[capability]]
+capability = "error.external_code"
 entity = "KAFKA TOPIC EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/kafka_emission.feature", scenario = "A record the Kafka broker refuses reaches the error arms with the broker's error name and the rest are written" },
@@ -2633,4 +2640,5 @@ capability = "error.external_code"
 entity = "SQS QUEUE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/sqs_emission.feature", scenario = "An SQS emitter whose queue is deleted gives up its row with the queue service's error code" },
+  { feature = "tests/features/runtime/sqs_emission.feature", scenario = "The queue service's refusal of one message rejects its row identically under SEND SINGLE and SEND BATCH" },
 ]

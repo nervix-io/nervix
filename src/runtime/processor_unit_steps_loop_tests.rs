@@ -90,7 +90,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     )
     .await;
 
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -218,7 +218,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     let processor = fixture.start_in_transition(&runtime, &domain, &input);
     until_inspected(&processor, &[alpha.clone(), beta.clone()]).await;
 
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -287,7 +287,7 @@ async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads
     )
     .await;
 
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -339,7 +339,7 @@ async fn an_expiry_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let processor =
         fixture.start_scanning_every(&runtime, &domain, &input, Duration::from_millis(50));
     processor.restored_lifecycle().await;

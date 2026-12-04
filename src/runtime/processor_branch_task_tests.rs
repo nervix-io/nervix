@@ -221,7 +221,7 @@ async fn waiting_branch_task_for_test(
 #[nervix_primitives::test]
 async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -263,7 +263,7 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
 async fn accepted_work_stop_bounds_a_full_command_queue_while_the_branch_waits() {
     let grace = Duration::from_secs(2);
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -326,7 +326,7 @@ mod accepted_work_shuttle {
                 for end in [End::StopGrace, End::TtlEviction, End::MaxBranchesEviction] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
-                    let filled = FilledCpuClass::fill_with_bulk_charge(
+                    let filled = FilledCpuPlace::fill_with_bulk_charge(
                         &executor,
                         nervix_execution::CpuClass::Data,
                     )

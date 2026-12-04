@@ -15,10 +15,11 @@ JIT-compiled code, not a sandbox for third-party programs.
 See [Choosing An Extension Tier](filter-map-functions.md#choosing-an-extension-tier) before choosing
 between builtins, Roto UDFs, and WASM processors.
 
-Roto execution is synchronous. Nervix therefore runs every UDF-bearing expression on the node's
-extension workers, including small Arrow batches and UDFs used while constructing branch keys, so
+Roto execution is synchronous. Nervix therefore runs every UDF-bearing expression behind the node's
+data-path semaphore, including small Arrow batches and UDFs used while constructing branch keys, so
 native UDF work never occupies an asynchronous runtime worker or the data workers that relay bodies
-are encoded and decoded on.
+are encoded and decoded on. Each execution holds one data-path permit on a blocking thread while it
+runs.
 
 The Roto language itself — syntax, types, functions, and `test` blocks — is covered by the
 generated [Roto Language Reference](roto-language-reference.md), downloaded from upstream at the
@@ -161,18 +162,20 @@ runs the call. Each node judges the calls it runs by its own value, which `DESCR
 as `udf-watchdog=` in that node's capability claim; changing it requires restarting the node.
 
 The watchdog detects an overrun after native code returns; Roto provides no in-process
-preemption. A non-terminating UDF occupies one extension worker permanently. The watchdog converts
-a late completion into a whole-batch error, but it cannot reclaim a worker from native code that
-never returns. A node whose extension workers are all held holds further UDF-bearing executions
-back, waiting for a worker as every job does; the node's relay, control and bulk work keeps its own
-workers throughout.
+preemption. A non-terminating UDF holds one data-path permit, and the blocking thread it runs on,
+permanently. The watchdog converts a late completion into a whole-batch error, but it cannot
+reclaim a permit from native code that never returns. A node whose data-path permits are all held
+holds further UDF-bearing executions back, waiting for a permit as every job does, and so are its
+JAQ transformations, model runs and WASM state renders, which share the semaphore; the node's
+relay, control and bulk work keeps its own workers throughout, and password work keeps its own
+semaphore, so operators can still log in.
 
 Treat trusted authorship, code review, and passing Roto `test` blocks as admission policy. The
-extension class runs one job per available CPU but one, shared with JAQ transformations and
-inferencer model runs, and is not
-a Plexus setting. Limit concurrent UDF-bearing paths or isolate them onto separate Nervix processes
-when one workload could hold every extension worker. See
-[Capacity Planning For Parametrized Graphs](capacity-planning.md).
+data-path semaphore has one permit for each CPU by default, set by the node capability
+`--execution-data-path-permits`, shares those permits with JAQ transformations, inferencer model
+runs and WASM state renders, and is not a Plexus setting. Limit concurrent UDF-bearing paths or
+isolate them onto separate Nervix processes when one workload could hold every data-path permit.
+See [Capacity Planning For Parametrized Graphs](capacity-planning.md).
 
 Non-terminating or third-party code must stay on the isolated WASM processor path.
 

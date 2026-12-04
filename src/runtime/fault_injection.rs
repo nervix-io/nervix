@@ -28,7 +28,7 @@ use crate::ConfiguredFaultInjection;
 impl ConfiguredFaultInjection {
     pub(in crate::runtime) fn run_accepted_processor_input<F: std::future::Future>(
         &self,
-        _processor: DomainNodeRef,
+        _processor: &DomainNodeRef,
         future: F,
     ) -> F {
         future

@@ -1460,6 +1460,7 @@ impl From<&ProcessorStatePageError> for StateInspectionRejection {
             ProcessorStatePageError::Unrestored
             | ProcessorStatePageError::Admission
             | ProcessorStatePageError::Columns => Self::NotReady,
+            ProcessorStatePageError::TooLarge => Self::ReplyTooLarge,
         }
     }
 }

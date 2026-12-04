@@ -1,10 +1,21 @@
-//! Iceberg object storage with the node's HTTP resolver.
+//! The object storage an Iceberg table's file I/O goes through, over the node's resolver.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The OpenDAL operators used by Iceberg data and credential requests.
-//! - **Depends on.** Iceberg's storage contract, OpenDAL, and the node DNS resolver.
-//! - **Must not know.** Runtime tasks, branches, schedules, or registry state.
+//! - **Owns.** The storage factory the table's file I/O builds its storage with: one OpenDAL
+//!   operator for the S3, GCS or Azure backend the storage client selects, configured from the
+//!   table's storage properties, which sends every object request, and every credential request
+//!   of its signer, through the emitter's own HTTP client within the storage client's
+//!   `timeout_ms`. Reading each backend's storage properties, which the network-free check shares,
+//!   the path of an object URL within the emitter's storage root, which refuses one outside it, and
+//!   the refusal to serialize either the factory or its storage, which would lose the resolver.
+//! - **Depends on.** Iceberg's storage contract and property names, OpenDAL with its timeout layer
+//!   and Reqwest transport, Reqwest, Rustls's client configuration, the node's DNS resolver, the
+//!   connector contract's configured deadline, the vocabulary's storage backends, the primitives
+//!   boundary's shared pointer and cooperative budget, `async-trait`, `bytes`, `futures-util`,
+//!   `meticulous`, `url`, and `serde` with `typetag`, which Iceberg's storage factory requires.
+//! - **Must not know.** Catalogs, tables, staging, commits, acknowledgements, runtime tasks,
+//!   branches, schedules, or registry state.
 
 #![cfg_attr(
     nervix_lint,

@@ -612,6 +612,33 @@ fn creation_heads_beginning_pa_offer_the_paced_domain_and_the_parametrizer() {
 }
 
 #[test]
+fn alter_client_config_patch_parses_completes_and_round_trips() {
+    let statement =
+        "ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader', 'linger.ms' = 15 };";
+    for (prefix, expected) in [
+        ("ALTER CLIENT ", "ref:client"),
+        ("ALTER CLIENT broker ", "SET CONFIG"),
+        ("ALTER CLIENT broker SET CONFIG { ", "config_key"),
+    ] {
+        let suggestions = suggest_statement(prefix, prefix.len());
+        assert!(
+            suggestions.iter().any(|suggestion| suggestion == expected),
+            "{prefix:?} should offer {expected}, got {suggestions:?}",
+        );
+    }
+    let parsed = parse_statement(statement).assured("a named client's config patch parses");
+    let canonical = parsed
+        .to_canonical_plexus()
+        .assured("the client config patch has a canonical form");
+    let reparsed = parse_statement(&canonical).assured("the canonical patch parses");
+    assert_eq!(reparsed, parsed);
+    assert!(parse_statement("ALTER CLIENT broker SET CONFIG {};").is_err());
+    assert!(
+        parse_statement("ALTER CLIENT PRODUCER INGESTOR staged SET CONFIG { 'a' = 'b' };").is_err()
+    );
+}
+
+#[test]
 fn parses_alter_parametrizer_set_partitions_statement() {
     let parsed = parse_statement("ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;")
         .expect("parse should succeed");

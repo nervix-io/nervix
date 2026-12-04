@@ -342,6 +342,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/otel/src/otlp/__fuzz__/otlp__refusal_properties__bolero_otlp_statuses_keep_their_declared_outcome_and_external_code/corpus"
+domain_version = 1
+features = []
+id = "otel-status-outcomes"
+invariant = "Every OTLP/HTTP status from 100 to 599 and every OTLP/gRPC status code from 0 to 16 has exactly the outcome the OTEL emitters declare for it, read independently from the declaration, or the documented rule for a status they name nowhere, transient for an HTTP server error and a misconfiguration otherwise; its external code reads back as the number the transport carries, and only HTTP 413 says that a request is larger than the receiver takes."
+manifest = "Cargo.toml"
+max_input_bytes = 3
+package = "nervix-connector-otel"
+random_iterations = 256
+source = "crates/connectors/otel/src/otlp/refusal_properties.rs"
+test = "otlp::refusal_properties::bolero_otlp_statuses_keep_their_declared_outcome_and_external_code"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/otel/src/otlp/__fuzz__/otlp__refusal_properties__bolero_a_divided_export_request_keeps_each_record_with_its_resource_and_scope/corpus"
+domain_version = 1
+features = []
+id = "otel-request-division"
+invariant = "A logs, traces or metrics Export request of two to eight records under one resource and one scope, which a receiver refused as a whole, divides into one part for each record in order, each part exactly the bytes of the Export request that carries that record alone with the same resource, scope and metric, observed and record timestamps included."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-otel"
+random_iterations = 256
+source = "crates/connectors/otel/src/otlp/refusal_properties.rs"
+test = "otlp::refusal_properties::bolero_a_divided_export_request_keeps_each_record_with_its_resource_and_scope"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/models/src/connector/header_pairs/__fuzz__/connector__header_pairs__tests__bolero_percent_encoded_headers_decode_to_complete_pairs/corpus"
 domain_version = 1
 features = []
@@ -763,7 +793,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 98
+domain_version = 99
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms included, reparses through the client and server grammars to the complete statement."
@@ -823,7 +853,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 97
+domain_version = 98
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -838,7 +868,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 96
+domain_version = 97
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -853,7 +883,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 95
+domain_version = 96
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -1468,10 +1498,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/entity_drop/__fuzz__/entity_drop__wire_properties__bolero_entity_drop_report_round_trip/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "entity-drop-report-wire"
-invariant = "A drop report's requests with zero, full-width and generated start and end revisions and every report answer, pending, unknown, empty and with discarded work of every kind for entities of several kinds at generated and full-width counts, including every refusal, retain complete values through the declared class's production wire codec."
+invariant = "A drop report's requests with zero, full-width and generated start and end revisions and every report answer, pending, unknown, empty and with scalar discard counts and relay message spans, including every refusal, retain complete values through the declared class's production wire codec."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -2923,7 +2953,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 116
+domain_version = 117
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their branch partition epochs and the record of each of its units, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -2938,7 +2968,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 116
+domain_version = 117
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -2953,7 +2983,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 117
+domain_version = 118
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -2968,7 +2998,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 99
+domain_version = 100
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -3177,6 +3207,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/__fuzz__/runtime__window_processor__tests__bolero_window_results_match_a_sliding_pair_with_failed_calculations/corpus"
+domain_version = 1
+features = []
+id = "runtime-window-result-failures"
+invariant = "A width-two, step-one window retains the last admitted reading after each emission and matches independent pair sums and integer division across failed and successful results. A zero divisor fails even for optional output, and a sum of only missing readings yields a null."
+manifest = "Cargo.toml"
+max_input_bytes = 32
+package = "nervix-server"
+random_iterations = 128
+source = "src/runtime/window_processor.rs"
+test = "runtime::window_processor::tests::bolero_window_results_match_a_sliding_pair_with_failed_calculations"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/window_accumulator/__fuzz__/runtime__window_accumulator__collection_properties__bolero_collected_windows_match_admit_step_restore_sequences/corpus"
 domain_version = 2
 features = ["testing"]
@@ -3373,7 +3418,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__remote_dispatch__properties__bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "remote-relay-rows"
 invariant = "A relay batch a node routes to a consumer on another node decodes on the receiver into the same rows of the relay's exact schema with floats by their bits, the same branch or its absence with key values to the bit and its partition seed, every row's watermarks and one registration per row, under the payload's unit, which owns the decoded key."
@@ -3388,7 +3433,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__remote_dispatch__properties__bolero_routed_payloads_whose_parts_disagree_are_refused_with_their_defect/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "remote-relay-rows-malformed"
 invariant = "A routed payload with a foreign body, a watermark or registration count that differs from its rows, or a branch key with no field, an invalid field name, a datetime that is not RFC 3339 text or a non-finite float is refused with that defect, checked body first, then counts, then key, before its rows form a batch."
@@ -3403,10 +3448,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wire__properties__bolero_relay_messages_reach_the_receiver_whole/corpus"
-domain_version = 37
+domain_version = 38
 features = []
 id = "relay-wire-messages"
-invariant = "Every relay grant request with its captured coherent acknowledgement timing group, delivery position, body length, branch key fields to the bit, row watermarks, registrations and admission, the payload the receiver rebuilds from it, and every grant reply, its typed refusals included, admission exchange, acknowledgement resolution, connection hello with its prerequisite record and accepted or refused connection answer round trip through the bounded codec, and nothing stays charged."
+invariant = "Every relay grant request with its captured coherent acknowledgement timing group, delivery position, original message position for routed batches, body length, branch key fields to the bit, row watermarks, registrations and admission, the payload the receiver rebuilds from it, and every grant reply, its typed refusals included, admission exchange, acknowledgement resolution, connection hello with its prerequisite record and accepted or refused connection answer round trip through the bounded codec, and nothing stays charged."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-interconnect"
@@ -3448,7 +3493,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wire__properties__bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message/corpus"
-domain_version = 37
+domain_version = 38
 features = []
 id = "relay-wire-messages-malformed"
 invariant = "Truncated, bit-flipped or overwritten encodings of every relay message, and arbitrary bytes, fail with the codec's typed decode failure within the depth bound, or decode to a message that encodes and decodes back to itself, and either way leave no charge and no allocation of the decoder behind."
@@ -4182,6 +4227,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_sqs_queue_plans/corpus"
+domain_version = 1
+features = []
+id = "sqs-queue-plans"
+invariant = "The ingestor and emitter get the exact queue name and every rendered client entry in its original order. The emitter keeps both supported request shapes."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/plan_properties.rs"
+test = "runtime::emitter_connectors::plan_properties::bolero_sqs_queue_plans"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__plan_properties__bolero_iceberg_commit_plan/corpus"
 domain_version = 1
 features = []
@@ -4482,6 +4542,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/sqs/src/queue/__fuzz__/queue__answer__tests__bolero_sqs_answers_keep_their_code_and_get_the_outcome_both_entities_declare_for_them/corpus"
+domain_version = 1
+features = []
+id = "sqs-service-answers"
+invariant = "Every error the queue service refuses a request or one batch entry with keeps its code and gets exactly the outcome the SQS emitter's and ingestor's declared tables give it, by its code and, where a declaration names one, a fragment of its message in any letter case: transient where the service names its own fault or no declaration names it, and never printing the service's message."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-sqs"
+random_iterations = 256
+source = "crates/connectors/sqs/src/queue/answer_tests.rs"
+test = "queue::answer::tests::bolero_sqs_answers_keep_their_code_and_get_the_outcome_both_entities_declare_for_them"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/iceberg/src/table/__fuzz__/table__outcomes__tests__bolero_iceberg_commit_causes_keep_their_declared_outcomes/corpus"
+domain_version = 1
+features = []
+id = "iceberg-declared-outcomes"
+invariant = "Each typed Iceberg catalog or OpenDAL storage commit failure keeps its original cause and external code, and reports its declared misconfiguration or transient outcome regardless of diagnostic text."
+manifest = "Cargo.toml"
+max_input_bytes = 96
+package = "nervix-connector-iceberg"
+random_iterations = 256
+source = "crates/connectors/iceberg/src/table/outcomes.rs"
+test = "table::outcomes::tests::bolero_iceberg_commit_causes_keep_their_declared_outcomes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/iceberg/src/table/__fuzz__/table__tests__bolero_nested_iceberg_datetimes_are_narrowed_at_every_depth/corpus"
 domain_version = 1
 features = []
@@ -4666,13 +4756,43 @@ corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_mea
 domain_version = 1
 features = []
 id = "postgres-insert-measures"
-invariant = "An insert of any run of a write's generated text columns, NULLs, quotes and multi-byte characters included, measures exactly its statement text and the text arrays the driver encodes for that run, and never less than the Bind message carrying those arrays."
+invariant = "An insert of any run of a write's generated text columns, NULLs, quotes and multi-byte characters included, measures exactly its statement text, the table, column names and column types its check binds, and the text arrays the driver encodes for that run, and never less than the Bind message carrying those parameters and arrays."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-postgres"
 random_iterations = 256
-source = "crates/connectors/postgres/src/table/mod.rs"
+source = "crates/connectors/postgres/src/table/tests.rs"
 test = "table::tests::bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_every_sqlstate_reaches_its_declared_outcome_through_a_failed_insert/corpus"
+domain_version = 1
+features = []
+id = "postgres-sqlstate-outcomes"
+invariant = "Every code the Postgres emitter's SQLSTATE table names, a code of each declared class built from any three characters and any other five-character code reach the outcome the table's first matching row declares, transient where none does, through the emitter's handling of a failed insert: only a refused row is isolated, only a refused setup fails the write as a misconfiguration, the write keeps the SQLSTATE as its external code, and no row of the table is hidden behind an earlier one."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-postgres"
+random_iterations = 256
+source = "crates/connectors/postgres/src/table/tests.rs"
+test = "table::tests::bolero_every_sqlstate_reaches_its_declared_outcome_through_a_failed_insert"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/mongodb/src/collection/__fuzz__/collection__tests__bolero_mongodb_command_codes_keep_their_declared_outcomes/corpus"
+domain_version = 1
+features = []
+id = "mongodb-command-outcomes"
+invariant = "All declared MongoDB codes and arbitrary signed driver codes reach the expected declared outcome through a failed insert. The command settles no document, preserves its code, exposes no driver response text, and invalidates collection verification only for NamespaceNotFound."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-connector-mongodb"
+random_iterations = 256
+source = "crates/connectors/mongodb/src/collection/mod.rs"
+test = "collection::tests::bolero_mongodb_command_codes_keep_their_declared_outcomes"
 test_target = "lib"
 
 [[target]]
@@ -4842,6 +4962,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/kafka/src/topic/__fuzz__/topic__ingestor__tests__bolero_written_kafka_headers_read_back_in_exact_order/corpus"
+domain_version = 1
+features = []
+id = "kafka-record-headers"
+invariant = "Every bounded list of supported Kafka record header names and UTF-8 values reads back from the production writer and reader in exact order, preserving each repeated name, spelling, value and empty string."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-kafka"
+random_iterations = 256
+source = "crates/connectors/kafka/src/topic/ingestor.rs"
+test = "topic::ingestor::tests::bolero_written_kafka_headers_read_back_in_exact_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__ingestor__metadata_tests__bolero_pulsar_message_metadata_preserves_every_field/corpus"
 domain_version = 2
 features = []
@@ -4917,6 +5052,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/application/__fuzz__/application__mqtt_session_retirement__properties__bolero_mqtt_session_retirement_payments_round_trip/corpus"
+domain_version = 1
+features = []
+id = "mqtt-session-retirement-payments"
+invariant = "A current request to record an MQTT session retirement payment, with its domain, ingestor instance unit and record generation, and every answer to it, the commit and each refusal, survive the production command codec unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 256
+source = "src/application/mqtt_session_retirement_properties.rs"
+test = "application::mqtt_session_retirement::properties::bolero_mqtt_session_retirement_payments_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/application/__fuzz__/application__describe_output__properties__bolero_ingestor_describe_reports_round_trip/corpus"
 domain_version = 34
 features = []
@@ -4951,7 +5101,7 @@ corpus = "src/runtime/__fuzz__/runtime__endpoint_acknowledgement__tests__bolero_
 domain_version = 4
 features = []
 id = "endpoint-acknowledgement-body"
-invariant = "The one-way endpoint reply projection encodes exactly the complete existing client outcome class and cause object for every outcome a request can reach, with fixed labels, bounded bytes and no payload or diagnostics; local refusal and downstream rejection share the same cause, a full window, a full pause buffer and unavailable extension workers share busy, and expiry or intake loss before replay shares suspended."
+invariant = "The one-way endpoint reply projection encodes exactly the complete existing client outcome class and cause object for every outcome a request can reach, with fixed labels, bounded bytes and no payload or diagnostics; local refusal and downstream rejection share the same cause, a full window, a full pause buffer and an unfolding the node refuses share busy, and expiry or intake loss before replay shares suspended."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"
@@ -5098,10 +5248,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/cli/__fuzz__/application__cli__properties__bolero_node_settings_survive_their_command_line/corpus"
-domain_version = 35
+domain_version = 36
 features = []
 id = "node-settings-command-line"
-invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides all CPU places, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
+invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path and password permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides all CPU places, every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -5515,6 +5665,21 @@ package = "nervix-connector-kafka"
 random_iterations = 128
 source = "crates/connectors/kafka/src/topic/destination_properties.rs"
 test = "topic::destination_properties::bolero_explicit_partitions_match_the_wide_modulo_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/kafka/src/topic/__fuzz__/topic__outcome_properties__bolero_kafka_driver_codes_keep_their_declared_outcomes/corpus"
+domain_version = 1
+features = []
+id = "kafka-driver-outcomes"
+invariant = "A typed librdkafka code maps through its native name to the declared Kafka emitter and ingestor outcomes. Native failures do not claim a broker code, and undeclared replies remain transient."
+manifest = "Cargo.toml"
+max_input_bytes = 32
+package = "nervix-connector-kafka"
+random_iterations = 128
+source = "crates/connectors/kafka/src/topic/outcome_properties.rs"
+test = "topic::outcome_properties::bolero_kafka_driver_codes_keep_their_declared_outcomes"
 test_target = "lib"
 
 [[target]]

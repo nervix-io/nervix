@@ -472,9 +472,22 @@ pub enum ConnectorOutcome {
 pub enum ExternalResponseCode<'a> {
     Number(u32),
     Code(&'a str),
+    /// Every code of a class, as a declaration names it: an answered [`Code`](Self::Code) belongs
+    /// to the class it begins with, the way the first two characters of a SQLSTATE name its class.
+    /// A driver answers with one code, never with a class.
+    Class(&'a str),
     /// A driver's text when it supplies no typed response code. A declaration names a fragment
     /// to look for in that text.
     Text(&'a str),
+    /// A named code with the text the answer carries beside it, for a code that covers several
+    /// refusals only that text tells apart. A declaration names the code and a fragment to look
+    /// for in the text, in any letter case. A declared [`Code`](Self::Code) classifies every
+    /// answer of its code, and a declared [`Class`](Self::Class) every answer whose code it begins,
+    /// whatever text the answer carries.
+    CodeWithText {
+        code: &'a str,
+        text: &'a str,
+    },
 }
 
 impl Display for ExternalResponseCode<'_> {
@@ -482,7 +495,11 @@ impl Display for ExternalResponseCode<'_> {
         match self {
             Self::Number(number) => Display::fmt(number, formatter),
             Self::Code(code) => formatter.write_str(code),
+            Self::Class(class) => write!(formatter, "class {class}"),
             Self::Text(text) => write!(formatter, "text containing {text}"),
+            Self::CodeWithText { code, text } => {
+                write!(formatter, "{code} with text containing {text}")
+            }
         }
     }
 }
@@ -496,7 +513,12 @@ pub struct ExternalOutcomeDeclaration {
 
 impl ExternalOutcomeDeclaration {
     /// Returns the first outcome `declared` gives the driver's answer. Named and numeric codes
-    /// compare exactly. A text-only driver matches a declared fragment within its answer.
+    /// compare exactly, and a named code also matches a declared class it begins with, so a
+    /// declaration names a particular code before the class it belongs to. A text-only driver
+    /// matches a declared fragment within its answer. A code with text matches a declared code
+    /// alone and a declared class its code begins with, whatever its text, and a declared code with
+    /// a fragment where the codes are equal and the answer's text holds the fragment in any letter
+    /// case.
     #[inline]
     pub fn outcome_of(
         declared: &[Self],
@@ -507,6 +529,24 @@ impl ExternalOutcomeDeclaration {
                 (ExternalResponseCode::Text(fragment), ExternalResponseCode::Text(text)) => {
                     text.contains(fragment)
                 }
+                (ExternalResponseCode::Class(class), ExternalResponseCode::Code(code)) => {
+                    code.starts_with(class)
+                }
+                (
+                    ExternalResponseCode::Code(declared),
+                    ExternalResponseCode::CodeWithText { code, .. },
+                ) => declared == code,
+                (
+                    ExternalResponseCode::Class(class),
+                    ExternalResponseCode::CodeWithText { code, .. },
+                ) => code.starts_with(class),
+                (
+                    ExternalResponseCode::CodeWithText {
+                        code: declared,
+                        text: fragment,
+                    },
+                    ExternalResponseCode::CodeWithText { code, text },
+                ) => declared == code && Self::holds_in_any_case(text, fragment),
                 (declared, actual) => declared == actual,
             };
             if matches {
@@ -514,6 +554,19 @@ impl ExternalOutcomeDeclaration {
             }
         }
         None
+    }
+
+    /// Whether `text` holds `fragment`, whatever the ASCII letter case of either.
+    fn holds_in_any_case(text: &str, fragment: &str) -> bool {
+        if fragment.is_empty() {
+            return true;
+        }
+        for window in text.as_bytes().windows(fragment.len()) {
+            if window.eq_ignore_ascii_case(fragment.as_bytes()) {
+                return true;
+            }
+        }
+        false
     }
 }
 

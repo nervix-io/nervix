@@ -1,13 +1,11 @@
-//! The one client an SQS client's ingestors and emitters reach the service through, and what a
-//! request that failed on the way reports.
+//! Shared construction of the SDK clients used by SQS queue ingestors and emitters.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Reading the keys an SQS client declares into the one SDK client both directions
-//!   build: its endpoint, region and static credentials, the `timeout_ms` that bounds each request,
-//!   the TLS trust of its connections, and the node resolver each new connection resolves the
-//!   endpoint host through. Also checking a CA file before Smithy reads it, and the description,
-//!   and the typed lookup and deadline failures, of a request that failed.
+//! - **Owns.** Reading the declared endpoint, region, credentials, request deadline and TLS trust
+//!   into the SDK client, including checking its CA file. Installing the node resolver for new
+//!   connections and keeping the SDK's original error, lookup and deadline causes and the queue
+//!   service's answer.
 //! - **Depends on.** The node resolver, the connector contract's client keys, deadlines and TLS
 //!   failures, rustls's certificate parser, the AWS SDK's configuration loader and its Smithy HTTP
 //!   client, and the SDK's request errors.
@@ -17,10 +15,11 @@
 //!
 //! The client is the Smithy HTTP client the SDK itself builds, with the node resolver installed as
 //! its connector's `ResolveDns` hook: one connector, and so one connection pool, for each timeout
-//! setting, TLS with AWS-LC, and a new lookup for each new connection. It takes no proxy, from the
-//! environment or anywhere else, because an SQS client declares none. The SDK signs a request for
-//! the configured endpoint before the connector resolves its host, so the signature, the `Host`
-//! header and the certificate check all name that host, whichever address accepted the connection.
+//! setting, TLS with AWS-LC, and a new lookup for each new connection. Both trust modes connect
+//! directly and ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase
+//! forms. The SDK signs a request for the configured endpoint before the connector resolves its
+//! host, so the signature, the `Host` header and the certificate check all name that host,
+//! whichever address accepted the connection.
 //!
 //! # Attempts and deadlines
 //!
@@ -49,7 +48,7 @@ use aws_credential_types::Credentials;
 use aws_sdk_sqs::{
     Client as SqsClient,
     config::{Builder as SqsConfigBuilder, Region, SharedHttpClient},
-    error::SdkError,
+    error::{ProvideErrorMetadata, SdkError},
 };
 use aws_smithy_http_client::{
     Builder,
@@ -62,10 +61,15 @@ use nervix_connector::{
     client_tls_paths, optional_client_config_value, read_tls_file,
 };
 use nervix_dns::{DnsLookupError, DnsResolver};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_models::ClientConfigEntry;
 use rustls::RootCertStore;
-use rustls_pki_types::{CertificateDer, pem::PemObject as _};
+use rustls_pki_types::{
+    CertificateDer,
+    pem::{Error as PemError, PemObject as _},
+};
 use thiserror::Error;
+
+use crate::queue::{SQS, answer::SqsAnswer};
 
 /// The key that names a client's CA file.
 const TLS_CA_FILE: &str = "tls_ca_file";
@@ -115,7 +119,7 @@ impl SqsClientConfig {
             secret_access_key,
             session_token.map(ToOwned::to_owned),
             None,
-            "nervix-sqs",
+            SQS.keyword(),
         );
         Ok(Self {
             endpoint,
@@ -130,8 +134,7 @@ impl SqsClientConfig {
         config: &[ClientConfigEntry],
         key: &'static str,
     ) -> Result<String, Report<InvalidSqsClientKey>> {
-        client_config_value(config, key, ConnectorKind::Sqs)
-            .change_context(InvalidSqsClientKey { key })
+        client_config_value(config, key, SQS).change_context(InvalidSqsClientKey { key })
     }
 
     /// The client every request of this configuration travels over, whose every new connection
@@ -216,14 +219,14 @@ impl SqsServiceClient {
     }
 
     /// `error`, which ended `request`, as its report describes it.
-    pub(crate) fn failed<'a, E, R>(
+    pub(crate) fn failed<E, R>(
         &self,
         request: SqsRequest,
-        error: &'a SdkError<E, R>,
-    ) -> FailedRequest<'a>
+        error: SdkError<E, R>,
+    ) -> FailedRequest<E, R>
     where
-        E: Error + 'static,
-        R: Debug + 'static,
+        E: Error + ProvideErrorMetadata + Send + Sync + 'static,
+        R: Debug + Send + Sync + 'static,
     {
         let elapsed = match error {
             SdkError::TimeoutError(_) => self
@@ -256,21 +259,32 @@ impl SqsTrust {
         let ca_pem = read_tls_file(&ca_file, "TLS CA certificate").change_context_lazy(invalid)?;
         let mut anchors = RootCertStore::empty();
         for certificate in CertificateDer::pem_slice_iter(&ca_pem) {
-            let certificate = certificate
-                .map_err(|source| {
-                    Report::new(TlsClientConfigError::ParseCaCertificate {
+            let certificate = match certificate {
+                Ok(certificate) => certificate,
+                Err(source) => {
+                    let context = TlsClientConfigError::ParseCaCertificate {
                         path: ca_file.clone(),
-                    })
-                    .attach_printable(source.to_string())
-                })
-                .change_context_lazy(invalid)?;
+                    };
+                    // A malformed header or end marker can contain bytes from the file.
+                    let failure = match source {
+                        PemError::Base64Decode(_)
+                        | PemError::SectionTooLarge
+                        | PemError::NoItemsFound => Report::new(source).change_context(context),
+                        PemError::IllegalSectionStart { .. } => Report::new(context)
+                            .attach(source)
+                            .attach_printable("illegal PEM section start"),
+                        PemError::MissingSectionEnd { .. } => Report::new(context)
+                            .attach(source)
+                            .attach_printable("missing PEM section end marker"),
+                        _ => Report::new(context).attach(source),
+                    };
+                    return Err(failure.change_context(invalid()));
+                }
+            };
             anchors
                 .add(certificate)
-                .map_err(|source| {
-                    Report::new(TlsClientConfigError::AddCaCertificate {
-                        path: ca_file.clone(),
-                    })
-                    .attach_printable(source.to_string())
+                .change_context_lazy(|| TlsClientConfigError::AddCaCertificate {
+                    path: ca_file.clone(),
                 })
                 .change_context_lazy(invalid)?;
         }
@@ -313,7 +327,7 @@ pub(crate) enum SqsRequest {
 
 impl SqsRequest {
     /// The operation a failure's description leads with.
-    fn failure(self) -> &'static str {
+    pub(crate) fn failure(self) -> &'static str {
         match self {
             Self::QueueLookup => "SQS GetQueueUrl failed",
             Self::Receive => "SQS ReceiveMessage failed",
@@ -340,41 +354,39 @@ impl SqsRequest {
 }
 
 /// One SQS request that failed, as its report describes it.
-pub(crate) struct FailedRequest<'a> {
+pub(crate) struct FailedRequest<E, R> {
     request: SqsRequest,
-    error: &'a (dyn Error + 'static),
-    /// Whether the request failed before any response of the service arrived: connecting to it,
-    /// resolving its host included, or a timeout.
-    unanswered: bool,
+    error: SdkError<E, R>,
     /// The client's `timeout_ms`, when running out of it is what ended the request.
     elapsed: Option<DeadlineElapsed>,
+    /// What the queue service refused the request with, when it answered with a code.
+    answer: Option<SqsAnswer>,
 }
 
-impl<'a> FailedRequest<'a> {
-    fn new<E, R>(
-        request: SqsRequest,
-        error: &'a SdkError<E, R>,
-        elapsed: Option<DeadlineElapsed>,
-    ) -> Self
-    where
-        E: Error + 'static,
-        R: Debug + 'static,
-    {
-        let unanswered = matches!(
-            error,
-            SdkError::DispatchFailure(_) | SdkError::TimeoutError(_)
-        );
+impl<E, R> FailedRequest<E, R>
+where
+    E: Error + ProvideErrorMetadata + Send + Sync + 'static,
+    R: Debug + Send + Sync + 'static,
+{
+    fn new(request: SqsRequest, error: SdkError<E, R>, elapsed: Option<DeadlineElapsed>) -> Self {
+        let answer = SqsAnswer::of_request(request, &error);
         Self {
             request,
             error,
-            unanswered,
             elapsed,
+            answer,
         }
     }
 
     /// The failed lookup of the endpoint host, when resolving it is what failed the request.
-    pub(crate) fn lookup_failure(&self) -> Option<&'a DnsLookupError> {
-        DnsLookupError::find_in(self.error)
+    pub(crate) fn lookup_failure(&self) -> Option<&DnsLookupError> {
+        DnsLookupError::find_in(&self.error)
+    }
+
+    /// What the queue service refused the request with, absent where no answer named a code, such
+    /// as a request no response answered.
+    pub(crate) fn answer(&self) -> Option<&SqsAnswer> {
+        self.answer.as_ref()
     }
 
     /// The failure described for an operator.
@@ -389,7 +401,10 @@ impl<'a> FailedRequest<'a> {
     )]
     pub(crate) fn description(&self) -> String {
         let mut description = self.error.to_string();
-        if !self.unanswered {
+        if !matches!(
+            self.error,
+            SdkError::DispatchFailure(_) | SdkError::TimeoutError(_)
+        ) {
             return description;
         }
         let mut cause = self.error.source();
@@ -402,20 +417,25 @@ impl<'a> FailedRequest<'a> {
     }
 
     /// A report of `context` for this failure, whose message leads with the request. A failed
-    /// lookup of the endpoint host, and a `timeout_ms` the request ran out of, stay the report's
-    /// typed cause, and its message names the host or the deadline.
-    pub(crate) fn report<C: Context>(&self, context: C) -> Report<C> {
+    /// lookup of the endpoint host, a `timeout_ms` the request ran out of, and the service's answer
+    /// stay the report's typed cause, and its message names the host, the deadline or the
+    /// service's code. The answer's code also stays beside it as `error.external_code`. The
+    /// original SDK error remains inspectable without rendering its response or service text.
+    pub(crate) fn report<C: Context>(self, context: C) -> Report<C> {
         let operation = self.request.failure();
-        if let Some(lookup) = self.lookup_failure() {
-            return Report::new(lookup.clone())
+        let report = if let Some(lookup) = self.lookup_failure() {
+            Report::new(lookup.clone())
                 .change_context(context)
-                .attach_printable(format!("{operation}: {lookup}"));
-        }
-        if let Some(elapsed) = self.elapsed {
-            return Report::new(elapsed)
+                .attach_printable(format!("{operation}: {lookup}"))
+        } else if let Some(elapsed) = self.elapsed {
+            Report::new(elapsed)
                 .change_context(context)
-                .attach_printable(format!("{operation}: {elapsed}"));
-        }
-        Report::new(context).attach_printable(format!("{operation}: {}", self.description()))
+                .attach_printable(format!("{operation}: {elapsed}"))
+        } else if let Some(answer) = &self.answer {
+            answer.report(context)
+        } else {
+            Report::new(context).attach_printable(format!("{operation}: {}", self.description()))
+        };
+        report.attach(self.error)
     }
 }

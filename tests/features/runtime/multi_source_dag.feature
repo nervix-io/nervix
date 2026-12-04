@@ -11,6 +11,7 @@ Feature: Multi-source DAG routing
       """
     And RabbitMQ queue "dag_rabbit_{{test_id}}" exists
     And Redis channel "dag_out_{{test_id}}" is observed
+    And Kafka topic "dag_kafka_{{test_id}}" exists with 1 partitions
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification (

@@ -394,36 +394,37 @@ cannot police import paths, so it keeps only genuinely forbidden types and opera
   coordinate, and only tests of elapsed-time behavior enable the `test-util` paused clock.
 - **The bounded executor.** Work off the async workers goes through `nervix-execution` with a
   charged memory class and `Cancellation` checks between bounded units. Operators' files and
-  non-consensus database calls use the blocking runtime directly. Connector calls acquire a turn
-  on one node-wide FIFO semaphore, with no blocking thread occupied during admission. Consensus
-  owns one ordered lane, and its runtime capacity is protected alongside CPU work. Operator
-  code the node cannot bound (UDF calls, JAQ transformations, ONNX model runs) takes the extension
-  class and password hashing the credentials class. Its worker classes and memory classes are
-  backpressure on machine resources, never a reason to refuse work, requests included. A worker
-  class is a semaphore over its workers, with no queue or setting bounding how many jobs wait: every
-  job waits for a worker in FIFO order and every charge waits for room. Its owner holds back
-  whatever feeds it while it waits, lets its own limit end the wait (a statement's deadline, a
-  request's lifetime, shutdown, a new quiesce) and keeps or re-decides the work. Admission fails
-  only for an operation larger than its whole class, which no wait could hold, and once the executor
-  admits no more work, which its owner treats as its own stop; `try_reserve` and
-  `Reservation::try_grow_to` serve only an optional extra, such as a cache or a row after an
-  inspection page's first, that proceeds without its charge, and within an allowance their miss is
-  never a shortfall that runs the operation again. Nothing waits for room while it holds
-  part of the same class, since a queued charge takes every byte its class frees: an operation takes
-  its whole working set while it holds nothing, as one charge or as an allowance
-  (`Executor::within_allowance`) it draws every charge of that class from without waiting, and a
-  synchronous job that outgrows its charge gives everything back and runs again under the charge it
-  needs (`Executor::run_cpu_growing`). An operation that holds several classes takes them in one
-  order, state-read and restore metadata before bulk and before it opens a bulk stream, and charges
-  what it keeps while a later step waits for memory to the class it takes first. Loss is reserved
-  for cluster disruption ([Planned operations cost backpressure, never
+  non-consensus database calls use the blocking runtime directly. Connector calls acquire a turn on
+  one node-wide FIFO semaphore, with no blocking thread occupied during admission. Consensus owns
+  one ordered lane, and its runtime capacity is protected alongside CPU work. Operator code the node
+  cannot bound (UDF calls, JAQ transformations, ONNX model runs, WASM state renders) runs behind the
+  data-path semaphore, one permit for each CPU, and password hashing behind the password semaphore,
+  one permit; a job waits for a permit holding no thread and runs on a protected blocking thread
+  once granted one. Its worker classes, semaphores and memory classes are backpressure on machine
+  resources, never a reason to refuse work, requests included. A worker class is a semaphore over
+  its workers, with no queue or setting bounding how many jobs wait: every job waits for a worker or
+  a permit in FIFO order and every charge waits for room. Its owner holds back whatever feeds it
+  while it waits, lets its own limit end the wait (a statement's deadline, a request's lifetime,
+  shutdown, a new quiesce) and keeps or re-decides the work. Admission fails only for an operation
+  larger than its whole class, which no wait could hold, and once the executor admits no more work,
+  which its owner treats as its own stop; `try_reserve` and `Reservation::try_grow_to` serve only an
+  optional extra, such as a cache or a row after an inspection page's first, that proceeds without
+  its charge, and within an allowance their miss is never a shortfall that runs the operation again.
+  Nothing waits for room while it holds part of the same class, since a queued charge takes every
+  byte its class frees: an operation takes its whole working set while it holds nothing, as one
+  charge or as an allowance (`Executor::within_allowance`) it draws every charge of that class from
+  without waiting, and a synchronous job that outgrows its charge gives everything back and runs
+  again under the charge it needs (`Executor::run_cpu_growing`). An operation that holds several
+  classes takes them in one order, state-read and restore metadata before bulk and before it opens a
+  bulk stream, and charges what it keeps while a later step waits for memory to the class it takes
+  first. Loss is reserved for cluster disruption ([Planned operations cost backpressure, never
   data](#planned-operations-cost-backpressure-never-data)). `task::spawn_cpu` and
-  `task::spawn_blocking_on` belong to the executor's dispatch owner. It uses
-  `task::spawn_blocking` for ordinary I/O and admitted connector jobs, with the consensus lane
-  using the selected blocking primitive in modeled builds. `block_in_place` belongs to no file
-  by default. An embedded engine's own parallelism (ONNX Runtime's threads, WASM parallel
-  compilation) is pinned or disabled where the executor already owns that admission. See [Node
-  memory and CPU](#node-memory-and-cpu) for the replacement of the memory and worker classes.
+  `task::spawn_blocking_on` belong to the executor's dispatch owner. It uses `task::spawn_blocking`
+  for ordinary I/O and admitted connector jobs, with the consensus lane using the selected blocking
+  primitive in modeled builds. `block_in_place` belongs to no file by default. An embedded engine's
+  own parallelism (ONNX Runtime's threads, WASM parallel compilation) is pinned or disabled where
+  the executor already owns that admission. See [Node memory and CPU](#node-memory-and-cpu) for the
+  replacement of the memory and worker classes.
 - **Memory admission.** Work takes the memory it needs one step ahead of spending it, at an
   admission that holds nothing and waits for room until its owner's own limit ends the wait (the
   caller's deadline); only a size the class could never hold is refused, at once
@@ -1039,7 +1040,6 @@ apply throughout the transition.
 | The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
-| The `extension` and `credentials` CPU classes | [Node Memory 14](https://app.clickup.com/t/86bd821z0) |
 | The `data`, `control` and `bulk` CPU classes | [Node Memory 15](https://app.clickup.com/t/86bd821zm) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
 

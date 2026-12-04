@@ -43,7 +43,6 @@ use nervix_primitives::{
 
 use super::{
     BranchKey, ProcessorNodeCommand, RelayUnitRef, Runtime,
-    materialized_partition_moves::{RelayStateCommand, RowHolderRequest},
     partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::HolderKeyRequest,
 };
@@ -648,23 +647,7 @@ impl Runtime {
             };
             task.commands.clone()
         };
-        let (response, receiver) = nervix_primitives::sync::oneshot::channel();
-        let request = RowHolderRequest {
-            epoch: subject.epoch,
-            key,
-            step,
-            response,
-        };
-        if commands
-            .send(RelayStateCommand::PartitionKey(request))
+        self.answer_materialized_holder_step(&commands, subject, key, step)
             .await
-            .is_err()
-        {
-            return Err(RemoteOperationFailure::not_ready(entity_subject()));
-        }
-        match receiver.await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(RemoteOperationFailure::not_ready(entity_subject())),
-        }
     }
 }

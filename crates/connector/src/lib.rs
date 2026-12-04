@@ -67,6 +67,7 @@ mod pool_minimum;
 mod pooled_client;
 mod row_requests;
 mod service_url;
+mod session_retirement;
 mod tls;
 
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
@@ -101,7 +102,8 @@ pub use emitter::{
     EmitterWriteError, EmitterWriteResult, HttpRequestEmitter, MappedEmitterCarrier,
     MappedEmitterMember, MappedEmitterRows, PerRecordOutcome, PerRecordOutcomeParts,
     PreparedRowRequest, PropertyValue, RecordDestination, RecordEmitter, RecordEnvelope, RecordKey,
-    RecordProperty, RejectedEmitterMember, RowEmitter, RowRequestEmitter, RowRequestPreparation,
+    RecordProperty, RejectedEmitterMember, RowEmitter, RowRequestDivision, RowRequestEmitter,
+    RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart, RowRequestPreparation,
     TypedRecordHeader,
 };
 pub use emitter_observation::{EmitterPayloadMeasurement, EmitterPayloadObserver};
@@ -137,6 +139,9 @@ pub use row_requests::{
     ExceededLimit, MeasuredRequest, RowOversize, RowRequest, RowRequestLimits, RowRequests,
 };
 pub use service_url::{ServiceUrl, ServiceUrlError};
+pub use session_retirement::{
+    SessionRetirement, SessionRetirementRecordError, SessionRetirementServices,
+};
 pub use tls::{
     HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust,
     TlsClientConfigError,

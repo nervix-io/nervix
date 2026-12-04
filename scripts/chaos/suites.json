@@ -47,6 +47,12 @@
           "run": ["lifetimes", "--nodes", "3", "--fault", "owner-crash"]
         },
         {
+          "id": "window-result",
+          "shard": 3,
+          "budget_minutes": 8,
+          "run": ["window-result", "--nodes", "3"]
+        },
+        {
           "id": "binding-endpoints-1",
           "shard": 5,
           "budget_minutes": 10,

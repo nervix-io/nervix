@@ -49,16 +49,18 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     .change_context(AppError::StartDeadlockDiagnostics)?;
     if let Some(Command::Completions { shell }) = args.subcommand.clone() {
         let cpus = crate::capacity::CpuCount::detect();
-        let workers = nervix_execution::WorkerSettings::resolve(
-            &nervix_execution::ExecutionOverrides::default(),
-            cpus,
-        )
-        .change_context(AppError::InvalidExecutionSettings)?
-        .counts();
+        let overrides = nervix_execution::ExecutionOverrides::default();
+        let workers = nervix_execution::WorkerSettings::resolve(&overrides, cpus)
+            .change_context(AppError::InvalidExecutionSettings)?
+            .counts();
+        let permits = nervix_execution::PermitSettings::resolve(&overrides, cpus)
+            .change_context(AppError::InvalidExecutionSettings)?
+            .counts();
         let settings = RuntimeThreadSettings::resolve(
             RuntimeThreadOverrides::default(),
             cpus,
             workers,
+            permits,
             None,
             None,
         )
@@ -84,6 +86,9 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     let workers = nervix_execution::WorkerSettings::resolve(&application.settings.execution, cpus)
         .change_context(AppError::InvalidExecutionSettings)?
         .counts();
+    let permits = nervix_execution::PermitSettings::resolve(&application.settings.execution, cpus)
+        .change_context(AppError::InvalidExecutionSettings)?
+        .counts();
     let memory = application
         .settings
         .capacity
@@ -93,6 +98,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         application.settings.runtime_threads,
         cpus,
         workers,
+        permits,
         application.settings.execution.connector_blocking_permits,
         memory,
     )
@@ -114,6 +120,8 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             worker_threads = runtime_settings.worker_threads().get(),
             blocking_threads = blocking.threads().get(),
             connector_blocking_permits = blocking.connector_permits().value().get(),
+            data_path_permits = permits.data_path.get(),
+            password_permits = permits.password.get(),
             thread_stack_size = runtime_settings.thread_stack_size().as_u64(),
             "the native runtime capacity was resolved"
         );

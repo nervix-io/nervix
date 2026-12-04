@@ -17,7 +17,8 @@ use super::*;
 
 /// A processor whose unit task has not restored its branches yet refuses the read as `not_ready`,
 /// never as an empty state, while an owner that no longer runs the unit, or a branch task that
-/// could not answer, refuses it as `owner_unavailable`.
+/// could not answer, refuses it as `owner_unavailable`. A window its owner could never hold is
+/// `reply_too_large`.
 #[test]
 fn an_owner_still_restoring_its_branches_refuses_the_read_as_not_ready() {
     let restoring = StateInspectionRejection::from(&ProcessorStatePageError::Unrestored);
@@ -48,6 +49,10 @@ fn an_owner_still_restoring_its_branches_refuses_the_read_as_not_ready() {
         (
             ProcessorStatePageError::Columns,
             StateInspectionRejection::NotReady,
+        ),
+        (
+            ProcessorStatePageError::TooLarge,
+            StateInspectionRejection::ReplyTooLarge,
         ),
     ] {
         assert_eq!(

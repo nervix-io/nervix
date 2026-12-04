@@ -990,6 +990,13 @@ impl Statement {
             Self::AlterIngestor(alter) => alter.to_canonical_plexus(),
             Self::AlterReingestor(alter) => alter.to_canonical_plexus(),
             Self::AlterGenerator(alter) => alter.to_canonical_plexus(),
+            Self::AlterClient(alter) => Ok(clause_statement(
+                format!("ALTER CLIENT {}", alter.client.as_str()),
+                vec![Clause::braced(
+                    "SET CONFIG",
+                    config_entry_items(&alter.config)?,
+                )],
+            )),
             Self::AlterPlacement(alter) => alter.to_canonical_plexus(),
             Self::AlterParametrizer(alter) => alter.to_canonical_plexus(),
             Self::Drop(drop) => Ok(format!(
@@ -4341,7 +4348,8 @@ mod tests {
     fn renders_all_client_types_canonical() {
         let expectations = [
             (
-                CreateClientHttp::<u64> { labels: Default::default(),
+                CreateClientHttp::<u64> {
+                    labels: Default::default(),
                     name: named("http_main"),
                     mount: None,
                     config: vec![
@@ -4360,7 +4368,8 @@ mod tests {
                 "CREATE HTTP CLIENT http_main\n  CONFIG {\n    'endpoint' = 'https://example.com',\n    'timeout_ms' = '5000'\n  };",
             ),
             (
-                CreateClientSentry::<u64> { labels: Default::default(),
+                CreateClientSentry::<u64> {
+                    labels: Default::default(),
                     name: named("sentry_main"),
                     mount: None,
                     config: vec![SentryConfigEntry {
@@ -4373,7 +4382,8 @@ mod tests {
                 "CREATE SENTRY CLIENT sentry_main\n  CONFIG {\n    'dsn' = 'https://key@sentry.example/42'\n  };",
             ),
             (
-                CreateClientMqtt::<u64> { labels: Default::default(),
+                CreateClientMqtt::<u64> {
+                    labels: Default::default(),
                     name: named("mqtt_main"),
                     mount: None,
                     config: vec![config_entry("host", "mqtt.internal")],
@@ -4383,7 +4393,8 @@ mod tests {
                 "CREATE MQTT CLIENT mqtt_main\n  CONFIG {\n    'host' = 'mqtt.internal'\n  };",
             ),
             (
-                CreateClientNats::<u64> { labels: Default::default(),
+                CreateClientNats::<u64> {
+                    labels: Default::default(),
                     name: named("nats_main"),
                     mount: None,
                     config: vec![config_entry("servers", "nats://localhost:4222")],
@@ -4393,7 +4404,8 @@ mod tests {
                 "CREATE NATS CLIENT nats_main\n  CONFIG {\n    'servers' = 'nats://localhost:4222'\n  };",
             ),
             (
-                CreateClientPrometheus::<u64> { labels: Default::default(),
+                CreateClientPrometheus::<u64> {
+                    labels: Default::default(),
                     name: named("prom_main"),
                     mount: None,
                     config: vec![PrometheusConfigEntry {
@@ -4406,7 +4418,8 @@ mod tests {
                 "CREATE PROMETHEUS CLIENT prom_main\n  CONFIG {\n    'url' = 'http://prometheus:9090'\n  };",
             ),
             (
-                CreateClientRabbitMq::<u64> { labels: Default::default(),
+                CreateClientRabbitMq::<u64> {
+                    labels: Default::default(),
                     name: named("rmq_main"),
                     mount: None,
                     config: vec![config_entry("uri", "amqp://guest:guest@localhost:5672")],
@@ -4416,7 +4429,8 @@ mod tests {
                 "CREATE RABBITMQ CLIENT rmq_main\n  CONFIG {\n    'uri' = 'amqp://guest:guest@localhost:5672'\n  };",
             ),
             (
-                CreateClientRedis::<u64> { labels: Default::default(),
+                CreateClientRedis::<u64> {
+                    labels: Default::default(),
                     name: named("redis_main"),
                     pool: pool_bounds(1, 4),
                     mount: None,
@@ -4427,7 +4441,8 @@ mod tests {
                 "CREATE REDIS CLIENT redis_main\n  POOL SIZE MIN 1 MAX 4\n  CONFIG {\n    'url' = 'redis://localhost:6379'\n  };",
             ),
             (
-                CreateClientPostgres::<u64> { labels: Default::default(),
+                CreateClientPostgres::<u64> {
+                    labels: Default::default(),
                     name: named("postgres_tls"),
                     pool: pool_bounds(0, 1),
                     mount: Some(ClientResourceMount {
@@ -4447,7 +4462,8 @@ mod tests {
                 "CREATE POSTGRES CLIENT postgres_tls\n  POOL SIZE MIN 0 MAX 1\n  MOUNT dev_tls VERSION 3\n  CONFIG {\n    'addr' = 'postgresql://db.example.com/nervix?sslmode=verify-full',\n    'tls_ca_file' = '{{ dev_tls }}/ca.pem'\n  };",
             ),
             (
-                CreateClientZeroMq::<u64> { labels: Default::default(),
+                CreateClientZeroMq::<u64> {
+                    labels: Default::default(),
                     name: named("zmq_main"),
                     mount: None,
                     config: vec![config_entry("bind", "tcp://*:5555")],
@@ -4457,7 +4473,8 @@ mod tests {
                 "CREATE ZEROMQ CLIENT zmq_main\n  CONFIG {\n    'bind' = 'tcp://*:5555'\n  };",
             ),
             (
-                CreateClientSyslog::<u64> { labels: Default::default(),
+                CreateClientSyslog::<u64> {
+                    labels: Default::default(),
                     name: named("syslog_main"),
                     mount: Some(ClientResourceMount {
                         resource: named("syslog_tls"),
@@ -4474,7 +4491,8 @@ mod tests {
                 "CREATE SYSLOG CLIENT syslog_main\n  MOUNT syslog_tls VERSION 2\n  CONFIG {\n    'protocol' = 'tls',\n    'addr' = 'logs.example.com:6514',\n    'tls_ca_file' = '{{ syslog_tls }}/ca.pem'\n  };",
             ),
             (
-                CreateClientSqs::<u64> { labels: Default::default(),
+                CreateClientSqs::<u64> {
+                    labels: Default::default(),
                     name: named("sqs_main"),
                     mount: None,
                     config: vec![config_entry("region", "us-east-1")],
@@ -4484,7 +4502,8 @@ mod tests {
                 "CREATE SQS CLIENT sqs_main\n  CONFIG {\n    'region' = 'us-east-1'\n  };",
             ),
             (
-                CreateClientWebsockets::<u64> { labels: Default::default(),
+                CreateClientWebsockets::<u64> {
+                    labels: Default::default(),
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: None,
@@ -4495,7 +4514,8 @@ mod tests {
                 "CREATE WEBSOCKETS CLIENT ws_main\n  CONFIG {\n    'url' = 'wss://example.com/socket'\n  };",
             ),
             (
-                CreateClientWebsockets::<u64> { labels: Default::default(),
+                CreateClientWebsockets::<u64> {
+                    labels: Default::default(),
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: Some(named("binance_ws")),
