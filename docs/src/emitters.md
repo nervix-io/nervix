@@ -3036,33 +3036,43 @@ parallel receive belongs to ingestion, and it is independent of the [batching cl
 `SendMessage` request per message. `SEND BATCH` groups messages into `SendMessageBatch` requests
 within SQS's fixed limit of ten entries and 1 MiB per request. Both shapes publish in `MODE ACK`,
 the mode every request/response emitter uses: requests are issued sequentially, and a record is
-acknowledged once the service accepts it. What the service's answer means is declared once, in the
-outcomes the [capability reference](connector-capabilities.md#sqs-queue-emit) lists, and is the same
-for `SEND SINGLE` and `SEND BATCH`, whether the service refused a whole `SendMessage` request or one
-entry of a `SendMessageBatch` request. `InvalidMessageContents`, `MessageTooLong` and an
-`InvalidParameterValue` whose message names the message body, a message attribute or the message
-group refuse that one record, which follows the error arms individually with the service's code as
-`error.external_code`: `MessageTooLong` is `destination_limit`, and every other refusal `refused`.
-An `InvalidParameterValue` whose message names deduplication concerns the queue's deduplication
-rather than the record and refuses none. A message larger than 1 MiB, counting its attributes and
-FIFO message group, is `destination_limit` before it is sent. An access the service denies and a
-queue it does not have are misconfigurations, which `DESCRIBE EMITTER` shows on its
-`misconfigured:` line while the emitter retries at its retry policy's maximum delay. Every other
-answer, any answer the service puts down to its own side, and a request that no answer reached are
-transient. A misconfiguration or a transient failure ends the write: the retry resends that record
-and every record the write had not yet sent, never one the service accepted or refused. A whole
-`SendMessageBatch` request the service refuses names no one entry, so its answer ends the write
-whatever its code. Nervix checks what SQS
-refuses before sending: a body that is not UTF-8, a body or attribute value holding a character SQS
-forbids, more than ten attributes, an attribute name SQS does not allow, an empty attribute value,
-and an invalid FIFO message group. More than ten attributes and a message over 1 MiB are
-`destination_limit`; each of the others is a value SQS cannot hold, a `validation` error of the
-`publish` operation. A later `write_header` of a name replaces the earlier value, so the ten are
-counted after repeated names keep their last value: eleven writes of ten names make a message SQS
-accepts. SQS accepts the characters of the XML 1.0 `Char` production: tab, line feed, carriage
-return, U+0020 to U+D7FF, U+E000 to U+FFFD and U+10000 to U+10FFFF. Every other C0 control and the
-noncharacters U+FFFE and U+FFFF are forbidden, while the other noncharacters fall inside those
-ranges and are sent.
+acknowledged once the service accepts it.
+
+One [SQS emitter outcome table](connector-capabilities.md#sqs-queue-emit) covers both send shapes.
+Nervix uses the first matching row for a refused request or batch entry. It matches the service
+code exactly and compares any required text fragments regardless of letter case. For
+`InvalidParameterValue`, a mention of deduplication takes precedence over a mention of the body,
+attributes or message group. It makes the answer transient.
+
+A refusal of one message follows the error arms for that record. This applies to a `SendMessage`
+refusal or a failed entry in a `SendMessageBatch` reply when the table classifies it as a record
+rejection. The error operation is `publish` and `error.external_code` carries the SQS code.
+`MessageTooLong` gives `error.code = 'destination_limit'`. The other record rejections in the table
+give `error.code = 'refused'`.
+
+A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient. A
+refusal of a whole `SendMessageBatch` ends the write. A code the table lists as a record rejection
+is transient in that case because the response identifies no individual record. A batch reply
+also ends the write if it omits a result or returns an entry ID that is unknown or repeated. When
+a missing queue or denied access is classified as a misconfiguration, it appears on the
+`misconfigured:` line of `DESCRIBE EMITTER`. A misconfiguration makes the emitter use the retry
+policy's maximum delay, including when it occurs in just one unresolved batch entry.
+
+The retry sends records still awaiting an outcome, including ones the write had yet to send. If
+SQS accepts the first of three messages, refuses the second with `InvalidMessageContents` and
+omits the third, Nervix acknowledges the first, sends the second through the error arms and
+retries the third.
+
+Before sending either request shape, Nervix checks each record locally. A message over 1 MiB,
+counting its body, attributes and FIFO message group, or with more than ten distinct attributes is
+rejected with `destination_limit`. An invalid UTF-8 body, forbidden body or attribute characters,
+invalid attribute names or values, or an invalid FIFO group or deduplication ID are examples of
+`validation` rejections. Both classes report the `publish` operation and leave `error.external_code`
+empty. A later `write_header` of a name replaces the earlier value, so eleven writes of ten names
+count as ten attributes. SQS accepts the characters of the XML 1.0 `Char` production, which
+includes tab, line feed, carriage return, U+0020 to U+D7FF, U+E000 to U+FFFD and U+10000 to U+10FFFF.
+Every other C0 control and the noncharacters U+FFFE and U+FFFF are forbidden, while the other
+noncharacters fall inside those ranges and are sent.
 
 `write_header` writes message attributes, and the value's exact type decides the attribute's data
 type: a `STRING` is a `String` attribute, a `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64` or `I64`
@@ -4529,10 +4539,12 @@ naming `LOCATION`, before opening either client. An Azure location also names it
 before `@` and its account's storage service in its host:
 `wasb://<container>@<account>.blob.<suffix>/...` and `wasbs://...` name the Blob service, while
 `abfs://<container>@<account>.dfs.<suffix>/...` and `abfss://...` name the Data Lake service. The
-emitter checks the container and the service when it opens; a location that lacks either fails the
-open as a configuration failure, which `DESCRIBE EMITTER` shows as the emitter's [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle)
-while the emitter retries the open on its declared retry policy. `COMMIT EACH ... MAX SIZE` uses the
-same positive whole-byte size syntax as `BATCH MAX SIZE`.
+emitter checks the container and the service when it opens. A location that lacks either refuses
+the emitter's configuration, which no later attempt can change: `DESCRIBE EMITTER` shows the
+refusal, naming the location, as the emitter's [transient error](metrics-and-observability.md#emitter-outcomes-and-lifecycle),
+and Nervix does not open the emitter again until it is replaced, such as by an
+`ALTER ICEBERG TABLE EMITTER` that corrects `LOCATION`. `COMMIT EACH ... MAX SIZE` uses the same
+positive whole-byte size syntax as `BATCH MAX SIZE`.
 
 The four Iceberg client schemas distinguish Nervix-owned options from driver properties.
 Nervix validates declared addresses, booleans and deadlines at `CREATE CLIENT`; for example,
@@ -4558,10 +4570,11 @@ uses only its own files: the `ICEBERG_REST` client's for catalog requests, and t
 `AZURE_BLOB` client's for data-file reads and writes and for the HTTP calls of its credential
 provider. Mount the resource that holds the files on each client that names them, as
 [Resources](./resources.md) describes. Nervix reads the files when the emitter opens. A file it
-cannot read or parse fails the open as a configuration failure that names whether the catalog or
-the object-store client's TLS failed; `DESCRIBE EMITTER` shows it as the emitter's transient error,
-and the emitter retries the open on its declared retry policy. A client whose address is plain
-HTTP never uses its TLS files, though Nervix still reads them when the emitter opens.
+cannot read or parse refuses the emitter's configuration, naming whether the catalog or the
+object-store client's TLS failed: `DESCRIBE EMITTER` shows the refusal as the emitter's transient
+error, and, as for an Azure location above, Nervix does not open the emitter again until it is
+replaced. A client whose address is plain HTTP never uses its TLS files, though Nervix still reads
+them when the emitter opens.
 
 The table's file I/O receives the storage client's properties and the catalog client's
 storage-namespace properties. Each Nervix-owned storage option supplies one Iceberg property:
@@ -4658,9 +4671,13 @@ successful check.
 | The lookup cannot reach a verdict during an outage | `transient error: could not verify table 'Analytics.Events.orders'`, with the cause |
 
 A failed namespace lookup names the namespace in place of the table. The emitter waits the maximum
-delay of its retry policy for a misconfiguration and uses ordinary backoff for a temporary failure.
-If the catalog reports an absent destination during a commit, the emitter verifies it again before
-the next write attempt and keeps the staged work.
+delay of its retry policy for a misconfiguration and uses ordinary backoff for a temporary failure;
+[Iceberg answers and outcomes](#iceberg-answers-and-outcomes) gives the outcome of every answer.
+The emitter checks the table again before its next write attempt when a failed commit finds the
+table or its namespace gone, or another table under the same name in the catalog, as after the
+table was dropped and created again, and it keeps the staged work meanwhile. A table created again
+is new to the emitter: once the check accepts it, the commit writes the staged rows into new data
+files for it, because the files it wrote for the old table may have gone with that table.
 
 To move an emitter to a table in another namespace, `ALTER ICEBERG TABLE EMITTER` writes the new
 `NAMESPACE` and that table's `LOCATION` in one statement, such as
@@ -4685,12 +4702,14 @@ name, so `VALUES` may list them in any order:
 - A table column whose nested values are required, such as a list whose elements are required, must
   be mapped from an expression whose nested values cannot be null either.
 
-A table that breaks one of these rules fails verification before any row is staged.
-`DESCRIBE EMITTER` reports `misconfigured` and includes the column and cause. The emitter
-retries at the maximum delay of its policy.
+A table registered at another location, or one that breaks one of these rules, fails verification
+before any row is staged. `DESCRIBE EMITTER` shows
+`misconfigured: table 'Analytics.Events.orders' cannot be used as configured`, followed by the
+cause, and the emitter checks the table again at the maximum delay of its policy.
 
 | Failure | Cause |
 | --- | --- |
+| A table the catalog registers at another location | `the catalog registers the table at 's3://warehouse/orders_v1', but the emitter uses 's3://warehouse/orders'` |
 | A mapped column the table lacks | `mapped column 'user_id' does not exist in the Iceberg table` |
 | A mapped column of another type | `mapped column 'user_id' has Iceberg type string, but the table requires long` |
 | A required column `VALUES` leaves out | `table column 'user_id' is required, but VALUES does not map it` |
@@ -4825,8 +4844,10 @@ never succeeds because the emitter ends before a retry does.
 
 The storage client's object store reads and writes the table's files in the bucket or container
 that `LOCATION` names. Nervix builds it when a commit first writes a data file and keeps it for as
-long as the emitter stays open, so a setting only the object store judges, such as a missing S3
-region or an Azure account the location does not name, fails each commit rather than the open.
+long as the emitter stays open, so a setting only the object store judges fails each commit rather
+than the open: a missing S3 region as the store's `ConfigInvalid`, a misconfiguration, and an Azure
+account the location does not name as a transient failure, as
+[Iceberg answers and outcomes](#iceberg-answers-and-outcomes) describes.
 
 - **S3.** Requests address the bucket as a virtual host, a host name under the `endpoint`, unless
   `path_style_access` is `true`, which puts the bucket in the request path instead; an
@@ -4858,9 +4879,11 @@ store ignores it.
 
 #### Iceberg retries
 
-The emitter's declared `RETRY POLICY` is the only retry of a failed open, staging write or commit.
-The emitter retries it after the policy's backoff and keeps the acknowledgements of its staged rows
-alive meanwhile. The catalog library's own commit retries are disabled, and the REST catalog's HTTP
+The emitter's declared `RETRY POLICY` is the only retry of a failed table check, staging write or
+commit, and of an open that failed for another reason than a refused configuration, which Nervix
+does not try again. The emitter waits the policy's backoff before the next attempt, or its `MAX`
+after a misconfiguration, and keeps the acknowledgements of its staged rows alive meanwhile. The
+catalog library's own commit retries are disabled, and the REST catalog's HTTP
 client sends each catalog request once. An object-store call makes one attempt too: OpenDAL has no
 retry layer, and the object-store HTTP client resends no request.
 
@@ -4876,8 +4899,10 @@ the emitter.
 
 Commit conflicts and outages in the catalog or object store follow the ordinary retry schedule.
 A dropped table, an incompatible schema and refused storage or catalog credentials use the
-policy's maximum delay. Nervix reports these causes in runtime and drain status, retaining the
-affected staged rows and acknowledgements. The catalog commit has no per-record rejection.
+policy's maximum delay; [Iceberg answers and outcomes](#iceberg-answers-and-outcomes) gives the
+outcome of every answer. Nervix reports these causes in runtime and drain status, retaining the
+affected staged rows and acknowledgements. A commit rejects no row: its outcome applies to every
+row it covers.
 While a failed commit waits for its retry, the emitter takes no new input from its relays. A row
 that reaches a relay during the backoff waits upstream unless a stop drains the relays. The rows a flush stages
 before the retry are therefore input the emitter's `COLLECT FOR` policy held, which comes due
@@ -4898,6 +4923,43 @@ same staged rows twice. Rows are still appended again when their ingestor redeli
 lost upstream ACK, after an attached sibling emitter fails, or after the emitter ends before a
 retry learns whether the catalog applied its commit, because it ended without acknowledging the
 rows it still held staged. Iceberg appends are not idempotent.
+
+#### Iceberg answers and outcomes
+
+Two outside systems answer an Iceberg emitter: the REST catalog, which answers its table checks and
+its commits, and the object store, which answers the reads and writes of the table's files. The
+emitter classifies the answers it declares, which also supply the **External outcomes** row above
+and in the [ICEBERG TABLE emit table](connector-capabilities.md#iceberg-table-emit). That row writes
+an answer as the catalog's HTTP status, as an OAuth error code of the catalog's token endpoint, or
+as the name the Iceberg library, the object store or its request signer gives the failure, which
+the table below explains. Every answer the row does not name is transient. `LocationMismatch` and
+`IncompatibleSchema` name the emitter's own findings about a table it checked, not answers of
+either system, so `error.external_code` never carries them.
+
+No answer rejects a record. A table check or a commit judges the destination, not a row, so its
+outcome applies alike to every row it covers, and the emitter keeps those rows, staged with their
+acknowledgements, until a commit holds them or the emitter gives them up. The emitter rejects a row
+only before it stages it, as [Iceberg staging and commits](#iceberg-staging-and-commits) describes.
+
+| What the emitter met | Outcome | What the emitter does |
+| --- | --- | --- |
+| A table check that finds no namespace of the configured name, or the namespace without the table | Misconfigured | Stays unready, shows the missing namespace or table on its [`misconfigured:` line](metrics-and-observability.md#emitter-outcomes-and-lifecycle), such as `table 'Analytics.Events.orders' does not exist`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A table check that finds the table registered at another location than `LOCATION`, or a table the mapped columns cannot be written into | Misconfigured | Stays unready, shows `table 'Analytics.Events.orders' cannot be used as configured` on its `misconfigured:` line, followed by the cause [Iceberg table schema](#iceberg-table-schema) lists, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A table check the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client` | Misconfigured | Stays unready, shows `access to table 'Analytics.Events.orders' was refused` on its `misconfigured:` line, followed by the answer, such as `403 Forbidden`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A table check the catalog answers with `503` or with an answer the row does not name, or that gets no answer, such as after a lost connection or a failed name lookup | Transient | Stays unready, shows `could not verify table 'Analytics.Events.orders'` on its `transient error:` line, followed by the cause, and checks again on its `RETRY POLICY`'s backoff |
+| A commit the catalog answers that the table does not exist (`TableNotFound`), because the table or its namespace is gone | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, and checks the table again, as in the rows above, before it tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A commit the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client`; an object-store request refused for its credentials or permissions (`PermissionDenied`, `CredentialInvalid`); or an object store that cannot work as the storage client configures it (`ConfigInvalid`), such as an `S3` client without a region | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, followed by the answer, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A commit whose table no longer takes the mapped columns, after a change since the check | Misconfigured | Keeps its staged rows and their acknowledgements, shows the column and its cause on its `misconfigured:` line, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure, as [Iceberg table schema](#iceberg-table-schema) describes |
+| A commit conflict (`CatalogCommitConflicts`); a request over its rate limit (`RateLimited`); a catalog `503`; or a failure the Iceberg library reports as `Unexpected`: a catalog `500`, `502` or `504`, after which the fate of the commit is unknown, a server error of the object store, or a request that gets no answer, such as after a lost connection, a failed name lookup or an object-store call past its `timeout_ms` | Transient | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff, first looking for its append in the table's history, as [Iceberg retries](#iceberg-retries) describes |
+| A commit that fails for another reason, such as a table with a partition field or one that declares an encryption key, as [Iceberg data files](#iceberg-data-files) describes, or an Azure account the location does not name | Transient | Keeps its staged rows and their acknowledgements, shows the failure on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff |
+
+When a configured [`GIVE UP AFTER`](#giving-up) ends the retry of rows the emitter holds before it
+stages them, such as while its table check fails, their error carries the last failure's answer as
+`error.external_code` where the **External outcomes** row names it: `403` or `503` from the
+catalog, for example, or `Unexpected` for a catalog Nervix could not reach. It carries none after a
+missing namespace or table, a table that cannot be used as configured, a failure to open the
+emitter, or an answer the row does not name. Rows the emitter staged give up together, through
+its `ON GENERAL ERROR` policy, and that report names no row, as [Giving up](#giving-up) describes.
 
 ## Codec Behavior On Emission
 

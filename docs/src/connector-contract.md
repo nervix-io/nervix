@@ -2490,9 +2490,10 @@ publish, and the driver's poll never stops for it.
 
 ### MQTT ingestor connections
 
-An ingestor subscribes when its broker starts a new session, with Retain As Published set so that a
-delivered publish keeps the retain flag its publisher wrote. A resumed session keeps the
-subscription its broker already holds, with the options that created it.
+An ingestor instance subscribes at startup, even when its broker kept a persistent session. It
+reports ready after the broker grants the declared QoS. When that instance later reconnects to the
+same session, it reuses its confirmed subscription. The subscription sets Retain As Published so
+that a delivered publish keeps the retain flag its publisher wrote.
 
 Once an MQTT ingestor instance has established its subscription, a task the connector owns drives
 its connection until the connection ends or the ingestor drops it. The task is the only owner of the
@@ -2542,17 +2543,18 @@ also reports a misconfiguration. Each misconfiguration retries at the applicable
 Every MQTT subscription checks the successful `SUBACK` grant against its declared QoS before
 publishing readiness, including under `NO ACK`. A lower grant is
 `MqttTopicIngestorError::SubscriptionDowngraded`, carrying the requested and granted levels, beneath
-the host's resume context. An explicit refused `SUBACK` reports `SubscriptionRefused`; an empty
-persistent session retained after that refusal is not an accepted subscription. Both refusals
-retain the connector's `RetiringSubscription` phase. Before another
-subscription attempt, it runs the existing retirement exchange: clean CONNECT, UNSUBSCRIBE and
+the host's resume context. An explicit refused `SUBACK` reports `SubscriptionRefused`, even if the
+broker keeps an empty persistent session. On a fresh session, a refusal or downgrade leaves the
+connector in its `RetiringSubscription` phase. Before another subscription attempt, it runs the
+retirement exchange: clean CONNECT, UNSUBSCRIBE and
 DISCONNECT with session expiry zero, bounded by the client's connection budget. A failed or
 cancelled retirement keeps that phase, including across suspension. The phase also survives
 cancellation while connecting its replacement, until that connection reaches its subscription
-exchange; successful cleanup allows another attempt. The retirement helper carries the recurring execution contract because
-`resume` can retry it; teardown also uses it to release stopped inputs. A successfully retained
-session uses its original accepted grant and needs no new `SUBACK`; filter and QoS alterations
-retire it.
+exchange; successful cleanup allows another attempt. The retirement helper carries the recurring
+execution contract because `resume` can retry it, and teardown also uses it to release stopped
+inputs. If the broker refuses or downgrades a subscription on a resumed session, the ingestor keeps
+that session and its queued publishes and asks for a grant again on its next attempt. Filter and QoS
+alterations retire the session of the preceding subscription.
 
 After DNS, transport setup and CONNACK complete, the connector owns the fresh session's
 SUBSCRIBE/SUBACK exchange. `resume` borrows that exchange's wait: cancelling the caller preserves
@@ -4357,8 +4359,9 @@ scheduled, so a capped hint reads shorter there.
   The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
   store's permission, signing credential or configuration failure as misconfiguration. The
   OpenDAL drivers for S3, GCS and Azure Data Lake expose HTTP 401 and 403 as permission failures,
-  with the response diagnostics still attached. A commit conflict, an unavailable store and a
-  store that reaches its deadline use the transient class. The emitter keeps the typed driver
+  with the response diagnostics still attached. A commit conflict, an unavailable store, a store
+  that reaches its deadline and every answer the declaration does not name use the transient
+  class. The emitter keeps the typed driver
   cause beneath its report and leaves the retry schedule to the host. A commit failure applies
   to the staged work it covers. It has no per-record rejection.
 
@@ -4419,12 +4422,14 @@ scheduled, so a capped hint reads shorter there.
   The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
   because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`
   with no protocol maximum and no batch transformation, `VALUES` as its body, no headers,
-  envelope, `PROPERTIES`, events or external code, one buffer, the rows staged on disk until a
-  commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what fills it, and three
-  waits: catalog requests, which nothing bounds, and the object store's metadata operations and its
-  reads, writes, lists, copies and deletes, which the storage client's `timeout_ms` bounds, 60 and
-  10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg) defines the public
-  behavior and the external commit and duplicate limits.
+  envelope, `PROPERTIES` or events, an external code, which is the catalog's HTTP status, an OAuth
+  error code of the catalog's token endpoint or the name the catalog library, the object store or
+  its request signer gives a failure, with the outcome it declares for each, one buffer, the rows
+  staged on disk until a commit, which `COMMIT EACH ... MAX SIZE` bounds and which holds back what
+  fills it, and three waits: catalog requests, which nothing bounds, and the object store's
+  metadata operations and its reads, writes, lists, copies and deletes, which the storage client's
+  `timeout_ms` bounds, 60 and 10 seconds when it is omitted. [Iceberg emission](./emitters.md#iceberg)
+  defines the public behavior and the external commit and duplicate limits.
 - **RabbitMQ.** `RABBITMQ QUEUE` is an ingestor and an emitter, and `RABBITMQ EXCHANGE` an emitter,
   in one crate. The three share no connection. They share the owner that opens every connection of a
   client, which [DNS for RabbitMQ](#dns-for-rabbitmq) describes, and the owner that reads the
