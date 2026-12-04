@@ -4369,6 +4369,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("http_main"),
                     mount: None,
+                    max_requests: None,
                     config: vec![
                         HttpConfigEntry {
                             key: "endpoint".to_string(),
