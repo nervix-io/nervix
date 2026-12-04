@@ -1248,6 +1248,7 @@ Feature: Window processor runtime behavior
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "metrics_{{test_id}}" exists with 1 partitions
+    And Kafka topic "metric_summaries_out_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1336,6 +1337,7 @@ Feature: Window processor runtime behavior
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "metrics_{{test_id}}" exists with 1 partitions
+    And Kafka topic "metric_summaries_out_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
