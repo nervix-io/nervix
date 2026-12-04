@@ -1,8 +1,8 @@
-//! Offering the error of one row to the arms of its route.
+//! Offering a failure to the error arms of its route.
 //!
 //! Layer: data plane.
-//! - **Owns.** Which arm handles an error, running its actions in order, and what becomes of the
-//!   row: the acknowledgement it resolves with and the report an error no arm handled leaves.
+//! - **Owns.** Which arm handles an error, running its actions in order, resolving any source
+//!   acknowledgement and reporting errors no arm handles.
 //! - **Depends on.** Bound error arms, their programs and buffered error record delivery.
 //! - **Must not know.** Scheduled Models, Plexus, or how an arm was declared.
 //!
@@ -18,7 +18,7 @@ use error_stack::ResultExt as _;
 
 use super::{
     message_error::{MessageErrorHandlingError, preserved_message_error_branch},
-    message_error_program::MessageErrorRemains,
+    message_error_program::{MessageErrorProgramInput, MessageErrorRemains},
     *,
 };
 
@@ -39,7 +39,7 @@ pub(super) struct MessageErrorHandling<'a> {
     pub(super) execution_now: Timestamp,
 }
 
-/// What became of a row once its error was offered to the arms of its route.
+/// The disposition after a failure is offered to its route's arms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MessageErrorOutcome {
     /// An arm handled the error, so the row resolves as handled once what the arm sends has been
@@ -55,28 +55,18 @@ pub(super) enum MessageErrorOutcome {
     Dropped,
 }
 
-/// One failed row with every fact an arm reads of it.
-struct FailedRow<'a> {
+/// One failure with every fact an arm reads of it.
+struct FailedMessage<'a> {
     domain: &'a DomainName,
-    message: RelayMessage,
+    input: MessageErrorProgramInput<'a>,
     error: StructuredMessageError,
-    partial_output: Option<RuntimeRecordBatch>,
-    materialized_state: HashMap<String, RuntimeValue>,
-    ingest_metadata: Option<IngestFilterMapMetadata>,
+    remains: MessageErrorRemains<'a>,
     execution_now: Timestamp,
 }
 
-impl FailedRow<'_> {
+impl FailedMessage<'_> {
     fn scope(&self) -> MessageErrorProgramScope<'_> {
-        MessageErrorProgramScope::new(
-            &self.message,
-            &self.error,
-            MessageErrorRemains {
-                partial_output: self.partial_output.as_ref(),
-                materialized_state: &self.materialized_state,
-                ingest_metadata: self.ingest_metadata.as_ref(),
-            },
-        )
+        MessageErrorProgramScope::new(self.input, &self.error, self.remains)
     }
 
     /// Refuses the row with its own error, as its source reads it.
@@ -168,6 +158,68 @@ impl Runtime {
             ingest_metadata,
             execution_now,
         } = handling;
+        self.handle_raised_message_error(
+            MessageErrorSourceContext {
+                routing,
+                domain,
+                node_kind,
+                node,
+                execution_now,
+            },
+            arms,
+            (&message).into(),
+            error,
+            MessageErrorRemains {
+                partial_output: partial_output.as_ref(),
+                materialized_state: &materialized_state,
+                ingest_metadata: ingest_metadata.as_ref(),
+            },
+        )
+        .await
+    }
+
+    /// Offers a failed output to its route's arms with its branch and timestamps. The result
+    /// owns no input row or acknowledgement share.
+    pub(super) async fn handle_result_message_error(
+        &self,
+        source: MessageErrorSourceContext<'_>,
+        output_index: usize,
+        key: &Option<BranchKey>,
+        metadata: &RuntimeRecordMetadata,
+        error: RaisedMessageError,
+        remains: MessageErrorRemains<'_>,
+    ) -> MessageErrorOutcome {
+        let acks = AckSet::empty();
+        self.handle_raised_message_error(
+            source,
+            Some(ErrorArmsSite::Route(output_index)),
+            MessageErrorProgramInput {
+                record: None,
+                key,
+                metadata,
+                acks: &acks,
+            },
+            error,
+            remains,
+        )
+        .await
+    }
+
+    async fn handle_raised_message_error(
+        &self,
+        source: MessageErrorSourceContext<'_>,
+        arms: Option<ErrorArmsSite>,
+        input: MessageErrorProgramInput<'_>,
+        error: RaisedMessageError,
+        remains: MessageErrorRemains<'_>,
+    ) -> MessageErrorOutcome {
+        let MessageErrorSourceContext {
+            routing,
+            domain,
+            node_kind,
+            node,
+            execution_now,
+        } = source;
         // The node that ran the operation names itself on the error it raised.
         let error = error.attributed_to(NodeRef::new(node_kind, node.clone()));
         // The domain's routing resolved every node's counters and arms when its revision was
@@ -182,13 +234,11 @@ impl Runtime {
                 offered = errors.list(site);
             }
         }
-        let failed = FailedRow {
+        let failed = FailedMessage {
             domain,
-            message,
+            input,
             error,
-            partial_output,
-            materialized_state,
-            ingest_metadata,
+            remains,
             execution_now,
         };
         self.offer_to_arms(failed, offered, node_drop).await
@@ -196,7 +246,7 @@ impl Runtime {
 
     async fn offer_to_arms<D: ArmDrop>(
         &self,
-        failed: FailedRow<'_>,
+        failed: FailedMessage<'_>,
         arms: &[BoundErrorArm],
         node_drop: D,
     ) -> MessageErrorOutcome {
@@ -236,7 +286,7 @@ impl Runtime {
                             arm,
                             ErrorArmStep::Where,
                             &failure,
-                            std::slice::from_ref(&failed.message.acks),
+                            std::slice::from_ref(failed.input.acks),
                         );
                     }
                 }
@@ -244,14 +294,14 @@ impl Runtime {
             return self.run_arm(&failed, arm, &mut scope, node_drop).await;
         }
         self.report_message_error(failed.domain, &failed.error);
-        failed.refuse(&failed.message.acks)
+        failed.refuse(failed.input.acks)
     }
 
     /// Runs the actions of the arm that handles the row's error, in order, and resolves the row as
     /// the arm ends.
     async fn run_arm<'row, D: ArmDrop>(
         &self,
-        failed: &'row FailedRow<'_>,
+        failed: &'row FailedMessage<'_>,
         arm: &BoundErrorArm,
         scope: &mut Option<MessageErrorProgramScope<'row>>,
         node_drop: D,
@@ -265,11 +315,7 @@ impl Runtime {
                 .sends
                 .checked_add(usize::from(arm.rethrows))
                 .assured("an arm holds its actions in memory, so it has fewer than usize::MAX");
-            failed
-                .message
-                .acks
-                .clone()
-                .split_into(share_count, &mut shares);
+            AckSet::clone(failed.input.acks).split_into(share_count, &mut shares);
         }
         let mut shares = std::collections::VecDeque::from(shares);
         for action in &arm.actions {
@@ -315,11 +361,11 @@ impl Runtime {
         if arm.rethrows {
             return match shares.pop_front() {
                 Some(share) => failed.refuse(&share),
-                None => failed.refuse(&failed.message.acks),
+                None => failed.refuse(failed.input.acks),
             };
         }
         if arm.sends == 0 {
-            failed.message.acks.ack_success();
+            failed.input.acks.ack_success();
         }
         MessageErrorOutcome::Handled
     }
@@ -328,7 +374,7 @@ impl Runtime {
     /// once the relay accepted the record.
     async fn send_error_record(
         &self,
-        failed: &FailedRow<'_>,
+        failed: &FailedMessage<'_>,
         scope: &MessageErrorProgramScope<'_>,
         route: &Arc<BoundMessageErrorRoute>,
         share: AckSet,
@@ -342,7 +388,7 @@ impl Runtime {
             })?;
         let key = preserved_message_error_branch(
             &route.parametrization,
-            &failed.message.key,
+            failed.input.key,
             relay,
             failed.error.reference,
         )?;
@@ -368,7 +414,7 @@ impl Runtime {
         }
     }
 
-    /// Reports the error of a row as a runtime event and a warning: what `LOG` does, and what an
+    /// Reports an error as a runtime event and a warning: what `LOG` does, and what an
     /// error no arm handled leaves.
     fn report_message_error(&self, domain: &DomainName, error: &StructuredMessageError) {
         self.inner.events.report_node_error(
@@ -397,7 +443,7 @@ impl Runtime {
     /// of the row it had left.
     fn fail_arm(
         &self,
-        failed: &FailedRow<'_>,
+        failed: &FailedMessage<'_>,
         arm: &BoundErrorArm,
         step: ErrorArmStep<'_>,
         failure: &Report<MessageErrorHandlingError>,
@@ -427,7 +473,7 @@ impl Runtime {
         MessageErrorOutcome::ArmFailed
     }
 
-    fn error_program_run(&self, failed: &FailedRow<'_>) -> ProgramRun<'_> {
+    fn error_program_run(&self, failed: &FailedMessage<'_>) -> ProgramRun<'_> {
         ProgramRun {
             executor: self.executor(),
             now: failed.execution_now,

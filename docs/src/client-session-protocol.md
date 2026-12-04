@@ -402,10 +402,11 @@ that fails authentication ends with `UNAUTHENTICATED`. The console upgrade prese
 credentials in an `Authorization: Basic` header or, because a browser cannot set headers on a
 WebSocket, as the `auth` query parameter; a failure answers `401` with a `Basic` challenge and never
 upgrades. `GET /console/auth` checks credentials without opening a session. Passwords are verified
-against typed PBKDF2-HMAC-SHA-512 credentials held in consensus ([Password Credentials](cryptography.md#password-credentials)), on the node's credentials worker under a 64-byte verification-buffer charge. Stored iteration counts are validated before admission; the committed creation default is 210,000 and the accepted upper bound is 1,000,000. Its isolated CPU class serves only password
-work, so saturated data, extension or bulk work never delays a login, and concurrent attempts wait
-for it in turn. A node whose credentials class cannot take the verification now answers
-`UNAVAILABLE`, or `503` without an upgrade on the console: the
+against typed PBKDF2-HMAC-SHA-512 credentials held in consensus ([Password Credentials](cryptography.md#password-credentials)), behind the node's password semaphore under a 64-byte verification-buffer charge. Stored iteration counts are validated before admission; the committed creation default is 210,000 and the accepted upper bound is 1,000,000. The semaphore admits only password
+work, so neither data-path work holding every one of its permits nor saturated data or bulk work
+delays a login, and concurrent attempts wait for its permit in turn. A node whose password semaphore
+admits no more work, because the node is stopping, answers `UNAVAILABLE`, or `503` without an
+upgrade on the console: the
 credentials were not judged, so the attempt neither establishes failure pacing nor clears an
 existing quota, and the same credentials may be presented again.
 

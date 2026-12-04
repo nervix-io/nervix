@@ -526,11 +526,11 @@ impl WebsocketsConnectionIngestor {
     }
 }
 
-/// While the host holds the loop, such as while a payload it took waits for the node's extension
-/// workers, the connection keeps reading, so the client answers the server's pings and writes its
-/// own on their cadence. The first data frame it reads is parked for the next read to hand over,
-/// and once one is parked nothing further is read, which leaves what the server sends with the
-/// transport.
+/// While the host holds the loop, such as while a payload it took waits for a permit of the node's
+/// data-path semaphore, the connection keeps reading, so the client answers the server's pings and
+/// writes its own on their cadence. The first data frame it reads is parked for the next read to
+/// hand over, and once one is parked nothing further is read, which leaves what the server sends
+/// with the transport.
 #[async_trait]
 impl IngestorReadHold for WebsocketsConnectionIngestor {
     async fn maintain(&mut self, _until: Option<Instant>) -> Report<IngestorError> {

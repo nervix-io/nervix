@@ -396,14 +396,14 @@ Every node also exposes its own interconnection: the authenticated HTTP/2 pools 
 traffic over, the execution admission every variable-size operation passes through, its consensus
 retention, the reactor delay they share, and the timing drift it sees between its peers and the
 leader. These series describe the exporting node only, so they carry no node label, and they are
-aggregated by dimensions whose value sets are fixed: `class`, `direction`, `operation`, `reason`,
-and `outcome`. None of them carries a branch key, a peer identity, a domain, or an operation
+aggregated by dimensions whose value sets are fixed: `class`, `semaphore`, `direction`,
+`operation`, `reason`, and `outcome`. None of them carries a branch key, a peer identity, a domain, or an operation
 identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
 or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `credentials_cpu`, `data_cpu`, `extension_cpu`,
-`bulk_cpu` for CPU workers. Execution byte-limit
+`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `data_cpu` and
+`bulk_cpu` for CPU workers. `semaphore` names a CPU semaphore: `data_path` or `password`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
 `discovery`, `liveness`, `progress`, `admission`, `cancellation`, or `terminal`.
@@ -488,10 +488,23 @@ lifetimes when a broker stops answering.
 
 For `state_read_cache`, an optional retained view that finds no room is not retained, and the
 generator still returns a complete uncached read using `state_read` admission. Active decoded
-snapshots hold that class through installation or source evaluation and dispatch. Both read
+snapshots hold that class until a state is built from them, or through source evaluation and
+dispatch, and a reopened window until its rows are the running window's. Both read
 classes default to the relay budget, accept independent overrides and count separately in the startup total.
 - `nervix_execution_job_queue_seconds_total` and `nervix_execution_job_work_seconds_total`: time
   admitted jobs spent waiting for a worker, and time completed jobs spent holding one
+- `nervix_execution_permits` and `nervix_execution_permit_jobs_running`: how many jobs one CPU
+  semaphore lets run on the blocking pool at once, and how many permits are held now, by running
+  jobs or by jobs granted one that their task has not taken yet. The permits report the actual
+  [resolved execution settings](node-settings.md#execution-capabilities).
+- `nervix_execution_permit_jobs_waiting`: jobs that found every permit of their semaphore held and
+  wait for one, until their task takes the permit granted to them. Every job waits this way, and nothing bounds how many wait, so a nonzero value is
+  backpressure, never loss: permits go to the waiting jobs in the order they asked, and a caller
+  that stops waiting gives up its place
+- `nervix_execution_permit_jobs_total` and `nervix_execution_permit_jobs_completed_total`: jobs a
+  semaphore granted a permit, and jobs that gave theirs back. No job is refused for held permits
+- `nervix_execution_permit_wait_seconds_total` and `nervix_execution_permit_work_seconds_total`:
+  time admitted jobs spent waiting for a permit, and time jobs spent running while they held one
 
 Node scheduling:
 
@@ -793,7 +806,7 @@ route, under the outcome that ingestor reached:
 | `accepted` | took it in: in `MODE NO ACK` it dispatched it into its graph or its endpoint `BUFFER` retained it (HTTP 202); in `MODE ACK` its acknowledgement root completed (HTTP 200, `completed`). |
 | `busy` | had no free slot in its `MODE ACK MAX` response window or could not fit an acknowledged request in the pause buffer (HTTP 503, `not_admitted` with `busy`). |
 | `refused` | refused new intake under quiesce, overflowed or ended a waiting `MODE NO ACK` request (HTTP 503), or in `MODE ACK` one of its routes refused the decoded input (HTTP 400). |
-| `not_admitted` | could not unfold an HTTP body at all, because the node is stopping or the unfolding needs a charge larger than its whole memory class, or removed a waiting acknowledged body when its deadline or intake ended (HTTP 503). The first also counts in `nervix_ingestor_unfolding_refused_total`. Otherwise a body waits for an extension-worker place while its request lasts, as a WebSocket frame in `MODE NO ACK` does. |
+| `not_admitted` | could not unfold an HTTP body at all, because the node is stopping or the unfolding needs a charge larger than its whole memory class, or removed a waiting acknowledged body when its deadline or intake ended (HTTP 503). The first also counts in `nervix_ingestor_unfolding_refused_total`. Otherwise a body waits for a data-path permit while its request lasts, as a WebSocket frame in `MODE NO ACK` does. |
 | `decode_rejected` | consumed it as a decode rejection because its codec refused the payload, which `nervix_ingestor_decode_rejections_total` counts too (HTTP 202 in `MODE NO ACK`, 400 in `MODE ACK`). |
 | `processing_failed` | admitted it without completing it: its `MODE NO ACK` dispatch into the graph failed (HTTP 202), or its `MODE ACK` acknowledgement root failed, its `ACK TIMEOUT` expired or its intake stopped while the response was held (HTTP 503). |
 
@@ -838,7 +851,7 @@ These three additional counters are available in `/metrics`:
 
 | Family | Meaning |
 | --- | --- |
-| `nervix_ingestor_unfolding_refused_total` | Endpoint request bodies answered as refused because the node could not unfold them at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. Their senders send them again. Every payload, endpoint bodies included, otherwise waits for a place, and waiting leaves the count unchanged. [When The Extension Workers Are Full](ingestors.md#when-the-extension-workers-are-full) explains the admission paths. |
+| `nervix_ingestor_unfolding_refused_total` | Endpoint request bodies answered as refused because the node could not unfold them at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. Their senders send them again. Every payload, endpoint bodies included, otherwise waits for a data-path permit, and waiting leaves the count unchanged. [When Every Data-Path Permit Is Held](ingestors.md#when-every-data-path-permit-is-held) explains the admission paths. |
 | `nervix_ingestor_header_values_dropped_total` | Invalid UTF-8 header values skipped while retaining their valid siblings and the payload. Applies to `HTTP REQUEST` responses, `HTTP ENDPOINT` requests and `WEBSOCKETS ENDPOINT` upgrades. Requests and upgrades count once per invalid value for each bound ingestor. |
 | `nervix_ingestor_read_ahead_dropped_payloads_total` | QoS 0 publishes that exceed the separate read-ahead quota of an ACK-mode MQTT ingestor, counted immediately, including during a downstream acknowledgement wait. [MQTT ingestor connections](connector-contract.md#mqtt-ingestor-connections) owns the bound. |
 
@@ -858,7 +871,7 @@ with its full selector and `total`, `count` and `sum_seconds` for the duration h
 | `nervix_ingestor_transport_acknowledgement_duration_seconds` | `operation="acknowledge\|reject"` | Elapsed wall seconds of each of those transport operations, such as a Kafka consumer-group commit or an SQS deletion, failed operations included. |
 | `nervix_ingestor_resumes_total` | `outcome="ready\|waiting\|failed\|misconfigured"` | Every completed resume of the ingestor's connector. It can become ready, wait for an external assignment, fail, or receive a typed refusal of the setup. A resume that was cancelled before completion does not count. |
 | `nervix_ingestor_suspends_total` | `cause="quiesce\|read_failure\|rejection"` | Every suspension of a ready connector: by a quiesce that suspends intake, by a read that failed and left the connector needing a resume, or because a rejection failed and the transport must be reopened before the same positions are read again. A connector asking for a resume without a failed read, such as after a Kafka domain-offset reassignment, counts only its resume. |
-| `nervix_ingestor_unconfirmed_stop_positions_total` | None | Positions the ingestor read whose acknowledgement trees had not all resolved when it stopped, including a batch that still waited for the node's extension workers. A transport that keeps positions presents them again by its own redelivery contract. |
+| `nervix_ingestor_unconfirmed_stop_positions_total` | None | Positions the ingestor read whose acknowledgement trees had not all resolved when it stopped, including a batch that still waited for a data-path permit. A transport that keeps positions presents them again by its own redelivery contract. |
 | `nervix_ingestor_transient_failure` | None | `1` while the current task has a published failure, otherwise `0`. `DESCRIBE INGESTOR` shows its cause on the corresponding status line. Ending the task resets the observation to `0`; an ending predecessor cannot clear its replacement. |
 
 Broker ingestors record every family. Paced ingestors acknowledge nothing on a transport, so they

@@ -38,7 +38,7 @@ Feature: Bounded execution and transient memory
       | cluster_size | node_id |
       | 3            | node-2  |
 
-  Scenario Outline: Credentials a node cannot verify now wait for its credentials worker and connect once it frees
+  Scenario Outline: Credentials a node cannot verify now wait for a password permit and connect once one frees
     Given a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed through the client on the leader node
       """
@@ -59,8 +59,178 @@ Feature: Bounded execution and transient memory
       | 1            |
       | 3            |
 
-  @emitter_encoding_waits_for_extension_room
-  Scenario Outline: An emitter's transformed encoding waits for the extension workers while no node has room for it
+  # Operator code that never returns keeps the data-path permit it took. Password work has a
+  # semaphore of its own, so a user still logs in while every data-path permit is held.
+  @login_beside_held_data_path
+  Scenario Outline: A login succeeds while work that never returns holds every data-path permit on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE USER steady_user WITH PASSWORD 'steady-password';
+      """
+    And data-path execution is saturated on every node
+    And the client connects to the leader node as user "steady_user" with password "steady-password"
+    Then the last command output contains
+      """
+      raft.current_leader:
+      """
+    When data-path execution is released on every node
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Operator code the node cannot bound, such as a UDF, runs behind the data-path semaphore, which
+  # has one place for each CPU, so a graph of slow operator code can use the whole machine. Each
+  # tenant's branch submits its own call of the slow UDF, so ten branches ask for ten places at
+  # once and eight of them hold one together on an eight-CPU node.
+  @operator_code_runs_one_job_per_cpu @slots_8
+  Scenario Outline: Slow operator code on an eight-CPU node runs one job for each CPU at once on <cluster_size> nodes
+    Given node-1 starts with cpu-count = 8
+    And node-2 starts with cpu-count = 8
+    And node-3 starts with cpu-count = 8
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE UDF spin WITH ROTO_0_13 ARGS (value I64) RETURNS I64
+        CODE $roto$
+          fn spin(value: I64Column) -> I64Column {
+              let count = 0;
+              while count < 1500000000 {
+                  count = count + 1;
+              }
+              value.add_s(count - 1500000000)
+          }
+        $roto$;
+      CREATE SCHEMA job ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE RELAY done SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge spin-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/jobs';
+      CREATE HTTP ENDPOINT INGESTOR job_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
+        TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION spin_jobs FROM jobs PARAMETRIZED BY by_tenant
+        TO done SET tenant = input.tenant, seq = udf::spin(input.seq)
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT one_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE SUBSCRIPTION done_subscription TO done;
+      START;
+      """
+    When http payload is posted to node "node-1" with host "spin-{{test_id}}.example.com" path "/jobs"
+      """
+      [{"tenant":"a","seq":1},{"tenant":"b","seq":2},{"tenant":"c","seq":3},{"tenant":"d","seq":4},{"tenant":"e","seq":5},{"tenant":"f","seq":6},{"tenant":"g","seq":7},{"tenant":"h","seq":8},{"tenant":"i","seq":9},{"tenant":"j","seq":10}]
+      """
+    Then within "60s" node "node-1" runs 8 operator-code jobs at once
+    And within "120s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"a"} | "tenant":"a" | "seq":1
+      key={"tenant":"b"} | "tenant":"b" | "seq":2
+      key={"tenant":"c"} | "tenant":"c" | "seq":3
+      key={"tenant":"d"} | "tenant":"d" | "seq":4
+      key={"tenant":"e"} | "tenant":"e" | "seq":5
+      key={"tenant":"f"} | "tenant":"f" | "seq":6
+      key={"tenant":"g"} | "tenant":"g" | "seq":7
+      key={"tenant":"h"} | "tenant":"h" | "seq":8
+      key={"tenant":"i"} | "tenant":"i" | "seq":9
+      key={"tenant":"j"} | "tenant":"j" | "seq":10
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A model run is operator code too. The slow model keeps one CPU busy for about two seconds a
+  # run, and each tenant's branch runs it on its own session, so ten branches ask for ten permits at
+  # once and eight of them hold one together on an eight-CPU node.
+  @model_runs_one_per_cpu @slots_8
+  Scenario Outline: Slow model runs on an eight-CPU node run one for each CPU at once on <cluster_size> nodes
+    Given node-1 starts with cpu-count = 8
+    And node-2 starts with cpu-count = 8
+    And node-3 starts with cpu-count = 8
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "slow_model" with "models/slow_score.onnx" copied from fixture "slow_score.onnx"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      UPLOAD RESOURCE inference VERSION '{{slow_model}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA features (tenant STRING, vector <input_type>);
+      CREATE SCHEMA scored (score <output_type>);
+      CREATE WIRE JSON SCHEMA features_wire MODE STRICT (tenant string, vector array);
+      CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY tenants;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
+      CREATE VHOST edge slow-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
+        TO features INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE INFERENCER slow FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/slow_score.onnx' WORKING MEMORY RELEASED
+        INPUTS {'features' <tensor_type>[2] = input.vector}
+        OUTPUT SCHEMA {'score' <tensor_type>[1]}
+        PARAMETRIZED BY tenants TO scored SET score = score FLUSH IMMEDIATE;
+      CREATE PLACEMENT one_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE SUBSCRIPTION scored_subscription TO scored;
+      START;
+      """
+    When http payloads are posted concurrently to host "slow-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"a","vector":[1.0,0.0]}
+      {"tenant":"b","vector":[1.0,0.0]}
+      {"tenant":"c","vector":[1.0,0.0]}
+      {"tenant":"d","vector":[1.0,0.0]}
+      {"tenant":"e","vector":[1.0,0.0]}
+      {"tenant":"f","vector":[1.0,0.0]}
+      {"tenant":"g","vector":[1.0,0.0]}
+      {"tenant":"h","vector":[1.0,0.0]}
+      {"tenant":"i","vector":[1.0,0.0]}
+      {"tenant":"j","vector":[1.0,0.0]}
+      """
+    Then within "60s" node "node-1" runs 8 operator-code jobs at once
+    And within "120s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"a"} | "score":[1024.0]
+      key={"tenant":"b"} | "score":[1024.0]
+      key={"tenant":"c"} | "score":[1024.0]
+      key={"tenant":"d"} | "score":[1024.0]
+      key={"tenant":"e"} | "score":[1024.0]
+      key={"tenant":"f"} | "score":[1024.0]
+      key={"tenant":"g"} | "score":[1024.0]
+      key={"tenant":"h"} | "score":[1024.0]
+      key={"tenant":"i"} | "score":[1024.0]
+      key={"tenant":"j"} | "score":[1024.0]
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    # The types are example values because a scenario outline reads every angle-bracketed word as a
+    # placeholder.
+    Examples:
+      | cluster_size | input_type    | output_type   | tensor_type       |
+      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+
+  @emitter_encoding_waits_for_a_data_path_permit
+  Scenario Outline: An emitter's transformed encoding waits for a data-path permit while no node has room for it
     Given Kafka is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -97,16 +267,16 @@ Feature: Bounded execution and transient memory
         ON GENERAL ERROR LOG;
       START;
       """
-    And extension execution is saturated on every node
+    And data-path execution is saturated on every node
     And http payload is posted to host "transformed-{{test_id}}.example.com" path "/notifications"
       """
       {"user_id":42}
       """
-    # While every extension worker is held, the encoding waits for a place on them:
+    # While every data-path permit is held, the encoding waits for a place on them:
     # the emitter keeps its rows, publishes nothing yet and reports no failure.
     Then the observed broker does not receive a payload within "3s"
     And DESCRIBE EMITTER "transformed_notifications" on the leader node reports no transient error for "3s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then the observed broker receives a payload
       """
       {"payload":{"user_id":42}}
@@ -117,8 +287,8 @@ Feature: Bounded execution and transient memory
       | 1            |
       | 3            |
 
-  @retained_unfolding_waits_for_extension_room
-  Scenario Outline: A retained endpoint body waits for the extension workers when it drains
+  @retained_unfolding_waits_for_a_data_path_permit
+  Scenario Outline: A retained endpoint body waits for a data-path permit when it drains
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -159,12 +329,12 @@ Feature: Bounded execution and transient memory
       {"seq":3}
       """
     Then within "10s" node "node-1" eventually reports describe ingestor "retained_ingestor" as "nervix_ingestor_quiesce_buffered_records: 3"
-    When extension execution is saturated on every node
+    When data-path execution is saturated on every node
     And the entity gate pause for domain "{{domain}}" is released
     Then the background Plexus execution succeeds
     And within "10s" node "node-1" eventually reports describe ingestor "retained_ingestor" as "status: running"
     And within "10s" node "node-1" eventually reports describe ingestor "retained_ingestor" as "nervix_ingestor_quiesce_buffered_records: 3"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then within "30s" the relay subscription receives payloads in order
       """
       "seq":1
@@ -178,8 +348,8 @@ Feature: Bounded execution and transient memory
       | 1            |
       | 3            |
 
-  @polled_unfolding_waits_for_extension_room
-  Scenario Outline: A polled payload waits for the extension workers when the node cannot unfold it
+  @polled_unfolding_waits_for_a_data_path_permit
+  Scenario Outline: A polled payload waits for a data-path permit when the node cannot unfold it
     Given the HTTP mock server is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -200,16 +370,16 @@ Feature: Bounded execution and transient memory
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION polled_subscription TO polled_events;
       """
-    When extension execution is saturated on every node
+    When data-path execution is saturated on every node
     And these Plexus commands are executed
       """
       START;
       """
     # The mock answers only the first poll with its payload, and nothing can be unfolded while
-    # every extension worker is held.
+    # every data-path permit is held.
     Then the HTTP mock eventually answers a poll with its payload
     And the relay subscription does not receive a payload within "3s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then within "30s" the relay subscription receives a payload
       """
       "user_id":42
@@ -220,8 +390,8 @@ Feature: Bounded execution and transient memory
       | 1            |
       | 3            |
 
-  @unacknowledged_unfolding_waits_for_extension_room
-  Scenario Outline: An unacknowledged <source> payload waits for the extension workers when the node cannot unfold it
+  @unacknowledged_unfolding_waits_for_a_data_path_permit
+  Scenario Outline: An unacknowledged <source> payload waits for a data-path permit when the node cannot unfold it
     Given unacknowledged source "<source>" is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -229,7 +399,7 @@ Feature: Bounded execution and transient memory
       CREATE UNPACED DOMAIN {{domain}};
       """
     When the unacknowledged source "<source>" ingestor is created
-    And extension execution is saturated on every node
+    And data-path execution is saturated on every node
     And these Plexus commands are executed
       """
       START;
@@ -239,11 +409,11 @@ Feature: Bounded execution and transient memory
       ready: true
       """
     When the unacknowledged source "<source>" delivers the payload of user 42
-    # Nothing can be unfolded while every extension worker is held, so the ingestor holds the
+    # Nothing can be unfolded while every data-path permit is held, so the ingestor holds the
     # payload and takes nothing more from its source, which keeps the payload sent after it.
     Then the relay subscription does not receive a payload within "3s"
     When the unacknowledged source "<source>" delivers the payload of user 7
-    And extension execution is released on every node
+    And data-path execution is released on every node
     Then within "30s" the relay subscription receives payloads in order
       """
       "user_id":42
@@ -273,8 +443,8 @@ Feature: Bounded execution and transient memory
       | 1            | websocket client |
       | 3            | websocket client |
 
-  @unacknowledged_endpoint_frame_waits_for_extension_room
-  Scenario Outline: An unacknowledged WebSocket endpoint frame waits for the extension workers when the node cannot unfold it
+  @unacknowledged_endpoint_frame_waits_for_a_data_path_permit
+  Scenario Outline: An unacknowledged WebSocket endpoint frame waits for a data-path permit when the node cannot unfold it
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -293,7 +463,7 @@ Feature: Bounded execution and transient memory
       START;
       """
     When an endpoint websocket is opened on node "node-1" host "ws-{{test_id}}-frame-unfolding.example.com" path "/frames"
-    And extension execution is saturated on every node
+    And data-path execution is saturated on every node
     And a payload is sent on the endpoint websocket
       """
       {"seq":1}
@@ -302,12 +472,12 @@ Feature: Bounded execution and transient memory
       """
       {"seq":2}
       """
-    # A frame in MODE NO ACK has no answer its sender waits for, so while every extension worker
+    # A frame in MODE NO ACK has no answer its sender waits for, so while every data-path permit
     # is held the first frame waits, and the connection reads nothing further, instead of closing
     # with 1013 and losing the frame.
     Then the endpoint websocket stays open and silent for "3s"
     And the relay subscription does not receive a payload within "1s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then within "30s" the relay subscription receives payloads in order
       """
       "seq":1
@@ -321,11 +491,11 @@ Feature: Bounded execution and transient memory
       | 3            |
 
   # The ingestor's client connects to the broker listener that holds it to a 10-second keep-alive
-  # and closes a connection that sends nothing for 15 seconds. The payload waits for the extension
-  # workers for longer than that, and a payload published after the broker would have closed the
+  # and closes a connection that sends nothing for 15 seconds. The payload waits for a data-path
+  # permit for longer than that, and a payload published after the broker would have closed the
   # connection is only received by a connection that stayed open.
   @unacknowledged_unfolding_keeps_mqtt_connected
-  Scenario Outline: An MQTT NO ACK ingestor stays connected while its payload waits for the extension workers
+  Scenario Outline: An MQTT NO ACK ingestor stays connected while its payload waits for a data-path permit
     Given MQTT is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -349,7 +519,7 @@ Feature: Bounded execution and transient memory
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
-    And extension execution is saturated on every node
+    And data-path execution is saturated on every node
     And these Plexus commands are executed
       """
       START;
@@ -361,7 +531,7 @@ Feature: Bounded execution and transient memory
     When 1 JSON messages with user id 42 are rapidly published to "MQTT" input "unfolding_keepalive_{{test_id}}"
     And physical time passes for "20s"
     And 1 JSON messages with user id 7 are rapidly published to "MQTT" input "unfolding_keepalive_{{test_id}}"
-    And extension execution is released on every node
+    And data-path execution is released on every node
     Then within "30s" the relay subscription receives payloads in order
       """
       "user_id":42
@@ -375,9 +545,9 @@ Feature: Bounded execution and transient memory
       | 3            |
 
   # A consumer-group member that polls nothing for max.poll.interval.ms leaves its group. The
-  # payload waits for the extension workers for longer than that while the group keeps its member.
+  # payload waits for a data-path permit for longer than that while the group keeps its member.
   @unacknowledged_unfolding_keeps_kafka_group
-  Scenario Outline: A Kafka NO ACK consumer group keeps its member while its payload waits for the extension workers
+  Scenario Outline: A Kafka NO ACK consumer group keeps its member while its payload waits for a data-path permit
     Given Kafka is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -405,7 +575,7 @@ Feature: Bounded execution and transient memory
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
-    And extension execution is saturated on every node
+    And data-path execution is saturated on every node
     And these Plexus commands are executed
       """
       START;
@@ -417,7 +587,7 @@ Feature: Bounded execution and transient memory
       {"user_id":7}
       """
     Then Kafka consumer group "unfolding_group_{{test_id}}" keeps its single stable member for "9s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then within "30s" the relay subscription receives payloads in order
       """
       "user_id":42
@@ -431,10 +601,10 @@ Feature: Bounded execution and transient memory
       | 1            |
       | 3            |
 
-  # A graceful STOP lets the work an ingestor already took finish. A payload waiting for the
-  # extension workers is such work, so the stop waits for it rather than cutting it.
+  # A graceful STOP lets the work an ingestor already took finish. A payload waiting for a data-path
+  # permit is such work, so the stop waits for it rather than cutting it.
   @unacknowledged_unfolding_holds_stop
-  Scenario Outline: A graceful STOP waits for a payload that waits for the extension workers
+  Scenario Outline: A graceful STOP waits for a payload that waits for a data-path permit
     Given unacknowledged source "kafka" is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -442,7 +612,7 @@ Feature: Bounded execution and transient memory
       CREATE UNPACED DOMAIN {{domain}};
       """
     When the unacknowledged source "kafka" ingestor is created
-    And extension execution is saturated on every node
+    And data-path execution is saturated on every node
     And these Plexus commands are executed
       """
       START;
@@ -458,7 +628,7 @@ Feature: Bounded execution and transient memory
       STOP;
       """
     Then the background Plexus execution is still running after "3s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then the background Plexus execution succeeds
     And within "30s" the relay subscription receives a payload
       """
@@ -470,8 +640,8 @@ Feature: Bounded execution and transient memory
       | 1            |
       | 3            |
 
-  @acknowledged_unfolding_waits_for_extension_room
-  Scenario Outline: An acknowledged Kafka payload waits for the extension workers instead of being presented again, and counts no decode rejection
+  @acknowledged_unfolding_waits_for_a_data_path_permit
+  Scenario Outline: An acknowledged Kafka payload waits for a data-path permit instead of being presented again, and counts no decode rejection
     Given Kafka is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -495,7 +665,7 @@ Feature: Bounded execution and transient memory
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
-    And extension execution is saturated on every node
+    And data-path execution is saturated on every node
     And Kafka message is published to topic "acknowledged_wait_{{test_id}}"
       """
       {"user_id":42}
@@ -506,14 +676,14 @@ Feature: Bounded execution and transient memory
       """
     Then the relay subscription does not receive a payload within "3s"
     And the active session observes no server error containing "did not unfold" within "100ms"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then within "30s" the relay subscription receives a payload
       """
       "user_id":42
       """
     And the relay subscription does not receive a payload within "2s"
     And within "30s" Kafka consumer group "acknowledged_wait_{{test_id}}" next offset for topic "acknowledged_wait_{{test_id}}" partition 0 is "at least 1"
-    # A payload that waited for a place on the extension workers was never refused by its codec.
+    # A payload that waited for a data-path permit was never refused by its codec.
     And within "30s" DESCRIBE INGESTOR "waiting_ingestor" on the leader node contains
       """
       nervix_ingestor_decode_rejections_total: 0

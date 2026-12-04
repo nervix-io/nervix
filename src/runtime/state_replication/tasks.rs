@@ -1342,6 +1342,11 @@ impl Runtime {
                 .replicated_materialized_stream_states
                 .remove(&placement);
         }
+        // Every unit this revision places here took what was prepared for it. What is left was
+        // prepared by an application that failed, for a unit this one places elsewhere.
+        self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| &placement.domain != domain || placement.branch_key.is_some());
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -1531,6 +1536,9 @@ impl Runtime {
                 .replicated_materialized_stream_states
                 .remove(&placement);
         }
+        self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| &placement.domain != domain);
         #[cfg_attr(
             nervix_lint,
             expect(

@@ -63,7 +63,7 @@ const _: () = assert!(
 const MANAGEMENT_EVENT_BYTES: ByteUnit = ByteUnit::Kibibyte(68);
 
 /// AWS-LC's constant-time verifier allocates one buffer for the profile's 512-bit digest.
-/// Native PBKDF2 HMAC scratch is fixed stack state on the already bounded credentials worker.
+/// Native PBKDF2 HMAC scratch is fixed stack state on the thread the password semaphore admits.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -82,19 +82,9 @@ pub enum CpuClass {
     /// bulk work cannot take the slot a heartbeat, a vote, an acknowledgement or an administrative
     /// reply needs. The slot is not a reserved thread; see the crate documentation.
     Control,
-    /// Password hashing and verification. Anyone who can reach a listener can make a node verify a
-    /// password, so this work holds only its own workers and budget: a burst of attempts never
-    /// takes what a heartbeat, a batch or a transfer needs, and saturated data, extension or bulk
-    /// work never keeps an operator from authenticating.
-    Credentials,
     /// Per-message data-plane work the node bounds itself: relay body encoding and decoding,
-    /// validation and hashing, expression programs over large batches, branch preparation and
-    /// model inference.
+    /// validation and hashing, expression programs over large batches and branch preparation.
     Data,
-    /// Operator-supplied code the node runs but cannot bound: user-defined function calls and
-    /// codec transformations. Its share of admission is its own, so a program that never returns
-    /// holds only this class's workers and leaves the data class its whole capacity.
-    Extension,
     /// Whole-transfer work: resource archives, snapshots and other large read results, and the
     /// whole-file compilations and hashes that are not per message.
     Bulk,
@@ -154,21 +144,17 @@ impl CpuClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Control => "control_cpu",
-            Self::Credentials => "credentials_cpu",
             Self::Data => "data_cpu",
-            Self::Extension => "extension_cpu",
             Self::Bulk => "bulk_cpu",
         }
     }
 }
 
-/// CPU admission counts.
+/// CPU admission counts of the worker classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerCounts {
     pub control_cpu: NonZeroUsize,
-    pub credentials_cpu: NonZeroUsize,
     pub data_cpu: NonZeroUsize,
-    pub extension_cpu: NonZeroUsize,
     pub bulk_cpu: NonZeroUsize,
 }
 
@@ -176,26 +162,39 @@ impl WorkerCounts {
     pub(crate) fn cpu_total(self) -> Option<usize> {
         let Self {
             control_cpu,
-            credentials_cpu,
             data_cpu,
-            extension_cpu,
             bulk_cpu,
         } = self;
-        [
-            control_cpu,
-            credentials_cpu,
-            data_cpu,
-            extension_cpu,
-            bulk_cpu,
-        ]
-        .into_iter()
-        .try_fold(0_usize, |total, count| total.checked_add(count.get()))
+        [control_cpu, data_cpu, bulk_cpu]
+            .into_iter()
+            .try_fold(0_usize, |total, count| total.checked_add(count.get()))
     }
 }
 
 impl Default for WorkerCounts {
     fn default() -> Self {
         crate::settings::default_config().workers
+    }
+}
+
+/// How many jobs each CPU semaphore lets run at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuPermitCounts {
+    /// Data-path work that consumes CPU and cannot yield, such as operator code the node cannot
+    /// bound.
+    pub data_path: NonZeroUsize,
+    /// Password hashing and verification.
+    pub password: NonZeroUsize,
+}
+
+impl CpuPermitCounts {
+    /// Every semaphore's permits together, or `None` when they do not add up to a count.
+    pub(crate) fn total(self) -> Option<usize> {
+        let Self {
+            data_path,
+            password,
+        } = self;
+        data_path.get().checked_add(password.get())
     }
 }
 
@@ -365,6 +364,7 @@ impl OperationLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
     pub workers: WorkerCounts,
+    pub permits: CpuPermitCounts,
     pub connector_blocking_permits: Option<NonZeroUsize>,
     pub budgets: MemoryBudgets,
     pub limits: OperationLimits,
@@ -380,6 +380,7 @@ impl Default for ExecutionConfig {
 /// narrowed to the width a permit count is expressed in.
 pub(crate) struct ValidatedConfig {
     pub(crate) workers: WorkerCounts,
+    pub(crate) permits: CpuPermitCounts,
     pub(crate) blocking: BlockingCapacity,
     pub(crate) budgets: ValidatedBudgets,
     pub(crate) limits: OperationLimits,
@@ -420,14 +421,20 @@ pub enum ExecutionConfigError {
     #[error("the execution worker counts do not add up to an addressable total")]
     UnaddressableWorkers,
     #[error(
-        "the {workers} CPU admission places exceed CPU count {cpus}; each of the five independent \
-         classes needs at least one place"
+        "the {workers} CPU admission places exceed CPU count {cpus}; each of the three \
+         independent classes needs at least one place"
     )]
     CpuBudgetExceeded { workers: usize, cpus: u64 },
     #[error("the {class} worker count {workers} exceeds the primitive's {maximum} permits")]
     WorkerCountTooLarge {
         class: &'static str,
         workers: usize,
+        maximum: usize,
+    },
+    #[error("{setting} ({permits}) exceeds the primitive's {maximum} permits")]
+    PermitCountTooLarge {
+        setting: &'static str,
+        permits: usize,
         maximum: usize,
     },
     #[error(
@@ -563,7 +570,12 @@ impl ExecutionConfig {
         };
         Ok(ValidatedConfig {
             workers: self.workers,
-            blocking: BlockingCapacity::resolve(self.workers, self.connector_blocking_permits)?,
+            permits: self.permits,
+            blocking: BlockingCapacity::resolve(
+                self.workers,
+                self.permits,
+                self.connector_blocking_permits,
+            )?,
             budgets: ValidatedBudgets {
                 intake: permits(
                     MemoryClass::Intake.as_str(),

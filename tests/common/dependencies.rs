@@ -263,13 +263,6 @@ impl TestDependencies {
         suite.lock().await.shutdown().await
     }
 
-    pub(crate) async fn suite_container_ids() -> Vec<String> {
-        let Some(suite) = SUITE_DEPENDENCIES.get() else {
-            return Vec::new();
-        };
-        suite.lock().await.container_ids()
-    }
-
     pub(crate) async fn container_exists(id: &str) -> io::Result<bool> {
         DependencyEnvironment::container_exists(id).await
     }

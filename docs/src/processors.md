@@ -485,6 +485,13 @@ types, null handling, numerical behavior, errors, and sensitivity, and
 [Approximate Sketches](filter-map-functions.md#approximate-sketches) owns the accuracy, memory, and
 expiry of the sketch aggregates.
 
+If a calculation fails, the [error rules](#message-errors) on that output route decide how to handle
+the failed result. A window result combines several readings, so its rules have no single `input`
+row to read or refuse. Nervix still sends the other results and advances by the declared `STEP`.
+For a width of two readings and a step of one, a failed result for the first pair still leaves the
+second reading available to pair with the third. The failure does not ask the source to resend its
+readings.
+
 Use `COLLECT_VEC` for a variable-length sequence and `COLLECT_ARRAY` for a fixed axis. The
 [collection contracts](filter-map-functions.md#window-aggregates) give their argument, width and
 result types. Choose a new window processor when a different count width changes the result
@@ -693,8 +700,9 @@ In both modes, a message whose `INPUTS` evaluation fails, or whose mapped values
 declared tensors, fails alone. A message that fails alone is offered to each route's error arms
 with a value-free diagnostic, and the messages around it are delivered.
 
-Model calls run on the node's bounded extension workers. A full extension class holds the admitted
-batch until a place frees, without failing it, and the branch keeps its session while it waits. One
+Model calls run behind the node's data-path semaphore, each run holding one permit on a blocking
+thread. When every permit is held, the admitted batch waits until one frees, without failing, and the
+branch keeps its session while it waits. One
 message at a time, a message's working set is its mapped input, the native copy the model reads, its
 public outputs and any carried state; a message whose working set exceeds the configured relay
 operation limit fails alone through the general error policy, and the other messages of the batch

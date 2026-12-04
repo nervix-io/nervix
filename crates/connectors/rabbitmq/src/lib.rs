@@ -44,9 +44,40 @@ mod publisher;
 #[cfg(test)]
 mod stand_in_broker;
 pub use connection::RabbitMqConnectError;
+use nervix_models::ConnectorKind;
 pub use offline_config::validate_client_configuration;
 
-/// What a lookup calls a queue, before its name.
-const QUEUE_ENTITY: &str = "RabbitMQ queue";
-/// What a lookup calls an exchange, before its name.
-const EXCHANGE_ENTITY: &str = "RabbitMQ exchange";
+/// The connector of every entity this crate implements, as the vocabulary declares it.
+///
+/// Every report and label of the crate names the connector by this kind's keyword, `RABBITMQ`, and
+/// an entity by its own kind's phrase, such as `RABBITMQ QUEUE`, so no spelling of either is
+/// written here a second time.
+const CONNECTOR: ConnectorKind = ConnectorKind::RabbitMq;
+
+/// How every report of this crate names its connector, as the checks of its reports expect it.
+#[cfg(test)]
+const RABBITMQ: &str = "RABBITMQ";
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use nervix_connector::IngestorConnector as _;
+
+    use super::*;
+
+    /// The connector the crate's reports name is the one each of its entities declares.
+    #[test]
+    fn every_entity_belongs_to_the_connector_the_crate_names() {
+        assert_eq!(RabbitMqQueueIngestor::KIND.connector(), CONNECTOR);
+        assert_eq!(RabbitMqQueueEmitter::KIND.connector(), CONNECTOR);
+        assert_eq!(RabbitMqExchangeEmitter::KIND.connector(), CONNECTOR);
+        assert_eq!(CONNECTOR.keyword(), RABBITMQ);
+        assert_eq!(CONNECTOR.to_string(), RABBITMQ);
+        assert_eq!(RabbitMqQueueIngestor::KIND.phrase(), "RABBITMQ QUEUE");
+        assert_eq!(RabbitMqQueueEmitter::KIND.phrase(), "RABBITMQ QUEUE");
+        assert_eq!(RabbitMqExchangeEmitter::KIND.phrase(), "RABBITMQ EXCHANGE");
+    }
+}

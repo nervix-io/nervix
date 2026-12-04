@@ -596,6 +596,8 @@ pub(crate) enum ProcessorStatePageError {
     Admission,
     #[error("a held row's columns could not be gathered")]
     Columns,
+    #[error("a window's rows need more memory than the node could ever hold to read them")]
+    TooLarge,
 }
 
 /// One owner-side read of a processor unit's state page: the unit, what it selects, where it

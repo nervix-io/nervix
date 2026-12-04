@@ -17,6 +17,7 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use meticulous::OptionExt as _;
+use nervix_execution::CpuSemaphore;
 use nervix_models::{FlushPolicy, InferencerTensorDimension, ParseAsType};
 use nervix_primitives::{sync::Arc, time::timeout};
 
@@ -56,7 +57,8 @@ fn delivered_score(batch: &RelayRecordBatch) -> f32 {
 }
 
 #[nervix_primitives::test]
-async fn one_model_run_on_the_extension_workers_serves_routes_with_different_flush_policies() {
+async fn one_model_run_behind_the_data_path_semaphore_serves_routes_with_different_flush_policies()
+{
     let mut fixture = InferencerBranchFixture::new(InferencerFixtureModel {
         file: "simple_score.onnx",
         input_fields: vec![("features", pair())],
@@ -86,14 +88,19 @@ async fn one_model_run_on_the_extension_workers_serves_routes_with_different_flu
     fixture.admit(batch).await;
     let after = fixture.runtime.executor().snapshot();
 
-    let extension_runs = after.extension_cpu.completed - before.extension_cpu.completed;
+    let data_path_before = before.semaphore(CpuSemaphore::DataPath);
+    let data_path_after = after.semaphore(CpuSemaphore::DataPath);
+    let data_path_runs = data_path_after.completed - data_path_before.completed;
     let data_runs = after.data_cpu.completed - before.data_cpu.completed;
     assert_eq!(
-        extension_runs + data_runs,
+        data_path_runs + data_runs,
         1,
         "one admitted message runs the model once, whatever its routes"
     );
-    assert_eq!(extension_runs, 1, "the model runs on the extension workers");
+    assert_eq!(
+        data_path_runs, 1,
+        "the model runs behind the data-path semaphore"
+    );
     for downstream in &mut fixture.downstream {
         let delivered = timeout(Duration::from_secs(5), downstream.recv())
             .await

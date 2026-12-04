@@ -732,7 +732,7 @@ impl IngestorConnector for KafkaTopicIngestor {
                     } => {
                         // A consumer-group member services its group whenever the host holds its
                         // reads back: for its read allowance, and while a payload it read waits for
-                        // the node's extension workers.
+                        // a data-path permit.
                         let hold = KafkaAllowanceHold::new(&config)
                             .change_context(IngestorError::Open { connector: KAFKA })?;
                         let mode = InstanceOffsetMode::ConsumerGroup {

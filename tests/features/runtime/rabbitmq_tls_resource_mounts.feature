@@ -112,7 +112,7 @@ Feature: RabbitMQ TLS resource mounts
       """
     Then within "30s" DESCRIBE INGESTOR "rabbit_refused" on the leader node contains
       """
-      RabbitMQ host '127.0.0.1' refused the TLS session with alert CertificateRequired
+      RABBITMQ host '127.0.0.1' refused the TLS session with alert CertificateRequired
       """
 
     Examples:

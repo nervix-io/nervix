@@ -225,9 +225,9 @@ algorithm and validated iteration count. No text password-hash format is stored.
 user is created, rather than describing one node's capacity or a prerequisite for joining.
 Its definition supplies the single default, 210,000, and accepts 1 through 1,000,000 iterations.
 `PasswordCost` validates the same bound during construction, JSON decoding and archive decoding,
-before the credentials executor can receive work. `PasswordCredential` has one current profile,
-PBKDF2-HMAC-SHA-512, with the complete salt, digest and cost. Its debug representation excludes
-salt and digest. Passwords themselves are never persisted.
+before any password work reaches the password semaphore. `PasswordCredential` has one current
+profile, PBKDF2-HMAC-SHA-512, with the complete salt, digest and cost. Its debug representation
+excludes salt and digest. Passwords themselves are never persisted.
 
 The consensus publication retains the largest admitted verification cost. Creation-policy changes,
 new users and restored users raise it; lowering the creation policy does not lower verification
@@ -235,9 +235,9 @@ work. An authentication captures that count and its optional user from one immut
 Known, unknown and invalid names perform two native calls with the same total iteration work:
 verification followed by padding, including one padding iteration. Padding protects users created
 at a smaller cost. Command replay compares the exact credential admitted with its CREATE USER,
-without replacing its salt or digest. Credential work keeps its isolated CPU class and reserves
-the 64-byte allocation of the maintained verifier; native HMAC scratch lives on the worker's
-bounded stack. Cancellation is checked before work and between the two authentication operations.
+without replacing its salt or digest. Credential work runs behind its own password semaphore and
+reserves the 64-byte allocation of the maintained verifier; native HMAC scratch lives on the
+blocking thread's bounded stack. Cancellation is checked before work and between the two authentication operations.
 
 The Credentials memory class has 19 MiB shared by password work and mounted NATS credentials
 files. Each password operation charges its 64-byte verifier buffer; a file charges its complete

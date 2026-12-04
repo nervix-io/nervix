@@ -49,7 +49,7 @@ Use the smallest extension tier that fits the operation:
 | Tier | Trust required | Statefulness | Unit of work | Execution | Failure containment |
 | --- | --- | --- | --- | --- | --- |
 | Builtins | None beyond Nervix itself | Stateless | One expression call | Async-safe runtime execution | Per-row error channel |
-| Roto UDFs | Operator-trusted native code | Stateless | Vectorized column function with 1–8 arguments | The node's extension workers | Per-row errors, whole-batch errors, and a post-return watchdog |
+| Roto UDFs | Operator-trusted native code | Stateless | Vectorized column function with 1–8 arguments | Behind the node's data-path semaphore | Per-row errors, whole-batch errors, and a post-return watchdog |
 | WASM processors | Isolation suitable for third-party code | Branch-local guest state | Batch-and-route processor with guest-owned emission | One guest instance per branch | Message errors, global errors, and guest traps |
 
 Tenant-supplied or potentially non-terminating logic belongs on the WASM processor path. Roto UDF

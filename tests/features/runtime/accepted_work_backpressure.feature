@@ -1,7 +1,7 @@
 Feature: Accepted work waits for internal worker room
 
   @accepted_worker_room
-  Scenario Outline: A NO ACK input survives a full worker class
+  Scenario Outline: A NO ACK input survives a full data class or a fully held data-path semaphore
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -34,9 +34,9 @@ Feature: Accepted work waits for internal worker room
       {"id":"kept","value":41}
       """
     Then processor "junction" "transform" has accepted its paused input
-    When accepted-work CPU class "<cpu_class>" is full on every node
+    When accepted-work CPU place "<cpu_place>" is full on every node
     And processor "junction" "transform" first polls its paused input
-    And accepted-work CPU classes are released on every node
+    And accepted-work CPU places are released on every node
     And processor "junction" "transform" resumes its paused input
     And http payload is posted to node "node-1" with host "accepted-{{test_id}}.example.com" path "/events"
       """
@@ -51,15 +51,15 @@ Feature: Accepted work waits for internal worker room
 
     @accepted_data_room
     Examples:
-      | cluster_size | cpu_class | expression      |
+      | cluster_size | cpu_place | expression      |
       | 1            | data      | input.value + 1 |
       | 3            | data      | input.value + 1 |
 
-    @accepted_extension_room
+    @accepted_data_path_room
     Examples:
-      | cluster_size | cpu_class | expression                |
-      | 1            | extension | udf::add_one(input.value) |
-      | 3            | extension | udf::add_one(input.value) |
+      | cluster_size | cpu_place | expression                |
+      | 1            | data-path | udf::add_one(input.value) |
+      | 3            | data-path | udf::add_one(input.value) |
 
   # A MODE NO ACK row has no source to send it again, so a node that gave up its delivery to another
   # node would lose it. Node-1 is cordoned, so the relay runs on another node and every row posted
@@ -102,9 +102,9 @@ Feature: Accepted work waits for internal worker room
       {"id":"kept","value":41}
       """
     Then a relay payload for domain "{{domain}}" is waiting before its grant request
-    When accepted-work CPU class "data" is full on every node
+    When accepted-work CPU place "data" is full on every node
     And relay payload grant requests for domain "{{domain}}" are released
-    And accepted-work CPU classes stay full on every node for "10s" and are then released
+    And accepted-work CPU places stay full on every node for "10s" and are then released
     And http payload is posted to node "node-1" with host "remote-{{test_id}}.example.com" path "/events"
       """
       {"id":"barrier","value":43}
@@ -116,11 +116,11 @@ Feature: Accepted work waits for internal worker room
       """
     And the relay subscription does not receive a payload within "100ms"
 
-  # The junction's batch in hand waits for a worker that never returns. It is work in motion, which
-  # a graceful stop waits for without a limit, so the stop ends only because its request enforces
-  # it.
+  # The junction's batch in hand waits for a data-path permit that never returns. It is work in
+  # motion, which a graceful stop waits for without a limit, so the stop ends only because its
+  # request enforces it.
   @accepted_worker_stop
-  Scenario Outline: STOP ENFORCE AFTER ends accepted input waiting behind an extension worker that never returns
+  Scenario Outline: STOP ENFORCE AFTER ends accepted input waiting for a data-path permit that never returns
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -153,25 +153,25 @@ Feature: Accepted work waits for internal worker room
       {"id":"stopped","value":41}
       """
     Then processor "junction" "transform" has accepted its paused input
-    When accepted-work CPU class "extension" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "junction" "transform" first polls its paused input
     And processor "junction" "transform" resumes its paused input
     Then within "30s" these Plexus commands complete on the leader node
       """
       STOP ENFORCE AFTER 2s;
       """
-    When accepted-work CPU classes are released on every node
+    When accepted-work CPU places are released on every node
 
     Examples:
       | cluster_size |
       | 1            |
       | 3            |
 
-  # The input waits for a place behind an extension worker, which is work still in motion, so the
-  # node's save waits for it, without a limit of its own, instead of cutting it. Only freeing the
-  # worker lets the save end, and the input is then saved or delivered rather than lost.
+  # The input waits for a data-path permit, which is work still in motion, so the node's save waits
+  # for it, without a limit of its own, instead of cutting it. Only freeing the permits lets the save
+  # end, and the input is then saved or delivered rather than lost.
   @accepted_worker_shutdown
-  Scenario Outline: A node's save waits for accepted input queued behind a busy extension worker and ends once the worker frees
+  Scenario Outline: A node's save waits for accepted input queued for a held data-path permit and ends once the permit frees
     Given graceful shutdown drain is enabled
     And shutdown timeout is configured as "20s"
     And schema change drain timeout is configured as "2s"
@@ -207,7 +207,7 @@ Feature: Accepted work waits for internal worker room
       {"id":"stopped","value":41}
       """
     Then processor "junction" "transform" has accepted its paused input
-    When accepted-work CPU class "extension" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "junction" "transform" first polls its paused input
     And processor "junction" "transform" resumes its paused input
     When these Plexus commands are executed through the client on node "node-1"
@@ -217,7 +217,7 @@ Feature: Accepted work waits for internal worker room
     Then the last cluster status owner for scheduled "junction" "transform" is saved as placeholder "transform_owner"
     When every node begins stopping
     Then node "{{transform_owner}}" is still saving or moving its units after "2s"
-    When accepted-work CPU classes are released on every node
+    When accepted-work CPU places are released on every node
     And all nodes are gracefully stopped
     Then the last cluster operation completes within "30s"
     And every node reports that its last shutdown did not disrupt the cluster
@@ -227,10 +227,10 @@ Feature: Accepted work waits for internal worker room
       | 1            |
       | 3            |
 
-  # A request the node has not accepted yet waits for an extension worker while its sender keeps it
-  # open, as accepted work does: a full worker class is no reason to refuse it.
+  # A request the node has not accepted yet waits for a data-path permit while its sender keeps it
+  # open, as accepted work does: a fully held semaphore is no reason to refuse it.
   @accepted_worker_request_wait
-  Scenario Outline: An acknowledged HTTP request waits for a full extension class and is answered once it frees
+  Scenario Outline: An acknowledged HTTP request waits for a fully held data-path semaphore and is answered once it frees
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -250,13 +250,13 @@ Feature: Accepted work waits for internal worker room
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "source" as "ready: true"
-    When accepted-work CPU class "extension" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And endpoint request "held" is posted on node "node-1" host "request-{{test_id}}.example.com" path "/events"
       """
       {"id":"held","value":41}
       """
     Then endpoint request "held" has not answered within "2s"
-    When accepted-work CPU classes are released on every node
+    When accepted-work CPU places are released on every node
     Then endpoint request "held" answers HTTP 200
     And within "30s" the relay subscription receives a payload
       """
@@ -326,9 +326,9 @@ Feature: Accepted work waits for internal worker room
     Given processor "<kind>" "<processor>" pauses around its accepted input's first poll
     When accepted-work rows 3 through 1027 are posted to node "node-1" host "stateful-{{test_id}}.example.com" path "/events"
     Then processor "<kind>" "<processor>" has accepted its paused input
-    When accepted-work CPU class "data" is full on every node
+    When accepted-work CPU place "data" is full on every node
     And processor "<kind>" "<processor>" first polls its paused input
-    And accepted-work CPU classes are released on every node
+    And accepted-work CPU places are released on every node
     And processor "<kind>" "<processor>" resumes its paused input
     And http payload is posted to node "node-1" with host "stateful-{{test_id}}.example.com" path "/events"
       """
@@ -385,7 +385,7 @@ Feature: Accepted work waits for internal worker room
       | 3            | correlator | pairs     |
 
   @accepted_stateful_model
-  Scenario Outline: A stateful model keeps each branch's installed session while extension room is full
+  Scenario Outline: A stateful model keeps each branch's installed session while every data-path permit is held
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model"
@@ -442,9 +442,9 @@ Feature: Accepted work waits for internal worker room
       {"tenant":"alpha","vector":[2.0,20.0]}
       """
     Then processor "inferencer" "running" has accepted its paused input
-    When accepted-work CPU class "extension" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "inferencer" "running" first polls its paused input
-    And accepted-work CPU classes are released on every node
+    And accepted-work CPU places are released on every node
     And processor "inferencer" "running" resumes its paused input
     And http payload is posted to node "node-1" with host "model-{{test_id}}.example.com" path "/features"
       """
@@ -503,9 +503,9 @@ Feature: Accepted work waits for internal worker room
       {"tenant":"alpha","sequence":3}
       """
     Then processor "wasm" "counting_guest" has accepted its paused input
-    When accepted-work CPU class "data" is full on every node
+    When accepted-work CPU place "data" is full on every node
     And processor "wasm" "counting_guest" first polls its paused input
-    And accepted-work CPU classes are released on every node
+    And accepted-work CPU places are released on every node
     And processor "wasm" "counting_guest" resumes its paused input
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """

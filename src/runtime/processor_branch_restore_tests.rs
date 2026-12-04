@@ -735,7 +735,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         .await
         .expect("the processor takes the catalog its peers answered");
 
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionClaim(
@@ -960,7 +960,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         "a processor that never formed a lifecycle restores no branch"
     );
 
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -1179,7 +1179,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     // The pending restore leaves this input in the relay until the checkpoint's drain delivers it.
@@ -1298,7 +1298,7 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -1379,7 +1379,7 @@ async fn a_processor_stopped_while_its_restore_waits_for_a_place_ends_at_once() 
             }],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let waiting = fixture.start(&runtime, &domain, &input, Vec::new());
     let refused = waiting
@@ -1446,7 +1446,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
 
     let restoring = fixture.start(&runtime, &domain, &input, Vec::new());
@@ -1668,7 +1668,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 

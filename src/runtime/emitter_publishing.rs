@@ -20,7 +20,8 @@ use async_trait::async_trait;
 use error_stack::ResultExt as _;
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
-    EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
+    EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, PerRecordOutcomeParts,
+    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts,
     physical_time::PhysicalDeadline,
 };
 use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
@@ -1466,7 +1467,29 @@ impl EmitterConnectorContext {
         else {
             return outcome;
         };
-        stalled_after_resolving(outcome, resolved, connector)
+        stalled_after_resolving(outcome.into_parts(), resolved, connector)
+    }
+
+    /// A row request emitter's `outcome` for a write of `records` requests, as
+    /// [`Self::received_outcome`] receives a record emitter's.
+    pub(super) fn received_row_request_outcome(
+        &self,
+        connector: ConnectorKind,
+        records: usize,
+        outcome: RowRequestOutcome,
+    ) -> RowRequestOutcome {
+        if records == 0 {
+            return outcome;
+        }
+        let Some(resolved) = self
+            .runtime
+            .inner
+            .fault_injection
+            .take_emitter_connector_stall(&self.emitter)
+        else {
+            return outcome;
+        };
+        stalled_row_requests_after_resolving(outcome, resolved, connector)
     }
 }
 
@@ -1485,15 +1508,15 @@ impl<Id: Copy> EmitterAnswer<Id> {
     }
 }
 
-/// `outcome` as it arrives from an emitter of `connector` that stalled after it resolved `resolved`
-/// records: the answers for every record after the first `resolved`, in the order the host handed
-/// them over, never arrive, and the write fails as one whose outcome is unknown.
+/// The answers of an outcome as they arrive from an emitter of `connector` that stalled after it
+/// resolved `resolved` records: the answers for every record after the first `resolved`, in the
+/// order the host handed them over, never arrive, and the write fails as one whose outcome is
+/// unknown.
 fn stalled_after_resolving<Id: Copy + Ord>(
-    outcome: PerRecordOutcome<Id>,
+    parts: PerRecordOutcomeParts<Id>,
     resolved: usize,
     connector: ConnectorKind,
 ) -> PerRecordOutcome<Id> {
-    let parts = outcome.into_parts();
     let mut answers = Vec::with_capacity(
         parts
             .delivered
@@ -1523,6 +1546,32 @@ fn stalled_after_resolving<Id: Copy + Ord>(
             "fault injector stalled the emitter after it resolved {resolved} records"
         )),
     );
+    stalled
+}
+
+/// A row request emitter's `outcome` as it arrives from an emitter of `connector` that stalled after
+/// it resolved `resolved` requests, as [`stalled_after_resolving`] cuts a record emitter's. A
+/// division answers for the request it divides, after every request before it, so it arrives only
+/// when the stall came after it.
+fn stalled_row_requests_after_resolving(
+    outcome: RowRequestOutcome,
+    resolved: usize,
+    connector: ConnectorKind,
+) -> RowRequestOutcome {
+    let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
+    let answers = answers.into_parts();
+    let answered = answers
+        .delivered
+        .len()
+        .checked_add(answers.rejected.len())
+        .assured("both counts total answers this node already holds in memory");
+    let mut stalled =
+        RowRequestOutcome::from(stalled_after_resolving(answers, resolved, connector));
+    if let Some(division) = division
+        && answered < resolved
+    {
+        stalled.divide(division);
+    }
     stalled
 }
 
@@ -1634,7 +1683,7 @@ pub(super) async fn finish_rejected_records(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_connector::{EmitterRecordId, ParsedRetryPolicy};
+    use nervix_connector::{EmitterRecordId, ParsedRetryPolicy, RowRequestDivision};
     use nervix_connector_fake::{FakeEmitter, PublishAnswer, PublishScript, Rows};
 
     mod interaction_metrics;
@@ -2067,7 +2116,8 @@ mod tests {
         ));
         outcome.deliver(EmitterRecordId::new(0));
 
-        let stalled = stalled_after_resolving(outcome, 2, ConnectorKind::Kafka).into_parts();
+        let stalled =
+            stalled_after_resolving(outcome.into_parts(), 2, ConnectorKind::Kafka).into_parts();
 
         assert_eq!(stalled.delivered, vec![EmitterRecordId::new(0)]);
         assert_eq!(
@@ -2093,6 +2143,97 @@ mod tests {
             error.downcast_ref::<EmitterWriteError>(),
             Some(&EmitterWriteError::Publish { connector: "KAFKA" })
         );
+    }
+
+    #[test]
+    fn a_stalled_row_request_emitter_keeps_a_division_only_when_it_resolved_it() {
+        for (resolved, delivered, divided) in [
+            (1, vec![EmitterRecordId::new(0)], false),
+            (
+                2,
+                vec![EmitterRecordId::new(0), EmitterRecordId::new(1)],
+                false,
+            ),
+            (
+                3,
+                vec![EmitterRecordId::new(0), EmitterRecordId::new(1)],
+                true,
+            ),
+        ] {
+            let mut outcome = RowRequestOutcome::with_capacity(2);
+            outcome.deliver(EmitterRecordId::new(1));
+            outcome.deliver(EmitterRecordId::new(0));
+            outcome.divide(RowRequestDivision {
+                id: EmitterRecordId::new(2),
+                parts: Vec::new(),
+            });
+
+            let RowRequestOutcomeParts { answers, division } =
+                stalled_row_requests_after_resolving(outcome, resolved, ConnectorKind::Otel)
+                    .into_parts();
+
+            let answers = answers.into_parts();
+            assert_eq!(answers.delivered, delivered, "stalled after {resolved}");
+            assert_eq!(
+                division.map(|division| division.id),
+                divided.then_some(EmitterRecordId::new(2)),
+                "stalled after {resolved}"
+            );
+            assert!(
+                answers.infrastructure_error.is_some(),
+                "a stalled emitter leaves the write unresolved"
+            );
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn an_armed_stall_cuts_the_next_row_request_write_that_hands_over_requests() {
+        /// A write that delivered request 0 and divided request 1.
+        fn divided_write() -> RowRequestOutcome {
+            let mut outcome = RowRequestOutcome::with_capacity(1);
+            outcome.deliver(EmitterRecordId::new(0));
+            outcome.divide(RowRequestDivision {
+                id: EmitterRecordId::new(1),
+                parts: Vec::new(),
+            });
+            outcome
+        }
+
+        let context = emitter_context();
+        context
+            .runtime
+            .inner
+            .fault_injection
+            .stall_emitter_connector_after_resolving("output", 1);
+
+        let empty = context
+            .received_row_request_outcome(ConnectorKind::Otel, 0, divided_write())
+            .into_parts();
+        assert!(
+            empty.division.is_some(),
+            "a write that handed over no request arrives as the emitter reported it"
+        );
+
+        let stalled = context
+            .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
+            .into_parts();
+        assert!(
+            stalled.division.is_none(),
+            "the emitter stalled before it divided request 1"
+        );
+        let answers = stalled.answers.into_parts();
+        assert_eq!(answers.delivered, vec![EmitterRecordId::new(0)]);
+        assert!(
+            answers.infrastructure_error.is_some(),
+            "a stalled emitter leaves the write unresolved"
+        );
+
+        let after = context
+            .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
+            .into_parts();
+        assert!(after.division.is_some(), "the stall cut one write");
+        assert!(after.answers.into_parts().infrastructure_error.is_none());
     }
 
     #[test]

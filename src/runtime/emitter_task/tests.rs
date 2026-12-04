@@ -5,7 +5,7 @@
 //! - **Depends on.** The production emitter task and shared runtime fixtures.
 //! - **Must not know.** External connector drivers or independently reconstructed task policy.
 
-use nervix_connector::{EmitterFinishResult, EmitterLifecycle};
+use nervix_connector::{EmitterFinishResult, EmitterLifecycle, EmitterRecordAcknowledgements};
 
 use super::*;
 use crate::runtime::{

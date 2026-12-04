@@ -704,6 +704,78 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  @drop_entity_relay_messages
+  Scenario Outline: DROP counts the messages that a relay still holds for its consumers on <cluster_size> nodes
+    Given HTTP receiver "delivery" is running
+    And HTTP receiver "delivery" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( id STRING );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED CAPACITY 1;
+      CREATE VHOST edge drop-relay-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR incoming FROM intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT delivery_api CONFIG {
+        'endpoint' = '{{http_receiver.delivery}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER confirming FROM outgoing ATTACHED
+        TO delivery_api METHOD 'POST' PATH '/confirming'
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER observing FROM outgoing DETACHED
+        TO delivery_api METHOD 'POST' PATH '/observing'
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      RELOCATE RELAY outgoing ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE EMITTER confirming ONTO NODE <confirming_node> IGNORE PREFERENCES;
+      RELOCATE EMITTER observing ONTO NODE <observing_node> IGNORE PREFERENCES;
+      """
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    When http payload is posted to node "node-1" with host "drop-relay-{{test_id}}.example.com" path "/events"
+      """
+      [{"id":"one"},{"id":"two"},{"id":"three"}]
+      """
+    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    And the relay holds the drop batch in domain "{{domain}}" at "<held_at>"
+    When within "75s" client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      DROP EMITTER confirming;
+      DROP EMITTER observing;
+      DROP INGESTOR incoming;
+      DROP RELAY outgoing;
+      COMMIT;
+      """
+    Then the last command output contains
+      """
+      relay 'outgoing' discarded messages the relay held (3), state removed
+      """
+    And the typed drop report is
+      """
+      emitter confirming: nothing
+      emitter observing: nothing
+      ingestor incoming: nothing
+      relay outgoing: relay_messages 3
+      """
+
+    Examples:
+      | cluster_size | confirming_node | observing_node | held_at          |
+      | 1            | node-1          | node-1         | the owner        |
+      | 3            | node-2          | node-3         | two remote nodes |
+
   @drop_entity_retained_payloads
   Scenario Outline: An ingestor dropped inside a domain pause discards the payloads it retained for the pause on <cluster_size> nodes
     Given HTTP receiver "held" is running

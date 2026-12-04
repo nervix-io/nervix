@@ -210,6 +210,7 @@ Feature: Window collection of retained values
       | 1            | VEC<I64>    |
       | 3            | VEC<I64>    |
 
+  @window_admission
   Scenario Outline: Collection retention refuses an oversized row and keeps accepted branch values
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -252,6 +253,15 @@ Feature: Window collection of retained values
     Then within "30s" the active session observes a server error containing
       """
       exceeding MAX STATE SIZE 32768B
+      """
+    And the last server error reports the class "limit" of the window_processor "history_window"
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 1 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="window_processor"
+      node="history_window"
+      class="limit"
+      operation="window"
       """
     And within "30s" client "reader" sees window "history_window" hold 1 rows
     When http payload is posted to node "node-1" with host "collect-budget-{{test_id}}.example.com" path "/readings"

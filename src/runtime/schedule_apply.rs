@@ -677,30 +677,16 @@ impl Runtime {
             } else {
                 None
             };
-            if let Some(relay) = materialized_relay.as_ref()
-                && let Some(PlacedNodeState::MaterializedRelay(schema)) = &state
-            {
-                for unit in desired_node.units.keys() {
-                    let state_placement = self
-                        .state_placement_for_unit(
-                            domain,
-                            RuntimeStateKind::MaterializedRelay,
-                            ModelKind::Relay,
-                            relay,
-                            *unit,
-                            None,
-                        )
-                        .change_context_lazy(|| ExecutionBuildError::PlaceState {
-                            node: entity.clone(),
-                        })
-                        .change_context_lazy(build)?;
-                    self.prepare_materialized_stream_restore(&state_placement, schema)
-                        .await
-                        .change_context_lazy(|| ExecutionBuildError::PrepareMaterializedRestore {
-                            relay: relay.clone(),
-                        })
-                        .change_context_lazy(build)?;
-                }
+            if let Some(PlacedNodeState::MaterializedRelay(schema)) = &state {
+                self.prepare_relay_restores(
+                    domain,
+                    desired_node,
+                    local_node_id,
+                    schema,
+                    Some(&changed_units),
+                )
+                .await
+                .change_context_lazy(build)?;
             }
             for unit in desired_local_units.difference(&previous_local_units) {
                 let (Some(relay), Some(previous_owner)) =
@@ -1599,6 +1585,49 @@ impl Runtime {
         Ok(())
     }
 
+    /// Prepares the state each of the `selected_units` of a materialized relay starts from, or of
+    /// every unit, one unit after another. A prepared unit keeps no memory it was opened in, so a
+    /// relay starts however much its units need together, as long as each fits alone.
+    ///
+    /// Only a unit this node places is prepared. A node may still store the rows of a unit that moved
+    /// away from it, and nothing here starts from them.
+    pub(super) async fn prepare_relay_restores(
+        &self,
+        domain: &DomainName,
+        node: &ExecutionNode,
+        local_node_id: &ClusterNodeName,
+        schema: &StdArc<arrow_schema::Schema>,
+        selected_units: Option<&BTreeSet<Unit>>,
+    ) -> error_stack::Result<(), ExecutionBuildError> {
+        let relay = RelayName::from(&node.identifier);
+        for unit in node.units.keys() {
+            nervix_primitives::task::consume_budget().await;
+            if selected_units.is_some_and(|selected| !selected.contains(unit))
+                || !node.unit_is_placed_on(*unit, local_node_id)
+            {
+                continue;
+            }
+            let placement = self
+                .state_placement_for_unit(
+                    domain,
+                    RuntimeStateKind::MaterializedRelay,
+                    ModelKind::Relay,
+                    &relay,
+                    *unit,
+                    None,
+                )
+                .change_context_lazy(|| ExecutionBuildError::PlaceState {
+                    node: node.identity(),
+                })?;
+            self.prepare_materialized_stream_restore(&placement, schema)
+                .await
+                .change_context_lazy(|| ExecutionBuildError::PrepareMaterializedRestore {
+                    relay: relay.clone(),
+                })?;
+        }
+        Ok(())
+    }
+
     /// Places the materialized state of every unit of a materialized relay that this node owns or
     /// replicates: the unit's owner keeps the state's originator for its state task, and each of
     /// its replicas polls the owner for the state it keeps.
@@ -1617,10 +1646,10 @@ impl Runtime {
             if selected_units.is_some_and(|selected| !selected.contains(unit)) {
                 continue;
             }
-            let executes_locally = node.unit_executes_on(*unit, local_node_id);
-            if !executes_locally && !scheduled.assigned_nodes.contains(local_node_id) {
+            if !node.unit_is_placed_on(*unit, local_node_id) {
                 continue;
             }
+            let executes_locally = node.unit_executes_on(*unit, local_node_id);
             let replica_nodes = scheduled
                 .replica_nodes()
                 .into_iter()
