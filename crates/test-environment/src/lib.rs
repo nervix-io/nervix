@@ -1147,7 +1147,9 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         Ok(())
     }
 
-    /// Independent servers enforce each public NATS authentication method.
+    /// Independent servers enforce each public NATS authentication method, and one of them the
+    /// permissions its users have: it refuses them some subjects and lookups with a notice of its
+    /// own, as `docker/nats/nats-permissions.conf` declares.
     pub async fn start_nats_auth(&mut self) -> io::Result<()> {
         if !self.mark_starting("nats-auth").await? {
             return Ok(());
@@ -1177,6 +1179,11 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                 endpoint: NATS_CREDENTIALS_ADDR,
                 config: include_bytes!("../../../docker/nats/nats-jwt.conf"),
             },
+            AuthenticationServer {
+                role: "nats-permissions",
+                endpoint: NATS_PERMISSIONS_ADDR,
+                config: include_bytes!("../../../docker/nats/nats-permissions.conf"),
+            },
         ] {
             nervix_primitives::task::consume_budget().await;
             let container = self
@@ -1194,37 +1201,6 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                 .insert(endpoint, format!("nats://127.0.0.1:{port}"));
             self.containers.push(RunningContainer::Generic(container));
         }
-        Ok(())
-    }
-
-    /// A JetStream server whose public test users may not use some subjects or lookups, which it
-    /// refuses with a notice of its own, as `docker/nats/nats-permissions.conf` declares.
-    pub async fn start_nats_permissions(&mut self) -> io::Result<()> {
-        if !self.mark_starting("nats-permissions").await? {
-            return Ok(());
-        }
-        let container = self
-            .start_container(
-                "nats-permissions",
-                4222.tcp(),
-                "permission-enforcing NATS",
-                || {
-                    GenericImage::new("nats", "2.11-alpine")
-                        .with_wait_for(WaitFor::message_on_either_std("Server is ready"))
-                        .with_exposed_port(4222.tcp())
-                        .with_copy_to(
-                            "/etc/nats/permissions.conf",
-                            include_bytes!("../../../docker/nats/nats-permissions.conf").to_vec(),
-                        )
-                        .with_cmd(["-c", "/etc/nats/permissions.conf"])
-                        .with_startup_timeout(STARTUP_TIMEOUT)
-                },
-            )
-            .await?;
-        let port = mapped_port(&container, 4222, "permission-enforcing NATS").await?;
-        self.endpoints
-            .insert(NATS_PERMISSIONS_ADDR, format!("nats://127.0.0.1:{port}"));
-        self.containers.push(RunningContainer::Generic(container));
         Ok(())
     }
 

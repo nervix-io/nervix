@@ -38,7 +38,7 @@ async fn authentication_servers(world: &mut ScenarioWorld) {
         .dependencies
         .start_nats_auth(&world.test_id)
         .await
-        .assured("the three authentication-enforcing NATS servers start");
+        .assured("the authentication- and permission-enforcing NATS servers start");
     refresh_dependency_configuration(world);
     world.placeholders.insert("nats_token".into(), TOKEN.into());
     world
@@ -46,17 +46,18 @@ async fn authentication_servers(world: &mut ScenarioWorld) {
         .insert("nats_seed".into(), NKEY.trim().into());
 }
 
-/// Starts the server that refuses its users some subjects and lookups, at `nats_permissions_addr`,
-/// and names the seed of each user: `nats_subjects_seed` for the user refused the subjects under
-/// `refused.`, and `nats_lookups_seed` for the user refused every JetStream lookup.
+/// Starts the NATS servers that enforce authentication, among them the one that refuses its users
+/// some subjects and lookups at `nats_permissions_addr`, and names the seed of each of its users:
+/// `nats_subjects_seed` for the user refused the subjects under `refused.`, and
+/// `nats_lookups_seed` for the user refused every JetStream lookup.
 #[given("a NATS server that refuses subjects and lookups is running")]
 async fn permission_server(world: &mut ScenarioWorld) {
     initialize_scenario_identity(world);
     world
         .dependencies
-        .start_nats_permissions(&world.test_id)
+        .start_nats_auth(&world.test_id)
         .await
-        .assured("the permission-enforcing NATS server starts");
+        .assured("the authentication- and permission-enforcing NATS servers start");
     refresh_dependency_configuration(world);
     world
         .placeholders
