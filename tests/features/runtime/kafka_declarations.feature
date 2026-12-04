@@ -4,6 +4,85 @@ Feature: Kafka topic declarations
   reach a broker, and the one name a Kafka client accepts for each librdkafka property, apply at
   CREATE without contacting a broker.
 
+  @kafka_client_config_patch
+  Scenario Outline: A client config patch updates the named keys in the transaction and keeps the other settings
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Given client "editor" is connected to the leader node
+    When client "editor" executes these Plexus commands
+      """
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '127.0.0.1:1',
+        'client.id' = 'first-reader'
+      } LABELS { 'owner' = 'Operations' };
+      BEGIN;
+      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'second-reader', 'linger.ms' = 5 };
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output contains
+      """
+      'client.id' = 'first-reader'
+      """
+    And the last command output does not contain
+      """
+      'linger.ms'
+      """
+    When client "editor" executes these Plexus commands
+      """
+      COMMIT;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output contains
+      """
+      'bootstrap.servers' = '127.0.0.1:1',
+      """
+    And the last command output contains
+      """
+      'client.id' = 'second-reader',
+      """
+    And the last command output contains
+      """
+      'linger.ms' = '5'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW LABELS ON CLIENT kafka_main FORMAT JSON;
+      """
+    Then the last command output is a JSON document where
+      """
+      /labels/owner = "Operations"
+      """
+    When these Plexus commands fail with "model 'unknown_client' does not exist"
+      """
+      ALTER CLIENT unknown_client SET CONFIG { 'client.id' = 'third-reader' };
+      """
+    When these Plexus commands fail with "duplicate client config key 'client.id'"
+      """
+      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'third-reader', 'client.id' = 'fourth-reader' };
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT kafka_main;
+      """
+    Then the last command output contains
+      """
+      'client.id' = 'second-reader',
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Kafka topic declarations preserve topic literals and offset ownership in both directions on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

@@ -31,6 +31,8 @@ For ClickHouse HTTP connection tuning, client certificates, compression and whic
 reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
 reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
 `SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
+For changes to individual client settings, follow
+[Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
 
 For delivery durations and direct-value mappings, follow the Ingestors delivery-mode and Emitters
 direct-value sections. Nervix validates the entity's declared limits and exact mapping types at

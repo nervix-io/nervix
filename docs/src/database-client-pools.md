@@ -419,10 +419,10 @@ CREATE POSTGRES CLIENT postgres_main
 
 ## Changing a bound
 
-There is no `ALTER CLIENT`. Change either bound the same way as any other part of a client
-definition: `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction. A client that runtime entities
-reference is replaced together with them, under the existing transactional quiesce contract for
-those entities.
+Change pool bounds with `DROP CLIENT` and `CREATE <CONNECTOR> CLIENT` in one transaction.
+A client that runtime entities reference is replaced together with them under the existing
+transactional quiesce contract. Use
+[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) for individual `CONFIG` entries.
 
 ## ClickHouse connections
 
