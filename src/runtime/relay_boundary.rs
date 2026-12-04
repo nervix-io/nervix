@@ -688,14 +688,11 @@ pub(super) enum RelayTaskKind {
 pub(super) enum RelayTaskStopError {
     #[error("{task} task failed")]
     Join { task: RelayTaskKind },
-    #[error("{task} task did not drain within {grace:?}")]
-    DrainTimeout {
-        task: RelayTaskKind,
-        grace: Duration,
-    },
 }
 
 impl RelayOwnerTask {
+    /// Stops the owner task as `wait` asks: a graceful stop waits for it to hand on what its buffer
+    /// still holds and end, and an enforced stop ends it at once.
     pub(super) async fn stop(
         mut self,
         wait: TaskStopWait,
@@ -709,20 +706,16 @@ impl RelayOwnerTask {
                 );
             })
             .await;
-        match stopped {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(Report::new(error).change_context(RelayTaskStopError::Join {
+        let Some(joined) = stopped else {
+            self.task.abort();
+            self.task.join_after_shutdown("relay owner").await;
+            return Ok(());
+        };
+        joined.map_err(|error| {
+            Report::new(error).change_context(RelayTaskStopError::Join {
                 task: RelayTaskKind::Owner,
-            })),
-            Err(grace) => {
-                self.task.abort();
-                self.task.join_after_shutdown("relay owner").await;
-                Err(Report::new(RelayTaskStopError::DrainTimeout {
-                    task: RelayTaskKind::Owner,
-                    grace,
-                }))
-            }
-        }
+            })
+        })
     }
 }
 
@@ -2698,7 +2691,17 @@ impl Runtime {
             )
         )]
         let instances = OwnedBranches::claim(presence);
+        let release = RelayOwnerRelease {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            relay: relay.clone(),
+            unit,
+            services: services.clone(),
+            owner_buffer: owner_buffer.clone(),
+            armed: true,
+        };
         let task = nervix_primitives::task::spawn(async move {
+            let mut release = release;
             let mut branches = RelayOwnerBranchState {
                 instances,
                 global_metrics,
@@ -2770,6 +2773,12 @@ impl Runtime {
                 }
             }
 
+            #[cfg(feature = "testing")]
+            runtime
+                .inner
+                .fault_injection
+                .delay_relay_owner_end_if_armed(&domain, &relay)
+                .await;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let batch = match receiver.receiver.try_recv() {
@@ -2803,8 +2812,36 @@ impl Runtime {
                 .inner
                 .metrics
                 .remove_relay_unit(&domain, &relay, unit);
+            release.armed = false;
         });
         Ok(RelayOwnerTask { shutdown, task })
+    }
+}
+
+/// What a relay owner task releases if it ends before the end of its loop, as an enforced stop
+/// ends it, at once and wherever it is: the owner buffer it activated and its unit's metrics. A
+/// task that reaches the end of its loop releases them there, in order, and disarms this.
+struct RelayOwnerRelease {
+    runtime: Runtime,
+    domain: DomainName,
+    relay: RelayName,
+    unit: Unit,
+    services: Arc<RelayBoundaryServices>,
+    owner_buffer: StdArc<RelayOwnerBuffer>,
+    armed: bool,
+}
+
+impl Drop for RelayOwnerRelease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.services
+            .deactivate_owner_buffer(self.unit, &self.owner_buffer);
+        self.runtime
+            .inner
+            .metrics
+            .remove_relay_unit(&self.domain, &self.relay, self.unit);
     }
 }
 

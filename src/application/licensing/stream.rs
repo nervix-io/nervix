@@ -133,8 +133,13 @@ pub(super) async fn run(service: SessionServiceImpl, hints: watch::Sender<Option
         let nanos = u64::try_from(backoff.as_nanos())
             .assured("validated u32-seconds duration fits u64 nanoseconds");
         sleep(Duration::from_nanos(nervix_crypto::random::u64() % nanos)).await;
-        backoff = backoff
-            .checked_mul(2)
+        let doubled = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the licensing stream's reconnect backoff keeps doubling until its repair task decides \
+             how it grows https://app.clickup.com/t/86bd8j4cq",
+            backoff.checked_mul(2)
+        );
+        backoff = doubled
             .assured("doubling the validated duration fits Duration")
             .min(maximum);
     }

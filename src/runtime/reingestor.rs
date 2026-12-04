@@ -1341,8 +1341,9 @@ impl Runtime {
             .subscribe()
     }
 
-    /// Asks every running task of `reingestor` in `domain` to destroy itself, and answers what
-    /// they released as done. A task that does not answer within the stop grace answers nothing.
+    /// Asks every running task of `reingestor` in `domain` to destroy itself, waits for each to
+    /// end as `wait` asks, and answers what they released as done. A task that ended before the
+    /// drop answers nothing.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1354,25 +1355,47 @@ impl Runtime {
         &self,
         domain: &DomainName,
         reingestor: &NodeRef,
-        tasks: usize,
+        tasks: Vec<ReingestorTask>,
+        wait: TaskStopWait,
     ) -> entity_drop::DiscardedWorkCounts {
         let mut released = entity_drop::DiscardedWorkCounts::default();
         let key = DomainNodeRef::new(domain.clone(), reingestor.clone());
-        let Some((_, signal)) = self.inner.reingestor_discards.remove(&key) else {
-            return released;
-        };
-        let Some(capacity) = std::num::NonZeroUsize::new(tasks) else {
-            return released;
-        };
-        let (answer, mut answers) = mpsc::channel(capacity.get());
-        signal.send_replace(Some(answer));
-        let deadline = Instant::now() + self.task_stop_grace();
-        for _ in 0..tasks {
-            nervix_primitives::task::consume_budget().await;
-            match nervix_primitives::time::timeout_at(deadline, answers.recv()).await {
-                Ok(Some(task_released)) => released.merge(task_released),
-                Ok(None) | Err(_) => break,
+        let signal = self.inner.reingestor_discards.remove(&key);
+        // Each task answers once, before it ends, so a channel with a place for every task never
+        // holds one back.
+        let mut answers = match (signal, std::num::NonZeroUsize::new(tasks.len())) {
+            (Some((_, signal)), Some(capacity)) => {
+                let (answer, answers) = mpsc::channel(capacity.get());
+                signal.send_replace(Some(answer));
+                Some(answers)
             }
+            (None, _) | (_, None) => None,
+        };
+        // A task that ended before the drop never answers it, so the drop waits for every task to
+        // end rather than for a count of answers, and then reads what the tasks answered.
+        for task in tasks {
+            nervix_primitives::task::consume_budget().await;
+            let mut task = task.into_task();
+            let ended = wait
+                .wait(&mut task, |waited| {
+                    warn!(
+                        domain = domain.as_str(),
+                        reingestor = reingestor.identifier.as_str(),
+                        waited = %humantime::format_duration(waited),
+                        "dropped reingestor task is still ending; waiting for it"
+                    );
+                })
+                .await;
+            if ended.is_none() {
+                task.abort();
+                task.join_after_shutdown("dropped reingestor").await;
+            }
+        }
+        let Some(answers) = answers.as_mut() else {
+            return released;
+        };
+        while let Ok(task_released) = answers.try_recv() {
+            released.merge(task_released);
         }
         released
     }
@@ -1579,8 +1602,8 @@ mod tests {
         );
         route_runtime.stop(RouteStop::Finish).await;
         owner_task
-            .stop(TaskStopWait::Teardown {
-                grace: Duration::from_secs(1),
+            .stop(TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
             })
             .await
             .expect("relay owner should stop");
@@ -1766,8 +1789,8 @@ mod tests {
             assert_eq!(instances.states().len(), 64);
         }
         owner_task
-            .stop(TaskStopWait::Teardown {
-                grace: Duration::from_secs(1),
+            .stop(TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
             })
             .await
             .expect("relay owner should stop");
@@ -2135,8 +2158,8 @@ mod tests {
 
         parametrized_runtime.stop(RouteStop::Finish).await;
         owner_task
-            .stop(TaskStopWait::Teardown {
-                grace: Duration::from_secs(1),
+            .stop(TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
             })
             .await
             .expect("relay owner should stop");

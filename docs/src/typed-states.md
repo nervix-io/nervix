@@ -388,14 +388,15 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_e354fab9994830e1_` keyspaces and `ClusterState`
-metadata encoding 73 identify its stored shapes, including a domain's Models apart from the record of each of its units, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_65675d6304a4c19f_` keyspaces and `ClusterState`
+metadata encoding 74 identify its stored shapes, including a domain's Models apart from the record of each of its units, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
 inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
-carry separate relay memory, checkpoint announcement and replica confirmation cadences and omit
+carry separate relay memory, checkpoint announcement and replica confirmation cadences and the
+threshold at which a stop still under way is reported, and omit
 state-snapshot and WASM checkpoint deadlines and a fixed ingestor error retry, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
 the HTTP/1 header count and the WebSocket write buffer, and the partition
@@ -951,7 +952,8 @@ publish report and finish outcome, failed with the typed connector/runtime cause
 without an answer within the host bound. A connector reporting its own finish-deadline failure
 remains a failed finish with that cause. It does not become an absent answer because a host timer
 used the same instant. [Connector Crates And The Connector Contract](connector-contract.md) owns
-the finish contract and [Shutdown And Recovery](shutdown.md) owns the deadline and response grace.
+the finish contract and [Shutdown And Recovery](shutdown.md) owns the deadline and how the host
+waits for the answer.
 
 The stopping-node drain action carries a required remaining `Duration` budget. Its sender deducts
 elapsed request time before each leader redirect; the receiving leader owns the typed budget for

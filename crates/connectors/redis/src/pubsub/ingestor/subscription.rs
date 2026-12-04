@@ -221,7 +221,12 @@ impl SubscriptionReader {
     /// Waiting for queue room happens before this read and does not spend its idle interval.
     async fn next_value(&mut self) -> RedisPubSubIngestorResult<Value> {
         let idle = self.idle_timeout;
-        let quiet = idle.bound() / 2;
+        let quiet = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the probe follows half the idle bound until its repair task declares it on the \
+             client https://app.clickup.com/t/86bd8j4cy",
+            idle.bound() / 2
+        );
         let budget = OperationBudget::start(idle.bound(), LookupShare::Whole);
         let mut incoming = std::pin::pin!(redis::parse_redis_value_async(
             &mut self.decoder,

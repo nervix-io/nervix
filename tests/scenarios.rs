@@ -302,6 +302,7 @@ mod session_tls;
 mod standalone_transaction;
 mod start_placement;
 mod subscription_restoration;
+mod unit_stops;
 mod waiting_operations;
 mod wasm_state_inspection;
 mod web_console_command_retry;

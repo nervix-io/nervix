@@ -428,20 +428,13 @@ impl EmitterConnectorState {
             Ok(Err(error)) => return EmitterStopDrainOutcome::Failed(error),
             Err(_) => return EmitterStopDrainOutcome::DeadlineElapsed,
         };
-        // The supervisor already waits through this grace for the stop answer. Reserve half for
-        // receiving the emitter's deadline report, and half for delivering it to the supervisor.
-        // The emitter still receives only the original deadline.
-        let finish_bound = deadline + context.runtime.task_stop_grace() / 2;
-        match nervix_primitives::time::timeout_at(
-            finish_bound,
-            self.finish_transport(context, deadline),
-        )
-        .await
-        {
-            Ok(Ok(finished)) if Instant::now() <= deadline => {
+        // The emitter's finish answers by the deadline it is given, which bounds it; the host
+        // waits for that answer, with no limit of its own, and judges it against the deadline.
+        match self.finish_transport(context, deadline).await {
+            Ok(finished) if Instant::now() <= deadline => {
                 EmitterStopDrainOutcome::Finished { report, finished }
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 self.retain_after_stop_failure();
                 let description = error.current_context().to_string();
                 EmitterStopDrainOutcome::Failed(
@@ -450,7 +443,8 @@ impl EmitterConnectorState {
                         .attach_printable(description),
                 )
             }
-            Ok(Ok(_)) | Err(_) => {
+            // The finish answered after its deadline.
+            Ok(_) => {
                 self.retain_after_stop_failure();
                 EmitterStopDrainOutcome::DeadlineElapsed
             }
@@ -790,26 +784,21 @@ impl EmitterConnectorState {
         resumed
     }
 
+    /// Ends the open connector's instance. A close only ends what the connector holds, never
+    /// waiting on its outside system, so it is waited for with no limit of its own.
     pub(super) async fn close_transport(&mut self, context: &EmitterConnectorContext) {
         let Self::Open(open) = self else {
             return;
         };
-        match nervix_primitives::time::timeout(
-            context.runtime.task_stop_grace(),
-            open.lifecycle
-                .close(open.connector.lifecycle_mut(), context),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => context.report_close_error(
+        let closed = open
+            .lifecycle
+            .close(open.connector.lifecycle_mut(), context)
+            .await;
+        if let Err(error) = closed {
+            context.report_close_error(
                 open.connector.lifecycle().kind(),
                 &error.change_context(EmitterRuntimeError::CloseConnector),
-            ),
-            Err(error) => context.report_close_error(
-                open.connector.lifecycle().kind(),
-                &Report::new(error).change_context(EmitterRuntimeError::CloseConnector),
-            ),
+            );
         }
     }
 
@@ -1739,7 +1728,12 @@ mod tests {
 
         let started = Instant::now();
         let failed = scheduled
-            .stop(Duration::from_millis(40))
+            .stop(
+                Duration::from_millis(40),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect_err("the active infrastructure retry must fail the bounded drain");
         assert_eq!(

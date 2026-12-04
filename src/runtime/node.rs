@@ -345,6 +345,10 @@ pub(in crate::runtime) struct RuntimeInner {
         nervix_models::Setting<nervix_models::RuntimeCheckpointAnnouncementRetry>,
     pub(in crate::runtime) replica_confirmation_recheck:
         nervix_models::Setting<nervix_models::RuntimeReplicaConfirmationRecheck>,
+    /// How long a graceful stop waits for a task before it reports, once, that the task is still
+    /// finishing the work in its hands. It never ends the stop.
+    pub(in crate::runtime) stop_report_after:
+        nervix_models::Setting<nervix_models::RuntimeStopReportAfter>,
     pub(in crate::runtime) temp_dir: PathBuf,
     /// The node's bounded execution and transient-memory admission. Every variable-size encode,
     /// decode, validation and hash the runtime performs is submitted through it, so none of them

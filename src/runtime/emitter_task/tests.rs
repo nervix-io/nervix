@@ -1029,8 +1029,11 @@ struct HoldingEmitter {
     finished_by: watch::Sender<Option<Instant>>,
 }
 
+/// An emitter whose finish answers on its deadline or far past it, either that its client still
+/// held three records or that it held nothing.
 struct DeadlineFinishEmitter {
     overrun: bool,
+    unsent: bool,
 }
 
 #[async_trait::async_trait]
@@ -1041,17 +1044,14 @@ impl EmitterLifecycle for DeadlineFinishEmitter {
 
     async fn finish(&mut self, deadline: Instant) -> EmitterFinishResult {
         if self.overrun {
-            nervix_primitives::time::sleep_until(
-                deadline
-                    + crate::runtime::entity_gate::task_stop_grace(
-                        nervix_models::DomainDrainTimeout::DEFAULT,
-                    )
-                    + Duration::from_millis(1),
-            )
-            .await;
+            // Far past any bound the host once kept beside the deadline.
+            nervix_primitives::time::sleep_until(deadline + FINISH_OVERRUN).await;
         } else {
             nervix_primitives::time::sleep_until(deadline).await;
             nervix_primitives::task::yield_now().await;
+        }
+        if !self.unsent {
+            return Ok(EmitterFinish::NothingHeld);
         }
         Err(Report::new(EmitterFinishError::Unsent {
             connector: "test",
@@ -1112,7 +1112,10 @@ async fn stop_drain_with_emitter(
 #[nervix_primitives::test(start_paused = true)]
 async fn a_stop_keeps_the_finish_answer_given_on_its_deadline() {
     let mut connector =
-        EmitterConnectorState::opened(Box::new(DeadlineFinishEmitter { overrun: false }));
+        EmitterConnectorState::opened(Box::new(DeadlineFinishEmitter {
+            overrun: false,
+            unsent: true,
+        }));
     let deadline = Instant::now() + Duration::from_secs(1);
 
     match stop_drain_with_emitter(&mut connector, deadline).await {
@@ -1131,16 +1134,56 @@ async fn a_stop_keeps_the_finish_answer_given_on_its_deadline() {
     }
 }
 
+/// How far past its deadline an overrunning finish answers: far longer than any bound the host
+/// once kept beside the deadline.
+const FINISH_OVERRUN: Duration = Duration::from_secs(600);
+
+/// A finish answers by the deadline it is given. The host waits for the answer of one that
+/// overruns it, with no limit of its own, and a finish that reports its own failure keeps that
+/// failure, with the count of records its client still held, however late it answers.
 #[nervix_primitives::test(start_paused = true)]
-async fn a_stop_bounds_a_finish_that_overruns_its_deadline() {
-    let mut connector =
-        EmitterConnectorState::opened(Box::new(DeadlineFinishEmitter { overrun: true }));
+async fn a_stop_waits_for_a_finish_that_overruns_its_deadline_and_keeps_its_failure() {
+    let mut connector = EmitterConnectorState::opened(Box::new(DeadlineFinishEmitter {
+        overrun: true,
+        unsent: true,
+    }));
     let deadline = Instant::now() + Duration::from_secs(1);
 
-    assert!(matches!(
-        stop_drain_with_emitter(&mut connector, deadline).await,
-        EmitterStopDrainOutcome::DeadlineElapsed
-    ));
+    let outcome = stop_drain_with_emitter(&mut connector, deadline).await;
+
+    assert!(
+        Instant::now() >= deadline + FINISH_OVERRUN,
+        "the stop waited for the finish's answer"
+    );
+    match outcome {
+        EmitterStopDrainOutcome::Failed(error) => {
+            assert_eq!(
+                emitter_error_message(&error),
+                "test emitter's transport client still held 3 records when its finish deadline \
+                 passed"
+            );
+        }
+        _ => panic!("a finish that reports its own failure keeps it, however late"),
+    }
+}
+
+/// A finish that reports success only after its deadline did not finish by it, so the stop
+/// reports the deadline as elapsed once the finish answers.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_stop_reports_its_deadline_elapsed_for_a_finish_that_succeeds_after_it() {
+    let mut connector = EmitterConnectorState::opened(Box::new(DeadlineFinishEmitter {
+        overrun: true,
+        unsent: false,
+    }));
+    let deadline = Instant::now() + Duration::from_secs(1);
+
+    let outcome = stop_drain_with_emitter(&mut connector, deadline).await;
+
+    assert!(
+        Instant::now() >= deadline + FINISH_OVERRUN,
+        "the stop waited for the finish's answer"
+    );
+    assert!(matches!(outcome, EmitterStopDrainOutcome::DeadlineElapsed));
 }
 
 #[async_trait::async_trait]

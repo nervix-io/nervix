@@ -130,8 +130,8 @@ pub(super) struct ProcessorBranchTask {
     pub(super) commands: mpsc::Sender<ProcessorBranchCommand>,
     pub(super) delivery_lifetime: CancellationToken,
     /// The branch's task. It is ended when this handle is dropped, so a branch never outlives the
-    /// processor task that owns it: a processor task ended before it could stop its branches, as a
-    /// shutdown grace ends one, ends every branch with it rather than leaving them running without
+    /// processor task that owns it: a processor task ended before it could stop its branches, as an
+    /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
 }
@@ -441,6 +441,8 @@ pub(super) async fn run_processor_node_runtime(
         /// The build ended, or the runtime ended it as it shut down. Boxed, since a prepared
         /// branch is far larger than an event.
         Built(Option<Box<NewBranchBuild>>),
+        /// The unit's ownership freeze changed while the unit was frozen.
+        FreezeChanged,
         /// The unit's relays or commands delivered an event.
         Event(E),
     }
@@ -449,7 +451,8 @@ pub(super) async fn run_processor_node_runtime(
     let mut discard_response = None;
     loop {
         nervix_primitives::task::consume_budget().await;
-        let ownership_frozen = ownership_freeze.observe().is_frozen();
+        let freeze = ownership_freeze.observe();
+        let ownership_frozen = freeze.is_frozen();
         let snapshot = match domain_clock.snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -622,7 +625,8 @@ pub(super) async fn run_processor_node_runtime(
         }
 
         let maintenance_timeout = if ownership_frozen {
-            Some(runtime_handle.ownership_freeze_recheck())
+            // A frozen unit does no maintenance. Its freeze's change wakes it to look again.
+            None
         } else if restore_attempt.is_some() {
             // The attempt's own progress wakes the task, and nothing else falls due while its
             // restore is pending.
@@ -677,6 +681,7 @@ pub(super) async fn run_processor_node_runtime(
                      opening waits for capacity",
                     attempt.until_no_longer_waiting()
                 ) => None,
+                () = freeze.changed(), if ownership_frozen => None,
                 next = interaction.next_with_input(wake, false) => Some(next),
             },
             // While a key's first branch waits to be built the task takes no new input. It answers
@@ -689,6 +694,7 @@ pub(super) async fn run_processor_node_runtime(
                         "a key's first batch waits for the build of its branch once",
                         pending.ended()
                     ) => BesideBuild::Built(built.map(Box::new)),
+                    () = freeze.changed(), if ownership_frozen => BesideBuild::FreezeChanged,
                     next = interaction.next_with_input(wake, false) => BesideBuild::Event(next),
                 };
                 match woke {
@@ -710,14 +716,18 @@ pub(super) async fn run_processor_node_runtime(
                         .await;
                         None
                     }
+                    BesideBuild::FreezeChanged => None,
                     BesideBuild::Event(next) => Some(next),
                 }
             }
-            (None, None) => Some(
-                interaction
-                    .next_with_input(wake, pending_restore.is_none() && !parked_full)
-                    .await,
-            ),
+            (None, None) => nervix_primitives::select! {
+                biased;
+                () = freeze.changed(), if ownership_frozen => None,
+                next = interaction.next_with_input(
+                    wake,
+                    pending_restore.is_none() && !parked_full,
+                ) => Some(next),
+            },
         };
         let Some(next) = next else {
             continue;
@@ -1651,7 +1661,7 @@ async fn deliver_processor_node_input(
             );
             if let Some(task) = entry.live() {
                 // The task stopped taking its input, so it is ending rather than holding input it
-                // accepted: it gets the teardown grace to end and is aborted after it.
+                // accepted, and is waited for until it has ended.
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the eviction, reset or ownership transfer transition ends its exact retained \
@@ -1662,7 +1672,7 @@ async fn deliver_processor_node_input(
                         &key,
                         task,
                         ProcessorBranchStopMode::Detach,
-                        runtime_handle.teardown_task_stop()
+                        runtime_handle.graceful_task_stop()
                     )
                 )
                 .await;
@@ -2164,9 +2174,14 @@ async fn run_processor_branch_task(
                     break;
                 }
             }
-            _ = sleep(runtime_handle.ownership_freeze_recheck()), if ownership_frozen => {}
         }
     }
+    #[cfg(feature = "testing")]
+    runtime_handle
+        .inner
+        .fault_injection
+        .delay_processor_branch_finish_if_armed(&domain, &branch.owner.node)
+        .await;
     let mut released = entity_drop::DiscardedWorkCounts::default();
     while let Ok(ProcessorBranchInput { relay, batch, work }) = input.try_recv() {
         if let Some(ProcessorBranchStopMode::Discard(_)) = &stop_mode {
@@ -2304,8 +2319,8 @@ pub(super) async fn stop_processor_branch_task(
         })
         .await;
     match stopped {
-        Ok(Some(Ok(()))) | Ok(None) => {}
-        Ok(Some(Err(error))) => {
+        Some(Some(Ok(()))) | Some(None) => {}
+        Some(Some(Err(error))) => {
             warn!(
                 domain = domain.as_str(),
                 processor = processor.as_str(),
@@ -2314,14 +2329,8 @@ pub(super) async fn stop_processor_branch_task(
                 "processor branch task join failed"
             );
         }
-        Err(grace) => {
-            warn!(
-                domain = domain.as_str(),
-                processor = processor.as_str(),
-                scope = %BranchScope::from(key),
-                grace_period = %humantime::format_duration(grace),
-                "processor branch task exceeded shutdown grace period; aborting"
-            );
+        // An enforced stop ends the branch at once, with what it holds.
+        None => {
             let Some(task) = task.or_else(|| entry.task.lock().take()) else {
                 return;
             };
@@ -2334,7 +2343,7 @@ pub(super) async fn stop_processor_branch_task(
                     processor = processor.as_str(),
                     scope = %BranchScope::from(key),
                     error = %error,
-                    "aborted processor branch task join failed"
+                    "ended processor branch task join failed"
                 );
             }
         }
@@ -2425,7 +2434,7 @@ pub(super) async fn handoff_all_processor_branches(
             &key,
             task,
             ProcessorBranchStopMode::Handoff(response),
-            runtime.planned_task_stop(),
+            runtime.graceful_task_stop(),
         )
         .await;
         if let Ok(handoff) = receiver.await {
@@ -2466,7 +2475,7 @@ pub(super) async fn expire_processor_branches(
                     &key,
                     task,
                     ProcessorBranchStopMode::Evict,
-                    runtime.planned_task_stop()
+                    runtime.graceful_task_stop()
                 )
             )
             .await;
@@ -2519,7 +2528,7 @@ pub(super) async fn evict_processor_branches_to_capacity(
                     &key,
                     task,
                     ProcessorBranchStopMode::Evict,
-                    runtime.planned_task_stop()
+                    runtime.graceful_task_stop()
                 )
             )
             .await;
@@ -2574,7 +2583,7 @@ pub(super) async fn discard_all_processor_branches(
             &key,
             task,
             ProcessorBranchStopMode::Discard(response),
-            runtime.teardown_task_stop(),
+            runtime.graceful_task_stop(),
         )
         .await;
         match receiver.await {
@@ -2615,7 +2624,7 @@ pub(super) async fn shutdown_all_processor_branches(
             &key,
             task,
             ProcessorBranchStopMode::Detach,
-            runtime.teardown_task_stop(),
+            runtime.graceful_task_stop(),
         )
         .await;
         debug!(

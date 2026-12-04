@@ -615,8 +615,8 @@ impl Runtime {
 
             if entity.kind == ModelKind::Relay && !repartitioned_relay {
                 let relay = RelayName::from(&entity.identifier);
-                // Every leaving unit's owner ends, even after one fails to drain: an owner that
-                // does not drain within its grace is aborted, and a restore starts each again.
+                // Every leaving unit's owner ends, even after one fails as it drains: each is
+                // waited for until it has ended, and a restore starts each again.
                 let mut drain_failure = None;
                 for unit in previous_local_units.difference(&desired_local_units) {
                     let previous =
@@ -629,11 +629,7 @@ impl Runtime {
                                     .remove(&RelayUnitRef::new(relay.clone(), *unit))
                             });
                     if let Some(task) = previous {
-                        let stopped = task
-                            .stop(TaskStopWait::UntilStopped {
-                                report_after: self.branch_task_stop_timeout(),
-                            })
-                            .await;
+                        let stopped = task.stop(self.graceful_task_stop()).await;
                         journal.step(step).record_owner_stopped(*unit);
                         if let Err(error) = stopped
                             && drain_failure.is_none()
@@ -760,7 +756,7 @@ impl Runtime {
                     let Some(task) = previous else {
                         continue;
                     };
-                    let stopped = task.stop(self.planned_task_stop()).await;
+                    let stopped = task.stop(self.graceful_task_stop()).await;
                     let withdrawn = if let Some(services) = relay_services.as_ref()
                         && !desired_node.is_holding_unit(*unit)
                     {
@@ -844,7 +840,7 @@ impl Runtime {
                                     .remove(&RelayUnitRef::new(relay.clone(), *unit))
                             });
                     if let Some(task) = previous {
-                        let stopped = task.stop(self.planned_task_stop()).await;
+                        let stopped = task.stop(self.graceful_task_stop()).await;
                         let withdrawn = if let Some(services) = services.as_ref()
                             && !desired_node.is_holding_unit(*unit)
                         {

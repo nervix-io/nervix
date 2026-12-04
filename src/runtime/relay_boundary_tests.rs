@@ -103,8 +103,8 @@ async fn relay_task_stops_classify_join_failures_by_task_kind() {
         commands,
     };
     let state_error = state
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect_err("a panicked state task must fail its stop");
@@ -122,8 +122,8 @@ async fn relay_task_stops_classify_join_failures_by_task_kind() {
         task: nervix_primitives::task::spawn(async { panic!("owner task fixture failed") }),
     };
     let owner_error = owner
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect_err("a panicked owner task must fail its stop");
@@ -136,9 +136,95 @@ async fn relay_task_stops_classify_join_failures_by_task_kind() {
     assert!(owner_error.contains::<nervix_primitives::task::JoinError>());
 }
 
+/// A relay task fixture whose stop is signalled through `shutdown`: once signalled, it waits for
+/// the test's release and then finishes, recording that it did.
+struct FinishingRelayTask {
+    finished: Arc<AtomicBool>,
+    release: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl FinishingRelayTask {
+    fn spawn(mut shutdown: watch::Receiver<bool>) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let (release, released) = oneshot::channel();
+        let task_finished = finished.clone();
+        let task = nervix_primitives::task::spawn(async move {
+            shutdown
+                .wait_for(|stopping| *stopping)
+                .await
+                .discarded("the fixture's stop owner holds the sender for the whole test");
+            released
+                .await
+                .discarded("the test releases the fixture once its stop is waiting");
+            task_finished.store(true, Ordering::Release);
+        });
+        Self {
+            finished,
+            release,
+            task,
+        }
+    }
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_graceful_relay_task_stop_waits_past_its_report_threshold_for_the_task_to_finish() {
+    let report_after = Duration::from_millis(10);
+    let (state_shutdown, state_shutdown_rx) = watch::channel(false);
+    let (commands, _command_rx) = mpsc::channel(1);
+    let FinishingRelayTask {
+        finished,
+        release,
+        task,
+    } = FinishingRelayTask::spawn(state_shutdown_rx);
+    let state = RelayStateTask {
+        shutdown: state_shutdown,
+        unit: Unit::SINGLE,
+        task,
+        commands,
+    };
+    let stopping = nervix_primitives::task::spawn(
+        state.stop(crate::runtime::TaskStopWait::Finish { report_after }),
+    );
+    // Well past the report threshold the stop still waits, and the task is still finishing.
+    sleep(report_after * 100).await;
+    assert!(!stopping.is_finished());
+    release
+        .send(())
+        .discarded("the fixture task waits for its release");
+    stopping
+        .await
+        .assured("the stop task joins")
+        .assured("a state task that finished its work stops cleanly");
+    assert!(finished.load(Ordering::Acquire));
+
+    let (owner_shutdown, owner_shutdown_rx) = watch::channel(false);
+    let FinishingRelayTask {
+        finished,
+        release,
+        task,
+    } = FinishingRelayTask::spawn(owner_shutdown_rx);
+    let owner = RelayOwnerTask {
+        shutdown: owner_shutdown,
+        task,
+    };
+    let stopping = nervix_primitives::task::spawn(
+        owner.stop(crate::runtime::TaskStopWait::Finish { report_after }),
+    );
+    sleep(report_after * 100).await;
+    assert!(!stopping.is_finished());
+    release
+        .send(())
+        .discarded("the fixture task waits for its release");
+    stopping
+        .await
+        .assured("the stop task joins")
+        .assured("an owner task that finished its work stops cleanly");
+    assert!(finished.load(Ordering::Acquire));
+}
+
 #[nervix_primitives::test]
-async fn relay_task_stops_classify_drain_timeouts_by_task_kind() {
-    let grace = Duration::from_millis(1);
+async fn an_enforced_relay_task_stop_ends_a_task_that_would_never_end_at_once() {
     let (state_shutdown, _state_shutdown_rx) = watch::channel(false);
     let (commands, _command_rx) = mpsc::channel(1);
     let state = RelayStateTask {
@@ -147,34 +233,20 @@ async fn relay_task_stops_classify_drain_timeouts_by_task_kind() {
         task: nervix_primitives::task::spawn(std::future::pending()),
         commands,
     };
-    let state_error = state
-        .stop(crate::runtime::TaskStopWait::Teardown { grace })
+    state
+        .stop(crate::runtime::TaskStopWait::Now)
         .await
-        .expect_err("a state task that ignores shutdown must time out");
-    assert!(matches!(
-        state_error.current_context(),
-        RelayTaskStopError::DrainTimeout {
-            task: RelayTaskKind::State,
-            grace: found,
-        } if *found == grace
-    ));
+        .assured("an enforced stop ends the state task as it asked");
 
     let (owner_shutdown, _owner_shutdown_rx) = watch::channel(false);
     let owner = RelayOwnerTask {
         shutdown: owner_shutdown,
         task: nervix_primitives::task::spawn(std::future::pending()),
     };
-    let owner_error = owner
-        .stop(crate::runtime::TaskStopWait::Teardown { grace })
+    owner
+        .stop(crate::runtime::TaskStopWait::Now)
         .await
-        .expect_err("an owner task that ignores shutdown must time out");
-    assert!(matches!(
-        owner_error.current_context(),
-        RelayTaskStopError::DrainTimeout {
-            task: RelayTaskKind::Owner,
-            grace: found,
-        } if *found == grace
-    ));
+        .assured("an enforced stop ends the owner task as it asked");
 }
 
 #[nervix_primitives::test]
@@ -518,8 +590,8 @@ async fn a_swap_fence_completes_while_a_producer_waits_for_room_in_the_owner_buf
         );
     }
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -588,8 +660,8 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
     );
     drop(subscription_batch);
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -643,8 +715,8 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
         AckOutcome::Ack
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -708,8 +780,8 @@ async fn relay_runtime_consumer_broadcast_fans_out_to_multiple_attached_receiver
         AckOutcome::Ack
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -795,8 +867,8 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         AckOutcome::Ack
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1222,8 +1294,8 @@ async fn owner_ingress_publishes_branch_presence_to_the_relay_state_placement() 
         "materialized reads observe the owner's presence through the relay's state placement"
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should drain");
@@ -1384,8 +1456,8 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
     .await
     .expect("the relay owner observes the delivered branch");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should drain");
@@ -2008,8 +2080,8 @@ async fn relay_owner_enforces_branch_capacity_across_batches() {
     .await
     .expect("relay owner should evict the least-recently-used branch");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2081,8 +2153,8 @@ async fn relay_owner_expires_branch_presence_by_ttl() {
     .await
     .expect("relay owner should expire idle branch presence");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2189,8 +2261,8 @@ async fn relay_owner_expiry_retires_only_its_own_channels_for_the_branch_key() {
     .await
     .expect("the relay owner should retire its own channel when the branch expires");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2235,8 +2307,8 @@ async fn relay_owner_lru_eviction_retires_only_its_own_channels_for_the_branch_k
     .await
     .expect("the relay owner should retire its own channel when it evicts the branch");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2395,8 +2467,8 @@ async fn an_established_relay_branch_publishes_its_presence_once_across_successi
         "batches for an established branch must leave its published presence untouched"
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2425,7 +2497,7 @@ async fn a_successor_owner_starts_from_an_empty_presence_after_its_predecessor_w
     fan_out_through_owner(&predecessor_services, &acme).await;
     assert!(presence.contains(acme.as_ref()));
 
-    // A stop that outlives its grace aborts the owner task before its teardown runs.
+    // An enforced stop ends the owner task at once, before its teardown runs.
     predecessor.task.abort();
     predecessor
         .task
@@ -2450,8 +2522,8 @@ async fn a_successor_owner_starts_from_an_empty_presence_after_its_predecessor_w
     assert!(presence.contains(beta.as_ref()));
     assert!(!presence.contains(acme.as_ref()));
     successor
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2490,8 +2562,8 @@ async fn an_ending_predecessor_owner_cannot_clear_its_successors_presence() {
         .expect("a whole relay schedules its single unit");
     fan_out_through_owner(&successor_services, &beta).await;
     predecessor
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("the predecessor drains and ends");
@@ -2502,8 +2574,8 @@ async fn an_ending_predecessor_owner_cannot_clear_its_successors_presence() {
     );
     assert!(!presence.contains(acme.as_ref()));
     successor
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2572,8 +2644,8 @@ async fn relay_state_shutdown_drains_every_ready_batch() {
             .expect("materialized batch should queue");
     }
 
-    task.stop(crate::runtime::TaskStopWait::Teardown {
-        grace: Duration::from_secs(1),
+    task.stop(crate::runtime::TaskStopWait::Finish {
+        report_after: Duration::from_secs(1),
     })
     .await
     .expect("relay state task should drain before the shutdown deadline");

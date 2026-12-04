@@ -918,7 +918,10 @@ impl Runtime {
         let Some(task) = task else {
             return true;
         };
-        let Err(failure) = task.stop(self.domain_drain_timeout()).await else {
+        let Err(failure) = task
+            .stop(self.domain_drain_timeout(), self.graceful_task_stop())
+            .await
+        else {
             return true;
         };
         let (error, task) = failure.into_parts();
@@ -1328,12 +1331,7 @@ impl Runtime {
             let Some(task) = task else {
                 continue;
             };
-            if let Err(error) = task
-                .stop(TaskStopWait::UntilStopped {
-                    report_after: self.branch_task_stop_timeout(),
-                })
-                .await
-            {
+            if let Err(error) = task.stop(self.graceful_task_stop()).await {
                 self.restore_failed(
                     restore,
                     &node,
@@ -1421,7 +1419,7 @@ impl Runtime {
                         .remove(&RelayUnitRef::new(relay.clone(), started.unit))
                 });
             if let Some(task) = task
-                && let Err(error) = task.stop(self.planned_task_stop()).await
+                && let Err(error) = task.stop(self.graceful_task_stop()).await
             {
                 self.restore_failed(
                     restore,

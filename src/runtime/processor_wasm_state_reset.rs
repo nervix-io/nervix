@@ -198,7 +198,7 @@ impl ProcessorWasmStateResetContext<'_> {
                             .live()
                             .verified("the loop skipped every released key before removing it"),
                         ProcessorBranchStopMode::Handoff(response),
-                        runtime.planned_task_stop()
+                        runtime.graceful_task_stop()
                     )
                 )
                 .await;

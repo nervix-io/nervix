@@ -309,8 +309,8 @@ turn, and the section then runs in a task of the admission's own that holds the 
 section ends. The caller only waits for the outcome. Several kinds of caller begin installations:
 the background supervisor, a command, and a handler answering another node's request. A caller that
 goes away stops waiting and cuts nothing short. That includes a handler the interconnect server
-drops when its requester's deadline passes and the requester resets the request, and a task that
-shutdown ends at its grace. The next installation waits for the turn, so installations stay in
+drops when its requester's deadline passes and the requester resets the request, and a task an
+enforced stop ends at once. The next installation waits for the turn, so installations stay in
 order. Before it stops the runtime, terminal teardown takes the turn and keeps it, so the runtime
 never stops in the middle of an installation and none begins afterwards, even for a caller that
 checked the shutdown just before drain support ended. A stopped domain's teardown, once an
@@ -518,8 +518,8 @@ application reports them. Their next change is planned from that schedule: a ret
 revision changes nothing there, and a later revision reaches them in place, by the change between
 the revision they run and the one it installs, without replacing their execution or cutting the
 work it holds. A processor swap waits until the previous task has handed every
-branch over: each branch stops under its own task stop grace, and no limit covers a whole
-handover. A plan is complete even for a narrow change, so a retry uses the same desired revision
+branch over: each branch is waited for until it has handed its state over, with no limit of its
+own, and no limit covers a whole handover. A plan is complete even for a narrow change, so a retry uses the same desired revision
 rather than reconstructing one from live tasks.
 
 The swap sequence fences delivery before stopping an owner, prepares new local placement and

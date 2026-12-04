@@ -57,6 +57,16 @@ impl ProgressInterval {
     /// protocol allows is raised to it, and a wait longer than the protocol's field can express
     /// asks for the longest interval the field holds.
     pub fn within(wait: Duration) -> Self {
+        // The crate names the primitives only with its gRPC transport, so the expectation is
+        // written out rather than through their macro.
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::hidden_tunable,
+                reason = "the progress interval stays a quarter of the reply wait until its repair \
+                          task declares it https://app.clickup.com/t/86bd8j4cy"
+            )
+        )]
         let quarter = wait / 4;
         if quarter < Self::SHORTEST {
             return Self(Self::SHORTEST);
