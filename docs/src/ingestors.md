@@ -3245,6 +3245,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
+| External outcomes | `AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`OverLimit`: transient |
 | Buffers | messages gathered for one host read: set by 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10; when full, holds back what fills it |
 | Network waits | gathering further messages after the first under ACK PARALLEL; cancellation hands over every message already gathered: `BATCH TIMEOUT`<br>connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup, a deletion, a batch deletion and a batch visibility change: `timeout_ms`; unbounded when omitted<br>a receive, after the long poll of at most one second it asks the service to hold it for: `timeout_ms`; unbounded when omitted |
 | Driver limits | A request that stalls below 1 byte a second for 5 s is cancelled. |
@@ -3303,7 +3304,8 @@ to direct redeliveries to a retry relay. The values remain attached to their exa
 ingest grouping and an in-flight receive completed during quiesce.
 
 Each ingestor instance prepares its client locally when it opens and looks up its queue on its
-first resume. It keeps the queue's URL from then on, suspensions included. The ingestor
+first resume. It keeps the queue's URL from then on, suspensions included, until the service
+answers that the queue does not exist. The ingestor
 resolves the host of its client's `endpoint` through the node's asynchronous resolver each time it
 opens a connection, and dials the answers as [Dialling The
 Answers](name-resolution.md#dialling-the-answers) describes for Smithy's client. Every request is
@@ -3314,11 +3316,23 @@ CA alone. Either way it connects directly: an SQS client takes no proxy, and ign
 name, a silent name server, an unreachable answer or a service that does not answer within
 `timeout_ms` fails the queue lookup, a poll, or a deletion. The AWS SDK makes each request once, so
 a failed lookup or poll is at once a transient ingestor failure that `DESCRIBE INGESTOR` shows, such as
-`the SQS queue lookup did not finish within timeout_ms 5s`. The ingestor host schedules retries
-using the ingestor's `RETRY POLICY`, so an ingestor started while the service is unreachable
-consumes once the service answers. A queue that does not exist fails the
-lookup with its name, such as `SQS queue 'orders' does not exist`, and is retried the same way;
-Nervix never creates it.
+`could not verify SQS queue 'orders': the SQS queue lookup did not finish within timeout_ms 5s`. The
+ingestor host schedules retries using the ingestor's `RETRY POLICY`, so an ingestor started while
+the service is unreachable consumes once the service answers.
+
+The service's own answers mean what the outcomes the `SQS QUEUE` ingestor declares say, listed in
+the [capability reference](connector-capabilities.md#sqs-queue-ingest): a queue the service does not
+have and an access it denies are misconfigurations, and every other answer is transient, as is any
+answer the service puts down to its own side. A queue that does not exist fails the lookup with its
+name, such as `SQS queue 'orders' does not exist`, and a lookup the service denies names the
+refusal, such as `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the queue
+service answered AccessDenied`. A poll, a deletion or a visibility change the service denies names
+its request in the same way, such as `SQS ReceiveMessage failed: the queue service answered
+AccessDenied`. `DESCRIBE INGESTOR` shows each on its `misconfigured:` line, and the host retries at
+the `RETRY POLICY`'s maximum delay until the operator creates the queue or grants the access; Nervix
+never creates the queue. A request the service answers with a queue it does not have, such as a poll
+after the queue was deleted, makes the instance look its queue up again before it receives
+anything more.
 
 Under `ACK SEQUENTIAL` each poll is a `ReceiveMessage` for one message with all of its attributes,
 which the service answers as soon as a message arrives or after a one-second wait without one.
@@ -3340,11 +3354,12 @@ once, and the ingestor polls again after its `RETRY POLICY` delay, so it receive
 instead of after the queue's visibility timeout. Under `INSTANCES` greater than one, another
 instance can receive them sooner. A rejected message whose receipt handle no longer holds it
 invisible needs no change, because it was deleted or its visibility timeout already ended. A
-deletion that fails, or one the service does not carry out for a message, is a transient error that
-`DESCRIBE INGESTOR` shows, and the batch is then rejected in the same way, so its messages are
-received again, as duplicates if the graph had already processed them. A visibility change that
-fails is a transient error too; the ingestor does not repeat it, and such a message becomes visible
-again once its visibility timeout ends. Deleting needs the client's credentials to allow
+deletion that fails, or one the service does not carry out for a message, is an error that
+`DESCRIBE INGESTOR` shows, transient unless the service denied the access or named the queue
+missing, and the batch is then rejected in the same way, so its messages are received again, as
+duplicates if the graph had already processed them. A visibility change that fails is an error of
+the same kind; the ingestor does not repeat it, and such a message becomes visible again once its
+visibility timeout ends. Deleting needs the client's credentials to allow
 `sqs:DeleteMessage`, and rejecting needs `sqs:ChangeMessageVisibility`, so credentials without the
 latter fail each rejection this way. A queue whose visibility timeout is shorter than the mode's
 `ACK TIMEOUT` can also hand a message that still awaits its acknowledgement to another receive. A

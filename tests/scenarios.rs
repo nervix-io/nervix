@@ -204,6 +204,7 @@ use crate::common::{
     },
     server_process_cluster::ServerProcessCluster,
     sqs_answer_hold::SqsAnswerHold,
+    sqs_answer_script::{SqsAnswerScript, SqsRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
     status_request::{STATUS_DIAGNOSTIC_BUDGET, STATUS_REQUEST_TIMEOUT, StatusRequestError},
     suite_watchdog::{
@@ -812,6 +813,9 @@ struct ScenarioWorld {
     /// The forwarder a scenario stood in front of the SQS service to hold the answer that carries a
     /// chosen message.
     sqs_answer_hold: Option<SqsAnswerHold>,
+    /// The answer script a scenario stood in front of the SQS service to deny actions and refuse a
+    /// chosen message.
+    sqs_answer_script: Option<SqsAnswerScript>,
     /// The TLS endpoint a scenario stood in front of a plaintext dependency to offer only algorithms
     /// the default outward TLS policy excludes.
     restricted_tls_endpoint: Option<RestrictedTlsEndpoint>,
@@ -974,6 +978,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("kafka_mock_broker", &self.kafka_mock_broker)
             .field("mqtt_publish_filter", &self.mqtt_publish_filter)
             .field("sqs_answer_hold", &self.sqs_answer_hold)
+            .field("sqs_answer_script", &self.sqs_answer_script)
             .field("restricted_tls_endpoint", &self.restricted_tls_endpoint)
             .field("iceberg_catalog_gate", &self.iceberg_catalog_gate)
             .field("nats_endpoint", &self.nats_endpoint)
@@ -10613,6 +10618,72 @@ async fn given_sqs_answer_hold(world: &mut ScenarioWorld) {
         url.to_string().trim_end_matches('/').to_string(),
     );
     world.sqs_answer_hold = Some(hold);
+}
+
+/// Stands an answer script in front of the plain SQS listener that can deny actions and refuse a
+/// chosen message, and records in placeholder `sqs_scripted_endpoint` the SQS endpoint that
+/// reaches the service through it.
+#[given("SQS is reached through an answer script")]
+async fn given_sqs_answer_script(world: &mut ScenarioWorld) {
+    let endpoint = started_dependency(world, SQS_ENDPOINT);
+    let mut url = url::Url::parse(&endpoint).expect("the SQS endpoint is a URL");
+    let script = SqsAnswerScript::start(url.clone())
+        .await
+        .unwrap_or_else(|error| {
+            panic!("the answer script to {endpoint} could not listen: {error}")
+        });
+    url.set_host(Some("127.0.0.1"))
+        .expect("a loopback address is a valid URL host");
+    url.set_port(Some(script.local_port()))
+        .expect("the SQS URL can carry the answer script's port");
+    world.placeholders.insert(
+        "sqs_scripted_endpoint".to_string(),
+        url.to_string().trim_end_matches('/').to_string(),
+    );
+    world.sqs_answer_script = Some(script);
+}
+
+/// From now on the answer script answers every request naming the SQS action `action` as an access
+/// the service denies.
+#[when(expr = "the SQS answer script denies access to every {string} request")]
+fn when_the_sqs_answer_script_denies_access_to_every_request(
+    world: &mut ScenarioWorld,
+    action: String,
+) {
+    world
+        .sqs_answer_script
+        .as_ref()
+        .expect("an answer script in front of the SQS service must be configured first")
+        .deny_access_to(action);
+}
+
+/// From now on the answer script refuses every message whose body carries `text` with the error
+/// code `code` and the message `message`, whether it is sent alone or in a batch.
+#[when(
+    expr = "the SQS answer script refuses the message carrying {string} with {string} and the \
+            message {string}"
+)]
+fn when_the_sqs_answer_script_refuses_the_message_carrying(
+    world: &mut ScenarioWorld,
+    text: String,
+    code: String,
+    message: String,
+) {
+    let text = expand_placeholders(world, &text);
+    world
+        .sqs_answer_script
+        .as_ref()
+        .expect("an answer script in front of the SQS service must be configured first")
+        .refuse_messages_carrying(text, SqsRefusal { code, message });
+}
+
+#[when("the SQS answer script passes every request")]
+fn when_the_sqs_answer_script_passes_every_request(world: &mut ScenarioWorld) {
+    world
+        .sqs_answer_script
+        .as_ref()
+        .expect("an answer script in front of the SQS service must be configured first")
+        .pass_every_request();
 }
 
 #[then(expr = "SQS queue {string} eventually has {int} messages in flight")]
@@ -30924,6 +30995,32 @@ async fn given_sqs_queue_exists(world: &mut ScenarioWorld, queue: String) {
         .expect("failed to declare sqs queue");
 }
 
+/// The operator provisions SQS queue `queue` while the cluster runs, as Nervix never creates one.
+#[when(expr = "the operator creates SQS queue {string}")]
+async fn when_the_operator_creates_sqs_queue(world: &mut ScenarioWorld, queue: String) {
+    let queue = expand_placeholders(world, &queue);
+    ensure_sqs_queue(world.dependencies.endpoints(), &queue)
+        .await
+        .unwrap_or_else(|error| panic!("failed to create SQS queue '{queue}': {error}"));
+}
+
+/// The operator provisions SQS queue `queue` while the cluster runs, and the scenario observes what
+/// reaches it from then on.
+#[when(expr = "the operator creates SQS queue {string} and observes it")]
+async fn when_the_operator_creates_sqs_queue_and_observes_it(
+    world: &mut ScenarioWorld,
+    queue: String,
+) {
+    let queue = expand_placeholders(world, &queue);
+    world.broker_observer = Some(
+        observe_sqs(world.dependencies.endpoints(), &queue)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("failed to create and observe SQS queue '{queue}': {error}")
+            }),
+    );
+}
+
 #[when(expr = "SQS queue {string} is deleted")]
 async fn when_sqs_queue_is_deleted(world: &mut ScenarioWorld, queue: String) {
     let queue = expand_placeholders(world, &queue);
@@ -41703,6 +41800,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.mqtt_publication_endpoint = None;
                 world.rabbitmq_confirm_order = None;
                 world.sqs_answer_hold = None;
+                world.sqs_answer_script = None;
                 world.restricted_tls_endpoint = None;
                 world.iceberg_catalog_gate = None;
                 world.nats_endpoint = None;

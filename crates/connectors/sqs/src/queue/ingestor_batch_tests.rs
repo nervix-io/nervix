@@ -22,8 +22,11 @@ use super::{
     SqsQueueIngestorError, SqsQueueIngestorMessage, SqsQueueIngestorPosition,
     SqsQueueIngestorResult,
 };
-use crate::queue::connection_tests::{
-    Fixture, QUEUE, RefusedEndpoint, client_config, open_ingestor, read_request,
+use crate::queue::{
+    address::QueueAddress,
+    connection_tests::{
+        Fixture, QUEUE, RefusedEndpoint, client_config, open_ingestor, read_request,
+    },
 };
 
 /// A message whose body is its id and whose receipt handle names it.
@@ -307,7 +310,8 @@ async fn a_failure_left_by_the_last_read_fails_the_next_one_before_it_receives()
     let host = fixture.ingestor_host();
     let mut ingestor =
         open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), &host).await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     ingestor.failure = Some(Report::new(SqsQueueIngestorError::MissingReceiptHandle {
         message_id: None,
     }));
@@ -364,7 +368,8 @@ async fn ingestor_of(host: &IngestorHost, listener: &TcpListener) -> SqsQueueIng
         .port();
     let mut ingestor =
         open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), host).await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
     ingestor
 }
 
@@ -588,7 +593,8 @@ async fn a_deletion_that_cannot_reach_the_service_fails_the_acknowledgement() {
         &fixture.ingestor_host(),
     )
     .await;
-    ingestor.queue_url = Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
+    ingestor.address =
+        QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}"));
 
     for (acknowledged, request) in [
         (1..=1, "SQS DeleteMessage failed:"),
