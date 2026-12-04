@@ -15,7 +15,7 @@
 use ahash::{HashMap, HashSet};
 use meticulous::ResultExt as _;
 use nervix_models::{
-    AlterDeduplicator, AlterEmitter, AlterGenerator, AlterIngestor, AlterJunction,
+    AlterClient, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterIngestor, AlterJunction,
     AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay, AlterReorderer, AlterSchema,
     AlterWireSchema, AvroType, CborType, DomainName, DomainSchedule, DropModel, JsonType, Model,
     ModelChangeAspect, ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion,
@@ -53,6 +53,7 @@ pub(crate) enum RegistryMutation<Version = u64> {
     AlterIngestor(AlterIngestor),
     AlterReingestor(AlterReingestor),
     AlterGenerator(AlterGenerator),
+    AlterClient(AlterClient),
     AlterPlacement(AlterPlacement),
     AlterParametrizer(AlterParametrizer),
     Drop(DropModel),
@@ -94,6 +95,7 @@ impl TryFrom<&Statement> for RegistryMutation<RequestedResourceVersion> {
             Statement::AlterIngestor(alter) => Self::AlterIngestor(alter.clone()),
             Statement::AlterReingestor(alter) => Self::AlterReingestor(alter.clone()),
             Statement::AlterGenerator(alter) => Self::AlterGenerator(alter.clone()),
+            Statement::AlterClient(alter) => Self::AlterClient(alter.clone()),
             Statement::AlterPlacement(alter) => Self::AlterPlacement(alter.clone()),
             Statement::AlterParametrizer(alter) => Self::AlterParametrizer(alter.clone()),
             Statement::Drop(drop) => Self::Drop(drop.clone()),
@@ -147,6 +149,7 @@ impl RegistryMutation<RequestedResourceVersion> {
             Self::AlterIngestor(alter) => RegistryMutation::AlterIngestor(alter),
             Self::AlterReingestor(alter) => RegistryMutation::AlterReingestor(alter),
             Self::AlterGenerator(alter) => RegistryMutation::AlterGenerator(alter),
+            Self::AlterClient(alter) => RegistryMutation::AlterClient(alter),
             Self::AlterPlacement(alter) => RegistryMutation::AlterPlacement(alter),
             Self::AlterParametrizer(alter) => RegistryMutation::AlterParametrizer(alter),
             Self::Drop(drop) => RegistryMutation::Drop(drop),
@@ -186,6 +189,7 @@ impl<Version: Clone> RegistryMutation<Version> {
             Self::AlterGenerator(alter) => {
                 NodeRef::new(ModelKind::Generator, alter.generator.clone())
             }
+            Self::AlterClient(alter) => NodeRef::new(ModelKind::Client, &alter.client),
             Self::AlterPlacement(alter) => {
                 NodeRef::new(ModelKind::Placement, alter.placement.clone())
             }
@@ -228,6 +232,11 @@ impl<Version: Clone> RegistryMutation<Version> {
     fn apply_alteration(&self, model: &mut Model<Version>) {
         match (self, model) {
             (Self::Labels { mutation, .. }, model) => model.labels_mut().apply(mutation),
+            (Self::AlterClient(alter), model) => {
+                model
+                    .apply_client_alter(alter)
+                    .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
+            }
             (Self::AlterSchema(alter), Model::Schema(schema)) => {
                 schema
                     .apply_alter(alter)
