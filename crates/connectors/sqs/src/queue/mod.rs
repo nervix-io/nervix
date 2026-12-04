@@ -430,29 +430,6 @@ impl UnresolvedBatch {
         }
         first
     }
-
-    /// Reports the typed per-entry causes, with the same message in the emitter's status.
-    fn report(
-        self,
-        classify: impl FnOnce(Option<&SqsAnswer>) -> EmitterWriteError,
-    ) -> Report<EmitterWriteError> {
-        let answer = self.primary_answer();
-        let context = classify(answer);
-        let answer = answer.cloned();
-        let message = self.to_string();
-        let report = Report::new(self);
-        let report = match answer {
-            Some(answer) => {
-                let code = answer.external_code();
-                report
-                    .change_context(answer)
-                    .attach(code)
-                    .change_context(context)
-            }
-            None => report.change_context(context),
-        };
-        report.attach_printable(message)
-    }
 }
 
 impl fmt::Display for UnresolvedBatch {
@@ -538,6 +515,26 @@ impl SqsQueueEmitter {
     {
         let context = self.write_failure(failure.answer());
         failure.report(context)
+    }
+
+    /// Reports the typed per-entry causes, with the same message in the emitter's status.
+    fn batch_response_failure(&mut self, batch: UnresolvedBatch) -> Report<EmitterWriteError> {
+        let answer = batch.primary_answer();
+        let context = self.write_failure(answer);
+        let answer = answer.cloned();
+        let message = batch.to_string();
+        let report = Report::new(batch);
+        let report = match answer {
+            Some(answer) => {
+                let code = answer.external_code();
+                report
+                    .change_context(answer)
+                    .attach(code)
+                    .change_context(context)
+            }
+            None => report.change_context(context),
+        };
+        report.attach_printable(message)
     }
 
     /// The failure a write ends with where `answer` is what the service answered, if it answered.
@@ -650,7 +647,7 @@ impl SqsQueueEmitter {
                 }
             };
             if let Some(unresolved) = Self::apply_batch_response(&records, &response, outcome) {
-                outcome.fail(unresolved.report(|answer| self.write_failure(answer)));
+                outcome.fail(self.batch_response_failure(unresolved));
                 return;
             }
         }
@@ -1912,8 +1909,8 @@ mod tests {
     /// twice, and neither a repeated answer nor one for an entry the request did not hold names
     /// the answer the request fails with, nor does an entry failed without a code. The request
     /// fails for a retry, with every unresolved entry's reason as its message.
-    #[test]
-    fn a_batch_response_that_misnames_its_entries_fails_the_request_without_an_answer() {
+    #[nervix_primitives::test]
+    async fn a_batch_response_that_misnames_its_entries_fails_the_request_without_an_answer() {
         let private_id = "unexpected-entry-payload";
         let records = (0..3)
             .map(|index| prepared_as(index, 16))
@@ -1959,9 +1956,21 @@ mod tests {
             ]
         );
         assert!(unresolved.primary_answer().is_none());
-        let failure = unresolved.report(|_| EmitterWriteError::Publish {
-            connector: SQS.keyword(),
-        });
+        let fixture = connection_tests::Fixture::start().await;
+        let host = nervix_connector_fake::FakeEmitterHost::default()
+            .with_dns(fixture.dns())
+            .host();
+        let mut emitter = SqsQueueEmitter::prepare(
+            SqsQueueEmitterConfig {
+                config: connection_tests::client_config("http://127.0.0.1:9324"),
+                queue: orders_queue(),
+                send: SqsSend::Batch,
+            },
+            host,
+        )
+        .await
+        .expect("opening the emitter builds its SDK client");
+        let failure = emitter.batch_response_failure(unresolved);
         assert_eq!(
             failure.current_context(),
             &EmitterWriteError::Publish {

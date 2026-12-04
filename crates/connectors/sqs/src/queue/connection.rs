@@ -259,13 +259,14 @@ impl SqsTrust {
         let ca_pem = read_tls_file(&ca_file, "TLS CA certificate").change_context_lazy(invalid)?;
         let mut anchors = RootCertStore::empty();
         for certificate in CertificateDer::pem_slice_iter(&ca_pem) {
-            let certificate = certificate
-                .map_err(|source| {
+            let certificate = match certificate {
+                Ok(certificate) => certificate,
+                Err(source) => {
                     let context = TlsClientConfigError::ParseCaCertificate {
                         path: ca_file.clone(),
                     };
                     // A malformed header or end marker can contain bytes from the file.
-                    match source {
+                    let failure = match source {
                         PemError::Base64Decode(_)
                         | PemError::SectionTooLarge
                         | PemError::NoItemsFound => Report::new(source).change_context(context),
@@ -276,9 +277,10 @@ impl SqsTrust {
                             .attach(source)
                             .attach_printable("missing PEM section end marker"),
                         _ => Report::new(context).attach(source),
-                    }
-                })
-                .change_context_lazy(invalid)?;
+                    };
+                    return Err(failure.change_context(invalid()));
+                }
+            };
             anchors
                 .add(certificate)
                 .change_context_lazy(|| TlsClientConfigError::AddCaCertificate {
