@@ -252,6 +252,7 @@ Every public method of a handle hands over one service:
 | `general_errors` | `handle_general_error` | Emitter | The node's general error policy, applied to acknowledgements the emitter retained. |
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
+| `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
 | `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
 
@@ -2671,38 +2672,35 @@ fails the swap, and the restored previous ingestor finds every session it left, 
 queued in them meanwhile. Once nothing else of the swap can fail, and before the revision publishes
 and the replacement starts, the host retires the preceding sessions, including one the replacement
 shares: the same broker, transport and client identity under another filter or quality of service.
-Every instance of a persistent replacement whose shared session may still hold the preceding
-subscription carries an `MqttSessionRetirement` on the node that starts it. Its first resume then
-retires the session in the retirement phase a refused subscription uses before it subscribes, and
-completes the retirement once subscribed; a setup lost before `SUBACK` returns to that phase, and a
-retirement no instance finished stays outstanding for the unit's next instance. The host completes
-it beforehand when its own cleanup on that node retired the session, so only a failed cleanup or an
-instance started on another node pays the extra connection. The node keeps an outstanding
-retirement beyond its domain execution, so a stop, a start or a rebuild hands it to the instance
-that starts there next. A swap or a rebuild that would let an instance owing one run elsewhere, or
-nowhere, under the same session and subscription first retires that session while it can still
-fail, and its failure fails the change on that node: the instance's next node cannot know what the
-session holds, and a move waits for that node as it waits for any node that has not prepared the
-revision. A retirement is forgotten once no instance on that node can owe it any more: the new
-revision runs the instance elsewhere under another subscription of the same session, whose next node
-records a retirement of its own, or under another session, which holds nothing of the preceding one,
-or it no longer runs the instance or declares the ingestor.
+What an instance owes its session is cluster state, not node state. The write that changes a
+persistent MQTT topic ingestor's topic or quality of service commits, with the Models, a debt for
+every instance the preceding input had, stamped with the generation of that write; a later write
+that removes the ingestor or makes its session clean drops it, and one that changes the subscription
+again restamps it. Every node reads the committed debts with the runtime state it applies, so the
+instance that starts next pays the debt wherever it runs: after the change, after a restart of its
+node, after a move and after a failover. An instance that owes one connects with a clean start,
+which discards the session and everything it holds, and then records the payment through the
+leader, which commits it only under the generation it names and only from the node the committed
+placement runs the instance on; only once the cluster committed the payment does the instance connect
+to the session it keeps and subscribe. A node applies runtime state through a linearizable read, so
+the node a move or a failover gives the instance either sees the payment committed or knows no
+instance subscribed under it: an instance left behind can no longer pay. A payment the cluster did
+not record leaves the debt owed, and the instance retires the session again before it asks again,
+so nothing it subscribed is ever discarded by a later retirement. The host's own cleanup on the
+node that starts the instance counts as the retirement: the instance then only records the payment.
+A node keeps no debt beyond what the cluster committed and what it paid itself, so no swap, rebuild,
+move or domain removal settles or forgets one first. Every instance subscribes as it starts, also to
+a session the broker kept, so a session the broker resumes without a subscription still delivers
+the declared topic.
 
 A domain rebuild, which never puts a previous execution back, retires the preceding sessions of the
 instances that end on its node best-effort, and reports every failure. It retires those of every
 ingestor it replaces at once, so it waits for brokers that do not answer no longer than the budget of
 one connection. It does not clean the replacement's changed sessions first, and no broker that fails
-to answer these cleanups fails it: the change is already committed. Instead, every node that starts
-replacement instances records the same outstanding `MqttSessionRetirement` for each of them whose
-session may hold a subscription the replacement does not declare, because the broker, the identity,
-the filter, the session mode or the QoS it connects with differs from what the preceding input's
-instance of the same index connected with. It records none for a session its own cleanup just
-retired, for an instance the replacement adds, or for a replacement whose sessions start clean. A
-session a node cannot compare, because a client configuration does not resolve there, owes a
-retirement only where the declarations show a changed topic or QoS. The instance retires its session
-before it first subscribes, and a broker that does not answer is then the transient error of the
-instance, which its host retries. A rebuild that fails for another reason leaves what it recorded for
-the retry. The [ingestor manual](./ingestors.md#mqtt) owns the public behavior.
+to answer these cleanups fails it: the change is already committed, and so are the debts of the
+instances whose sessions may still hold the preceding subscription, which they pay as they start.
+A broker that does not answer an instance's retirement is then the transient error of the instance,
+which its host retries. The [ingestor manual](./ingestors.md#mqtt) owns the public behavior.
 
 ### Pulsar received metadata
 

@@ -544,6 +544,17 @@ impl IngestorDeclaration for MqttTopicIngestor {
 }
 
 impl MqttTopicIngestor {
+    /// Whether the broker session an instance of `replacement` connects may still hold a
+    /// subscription this input declared and `replacement` does not: both keep their sessions, and
+    /// the topic or the quality of service differs. The clients are not compared, so an instance
+    /// that may share its session with this input's instance of the same index owes a retirement
+    /// whichever client it reaches the broker through.
+    pub fn may_leave_subscription_for(&self, replacement: &Self) -> bool {
+        let persistent = self.session == MqttSession::Persistent
+            && replacement.session == MqttSession::Persistent;
+        persistent && (self.topic != replacement.topic || self.qos != replacement.qos)
+    }
+
     /// The choice a statement that subscribes with `session` at `qos` makes for the declared
     /// option opened by `option`: the two options a requirement of this entity names.
     pub fn subscription_choice(
