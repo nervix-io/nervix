@@ -30789,6 +30789,16 @@ fn given_mock_kafka_broker_refuses_every_offset_commit(world: &mut ScenarioWorld
         .expect("the mock Kafka broker refuses offset commits");
 }
 
+#[given("the mock Kafka broker fails its second fetch")]
+fn given_mock_kafka_broker_fails_second_fetch(world: &mut ScenarioWorld) {
+    world
+        .kafka_mock_broker
+        .as_ref()
+        .expect("the scenario has a mock Kafka broker before configuring its fetches")
+        .fail_second_fetch()
+        .expect("the mock Kafka broker fails its second fetch");
+}
+
 #[given("the mock Kafka broker refuses the next offset commit")]
 fn given_mock_kafka_broker_refuses_the_next_offset_commit(world: &mut ScenarioWorld) {
     world

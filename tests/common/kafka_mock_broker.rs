@@ -114,6 +114,18 @@ impl KafkaMockBroker {
             .map_err(io::Error::other)
     }
 
+    /// Serves the first fetch normally and answers the second with a record size error.
+    pub(crate) fn fail_second_fetch(&self) -> io::Result<()> {
+        self.cluster()?.request_errors(
+            RDKafkaApiKey::Fetch,
+            &[
+                RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR,
+                RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE,
+            ],
+        );
+        Ok(())
+    }
+
     /// Advertises Produce versions the mock supports during a leader outage. Call before clients
     /// connect, so they negotiate a version the fixture can serve while its topic has no leader.
     pub(crate) fn support_leader_outages(&self) -> io::Result<()> {
