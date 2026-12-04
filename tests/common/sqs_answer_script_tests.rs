@@ -80,15 +80,12 @@ async fn send(script: &SqsAnswerScript, action: &str, body: &Value) -> Answered 
         .await
         .assured("the script answers every request it serves");
     let status = answer.status().as_u16();
-    let query_error = match answer.headers().get("x-amzn-query-error") {
-        Some(value) => Some(
-            value
-                .to_str()
-                .assured("the script writes the query error as text")
-                .to_string(),
-        ),
-        None => None,
-    };
+    let query_error = answer.headers().get("x-amzn-query-error").map(|value| {
+        value
+            .to_str()
+            .assured("the script writes the query error as text")
+            .to_string()
+    });
     let bytes = answer
         .bytes()
         .await

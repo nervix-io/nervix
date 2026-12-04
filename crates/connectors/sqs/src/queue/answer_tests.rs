@@ -445,10 +445,10 @@ fn bolero_sqs_answers_keep_their_code_and_get_the_outcome_both_entities_declare_
         .with_type::<GeneratedAnswer>()
         .for_each(|generated| {
             let code = declared.code(&generated.code);
-            let message = match &generated.message {
-                Some(message) => Some(declared.message(message)),
-                None => None,
-            };
+            let message = generated
+                .message
+                .as_ref()
+                .map(|message| declared.message(message));
             let (answer, service_fault) = match generated.shape {
                 GeneratedShape::Request { fault } => {
                     let named = match fault {
