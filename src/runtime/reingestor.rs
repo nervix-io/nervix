@@ -2566,6 +2566,7 @@ mod tests {
             mut output_rx,
             output_counters,
             task,
+            ..
         } = BufferingReingestor::start();
         let input_batch = |user_id, acks| {
             RelayRecordBatch::single(
