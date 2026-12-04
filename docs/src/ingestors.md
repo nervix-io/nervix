@@ -1662,9 +1662,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
-| Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a record conversion report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches: driver default, queued.min.messages 100000 per partition, queued.max.messages.kbytes 65536; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
+| External outcomes | `SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
+| Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a read failure report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches: driver default, queued.min.messages 100000 per partition, queued.max.messages.kbytes 65536; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof and allow.auto.create.topics.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution has two workers per node by default. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.<br>While the host holds the loop, during a read allowance hold or while a payload waits for the node's extension workers, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>receive.message.max.bytes 100000000 |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof and allow.auto.create.topics.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution has two workers per node by default. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>receive.message.max.bytes 100000000 |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-ingest).
@@ -1676,8 +1677,15 @@ See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#
 a string literal of 1 to 255 bytes without control characters, passed to Kafka as written, and
 requires `START AT EARLIEST` or `START AT LATEST`. The ingestor names `ON QUIESCE SUSPEND`, the
 only quiesce mode it declares: the topic keeps its records after they are read, so a suspended
-ingestor resumes from its position, within the topic's retention. It reads a record's headers
-through `read_header` and `read_headers`.
+ingestor resumes from its position, within the topic's retention.
+
+Kafka keeps headers in the order the producer wrote them, including repeated names. Header names
+match exactly, including letter case. [`read_header`](filter-map-functions.md#header-functions)
+returns the first value for a name, and `read_headers` returns all values for that name in order.
+
+If a Kafka fetch fails while the ingestor is collecting a batch, Nervix first hands over the
+records it already read. The next read reports the Kafka error. `DESCRIBE INGESTOR` shows the reason
+and the ingestor's retry status.
 
 The record's metadata also exposes its key as `metadata.key` (`BYTES`), its broker timestamp as
 `metadata.timestamp` (`DATETIME`), its timestamp kind as `metadata.timestamp_type` (`STRING`), and
@@ -1733,7 +1741,7 @@ refuses each of these Nervix-owned keys, even when its value agrees with the val
 | `auto.offset.reset` | The consumer group's `START AT` supplies the start position; domain-offset consumers use `earliest`. The refusal names `START AT`, the statement clause that sets it. |
 | `enable.auto.commit` | Only `OFFSET BY CONSUMER GROUP` with `MODE NO ACK` enables automatic commits. An `ACK` mode commits after downstream acknowledgement. |
 | `enable.partition.eof` | Every consumer disables partition EOF events. |
-| `allow.auto.create.topics` | Every consumer disables topic auto-creation; the producer keeps its driver default, as [Kafka emission](emitters.md#kafka) explains. |
+| `allow.auto.create.topics` | Nervix disables topic auto-creation for both Kafka consumers and producers. |
 | `delivery.report.only.error` | Every producer requests success and failure reports so it can release each retained record, in both publishing modes. |
 
 Other property names and values pass through after validation. The declared key types are checked
@@ -1775,8 +1783,16 @@ These overrides also take precedence over the configurable driver defaults in th
 A Kafka ingestor never creates the topic it reads. Every consumer Nervix runs for it sets
 `allow.auto.create.topics` to `false`, whatever the broker allows, and `CREATE KAFKA CLIENT` refuses a
 Kafka client whose `CONFIG` sets that key. Provision the topic before the ingestor starts. Until it
-exists, `DESCRIBE INGESTOR` reports `transient error: KAFKA topic '<topic>' does not exist`, and the
-ingestor starts reading once the topic is created.
+exists, `DESCRIBE INGESTOR` reports `misconfigured: KAFKA topic '<topic>' does not exist`, and the
+ingestor starts reading once the topic is created. A refused login, denied access to the topic or
+consumer group, or an unknown partition also appears under `misconfigured`. Use
+[`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+The [Kafka ingestor capability reference](connector-capabilities.md#kafka-topic-ingest) lists the
+exact driver codes for these setup problems.
+
+Other Kafka driver failures, such as an interrupted connection, are transient. librdkafka uses
+`reconnect.backoff.ms` and `reconnect.backoff.max.ms` to schedule its own attempts to reconnect to
+the broker. Nervix's retry policy paces its next call after a read failure.
 
 Only `OFFSET BY CONSUMER GROUP '<group>'` joins a broker-managed group and commits offsets to it.
 That group belongs to the operator: dropping the ingestor leaves its committed offsets on Kafka
@@ -1804,11 +1820,12 @@ written.
 Under `OFFSET BY CONSUMER GROUP` in an ACK mode, the ingestor commits each acknowledged batch's
 positions and reports progress for the batch only once the group's coordinator answered the commit.
 That costs one commit round trip per batch, which `ACK PARALLEL` spreads over every message of a
-batch. A commit the broker refuses, or does not answer within thirty seconds, is the ingestor's
-transient status in `DESCRIBE INGESTOR`, and the ingestor reads the batch again, so its output can
-repeat; the status clears once a later commit is answered. A graceful stop's save and an ownership
-move wait for the answer to every commit of the work they drain, the move within its entity gate
-deadline.
+batch. When a commit fails, `DESCRIBE INGESTOR` shows the outcome. A setup refusal, such as denied
+access to the consumer group, appears as `misconfigured`. A commit the broker has not answered
+within thirty seconds appears as a transient error. After a failed commit the ingestor reads the
+batch again, so its output can repeat. The status clears once a later commit is answered. A
+graceful stop's save and an ownership move wait for the answer to every commit of the work they
+drain, the move within its entity gate deadline.
 
 Under `OFFSET BY CONSUMER GROUP`, a consumer that stops heartbeating without leaving its group,
 because its node was killed, paused or cut off from the broker, keeps its partitions until the group
@@ -2277,7 +2294,7 @@ The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` a
 For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
 shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
 expired, it shows
-`RabbitMQ queue '<name>' does not exist` on that line. The instance waits the longest delay in its
+`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance waits the longest delay in its
 retry cadence before each new attempt, starting with the first failure. A failure such as a lost
 connection, an expired deadline or an unclassified reply is transient and uses the ordinary
 schedule. See [retry cadence](#retry-cadence).
@@ -2671,7 +2688,11 @@ through a clean connection, unsubscription and session expiry zero. Cleanup fail
 retained subscription cannot turn the rejection into a successful resume. Suspension preserves that
 pending retirement. Permission granted later permits a fresh subscription attempt. An accepted
 persistent session keeps its original grant across reconnects; changing the filter or QoS retires
-that session.
+that session. Each start of a persistent instance (a domain `START`, a node start, a move or a
+failover) subscribes once to its filter even when the broker kept its session, so a session the
+broker kept without the subscription still delivers the filter. The publishes the broker sends
+before it answers are kept and read in order, and a refused or lower grant fails readiness as above.
+Reconnects within one start resume the session without subscribing again.
 
 After connection setup completes, if a quiesce change cancels the wait for a subscription grant,
 the ingestor retains that pending exchange and continues it on resume. Earlier connection waits
@@ -2798,10 +2819,13 @@ once the broker answers, so it never reads what the broker queued for the preced
 same holds for every changed session of a change that rebuilds the domain: each node tries once, for
 at most five seconds, to clean the preceding sessions, and a broker that does not answer delays the
 change by no more than that. Its silence is then the transient error of each instance that must
-retire its session first. Until an instance has retired its session, that retirement outlives a
-`STOP` and `START` of the domain, and a relocation, drain or other move that keeps the session
-retires it on the node it leaves first, waiting for the broker as a node that has not prepared the
-move does.
+retire its session first. The cluster records, with the alteration itself, which instances still
+owe their sessions that retirement, so it outlives a `STOP` and `START` of the domain, a restart of
+the node that runs the instance, a relocation or drain and a failover: whichever node runs the
+instance next retires the session before it subscribes. An instance records through the cluster
+that it retired its session and subscribes only once that record is committed, so no later start
+retires a session it already subscribed in. A later alteration that changes the topic or QoS again
+owes the retirement again; one that drops the ingestor or makes its session clean owes none.
 
 `SUSPEND` is valid only with `SESSION PERSISTENT` at `QOS 1` or `QOS 2`. CREATE refuses any other
 pairing with `MQTT ON QUIESCE SUSPEND requires SESSION PERSISTENT and QOS 1 or 2`, underlining
@@ -3223,6 +3247,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
+| External outcomes | `AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`OverLimit`: transient |
 | Buffers | messages gathered for one host read: set by 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10; when full, holds back what fills it |
 | Network waits | gathering further messages after the first under ACK PARALLEL; cancellation hands over every message already gathered: `BATCH TIMEOUT`<br>connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup, a deletion, a batch deletion and a batch visibility change: `timeout_ms`; unbounded when omitted<br>a receive, after the long poll of at most one second it asks the service to hold it for: `timeout_ms`; unbounded when omitted |
 | Driver limits | A request that stalls below 1 byte a second for 5 s is cancelled. |
@@ -3280,8 +3305,9 @@ admission and downstream windows. A route may use `WHERE metadata.receive_count 
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
-Starting the ingestor sends no request to the service. Each ingestor instance looks its queue up
-before its first poll and keeps the queue's URL from then on, suspensions included. The ingestor
+Each ingestor instance prepares its client locally when it opens and looks up its queue on its
+first resume. It keeps the queue's URL from then on, suspensions included, until the service
+answers that the queue does not exist. The ingestor
 resolves the host of its client's `endpoint` through the node's asynchronous resolver each time it
 opens a connection, and dials the answers as [Dialling The
 Answers](name-resolution.md#dialling-the-answers) describes for Smithy's client. Every request is
@@ -3290,13 +3316,25 @@ Without `tls_ca_file` the client trusts the platform's native roots; with it, th
 CA alone. Either way it connects directly: an SQS client takes no proxy, and ignores the
 `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables of its node. A missing
 name, a silent name server, an unreachable answer or a service that does not answer within
-`timeout_ms` fails the queue lookup, a poll, or a deletion. The AWS SDK makes each request once, so
-a failed lookup or poll is at once a transient ingestor failure that `DESCRIBE INGESTOR` shows, such as
-`the SQS queue lookup did not finish within timeout_ms 5s`. The ingestor host schedules retries
-using the ingestor's `RETRY POLICY`, so an ingestor started while the service is unreachable
-consumes once the service answers. A queue that does not exist fails the
-lookup with its name, such as `SQS queue 'orders' does not exist`, and is retried the same way;
-Nervix never creates it.
+`timeout_ms` fails the queue lookup, a poll, or a deletion. The AWS SDK makes each request once. A
+request that fails without a service answer is a transient failure that `DESCRIBE INGESTOR` shows,
+such as `could not verify SQS queue 'orders': the SQS queue lookup did not finish within timeout_ms 5s`.
+The ingestor host schedules retries using the ingestor's `RETRY POLICY`, so an ingestor started
+while the service is unreachable consumes once the service answers.
+
+The [SQS ingestor outcome table](connector-capabilities.md#sqs-queue-ingest) classifies service
+refusals of queue lookups, receives, deletes and visibility changes. A lookup recognizes a
+missing-queue code directly and names the queue, as in `SQS queue 'orders' does not exist`. For
+other refusals, Nervix treats a fault the service attributes to itself as transient, even if the
+code matches a row in the table. Unlisted codes are also transient. The table classifies denied
+access and a missing queue as misconfigurations. For example, an access refusal on a poll reports
+`SQS ReceiveMessage failed: the queue service answered AccessDenied`. An access refusal on a lookup
+also names the queue, as in `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the
+queue service answered AccessDenied`. `DESCRIBE INGESTOR` shows misconfigurations on its
+`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operator
+provisions the queue or grants access. A missing-queue code in a refusal of a whole receive, delete
+or visibility change request also makes the instance look up its queue again before it receives
+anything more.
 
 Under `ACK SEQUENTIAL` each poll is a `ReceiveMessage` for one message with all of its attributes,
 which the service answers as soon as a message arrives or after a one-second wait without one.
@@ -3309,26 +3347,30 @@ batch. The batch's messages then wait on their acknowledgements together. The se
 message it returns from every other receive until the queue's visibility timeout ends, and the
 ingestor deletes a batch's messages only once the batch is acknowledged, with one
 `DeleteMessageBatch` request for each ten of them and one `DeleteMessage` request for a message
-left alone, as every `ACK SEQUENTIAL` batch is, so a failed lookup or poll never removes a message
-from the queue.
+left alone, as every `ACK SEQUENTIAL` batch is.
 
 A batch whose acknowledgement fails or does not arrive within the mode's `ACK TIMEOUT` is rejected:
 one `ChangeMessageVisibilityBatch` request for each ten of its messages makes them visible again at
 once, and the ingestor polls again after its `RETRY POLICY` delay, so it receives them again then
 instead of after the queue's visibility timeout. Under `INSTANCES` greater than one, another
-instance can receive them sooner. A rejected message whose receipt handle no longer holds it
-invisible needs no change, because it was deleted or its visibility timeout already ended. A
-deletion that fails, or one the service does not carry out for a message, is a transient error that
-`DESCRIBE INGESTOR` shows, and the batch is then rejected in the same way, so its messages are
-received again, as duplicates if the graph had already processed them. A visibility change that
-fails is a transient error too; the ingestor does not repeat it, and such a message becomes visible
-again once its visibility timeout ends. Deleting needs the client's credentials to allow
-`sqs:DeleteMessage`, and rejecting needs `sqs:ChangeMessageVisibility`, so credentials without the
-latter fail each rejection this way. A queue whose visibility timeout is shorter than the mode's
-`ACK TIMEOUT` can also hand a message that still awaits its acknowledgement to another receive. A
-message the service returns without the receipt handle that settles it, or with a system attribute
-that fails its check, stays out of the batch and fails the next poll with a typed error, after the
-batch's other messages reach the relay; it becomes visible again once its visibility timeout ends.
+instance can receive them sooner.
+
+A successful `DeleteMessageBatch` request can still report individual deletes that failed. The
+acknowledgement then fails with a typed error that reports how many deletes failed and the first
+failure code. The host rejects the batch. Messages still on the queue can be received again,
+including messages the graph already processed. For a batch visibility change, Nervix treats a
+failed entry marked as the sender's fault as a sign that its receipt handle no longer keeps the
+message hidden. It reports entries marked as service faults as a typed visibility change failure.
+A message that stays hidden after a failed visibility change becomes visible when the queue's
+visibility timeout expires. Deleting needs `sqs:DeleteMessage`, and rejecting needs
+`sqs:ChangeMessageVisibility`. A queue whose visibility timeout is shorter than the mode's
+`ACK TIMEOUT` can also hand a message that still awaits its acknowledgement to another receive.
+
+A receive can return a message without the receipt handle needed to delete it, or with an invalid
+system attribute. Nervix leaves that message on the queue and reports a typed read error that
+identifies the missing handle or names the invalid attribute. If the read gathered other messages,
+it hands them to the host before reporting the error on the next read. The invalid message
+becomes visible again when its visibility timeout expires.
 
 Suspension stops polling. Messages wait in the queue only for its configured retention period, and
 the ingestor resumes by polling past anything the service expired. A poll still waiting when the

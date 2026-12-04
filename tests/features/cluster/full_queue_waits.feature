@@ -521,6 +521,91 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            | claimant |
       | 3            | claimant |
 
+  # Beta moves from partition 1 to 5. Gamma stays in partition 1 and still uses the state
+  # task that is releasing beta's row. Keep its materialized reader on the same node so the
+  # probe does not need a bulk worker to fetch the row across the network.
+  @full_queue_partition_release_sibling
+  Scenario Outline: A materialized relay still applies its other keys while a moved row waits for a bulk worker on <cluster_size> nodes
+    Given the production sticky scheduler is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, value I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY probes SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY observed SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge release-sibling-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT probe_ingress ON edge PATH '/probes';
+      CREATE HTTP ENDPOINT INGESTOR readings_input FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR probes_input FROM probe_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO probes INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION read_latest FROM probes PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE readings REQUIRED WAIT
+        TO observed INHERIT ALL EXCEPT value SET value = relay_state.readings.value
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT readings_here FOR readings REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT reader_here FOR read_latest REQUIRE NODES WHERE node.name = 'node-1';
+      START;
+      """
+    When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":41}
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "readings" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","value":41}}
+      """
+    Given the holder of a moved row of relay "readings" pauses before handling it
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      CREATE SUBSCRIPTION observations TO observed;
+      """
+    Then the holder of a moved row of relay "readings" reaches its pause
+    When bulk execution is saturated on every node
+    And the holder of a moved row of relay "readings" is released from its pause
+    Then within "30s" a bulk job waits for a place on node "node-1"
+    When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":73}
+      """
+    And http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/probes"
+      """
+      {"tenant":"gamma","value":0}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"gamma" | "value":73
+      """
+    When bulk execution is released on every node
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/probes"
+      """
+      {"tenant":"beta","value":0}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "value":41
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Growing the branch moves beta from partition 1 to partition 5. The first record that reaches
   # partition 5 claims beta, and once beta's holder has released its window, the claiming unit
   # reopens that window on its node's bulk workers. With every bulk place taken, the reopen waits

@@ -23,6 +23,27 @@ use super::*;
 use crate::runtime_ack::AckOutcome;
 
 #[test]
+fn shuttle_drop_captures_a_consumer_departure_racing_relay_destruction() {
+    check_dfs(
+        || {
+            shuttle::future::block_on(async {
+                let held = Arc::new(RelayHeldMessages::new());
+                held.capture_departures();
+                let hold = RelayHeldMessages::admit_local(&held, 3).expect("the relay is active");
+                let expected = hold.first().span(3).expect("the test span fits");
+                let consumer = nervix_primitives::task::spawn(async move {
+                    hold.record_departure();
+                    drop(hold);
+                });
+                assert_eq!(held.discard(), [expected]);
+                consumer.await.expect("the consumer finishes its departure");
+            });
+        },
+        Some(128),
+    );
+}
+
+#[test]
 fn shuttle_a_routed_batch_is_counted_before_its_admission_is_reported() {
     check_dfs(
         || {

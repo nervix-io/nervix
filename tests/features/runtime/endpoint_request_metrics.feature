@@ -259,7 +259,7 @@ Feature: Endpoint request outcomes
       | 1            |
       | 3            |
 
-  Scenario Outline: An endpoint holds a request while the extension workers are full and answers it once they free in <mode> on <cluster_size> nodes
+  Scenario Outline: An endpoint holds a request while every data-path permit is held and answers it once they free in <mode> on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -278,13 +278,13 @@ Feature: Endpoint request outcomes
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "measured" as "ready: true"
-    When extension execution is saturated on every node
+    When data-path execution is saturated on every node
     And endpoint request "held" is posted on node "node-1" host "unfolding-{{test_id}}.example.com" path "/events"
       """
       {"user_id":42}
       """
     Then endpoint request "held" has not answered within "2s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then endpoint request "held" answers HTTP <accepted_status>
     And within "30s" the relay subscription receives a payload
       """

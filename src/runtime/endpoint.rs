@@ -462,8 +462,8 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         shutdown: &CancellationToken,
         pause: Option<&EndpointFramePause>,
     ) -> EndpointDispatchOutcome {
-        // The transport names the message in diagnostics only. Whatever it is, a message the node's
-        // extension workers have no place for yet waits for one: an HTTP sender waits on its
+        // The transport names the message in diagnostics only. Whatever it is, a message whose
+        // unfolding finds every data-path permit held waits for one: an HTTP sender waits on its
         // answer meanwhile, and a WebSocket connection reads nothing further.
         let protocol = self.endpoint_type().connector();
         let mut dispatches = Vec::with_capacity(self.bindings().len());
@@ -804,7 +804,7 @@ impl Runtime {
             binding.metrics.clone(),
             self.inner.data_plane.ingest_group_idle_flush(),
         );
-        // A message the extension workers have no place for yet waits for one, whatever its
+        // A message whose unfolding finds every data-path permit held waits for one, whatever its
         // transport. A later quiesce decision does not take back a message its quiesce let
         // dispatch; the message ends unprocessed only when its ingestor's intake ends, which a
         // graceful stop does only after the message.
@@ -822,8 +822,8 @@ impl Runtime {
                     domain = binding.domain.as_str(),
                     ingestor = binding.ingestor.as_str(),
                     %protocol,
-                    "the ingestor's intake ended while an endpoint message waited for the node's \
-                     extension workers"
+                    "the ingestor's intake ended while an endpoint message waited for a data-path \
+                     permit"
                 );
                 return EndpointNoAckIntake::Refused { retry_after: None };
             }

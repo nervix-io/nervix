@@ -59,8 +59,9 @@ use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
     EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission, RelayAdmissionDecision,
-    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayPayload, RelayPayloadKind,
-    Transport, WasmStateResetTarget,
+    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayMessagePosition,
+    RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute, Transport,
+    WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClientConfigEntry, ClientName, ClientProducerEndReason,
@@ -345,6 +346,7 @@ mod reingestor;
 mod relay_batch;
 mod relay_boundary;
 mod relay_channel;
+mod relay_held_messages;
 mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -490,7 +492,7 @@ use emitter_publishing::{
 };
 use emitter_record_writes::{
     CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
-    RowPreparationViolation, RowRequestBody,
+    RowPreparationViolation, RowRequestAnswers, RowRequestBody, RowRequestDivisionViolation,
 };
 use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
@@ -741,7 +743,7 @@ use test_fixtures::{
     window_aggregate, window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
+pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -1081,7 +1083,10 @@ pub(crate) use inferencer::{OnnxSessionOptions, onnx_environment};
 pub(crate) use ingest_metadata::IngestFilterMapMetadata;
 use ingest_task_handles::IngestTaskHandles;
 pub(crate) use ingestor_quiesce::IngestorQuiesceCounters;
-pub(crate) use ingestors::IngestorStartError;
+pub(crate) use ingestors::{
+    IngestorStartError,
+    mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
+};
 use message_error_decode::DecodeRejections;
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
 pub use nervix_models::{

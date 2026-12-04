@@ -257,7 +257,7 @@ async fn an_open_waits_for_bulk_room_while_it_holds_none_of_the_class() {
 /// What opening `payload`, a container another node transferred, takes on `executor`: the bulk
 /// charge of the container with its decoders' scratch, and the state-read share its rows keep.
 fn transferred_need(executor: &Executor, payload: &[u8]) -> (u64, u64) {
-    let opening = RelayOpening::of_container(executor, payload)
+    let opening = ContainerOpening::of_container(executor, payload, RestoredRows::Relay)
         .assured("a sealed container declares what its opening takes");
     let length: u64 = payload.len().arch_into();
     let bulk = length
@@ -543,7 +543,7 @@ async fn a_container_in_memory_declares_the_opening_its_layout_names() {
     );
     let length: u64 = container.bytes.len().arch_into();
     assert_eq!(
-        RelayOpening::of_container(&executor, &container.bytes)
+        ContainerOpening::of_container(&executor, &container.bytes, RestoredRows::Relay)
             .assured("the container declares its opening"),
         container
             .layout
@@ -551,7 +551,7 @@ async fn a_container_in_memory_declares_the_opening_its_layout_names() {
             .assured("the layout is within the node's bounds"),
     );
     let empty = empty_sealed_container().assured("an empty generation seals");
-    let opening = RelayOpening::of_container(&executor, &empty)
+    let opening = ContainerOpening::of_container(&executor, &empty, RestoredRows::Relay)
         .assured("an empty container declares its opening");
     assert_eq!((opening.sections, opening.metadata), (0, 1));
 }

@@ -388,8 +388,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_e354fab9994830e1_` keyspaces and `ClusterState`
-metadata encoding 73 identify its stored shapes, including a domain's Models apart from the record of each of its units, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_072c680a1e8fe09f_` keyspaces and `ClusterState`
+metadata encoding 74 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -475,10 +475,14 @@ returns to it; only the completed retirement exchange permits another resume.
 It is not ordinary disconnection: trusting a retained session there would bypass the refused
 subscription or QoS grant, or read the preceding filter. This is exclusively owned, in-memory
 connection state, separate from a retained accepted broker session and from the runtime's
-input-plan retirement. The `MqttSessionRetirement` itself has two states, outstanding and
-complete, and only moves to complete: once an instance has retired the session and subscribed, or
-once the host's own cleanup retired it before any instance connected or before the host let the
-instance run on another node.
+input-plan retirement. The instance's own `MqttSessionRetirement` is outstanding until the cluster
+committed its payment. The `SessionRetirement` its host hands it says whether the host's own
+cleanup on its node already retired the session, in which case the instance only records the
+payment. The debt it pays is the
+committed `OwedSessionRetirements` of the instance's domain, one record generation per instance
+unit, which only the payment naming that generation clears; the node's own view settles a debt as
+retired or paid only under the generation it read, so a later change's debt is never taken for
+paid.
 
 **MQTT input retirement.** A retiring input keeps the previous typed plan and an optional
 replacement plan. Absence means the declaration is removed; stopping an execution whose input
@@ -489,8 +493,9 @@ Cleanup failure at a preceding endpoint is reported separately from failure to p
 replacement. A failed preceding configuration supplies no preservation proof: the explicit
 replacement must prepare all of its sessions. An entity swap keeps the preceding sessions until it
 can no longer be undone, so its preparation reaches only the replacement sessions the preceding
-input never connects. A domain rebuild prepares none: each instance it starts whose session may hold
-a subscription the replacement does not declare starts with an outstanding `MqttSessionRetirement`.
+input never connects. A domain rebuild prepares none: each instance whose session may hold a subscription the
+replacement does not declare owes it a retirement the cluster committed with the change, and starts
+with an outstanding `MqttSessionRetirement`.
 An absent `client_id` selects the domain-qualified default, with an instance suffix when needed.
 
 **Pulsar received messages.** The driver message crosses one conversion boundary into checked

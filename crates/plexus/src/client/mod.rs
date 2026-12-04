@@ -13,10 +13,10 @@
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    ClientConfigEntry, ClientConfigSchema, ClientName, ClientPoolBounds, ClientResourceMount,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    AlterClient, ClientConfigEntry, ClientConfigSchema, ClientName, ClientPoolBounds,
+    ClientResourceMount, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
@@ -25,9 +25,10 @@ use nervix_models::{
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, boxed_choice, client_name, if_not_exists_clause, into_parse_error,
-        kw, kw_phrase2, lex_input, nonzero_u32_value, resource_ref, resource_version_clause,
-        signaling_protocol_clause, string_lit, suggest_from, tok, u32_value, word_raw,
+        LexedInput, ParseError, boxed_choice, client_name, client_ref, if_not_exists_clause,
+        into_parse_error, kw, kw_phrase2, lex_input, nonzero_u32_value, resource_ref,
+        resource_version_clause, signaling_protocol_clause, string_lit, suggest_from, tok,
+        u32_value, word_raw,
     },
     schema::ParseFromSourceError,
 };
@@ -61,10 +62,9 @@ fn config_value<'src>()
 }
 
 fn config_entry<'src>(
-    schema: ClientConfigSchema,
+    key: impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone,
 ) -> impl Parser<'src, &'src [Token], ClientConfigEntry, extra::Err<ParseError<'src>>> + Clone {
-    config_key(schema)
-        .then_ignore(tok(Token::Eq))
+    key.then_ignore(tok(Token::Eq))
         .then(config_value())
         .map(|(key, value)| ClientConfigEntry { key, value })
 }
@@ -131,7 +131,7 @@ fn create_client_parser<'src, B: 'src, T: nervix_models::EntityMetadata + Clone 
             .then(before_mount)
             .then(client_mount())
             .then_ignore(kw(Identifier::Config))
-            .then(transport_config(schema))
+            .then(transport_config(config_key(schema), 0))
             .map(move |((((if_not_exists, name), between), mount), config)| {
                 CreateStatement::new(build(name, between, mount, config), if_not_exists)
             })
@@ -295,14 +295,26 @@ pub fn create_client_websockets_parser<'src>() -> impl Parser<
 }
 
 fn transport_config<'src>(
-    schema: ClientConfigSchema,
+    key: impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone,
+    minimum_entries: usize,
 ) -> impl Parser<'src, &'src [Token], Vec<ClientConfigEntry>, extra::Err<ParseError<'src>>> + Clone
 {
-    config_entry(schema)
+    config_entry(key)
         .separated_by(tok(Token::Comma))
+        .at_least(minimum_entries)
         .allow_trailing()
         .collect::<Vec<_>>()
         .delimited_by(tok(Token::LBrace), tok(Token::RBrace))
+}
+
+pub(crate) fn alter_client_parser<'src>()
+-> impl Parser<'src, &'src [Token], AlterClient, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Alter, Identifier::Client)
+        .ignore_then(client_ref())
+        .then_ignore(kw_phrase2(Identifier::Set, Identifier::Config))
+        .then(transport_config(string_lit().labelled("config_key"), 1))
+        .then_ignore(tok(Token::Semicolon).or_not())
+        .map(|(client, config)| AlterClient { client, config })
 }
 
 pub fn parse_create_client_kafka_tokens(

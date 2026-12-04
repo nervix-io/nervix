@@ -20,7 +20,8 @@ use async_trait::async_trait;
 use error_stack::ResultExt as _;
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
-    EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
+    EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, PerRecordOutcomeParts,
+    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts,
     physical_time::PhysicalDeadline,
 };
 use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
@@ -1466,7 +1467,29 @@ impl EmitterConnectorContext {
         else {
             return outcome;
         };
-        stalled_after_resolving(outcome, resolved, connector)
+        stalled_after_resolving(outcome.into_parts(), resolved, connector)
+    }
+
+    /// A row request emitter's `outcome` for a write of `records` requests, as
+    /// [`Self::received_outcome`] receives a record emitter's.
+    pub(super) fn received_row_request_outcome(
+        &self,
+        connector: ConnectorKind,
+        records: usize,
+        outcome: RowRequestOutcome,
+    ) -> RowRequestOutcome {
+        if records == 0 {
+            return outcome;
+        }
+        let Some(resolved) = self
+            .runtime
+            .inner
+            .fault_injection
+            .take_emitter_connector_stall(&self.emitter)
+        else {
+            return outcome;
+        };
+        stalled_row_requests_after_resolving(outcome, resolved, connector)
     }
 }
 
@@ -1485,15 +1508,15 @@ impl<Id: Copy> EmitterAnswer<Id> {
     }
 }
 
-/// `outcome` as it arrives from an emitter of `connector` that stalled after it resolved `resolved`
-/// records: the answers for every record after the first `resolved`, in the order the host handed
-/// them over, never arrive, and the write fails as one whose outcome is unknown.
+/// The answers of an outcome as they arrive from an emitter of `connector` that stalled after it
+/// resolved `resolved` records: the answers for every record after the first `resolved`, in the
+/// order the host handed them over, never arrive, and the write fails as one whose outcome is
+/// unknown.
 fn stalled_after_resolving<Id: Copy + Ord>(
-    outcome: PerRecordOutcome<Id>,
+    parts: PerRecordOutcomeParts<Id>,
     resolved: usize,
     connector: ConnectorKind,
 ) -> PerRecordOutcome<Id> {
-    let parts = outcome.into_parts();
     let mut answers = Vec::with_capacity(
         parts
             .delivered
@@ -1523,6 +1546,32 @@ fn stalled_after_resolving<Id: Copy + Ord>(
             "fault injector stalled the emitter after it resolved {resolved} records"
         )),
     );
+    stalled
+}
+
+/// A row request emitter's `outcome` as it arrives from an emitter of `connector` that stalled after
+/// it resolved `resolved` requests, as [`stalled_after_resolving`] cuts a record emitter's. A
+/// division answers for the request it divides, after every request before it, so it arrives only
+/// when the stall came after it.
+fn stalled_row_requests_after_resolving(
+    outcome: RowRequestOutcome,
+    resolved: usize,
+    connector: ConnectorKind,
+) -> RowRequestOutcome {
+    let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
+    let answers = answers.into_parts();
+    let answered = answers
+        .delivered
+        .len()
+        .checked_add(answers.rejected.len())
+        .assured("both counts total answers this node already holds in memory");
+    let mut stalled =
+        RowRequestOutcome::from(stalled_after_resolving(answers, resolved, connector));
+    if let Some(division) = division
+        && answered < resolved
+    {
+        stalled.divide(division);
+    }
     stalled
 }
 
@@ -1634,7 +1683,8 @@ pub(super) async fn finish_rejected_records(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_connector::{EmitterRecordId, ParsedRetryPolicy};
+    use nervix_connector::{EmitterRecordId, ParsedRetryPolicy, RowRequestDivision};
+    use nervix_connector_fake::{FakeEmitter, PublishAnswer, PublishScript, Rows};
 
     mod interaction_metrics;
 
@@ -1680,6 +1730,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
             discard: super::emitter_supervision::emitter_discard_channel().0,
@@ -1722,11 +1773,8 @@ mod tests {
         }
     }
 
-    /// Use the production mapped-row adapter for the fixture's staged connector.
-    fn staging_emitter(
-        cadence: Duration,
-        size_boundary: u64,
-        commit_failure: Option<EmitterWriteError>,
+    fn mapped_emitter(
+        publisher: FakeEmitter<Rows>,
     ) -> super::super::emitter_values::MappedRowEmitter {
         let emitter = crate::runtime::test_fixtures::named("staging");
         let values = [nervix_models::EmitterValueMapping {
@@ -1751,16 +1799,21 @@ mod tests {
             },
         )
         .assured("the fixture's input field is available to the mapping");
-        let mut publisher = nervix_connector_fake::FakeEmitter::<nervix_connector_fake::Rows>::new(
-            nervix_connector_fake::PublishScript::Repeat(
-                nervix_connector_fake::PublishAnswer::ConfirmAll,
-            ),
-        )
-        .staging(cadence, size_boundary);
+        super::super::emitter_values::MappedRowEmitter::new(Box::new(publisher), projection)
+    }
+
+    /// Use the production mapped-row adapter for the fixture's staged connector.
+    fn staging_emitter(
+        cadence: Duration,
+        size_boundary: u64,
+        commit_failure: Option<EmitterWriteError>,
+    ) -> super::super::emitter_values::MappedRowEmitter {
+        let mut publisher = FakeEmitter::new(PublishScript::Repeat(PublishAnswer::ConfirmAll))
+            .staging(cadence, size_boundary);
         if let Some(error) = commit_failure {
             publisher.commit_errors.push_back(Report::new(error));
         }
-        super::super::emitter_values::MappedRowEmitter::new(Box::new(publisher), projection)
+        mapped_emitter(publisher)
     }
 
     /// A buffer that releases every batch the moment it takes it, so the write that stages a batch
@@ -1792,6 +1845,87 @@ mod tests {
                 emitter_error_message(failure.error())
             ),
         }
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_force_flush_retry_keeps_its_records_while_the_next_policy_is_published() {
+        use super::super::emitter_task::pending_emitter_flush_policy;
+
+        let context = emitter_context();
+        let mut events = context.runtime.events().subscribe();
+        let initial = FlushPolicy::Each {
+            interval: "1h".into(),
+            max_batch_size: "1MiB".into(),
+        };
+        let next = FlushPolicy::Each {
+            interval: "1h".into(),
+            max_batch_size: "1B".into(),
+        };
+        let (flush_policy, mut updates) = watch::channel(initial.clone());
+        let mut buffer = EmitterBatchBuffer::default();
+        buffer
+            .reconfigure(&context, &initial)
+            .expect("the clock is installed");
+        let batch = |value| {
+            EmitterPublishBatch::from_batch(
+                input_batch_with(value, 0, AckSet::empty()),
+                Timestamp::from_unix_nanos(1),
+            )
+        };
+        assert!(!buffer.push(&context, batch(1)).expect("the first row fits"));
+
+        let mut connector =
+            EmitterConnectorState::opened(Box::new(mapped_emitter(FakeEmitter::new([
+                PublishAnswer::Fail,
+                PublishAnswer::ConfirmAll,
+            ]))));
+        let fault_injection = ConfiguredFaultInjection::default();
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (_stop, mut stop_rx) = watch::channel(None);
+        let mut backoff = RuntimeReconnectBackoff::default();
+        let mut give_up = EmitterGiveUp::new(None);
+        let mut control = EmitterPublishControl {
+            fault_injection: &fault_injection,
+            shutdown_rx: &mut shutdown_rx,
+            stop_rx: &mut stop_rx,
+            backoff: &mut backoff,
+            give_up: &mut give_up,
+        };
+        {
+            let mut flush = std::pin::pin!(connector.flush_all(
+                "scripted",
+                &context,
+                &mut control,
+                &mut buffer,
+                EmitterPublishAttemptKind::Initial,
+            ));
+            nervix_primitives::select! {
+                _ = flush.as_mut() => panic!("the first attempt leaves the force flush retrying"),
+                event = events.recv() => {
+                    let RuntimeEvent::Error(error) = event.expect("the refusal is reported");
+                    assert!(error.message.contains("failed to flush"));
+                }
+            }
+            ScheduledEmitterTask::publish_flush_policy(&flush_policy, next.clone())
+                .expect("the running emitter accepts a policy during the retry");
+            let report = flush
+                .await
+                .expect("the retry succeeded")
+                .expect("one row was sent");
+            assert_eq!(report.messages, 1);
+        }
+
+        assert!(buffer.is_empty(), "the force flush settled the row once");
+        let policy = pending_emitter_flush_policy(&mut updates).expect("the new policy is visible");
+        assert_eq!(policy, next);
+        buffer
+            .reconfigure(&context, &policy)
+            .expect("the clock is installed");
+        assert!(
+            buffer
+                .push(&context, batch(2))
+                .expect("the next row uses the new size bound")
+        );
     }
 
     #[nervix_primitives::test]
@@ -1982,7 +2116,8 @@ mod tests {
         ));
         outcome.deliver(EmitterRecordId::new(0));
 
-        let stalled = stalled_after_resolving(outcome, 2, ConnectorKind::Kafka).into_parts();
+        let stalled =
+            stalled_after_resolving(outcome.into_parts(), 2, ConnectorKind::Kafka).into_parts();
 
         assert_eq!(stalled.delivered, vec![EmitterRecordId::new(0)]);
         assert_eq!(
@@ -2008,6 +2143,97 @@ mod tests {
             error.downcast_ref::<EmitterWriteError>(),
             Some(&EmitterWriteError::Publish { connector: "KAFKA" })
         );
+    }
+
+    #[test]
+    fn a_stalled_row_request_emitter_keeps_a_division_only_when_it_resolved_it() {
+        for (resolved, delivered, divided) in [
+            (1, vec![EmitterRecordId::new(0)], false),
+            (
+                2,
+                vec![EmitterRecordId::new(0), EmitterRecordId::new(1)],
+                false,
+            ),
+            (
+                3,
+                vec![EmitterRecordId::new(0), EmitterRecordId::new(1)],
+                true,
+            ),
+        ] {
+            let mut outcome = RowRequestOutcome::with_capacity(2);
+            outcome.deliver(EmitterRecordId::new(1));
+            outcome.deliver(EmitterRecordId::new(0));
+            outcome.divide(RowRequestDivision {
+                id: EmitterRecordId::new(2),
+                parts: Vec::new(),
+            });
+
+            let RowRequestOutcomeParts { answers, division } =
+                stalled_row_requests_after_resolving(outcome, resolved, ConnectorKind::Otel)
+                    .into_parts();
+
+            let answers = answers.into_parts();
+            assert_eq!(answers.delivered, delivered, "stalled after {resolved}");
+            assert_eq!(
+                division.map(|division| division.id),
+                divided.then_some(EmitterRecordId::new(2)),
+                "stalled after {resolved}"
+            );
+            assert!(
+                answers.infrastructure_error.is_some(),
+                "a stalled emitter leaves the write unresolved"
+            );
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn an_armed_stall_cuts_the_next_row_request_write_that_hands_over_requests() {
+        /// A write that delivered request 0 and divided request 1.
+        fn divided_write() -> RowRequestOutcome {
+            let mut outcome = RowRequestOutcome::with_capacity(1);
+            outcome.deliver(EmitterRecordId::new(0));
+            outcome.divide(RowRequestDivision {
+                id: EmitterRecordId::new(1),
+                parts: Vec::new(),
+            });
+            outcome
+        }
+
+        let context = emitter_context();
+        context
+            .runtime
+            .inner
+            .fault_injection
+            .stall_emitter_connector_after_resolving("output", 1);
+
+        let empty = context
+            .received_row_request_outcome(ConnectorKind::Otel, 0, divided_write())
+            .into_parts();
+        assert!(
+            empty.division.is_some(),
+            "a write that handed over no request arrives as the emitter reported it"
+        );
+
+        let stalled = context
+            .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
+            .into_parts();
+        assert!(
+            stalled.division.is_none(),
+            "the emitter stalled before it divided request 1"
+        );
+        let answers = stalled.answers.into_parts();
+        assert_eq!(answers.delivered, vec![EmitterRecordId::new(0)]);
+        assert!(
+            answers.infrastructure_error.is_some(),
+            "a stalled emitter leaves the write unresolved"
+        );
+
+        let after = context
+            .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
+            .into_parts();
+        assert!(after.division.is_some(), "the stall cut one write");
+        assert!(after.answers.into_parts().infrastructure_error.is_none());
     }
 
     #[test]

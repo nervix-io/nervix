@@ -31,6 +31,8 @@ For ClickHouse HTTP connection tuning, client certificates, compression and whic
 reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
 reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
 `SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
+For changes to individual client settings, follow
+[Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
 
 For delivery durations and direct-value mappings, follow the Ingestors delivery-mode and Emitters
 direct-value sections. Nervix validates the entity's declared limits and exact mapping types at
@@ -701,9 +703,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   reports it as a decode rejection, `IGNORE` only counts it, and an acknowledged ingestor commits past
   it. Read `Ingestors` → `When The Codec Refuses A Payload` before relying on a broker's
   redelivery or dead-lettering for malformed payloads.
-- Unfolding runs on the node's extension workers. Before relying on a `MODE NO ACK` ingestor to keep
-  its payloads while those workers are full, read `Ingestors` → `When The Extension Workers Are
-  Full`: some ingestors wait for them, and others refuse the payload and count it.
+- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs.
+  Before relying on a `MODE NO ACK` ingestor to keep its payloads while every permit is held, read
+  `Ingestors` → `When Every Data-Path Permit Is Held`: what each transport keeps or drops while a
+  payload waits is the transport's own.
 - Give every signaling protocol an explicit `FORMAT` and express the handshake as JAQ:
   `SEND JAQ` programs must each yield exactly one value, and `WAIT JAQ` matchers accept any output
   that is neither null nor false. Match only the fields that matter so acknowledgements carrying

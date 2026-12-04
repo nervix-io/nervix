@@ -925,7 +925,7 @@ Feature: RabbitMQ ingestion
       """
     Then within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
       """
-      misconfigured: RabbitMQ queue 'unprovisioned_{{test_id}}' does not exist
+      misconfigured: RABBITMQ QUEUE 'unprovisioned_{{test_id}}' does not exist
       """
     And within "30s" DESCRIBE INGESTOR "rabbit_notifications" on the leader node contains
       """
@@ -1005,7 +1005,7 @@ Feature: RabbitMQ ingestion
 
     Examples:
       | cluster_size | standing                 | refusal                                                                                                                                        |
-      | 1            | is unknown to the broker | RabbitMQ answered 403: ACCESS_REFUSED - Login was refused                                                                                      |
-      | 3            | is unknown to the broker | RabbitMQ answered 403: ACCESS_REFUSED - Login was refused                                                                                      |
-      | 1            | may access nothing       | access to RabbitMQ queue 'guarded_{{test_id}}' was refused: RabbitMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |
-      | 3            | may access nothing       | access to RabbitMQ queue 'guarded_{{test_id}}' was refused: RabbitMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |
+      | 1            | is unknown to the broker | RABBITMQ answered 403: ACCESS_REFUSED - Login was refused                                                                                      |
+      | 3            | is unknown to the broker | RABBITMQ answered 403: ACCESS_REFUSED - Login was refused                                                                                      |
+      | 1            | may access nothing       | access to RABBITMQ QUEUE 'guarded_{{test_id}}' was refused: RABBITMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |
+      | 3            | may access nothing       | access to RABBITMQ QUEUE 'guarded_{{test_id}}' was refused: RABBITMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |

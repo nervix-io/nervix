@@ -23,7 +23,7 @@ use nervix_connector_fake::{
 use nervix_primitives::sync::blocking::Mutex;
 
 use super::{
-    extension_tests::FailingHold,
+    data_path_tests::FailingHold,
     tests::{BeatCadence, FakeHost, cadence_of, empty_ingestor, empty_poll, settlement_of},
     *,
 };

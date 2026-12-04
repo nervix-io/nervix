@@ -114,7 +114,7 @@ Feature: RabbitMQ name resolution
       """
     Then within "30s" DESCRIBE INGESTOR "rabbit_in" on the leader node contains
       """
-      the TLS handshake with RabbitMQ host 'rabbitmq.unlisted.test' failed
+      the TLS handshake with RABBITMQ host 'rabbitmq.unlisted.test' failed
       """
     And the DNS fixture eventually receives a question for "rabbitmq.unlisted.test"
 
@@ -247,7 +247,7 @@ Feature: RabbitMQ name resolution
       """
     Then within "30s" DESCRIBE EMITTER "rabbitmq_boundary" on the leader node contains
       """
-      resolving RabbitMQ host 'rabbitmq.nervix.test' failed: the name does not exist
+      resolving RABBITMQ host 'rabbitmq.nervix.test' failed: the name does not exist
       """
     And within "2s" Kafka consumer group "rabbitmq_dns_boundary_group_{{test_id}}" next offset for topic "rabbitmq_dns_boundary_in_{{test_id}}" partition 0 is "below 1"
     When the DNS fixture answers "rabbitmq.nervix.test" with addresses "127.0.5.2"

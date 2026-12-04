@@ -17,14 +17,19 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject, Transport,
+    HandlerRegistrationError, RelayMessageSpan, RemoteOperationFailure, RemoteOperationSubject,
+    Transport,
     entity_drop::{DropReportAnswer, DropReportRequest},
 };
-use nervix_models::{ClusterNodeName, DomainName, DropReport, NodeRef};
+use nervix_models::{
+    ClusterNodeName, DiscardedWork, DiscardedWorkKind, DomainName, DropReport, ModelKind,
+    ModelName, NodeRef,
+};
 use nervix_primitives::time::{Instant, sleep};
 
 use crate::application::session_service::SessionServiceImpl;
@@ -112,6 +117,7 @@ impl SessionServiceImpl {
         };
         let deadline = Instant::now() + self.cluster_parameters().domain_drain_timeout();
         let mut waiting = self.cut_live_nodes().await;
+        let mut relay_messages: BTreeMap<ModelName, Vec<RelayMessageSpan>> = BTreeMap::new();
         loop {
             nervix_primitives::task::consume_budget().await;
             let live = self.cut_live_nodes().await;
@@ -152,12 +158,18 @@ impl SessionServiceImpl {
                     }
                 };
                 match answer {
-                    Ok(DropReportAnswer::Reported(discarded)) => {
-                        for work in discarded {
+                    Ok(DropReportAnswer::Reported(discarded)) if discarded.is_well_formed() => {
+                        for work in discarded.counts {
                             report.add(work);
                         }
+                        for relay in discarded.relay_messages {
+                            relay_messages
+                                .entry(relay.relay)
+                                .or_default()
+                                .extend(relay.spans);
+                        }
                     }
-                    Ok(DropReportAnswer::Unknown) => {
+                    Ok(DropReportAnswer::Unknown | DropReportAnswer::Reported(_)) => {
                         report.unreported.insert(node);
                     }
                     Ok(DropReportAnswer::Pending) | Err(_) => {
@@ -166,15 +178,29 @@ impl SessionServiceImpl {
                 }
             }
             if still_waiting.is_empty() {
-                return report;
+                break;
             }
             if Instant::now() >= deadline {
                 report.unreported.extend(still_waiting);
-                return report;
+                break;
             }
             waiting = still_waiting;
             sleep(self.cluster_parameters().domain_drain_poll_interval()).await;
         }
+        for (relay, mut spans) in relay_messages {
+            RelayMessageSpan::coalesce(&mut spans);
+            for span in spans {
+                report.add(DiscardedWork {
+                    entity_kind: ModelKind::Relay,
+                    entity: relay.clone(),
+                    kind: DiscardedWorkKind::RelayMessages,
+                    items: span
+                        .message_count()
+                        .verified("the node reports were checked"),
+                });
+            }
+        }
+        report
     }
 }
 

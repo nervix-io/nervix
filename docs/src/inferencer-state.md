@@ -63,8 +63,8 @@ loaded on the branch's first admitted batch from the one resource version the in
 the node's bulk workers; a full bulk class makes the branch wait, because it already holds the batch
 that needs the session. Every branch shares the inferencer's prepared definition: its ports, its
 execution mode and the initial generation of its `STATE`. A model run moves the session into an
-admitted job on the node's extension workers, and the job hands it back with the run's outcome, so
-no lock guards it. See [Execution](./processors.md#execution) and [Executor Admission And
+admitted job behind the node's data-path semaphore, and the job hands it back with the run's
+outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
 An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized

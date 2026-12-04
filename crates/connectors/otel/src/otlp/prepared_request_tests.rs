@@ -1,10 +1,17 @@
 //! Preparing Export requests from mapped rows, and sending prepared requests unchanged over both
 //! OTLP transports.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, num::NonZeroUsize};
 
 use async_trait::async_trait;
-use nervix_connector::EmitterConnector as _;
+use nervix_connector::{
+    EmitterConnector as _, EmitterRecordId, PerRecordOutcomeParts, RowRequestDivision,
+    RowRequestOutcomeParts,
+};
+use nervix_models::{ConnectorOutcome, ExternalErrorCode, RejectedErrorClass};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
+use otel_tonic::Code as GrpcCode;
+use reqwest::StatusCode;
 
 use super::*;
 
@@ -288,6 +295,12 @@ async fn preparation_halves_a_candidate_above_max_size_and_refuses_an_oversized_
         refused.error.operation,
         nervix_models::MessageErrorOperation::Encode
     );
+    assert!(
+        refused
+            .error
+            .message
+            .starts_with("OTEL export request of one row")
+    );
     let limit = pair_size - 1;
     assert!(
         refused
@@ -324,6 +337,97 @@ async fn preparation_refuses_a_record_whose_values_are_invalid_and_carries_the_r
         refused.error.class,
         nervix_models::RejectedErrorClass::Validation
     );
+    let fields: Vec<_> = refused.error.fields.iter().map(FieldPath::as_str).collect();
+    assert_eq!(fields, ["otel.body"]);
+}
+
+#[nervix_primitives::test]
+async fn numeric_metrics_require_a_start_time_only_for_delta_sums() {
+    let time: ArrayRef = StdArc::new(TimestampNanosecondArray::from(vec![10, 20]));
+    let start_time: ArrayRef = StdArc::new(TimestampNanosecondArray::from(vec![Some(5), None]));
+    let values: ArrayRef = StdArc::new(Int64Array::from(vec![3, 7]));
+    let batch = RecordBatch::try_from_iter([
+        ("time", time),
+        ("start_time", start_time),
+        ("value", values),
+    ])
+    .assured("each mapped column has two rows");
+    let value_columns = [
+        ("time".to_owned(), 0),
+        ("start_time".to_owned(), 1),
+        ("value".to_owned(), 2),
+    ]
+    .into_iter()
+    .collect();
+    let mapped = OtelMappedBatch {
+        batch: &batch,
+        value_columns: &value_columns,
+        attributes: &[],
+        attribute_offset: batch.num_columns(),
+    };
+    let carrier = MappedEmitterCarrier {
+        batch_index: 3,
+        batch: &batch,
+        selected_rows: &[0, 1],
+        occurred_at: Timestamp::from_unix_nanos(42),
+        acknowledgements: None,
+    };
+    for aggregation in [
+        None,
+        Some(OtelAggregationTemporality::Cumulative),
+        Some(OtelAggregationTemporality::Delta),
+    ] {
+        let kind = match aggregation {
+            None => OtelMetricKind::Gauge,
+            Some(temporality) => OtelMetricKind::Sum {
+                monotonic: true,
+                temporality,
+            },
+        };
+        let mut positions = Vec::new();
+        let mut rejected = Vec::new();
+        let metric = OtelMetric {
+            kind,
+            ..entity_metric()
+        };
+        let exported = mapped
+            .metric(&metric, &carrier, &mut positions, &mut rejected)
+            .await;
+        let points = match (aggregation, exported.data) {
+            (None, Some(metric::Data::Gauge(gauge))) => gauge.data_points,
+            (Some(temporality), Some(metric::Data::Sum(sum))) => {
+                let expected = match temporality {
+                    OtelAggregationTemporality::Cumulative => AggregationTemporality::Cumulative,
+                    OtelAggregationTemporality::Delta => AggregationTemporality::Delta,
+                };
+                assert_eq!(sum.aggregation_temporality, i32::from(expected));
+                assert!(sum.is_monotonic);
+                sum.data_points
+            }
+            other => panic!("unexpected metric data for the selected aggregation: {other:?}"),
+        };
+        assert_eq!(points[0].time_unix_nano, 10);
+        assert_eq!(points[0].start_time_unix_nano, 5);
+        assert_eq!(points[0].value, Some(number_data_point::Value::AsInt(3)));
+        if aggregation == Some(OtelAggregationTemporality::Delta) {
+            assert_eq!(points.len(), 1);
+            assert_eq!(positions, [position(0)]);
+            let [refused] = rejected.as_slice() else {
+                panic!("only the point without a start time is refused");
+            };
+            assert_eq!(refused.id, position(1));
+            assert_eq!(refused.error.class, RejectedErrorClass::Validation);
+            let fields: Vec<_> = refused.error.fields.iter().map(FieldPath::as_str).collect();
+            assert_eq!(fields, ["otel.start_time"]);
+        } else {
+            assert!(rejected.is_empty());
+            assert_eq!(positions, [position(0), position(1)]);
+            assert_eq!(points.len(), 2);
+            assert_eq!(points[1].time_unix_nano, 20);
+            assert_eq!(points[1].start_time_unix_nano, 0);
+            assert_eq!(points[1].value, Some(number_data_point::Value::AsInt(7)));
+        }
+    }
 }
 
 /// One HTTP request the test receiver read.
@@ -444,10 +548,19 @@ fn handed_over(preparation: &RowRequestPreparation) -> Vec<EmitterRowRequest> {
         .enumerate()
         .map(|(index, request)| EmitterRowRequest {
             id: EmitterRecordId::new(index),
+            members: NonZeroUsize::new(request.members.len())
+                .assured("the emitter prepares no request without records"),
             body: request.body.clone(),
             occurred_at: Timestamp::from_unix_nanos(7),
         })
         .collect()
+}
+
+/// The answers of a write that divided no request.
+fn undivided(outcome: RowRequestOutcome) -> PerRecordOutcomeParts<EmitterRecordId> {
+    let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
+    assert!(division.is_none(), "the write divided {division:?}");
+    answers.into_parts()
 }
 
 #[nervix_primitives::test]
@@ -475,10 +588,7 @@ async fn publish_sends_each_prepared_request_unchanged_over_http_and_answers_for
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
-    let outcome = connector
-        .publish(handed_over(&preparation))
-        .await
-        .into_parts();
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
 
     assert_eq!(
         outcome.delivered,
@@ -607,10 +717,7 @@ async fn publish_sends_each_prepared_request_unchanged_over_grpc_and_answers_for
         let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
         let preparation = prepare_all(&mut connector, &batch).await;
 
-        let outcome = connector
-            .publish(handed_over(&preparation))
-            .await
-            .into_parts();
+        let outcome = undivided(connector.publish(handed_over(&preparation)).await);
 
         assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
         let [refused] = outcome.rejected.as_slice() else {
@@ -638,6 +745,232 @@ async fn publish_sends_each_prepared_request_unchanged_over_grpc_and_answers_for
             );
         }
     }
+}
+
+/// Asserts that `division` divides request `id` of `prepared` into one request for each record
+/// it carries, in its order, each with the resource and scope of the request and its record
+/// exactly as the request carried it, observed time included.
+fn assert_divided_one_record_at_a_time(
+    division: &RowRequestDivision,
+    id: EmitterRecordId,
+    prepared: &PreparedRowRequest,
+) {
+    assert_eq!(division.id, id);
+    let records = log_records(&prepared.body);
+    assert_eq!(division.parts.len(), records.len());
+    for (part, record) in division.parts.iter().zip(&records) {
+        assert_eq!(part.members, NonZeroUsize::MIN);
+        assert_eq!(log_records(&part.body), vec![record.clone()]);
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at_a_time() {
+    let (endpoint, received) = http_receiver(vec![(400, Vec::new())]).await;
+    let mut connector = logs_emitter(
+        &endpoint,
+        "http/protobuf",
+        Some("gzip"),
+        Some(batch_limits(3, 1024 * 1024)),
+    )
+    .await;
+    let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+    assert_eq!(preparation.requests.len(), 2);
+
+    let RowRequestOutcomeParts { answers, division } = connector
+        .publish(handed_over(&preparation))
+        .await
+        .into_parts();
+
+    let division = division.expect("a refused request of three records is divided");
+    assert_divided_one_record_at_a_time(
+        &division,
+        EmitterRecordId::new(0),
+        &preparation.requests[0],
+    );
+    let answers = answers.into_parts();
+    assert!(answers.delivered.is_empty());
+    assert!(answers.rejected.is_empty());
+    assert!(
+        answers.infrastructure_error.is_none(),
+        "a division ends the write without a failure"
+    );
+    assert_eq!(
+        received.lock().len(),
+        1,
+        "the request after the divided one waits for its parts"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_request_of_several_records_refused_over_grpc_is_divided_one_record_at_a_time() {
+    let (endpoint, received) =
+        grpc_receiver(vec![Err(GrpcStatus::invalid_argument("refused"))]).await;
+    let mut connector =
+        logs_emitter(&endpoint, "grpc", None, Some(batch_limits(3, 1024 * 1024))).await;
+    let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let RowRequestOutcomeParts { answers, division } = connector
+        .publish(handed_over(&preparation))
+        .await
+        .into_parts();
+
+    let division = division.expect("a refused request of three records is divided");
+    assert_divided_one_record_at_a_time(
+        &division,
+        EmitterRecordId::new(0),
+        &preparation.requests[0],
+    );
+    let answers = answers.into_parts();
+    assert!(answers.delivered.is_empty());
+    assert!(answers.rejected.is_empty());
+    assert!(answers.infrastructure_error.is_none());
+    assert_eq!(received.lock().len(), 1);
+}
+
+#[nervix_primitives::test]
+async fn a_413_rejects_a_request_of_one_record_as_over_the_receivers_limit_and_the_write_goes_on() {
+    let (endpoint, received) = http_receiver(vec![(413, Vec::new()), (200, Vec::new())]).await;
+    let mut connector = logs_emitter(
+        &endpoint,
+        "http/protobuf",
+        None,
+        Some(batch_limits(1, 1024 * 1024)),
+    )
+    .await;
+    let batch = mapped_logs(&[Some("large"), Some("small")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    let [rejected] = outcome.rejected.as_slice() else {
+        panic!("the request of one record the receiver finds too large is rejected");
+    };
+    assert_eq!(rejected.id, EmitterRecordId::new(0));
+    assert_eq!(rejected.error.class, RejectedErrorClass::DestinationLimit);
+    assert_eq!(rejected.error.external_code, ExternalErrorCode::new("413"));
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(1)]);
+    assert!(outcome.infrastructure_error.is_none());
+    assert_eq!(received.lock().len(), 2);
+}
+
+#[nervix_primitives::test]
+async fn a_413_for_a_request_of_several_records_misconfigures_the_emitter_by_its_batch_bound() {
+    for (batch, reason) in [
+        (
+            Some(batch_limits(2, 1024 * 1024)),
+            "OTEL HTTP export of 2 records returned non-retryable status 413 Payload Too Large: \
+             the receiver takes less than BATCH MAX SIZE 1048576B in one request",
+        ),
+        (
+            None,
+            "OTEL HTTP export of 3 records returned non-retryable status 413 Payload Too Large: \
+             the receiver takes less than the one request an emitter without BATCH sends; declare \
+             BATCH with a MAX SIZE the receiver takes",
+        ),
+    ] {
+        let (endpoint, received) = http_receiver(vec![(413, Vec::new())]).await;
+        let mut connector = logs_emitter(&endpoint, "http/protobuf", None, batch).await;
+        let rows = mapped_logs(&[Some("a"), Some("b"), Some("c")]);
+        let preparation = prepare_all(&mut connector, &rows).await;
+
+        let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let failure = outcome
+            .infrastructure_error
+            .expect("a 413 for several records leaves them unanswered");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Misconfigured { connector: OTEL }
+        );
+        assert_eq!(
+            failure.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new("413").as_ref()
+        );
+        // The reason is the failure's printable attachment, which the host shows as the
+        // misconfiguration.
+        let rendered = format!("{failure:?}");
+        assert!(rendered.contains(reason), "{rendered}");
+        assert_eq!(received.lock().len(), 1);
+    }
+}
+
+/// A receiver that refuses the client's credentials says nothing of the records: the write ends as
+/// a misconfiguration keeping the status, and every request stays unanswered, the first one
+/// included, for the host to hand over again unchanged.
+#[nervix_primitives::test]
+async fn refused_credentials_misconfigure_the_emitter_and_leave_every_request_unanswered() {
+    let (endpoint, received) = http_receiver(vec![(401, Vec::new())]).await;
+    let mut connector = logs_emitter(
+        &endpoint,
+        "http/protobuf",
+        None,
+        Some(batch_limits(1, 1024 * 1024)),
+    )
+    .await;
+    let preparation = prepare_all(&mut connector, &mapped_logs(&[Some("a"), Some("b")])).await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    let failure = outcome
+        .infrastructure_error
+        .expect("a refused credential leaves the requests unanswered");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured { connector: OTEL }
+    );
+    assert_eq!(
+        failure.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("401").as_ref()
+    );
+    let rendered = format!("{failure:?}");
+    assert!(
+        rendered.contains("OTEL HTTP export returned non-retryable status 401 Unauthorized"),
+        "{rendered}"
+    );
+    assert_eq!(
+        received.lock().len(),
+        1,
+        "the write ends at the first request"
+    );
+
+    let (endpoint, received) =
+        grpc_receiver(vec![Err(GrpcStatus::unauthenticated("no token"))]).await;
+    let mut connector =
+        logs_emitter(&endpoint, "grpc", None, Some(batch_limits(1, 1024 * 1024))).await;
+    let preparation = prepare_all(&mut connector, &mapped_logs(&[Some("a"), Some("b")])).await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    let failure = outcome
+        .infrastructure_error
+        .expect("a refused credential leaves the requests unanswered");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured { connector: OTEL }
+    );
+    assert_eq!(
+        failure.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("16").as_ref()
+    );
+    let rendered = format!("{failure:?}");
+    assert!(
+        rendered.contains("OTEL gRPC export failed with non-retryable"),
+        "{rendered}"
+    );
+    assert_eq!(
+        received.lock().len(),
+        1,
+        "the write ends at the first request"
+    );
 }
 
 #[nervix_primitives::test]
@@ -690,10 +1023,7 @@ async fn a_prepared_grpc_export_reaches_its_receiver_after_a_negative_dns_answer
     let batch = mapped_logs(&[Some("dns-recovery-record")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
-    let failed = connector
-        .publish(handed_over(&preparation))
-        .await
-        .into_parts();
+    let failed = undivided(connector.publish(handed_over(&preparation)).await);
     assert!(failed.infrastructure_error.is_some());
     assert!(failed.delivered.is_empty());
     assert!(failed.rejected.is_empty());
@@ -710,13 +1040,14 @@ async fn a_prepared_grpc_export_reaches_its_receiver_after_a_negative_dns_answer
     );
     let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let outcome = nervix_primitives::time::timeout_at(
-            deadline,
-            connector.publish(handed_over(&preparation)),
-        )
-        .await
-        .assured("the prepared export recovers within the existing public ten-second bound")
-        .into_parts();
+        let outcome = undivided(
+            nervix_primitives::time::timeout_at(
+                deadline,
+                connector.publish(handed_over(&preparation)),
+            )
+            .await
+            .assured("the prepared export recovers within the existing public ten-second bound"),
+        );
         assert!(outcome.rejected.is_empty());
         if outcome.infrastructure_error.is_none() {
             assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
@@ -758,52 +1089,95 @@ fn a_grpc_export_without_an_answer_is_retried_whatever_code_tonic_reports() {
 }
 
 #[test]
-fn a_grpc_answer_is_classified_by_the_otlp_retryable_codes() {
-    for code in [
-        GrpcCode::Cancelled,
-        GrpcCode::DeadlineExceeded,
-        GrpcCode::ResourceExhausted,
-        GrpcCode::Aborted,
-        GrpcCode::OutOfRange,
-        GrpcCode::Unavailable,
-        GrpcCode::DataLoss,
-    ] {
-        let OtelTransportOutcome::Failed(error) =
+fn an_answered_grpc_status_keeps_its_code_and_the_outcome_the_otel_emitters_declare() {
+    let expected = [
+        (GrpcCode::InvalidArgument, ConnectorOutcome::RecordRejection),
+        (GrpcCode::Cancelled, ConnectorOutcome::Transient),
+        (GrpcCode::DeadlineExceeded, ConnectorOutcome::Transient),
+        (GrpcCode::ResourceExhausted, ConnectorOutcome::Transient),
+        (GrpcCode::Aborted, ConnectorOutcome::Transient),
+        (GrpcCode::OutOfRange, ConnectorOutcome::Transient),
+        (GrpcCode::Unavailable, ConnectorOutcome::Transient),
+        (GrpcCode::DataLoss, ConnectorOutcome::Transient),
+        (
+            GrpcCode::Unauthenticated,
+            ConnectorOutcome::Misconfiguration,
+        ),
+        (
+            GrpcCode::PermissionDenied,
+            ConnectorOutcome::Misconfiguration,
+        ),
+        (GrpcCode::NotFound, ConnectorOutcome::Misconfiguration),
+        (GrpcCode::Unimplemented, ConnectorOutcome::Misconfiguration),
+        // Codes the OTEL emitters name nowhere are not retried unchanged.
+        (GrpcCode::Unknown, ConnectorOutcome::Misconfiguration),
+        (GrpcCode::Internal, ConnectorOutcome::Misconfiguration),
+        (
+            GrpcCode::FailedPrecondition,
+            ConnectorOutcome::Misconfiguration,
+        ),
+        (GrpcCode::AlreadyExists, ConnectorOutcome::Misconfiguration),
+    ];
+    for (code, outcome) in expected {
+        let OtelTransportOutcome::Answered(answer) =
             OtelTransport::grpc_failure(GrpcStatus::new(code, "answered"))
         else {
-            panic!("{code:?} answered by the receiver is retried");
+            panic!("{code:?} the receiver answered with is an answer");
         };
+        assert_eq!(answer.status, OtlpStatus::Grpc(code));
+        assert_eq!(answer.status.outcome(), outcome, "{code:?}");
         assert_eq!(
-            error.current_context(),
-            &EmitterWriteError::Publish { connector: OTEL },
-            "{code:?} answered by the receiver is retried"
+            answer.status.external_code(),
+            ExternalErrorCode::new(i32::from(code).to_string()),
+            "{code:?} keeps its decimal code"
         );
     }
-    for code in [
-        GrpcCode::Unknown,
-        GrpcCode::Internal,
-        GrpcCode::Unauthenticated,
-        GrpcCode::PermissionDenied,
-        GrpcCode::NotFound,
-        GrpcCode::Unimplemented,
-        GrpcCode::FailedPrecondition,
-        GrpcCode::AlreadyExists,
-    ] {
-        let OtelTransportOutcome::Failed(error) =
-            OtelTransport::grpc_failure(GrpcStatus::new(code, "answered"))
-        else {
-            panic!("{code:?} answered by the receiver fails the attempt");
-        };
+}
+
+#[test]
+fn an_answered_http_status_keeps_its_digits_and_the_outcome_the_otel_emitters_declare() {
+    let expected = [
+        (StatusCode::BAD_REQUEST, ConnectorOutcome::RecordRejection),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ConnectorOutcome::RecordRejection,
+        ),
+        (StatusCode::UNAUTHORIZED, ConnectorOutcome::Misconfiguration),
+        (StatusCode::FORBIDDEN, ConnectorOutcome::Misconfiguration),
+        (StatusCode::NOT_FOUND, ConnectorOutcome::Misconfiguration),
+        (StatusCode::TOO_MANY_REQUESTS, ConnectorOutcome::Transient),
+        // Every server error is transient, and any other status the OTEL emitters name nowhere is
+        // not retried unchanged.
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ConnectorOutcome::Transient,
+        ),
+        (StatusCode::SERVICE_UNAVAILABLE, ConnectorOutcome::Transient),
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            ConnectorOutcome::Misconfiguration,
+        ),
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ConnectorOutcome::Misconfiguration,
+        ),
+        (
+            StatusCode::MOVED_PERMANENTLY,
+            ConnectorOutcome::Misconfiguration,
+        ),
+    ];
+    for (status, outcome) in expected {
+        let status = OtlpStatus::Http(status);
+        assert_eq!(status.outcome(), outcome, "{status}");
         assert_eq!(
-            error.current_context(),
-            &EmitterWriteError::Misconfigured { connector: OTEL },
-            "{code:?} answered by the receiver is not retried"
+            status.external_code(),
+            ExternalErrorCode::new(status.number().to_string()),
+            "{status} keeps its three digits"
         );
     }
-    assert!(matches!(
-        OtelTransport::grpc_failure(GrpcStatus::new(GrpcCode::InvalidArgument, "answered")),
-        OtelTransportOutcome::Rejected { .. }
-    ));
+    assert!(OtlpStatus::Http(StatusCode::PAYLOAD_TOO_LARGE).is_too_large());
+    assert!(!OtlpStatus::Http(StatusCode::BAD_REQUEST).is_too_large());
+    assert!(!OtlpStatus::Grpc(GrpcCode::ResourceExhausted).is_too_large());
 }
 
 /// What every entity opens with in the tests that open it through its own constructor: a valid

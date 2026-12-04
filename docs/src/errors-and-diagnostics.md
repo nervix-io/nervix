@@ -109,9 +109,10 @@ input.
 MongoDB TLS preparation retains `MongoDbTlsError` beneath the client-initialization context
 and preserves filesystem, executor and native driver causes. Its contexts name the operation and
 certificate/key role without copying PEM contents or configured paths into diagnostic text.
-Native client construction uses filesystem-worker admission before the driver reads or parses
-TLS files. Admission/cancellation stays an initialization failure; a native TLS refusal retains
-the driver's typed cause beneath its configuration context.
+Native client construction is an ordinary blocking call through the node's executor, charged
+before the driver reads or parses TLS files. A refused charge, a failed dispatch or a cancellation
+stays an initialization failure; a native TLS refusal retains the driver's typed cause beneath its
+configuration context.
 Explicit files combined with `tls=false` fail offline under the value-free `addr` key context.
 The registry's `ConnectorDeclarationIssue::MongoDbFieldName` refuses a NUL byte in a mapped BSON
 key at CREATE and ALTER; its debug-formatted key escapes control characters in the diagnostic.
@@ -320,11 +321,16 @@ holds nothing of that class; an open that outgrows its share gives everything ba
 container again within the share it needed. A container another node transferred, whole in memory,
 declares exactly that share, which its open takes first; it then takes the container and its
 decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
-memory. Memory pressure therefore delays a snapshot's read and never fails it or becomes absent or
-corrupt state. The admission failure left is a share larger than its whole class,
-`AdmissionError::ExceedsBudget` beneath `MaterializedSnapshotError::Admission`. A decoder that draws
-from the share of an operation such as a backup's capture or a restore's conversion reports a
-shortfall, which that operation gives everything back for and waits on.
+memory. A stored window's input and argument sections declare their shares the same way, and the
+window takes both as one charge before it opens either section. Memory pressure therefore delays a
+snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
+a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath
+`MaterializedSnapshotError::Admission`, or beneath `WindowSnapshotError::Admission` for a window's
+whole share. A processor whose window the node's state-read memory could never hold logs that
+refusal beneath `WindowProcessorError::RestoreSnapshotEntry` at every restore attempt, and takes no
+input until the pool is large enough; a state inspection of the window answers `reply_too_large`. A
+decoder that draws from the share of an operation such as a backup's capture or a restore's
+conversion reports a shortfall, which that operation gives everything back for and waits on.
 
 Interconnect rkyv decoders take the room their decoding needs together with the encoded input,
 as one charge waited for while the decoder holds nothing else of the class. Their local reports
@@ -1077,12 +1083,20 @@ is `FeatureUnsupported`. Building the storage HTTP client or an OpenDAL operatio
 `Unexpected`, with the underlying error retained as its source. Those failures enter the existing
 emitter failure and retry path; they do not release a staged record's acknowledgement before commit.
 
+The RabbitMQ connector names itself in every failure by the keyword `ConnectorKind` declares for it,
+`RABBITMQ`, and a queue or an exchange by its entity's phrase, as in `RABBITMQ QUEUE 'orders' does
+not exist`. The text of an elapsed deadline names its step without the connector, which the context
+above it names, as in `the AMQP handshake with the broker did not finish within connect_timeout_ms
+1s`.
+
 A RabbitMQ connection that fails is a `RabbitMqConnectError`, owned by the connector's connection
 module: an invalid address, with the address owner's typed reason beneath it, such as an address
 that names no host or port 0; an invalid CA file; an incomplete client identity; a client
 certificate or private key file that cannot be read, keeping the connector contract's file failure
 beneath it, or that holds no PEM certificate or key, naming which; a lookup failure that keeps the
-resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection; a socket the
+resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection, keeping why each
+address it tried took none as a typed attachment, the error the system returned or the share of the
+budget it did not answer within; a socket the
 node could not hold the second handle on that ends an unopened connection; a failed or overdue TLS
 handshake; a broker that refused the TLS session, carrying the TLS alert it sent as a typed field
 whether that alert ended the handshake or, under TLS 1.3, the first read of the AMQP handshake; a
@@ -1093,7 +1107,9 @@ CREATE-time check of the same address keeps the same typed reason beneath the cl
 reported beneath the ingestor's or emitter's own context for that step, with the elapsed deadline as its
 typed cause and its text leading the report. A handshake or a channel step the broker ended with an
 answer, by closing the connection or the channel, keeps that answer, a `BrokerAnswer` with its reply
-code and text, as the typed cause beneath the step. The ingestor keeps these beneath its connect and
+code and text, as the typed cause beneath the step. A step no broker answered, such as one its
+connection was lost under, keeps Lapin's error, typed, as the attachment that leads its report, so
+the step's own context stays the deepest cause. The ingestor keeps these beneath its connect and
 resume contexts, so `DESCRIBE INGESTOR` shows the deepest cause, such as the resolver's own lookup
 error, the deadline that ran out or the broker's answer. The emitter changes them into a
 configuration failure for an invalid address, CA file, client identity or deadline key and an
@@ -1115,8 +1131,10 @@ and an answer that decides nothing stays its `RabbitMqQueueIngestorError::Consum
 answered with 404 keeps `MissingExternalEntity` beneath its misconfigured write, naming the exchange.
 A resume or a write the broker answered carries the reply code as its external code.
 
-RabbitMQ consumption keeps a failed Lapin receive, ACK or NACK as the typed cause beneath
-`RabbitMqQueueIngestorError`; the host reports that chain through its ordinary ingestor-failure boundary.
+RabbitMQ consumption keeps the typed cause of a failed receive, ACK or NACK beneath
+`RabbitMqQueueIngestorError`: the broker's answer, a `BrokerAnswer`, where the broker closed the
+channel or the connection, as every other step of the crate keeps it, and Lapin's error where no
+broker answered. The host reports that chain through its ordinary ingestor-failure boundary.
 A requested batch deadline that cannot be represented is `RabbitMqQueueIngestorError::BatchDeadline`.
 If a stream failure or invalid deadline follows gathered deliveries, the reader hands those
 deliveries to the host before reporting the deferred failure on its next read. A parallel
@@ -1134,25 +1152,34 @@ close with 403 or 404 fails the attempt as a misconfiguration, which the emitter
 policy's `MAX`. Any other close, a
 lost connection, and a close whose reason never arrives fail the attempt as an infrastructure
 failure, which the emitter retries on its backoff. A write the broker answered keeps that
-`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RabbitMQ answered 403:
-ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`.
+`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RABBITMQ answered 403:
+ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`. A write no
+broker answered, such as one whose connection was lost, keeps Lapin's error, typed, as the
+attachment `DESCRIBE EMITTER` shows.
 
 A message the broker returns unrouted under `MANDATORY`, carried by a publisher confirm under `ACK` or
 before the round trip that ends a `NO ACK` write, is a record rejection with class `refused` and
-operation `publish` whose message names the broker's reply code and text, such as `rabbitmq
-returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer than an AMQP
+operation `publish` whose message is a `RabbitMqRecordError` naming the broker's reply code and text,
+such as `RABBITMQ returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer
+than an AMQP
 short string carries is a `RabbitMqRecordError` keeping the driver's `ShortStringError` as its
 source and the key's length as a typed field, and becomes the same kind of rejection before the
 message is written. A return the emitter cannot attribute to a message of its write fails the
 attempt instead, because no record can be named as unrouted. Under `ACK`, returns are attributed
-across the bounded confirmation window rather than to the confirm carrying them. An unmatched
-return keeps its reply code and text in `RabbitMqConfirmationError`; a nack or disabled confirms
-uses that same typed owning context. No payload is included. An incomplete mandatory attribution
-is an infrastructure failure, including during size-refusal recovery, so an unresolved positive
-answer cannot disappear when the publisher replaces its channel. An emitter whose passive check
+across the bounded confirmation window rather than to the confirm carrying them. The RabbitMQ
+emitter's own write failures are `RabbitMqWriteError`: an unmatched return in either mode, keeping
+its reply code and text and attaching the code as the write's external code; a nack; disabled
+confirms; an incomplete mandatory attribution; a channel the broker closed for a size refusal before
+it confirmed a message written ahead of the refused one; and an exchange record without the routing
+key its `ROUTING KEY` computes, which is a misconfigured write. Each leads its report with its own text, and none includes a payload. An
+incomplete mandatory attribution is an infrastructure failure, including during size-refusal
+recovery, so an unresolved positive answer cannot disappear when the publisher replaces its channel.
+A confirmation window that stopped waiting keeps the window's `ConfirmationWindowError` as its typed
+cause and leads with the window's own text, such as `the broker did not answer within ACK TIMEOUT
+30s`, as every brokered emitter does. An emitter whose passive check
 finds no queue or exchange fails its verification with `EntityVerificationError::Missing`, naming it
 and keeping the broker's `NOT_FOUND` answer, a `BrokerAnswer`, as its typed cause; `DESCRIBE EMITTER`
-shows it as `RabbitMQ queue '<name>' does not exist` or `RabbitMQ exchange '<name>' does not exist`
+shows it as `RABBITMQ QUEUE '<name>' does not exist` or `RABBITMQ EXCHANGE '<name>' does not exist`
 on its `misconfigured:` line. A check that runs out of `connect_timeout_ms`, or that the connection
 fails, decides nothing and is retried on the emitter's backoff, and `DESCRIBE EMITTER` shows it with
 its cause.
@@ -1390,7 +1417,8 @@ into runtime error events and do not fail a drop or a domain rebuild, or prevent
 reachable endpoint. In an entity swap, failure to prepare the replacement's sessions the preceding
 input never connects remains an installation failure. A domain rebuild prepares none: an instance
 that owes its session a retirement reports a failed one as its transient error until a retry
-succeeds. Neither path rejects a record or confirms payload delivery.
+succeeds, and so a payment the cluster did not record, as `MqttTopicIngestorError::RecordRetirement`
+naming the instance above the cause beneath. Neither path rejects a record or confirms payload delivery.
 
 Pulsar input retirement reports `RuntimeError::RetireIngestorEntity` above the connector's
 `PulsarTopicIngestorError::RemoveSubscription`, which names the subscription and its qualified topic.
@@ -1413,8 +1441,15 @@ shows the broker's server error and reason. `ConsumerBusy` and `ServiceNotReady`
 so at open they leave the instance to its first resume, which reports them; any other refusal fails
 the open. A join that fails without a refusal is `Subscribe` above the driver's error.
 
-A Kafka emitter keeps librdkafka's `KafkaError` beneath `EmitterWriteError::Publish` when a producer
-failure ends admission or a delivery report leaves a confirmed publish's record unresolved.
+A Kafka emitter keeps librdkafka's `KafkaError` when a producer failure ends admission or a
+delivery report leaves a confirmed publish's record unresolved. A setup refusal is
+`EmitterWriteError::Misconfigured` and other unresolved writes are `EmitterWriteError::Publish`.
+The Kafka declaration maps typed driver codes to their outcomes. Where a broker answered the
+record, `error.external_code` keeps librdkafka's name for the answer.
+The emitter uses a metadata request to check the topic before it publishes. A confirmed absence
+names the topic through `EntityVerificationError::Missing`. A refused login or topic access is
+`Refused`. An interrupted lookup is `Unavailable`. The report retains the driver's typed cause
+where available. These outcomes keep staged records available to the host's recovery policy.
 Temporary `QueueFull` applies confirmation-window backpressure in `ACK`; in `NO ACK` it is the
 producer failure that ends the attempt. A payload exceeding the entire native queue byte capacity
 is a record rejection naming the payload bytes and the capacity in either mode. An empty-window
@@ -1438,13 +1473,15 @@ failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
-The named topic is the semantic failure shown in `DESCRIBE INGESTOR` until the operator provisions
-it. Partition watches recognize this variant as an empty topology; other inspection failures keep
-their existing reporting path. A Kafka client's attempt to set a host-owned key, such as
+`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until the operator provisions it.
+Authentication and authorization refusals from the driver also show as `misconfigured`.
+Partition watches recognize `MissingTopic` as an empty topology. A Kafka client's attempt to set
+a host-owned key, such as
 `allow.auto.create.topics` or `delivery.report.only.error`, is
 `ClientConfigSchemaError::Reserved` beneath the registry's client context, naming the domain,
-client and owned key without its configured value. The ingestor and both inspectors enforce `false`
-after pass-through configuration. A key librdkafka reads as another name for a property the
+client and owned key without its configured value. The emitter, ingestor and both inspectors
+enforce `allow.auto.create.topics=false` after pass-through configuration. A key librdkafka reads
+as another name for a property the
 client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
 `ClientConfigSchemaError::DriverAlias`, naming the key and the accepted name. A key written under
 librdkafka's `topic.` prefix is `ClientConfigSchemaError::DriverPrefix`, naming the key and the
@@ -1511,19 +1548,41 @@ ClickHouse and SQS reach the node resolver through their drivers' own DNS hooks,
 driver the resolver's `DnsLookupError` as the failure of the lookup. The driver carries it as a
 cause of its connection error, and the connector finds it there by type and keeps it as the context
 beneath its existing infrastructure failure: `EmitterWriteError::Publish` for a ClickHouse insert or
-an SQS send, `EmitterOpenError::Initialize` while an SQS emitter looks up its queue, and the
-`SqsQueueIngestorError` of looking its queue up, receiving or deleting beneath the ingestor's `IngestorError`.
-An SQS ingestor looks its queue up when an instance resumes, so that failure is `IngestorError::Resume`
-above the typed lookup failure: a queue the service does not have is `SqsQueueIngestorError::MissingQueue`,
-which names it, and the ingestor host shows the deepest cause as the ingestor's transient error and
-retries it. The failure's message names the host and the lookup failure, which `DESCRIBE EMITTER`
-and `DESCRIBE INGESTOR` show. Any other failure to reach the service, such as a refused connection
-or a certificate that does not name the configured host, is described by every cause of the driver's
-connection error, which describes the connection and carries neither credentials nor a record; a
-response from the service keeps its existing description. None is a record rejection, and none
+an SQS send, the contract's `EntityVerificationError::Unavailable` while an SQS ingestor or emitter
+looks up its queue, and the `SqsQueueIngestorError` of receiving or deleting beneath the ingestor's
+`IngestorError`. An SQS instance looks its queue up as the verification its host runs after a
+resume, so a failed lookup is an `EntityVerificationError`: `Missing`, which names the queue the
+service does not have, and `Refused`, for a lookup the service denies, beneath
+`IngestorError::Misconfigured` or `EmitterLifecycleError::ResumeMisconfigured`, and `Unavailable`
+beneath `IngestorError::Resume` or `EmitterLifecycleError::Resume`. The host shows a missing or
+refused queue as the instance's misconfiguration and an undecided lookup as its transient error,
+and retries both. The failure's message names the host and the lookup failure, which
+`DESCRIBE EMITTER` and `DESCRIBE INGESTOR` show. Any other failure to reach the service, such as a
+refused connection or a certificate that does not name the configured host, is described by every
+cause of the driver's connection error, which describes the connection and carries neither
+credentials nor a record. An answer from the service itself is the typed `SqsAnswer` beneath the
+step it ended, which names the request and the service's code, such as `SQS SendMessage failed: the
+queue service answered AccessDenied`, and never the service's message, which can repeat what the
+request carried. The report keeps the original SDK error as an opaque attachment, so code can
+inspect it by type while neither normal display nor debug output exposes the raw service response.
+The outcomes the SQS entities declare decide what it means: a record rejection
+fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
+`over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
+or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
+instance look its queue up again before its next request, a lookup that names the queue; anything
+else is the step's transient failure. None of the failures to reach the service is a record rejection, and none
 acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
 service that has not answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.
+
+An SQS batch send keeps typed reasons for entries that failed, results that were duplicated or named
+an unknown entry, and entries with no result. A failed entry with a code is shown with its request
+identifier, as in `SQS batch entry m2 failed with ServiceUnavailable`. An unknown identifier that
+cannot be read as an entry number is described without printing the service's raw text. The
+first coded unresolved entry supplies `error.external_code` unless a later entry reports a
+misconfiguration, which takes precedence. Confirmed records and definite refusals settle once.
+If a publish has no resolved queue URL, or the SDK refuses to build an entry, the connector returns
+a typed publish failure and leaves the unsent records for the host.
 
 An SQS receive whose system attribute cannot be represented in its declared metadata type reports
 `SqsQueueIngestorError::SystemAttribute` with the typed attribute name beneath `IngestorError::Read`.
@@ -1542,8 +1601,10 @@ last, which `DESCRIBE EMITTER` shows. An SQS client whose keys its connections c
 `InvalidSqsClientKey`, which names the key, above its cause: the contract's `ClientConfigError` for
 a missing key, an unreadable file or an invalid deadline, `TlsClientConfigError::ParseCaCertificate`
 or `AddCaCertificate` for a `tls_ca_file` rustls cannot take as a trust store, and `EmptyCaFile` for
-one without a certificate. The ingestor reports it as `SqsQueueIngestorError::ClientConfig`, the
-emitter as `EmitterOpenError::InvalidConfiguration`, and `CREATE SQS CLIENT`, which reads the client
+one without a certificate. Parse and trust-store failures retain the underlying error in the report
+without displaying the file's contents. The ingestor reports it as
+`SqsQueueIngestorError::ClientConfig`, the emitter as `EmitterOpenError::InvalidConfiguration`, and
+`CREATE SQS CLIENT`, which reads the client
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
 names only the key.
 
@@ -1906,15 +1967,16 @@ client's value is printed. A TLS file that either Iceberg client cannot use stop
 open with `EmitterOpenError::InvalidConfiguration`. Beneath it, `IcebergClientTlsError` names the
 catalog or the object-store client, and the shared `TlsClientConfigError` beneath that names the
 file and the step that failed.
-An Iceberg emitter whose catalog does not hold the declared table stops at open with
-`EmitterOpenError::MissingExternalEntity`: its kind is `namespace` when the catalog holds no
-namespace of the declared name, and `table`, named `<namespace>.<table>`, when it holds the
-namespace without the table. Beneath it, `IcebergTableOpenError::MissingNamespace` or
-`MissingTable` names what the catalog lacks, and its description is the emitter's transient error,
-such as `ICEBERG table 'orders' does not exist in namespace 'Analytics.Events'`. A catalog that fails
-the load, or fails the namespace lookup that tells the two apart, stops the open with
-`EmitterOpenError::Initialize`, with `IcebergTableOpenError::Load` or `NamespaceLookup` above the
-catalog's own typed error.
+An Iceberg emitter verifies its catalog table before it is ready. A missing namespace or table
+uses `EntityVerificationError::Missing`, carrying `namespace` or `table` and the configured
+name. For example, `DESCRIBE EMITTER` shows
+`misconfigured: table 'Analytics.Events.orders' does not exist`. Refused catalog access uses
+`EntityVerificationError::Refused` and a lookup interrupted by an outage uses
+`EntityVerificationError::Unavailable`. Both keep the catalog's typed error. The Nervix Iceberg
+REST driver exposes HTTP status and OAuth error code through a typed `RestResponseError` source.
+It lets the emitter distinguish credential failures from a temporary outage even when the
+catalog uses the same error wording. Object-store failures retain the OpenDAL cause.
+
 An emitter whose connector keeps one value per header name and whose `INVOKE` clause writes one literal
 header name twice is refused with `RegistryError::ReplacedHeaderWrite`, which names the domain, the
 emitter, the emitter's connector and entity, the header as the emitter's
@@ -2144,18 +2206,19 @@ and keeps its `ClientConfigSchemaError` report beneath `EmitterOpenError::Invali
 so an offline refusal retains the offending key and its declared constraint.
 
 The Iceberg emitter plans how its commits write the mapped columns into the table, matching them to
-the table's columns by name, once while opening and again against the table's current schema before
+the table's columns by name during verification and again against the table's current schema before
 each commit writes data files. A plan the table cannot take is an `IcebergColumnError` naming the
 column: a mapped column absent from the table (`Missing`) or of an incompatible Iceberg type
 (`TypeMismatch`, which carries both types), a required table column `VALUES` leaves out
 (`UnmappedRequired`), and a required column mapped from an expression that can produce a null
 (`NullableIntoRequired`), or whose nested values the table requires and the expression can leave
-null (`NullableNestedIntoRequired`). While opening, the error stays beneath
-`EmitterOpenError::InvalidConfiguration`, before staging records; before a commit, beneath
-`EmitterWriteError::Commit`, so the commit keeps its staged rows and their acknowledgements. Either
-way the report attaches the error's own description, which the emitter shows as its transient error
-while it retries. An Arrow schema that Iceberg cannot represent keeps the typed Iceberg conversion
-error beneath `IcebergColumnError::MappedSchema`. The plan compares names and nested types after
+null (`NullableNestedIntoRequired`). During verification the error stays beneath
+`EntityVerificationError::Incompatible`. A mismatch between the registered location and
+`LOCATION` uses the same context and names both locations. Before a commit an incompatible schema
+stays beneath `EmitterWriteError::Misconfigured`, and the commit keeps its staged rows and their
+acknowledgements. `DESCRIBE EMITTER` shows the cause as a misconfiguration. An Arrow schema
+that Iceberg cannot represent keeps the typed Iceberg conversion error beneath
+`IcebergColumnError::MappedSchema`. The plan compares names and nested types after
 narrowing UTC datetimes to microseconds. A commit also refuses a table whose properties declare
 `encryption.key-id` each time it reloads the table, before it writes a data file and again before it
 appends: `IcebergEncryptedTable` stays beneath `EmitterWriteError::Commit`, its description is the
@@ -2163,9 +2226,9 @@ emitter's transient error, and the commit keeps its staged rows and their acknow
 retry.
 
 An Iceberg emitter with `BATCH` also lays out the selected rows against the table schema before
-staging, so a projection failure there remains an `IcebergColumnError` beneath
-`EmitterWriteError::Publish`. Its Parquet size measurement retains the Parquet cause beneath that
-publish error if encoding fails. A successfully measured row whose complete Parquet file exceeds
+staging. An incompatible projection retains its `IcebergColumnError` beneath
+`EmitterWriteError::Misconfigured`. A failed Parquet size measurement retains its Parquet cause
+beneath `EmitterWriteError::Publish`. A successfully measured row whose complete Parquet file exceeds
 the declared `MAX SIZE` is instead a definitive per-row `limit` message error of the `encode`
 operation; the emitter's error arms receive it before the other rows are staged. A data file whose
 physical count or byte length violates a bound after a table schema change is a commit failure:
@@ -2359,6 +2422,11 @@ report. The route may inspect the eligible original input, its captured material
 snapshot, and an all-optional `partial_output` of construction completed before failure. An error
 handler whose own construction fails does not recursively invoke itself.
 
+A failed window result counts as one error with operation `window`. The output route's own rules
+see it first. They receive no original input row because the calculation used several readings.
+A reading refused before it enters the window produces its own error. An oversized reading is
+a `limit` error and a failed aggregate argument is an `evaluation` error.
+
 Every error has one of eleven classes, a fixed tree that users cannot extend. `MessageErrorClass`
 in the vocabulary is that tree, `MessageErrorClass::group` names the half a class belongs to,
 beneath the root `ANY`, and `MessageErrorClass::refines` names the class a class beneath another
@@ -2384,6 +2452,8 @@ What each failure gets:
 | Failure | Class |
 | --- | --- |
 | An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| A window result's calculation fails, for example by dividing by zero | `evaluation` |
+| Nervix cannot build the output row or batch of a window result | `internal` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
@@ -2633,14 +2703,23 @@ for good receives a `refused` `publish` error with the server's code, a document
 delivered, and every other document stays unresolved. A write concern the deployment could not
 satisfy is an infrastructure failure the host retries, named with the server's code, such as
 `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and it never
-undoes the documents the server applied, so the retry carries only the rest. An OTLP receiver's
+undoes the documents the server applied, so the retry carries only the rest. MongoDB command
+codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection and makes
+the writer check it before more work is sent. The typed driver cause keeps the external code
+when MongoDB supplied one. Operator diagnostics omit the driver's free-form response text.
+An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
-retries, whatever code tonic reports for it. An answered status other than `INVALID_ARGUMENT`,
-`RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
-failure. The host retries it at the emitter's retry maximum and `DESCRIBE EMITTER` shows it on its
-`misconfigured:` line.
+retries, whatever code tonic reports for it. An answered status, over either OTLP transport, takes
+the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
+nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
+the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
+EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
+record with the status as its code, a `destination_limit` one for `413`. A refusal of a request of
+several records names none of them, so the emitter divides the request into one request for each
+record, and only a record the receiver refuses alone is rejected; a `413` for several records is
+instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
 
 The Sentry emitter classifies an answer that did not take its envelope once, where its status still
 has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity

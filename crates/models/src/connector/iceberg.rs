@@ -33,11 +33,12 @@ use super::{
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientConfigEntry, ClientName, ConnectorKind, EmitterBatchLegality, EmitterBodyForm,
-    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
-    LocatorDeclaration, LocatorName, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
-    PayloadSizeLimit,
+    ClientConfigEntry, ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality,
+    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
+    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
+    EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    ExternalResponseCode, LocatorDeclaration, LocatorName, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue, PayloadSizeLimit,
 };
 
 configured_client!(S3: unpooled, config CLIENT_CONFIG_S3, CreateClientS3 => S3ConfigEntry);
@@ -519,6 +520,41 @@ const ICEBERG_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &[],
 };
 
+const ICEBERG_EXTERNAL_CODES: ExternalCodeDeclaration = {
+    use ConnectorOutcome::{Misconfiguration, Transient};
+    use ExternalResponseCode::{Code, Number};
+
+    const fn rule(
+        answer: ExternalResponseCode<'static>,
+        outcome: ConnectorOutcome,
+    ) -> ExternalOutcomeDeclaration {
+        ExternalOutcomeDeclaration { answer, outcome }
+    }
+
+    ExternalCodeDeclaration {
+        space: "Iceberg REST, OAuth and object storage",
+        form: "HTTP status or named failure",
+        example: "403",
+        outcomes: &[
+            rule(Number(401), Misconfiguration),
+            rule(Number(403), Misconfiguration),
+            rule(Number(503), Transient),
+            rule(Code("invalid_client"), Misconfiguration),
+            rule(Code("unauthorized_client"), Misconfiguration),
+            rule(Code("NamespaceNotFound"), Misconfiguration),
+            rule(Code("TableNotFound"), Misconfiguration),
+            rule(Code("LocationMismatch"), Misconfiguration),
+            rule(Code("IncompatibleSchema"), Misconfiguration),
+            rule(Code("CredentialInvalid"), Misconfiguration),
+            rule(Code("PermissionDenied"), Misconfiguration),
+            rule(Code("ConfigInvalid"), Misconfiguration),
+            rule(Code("CatalogCommitConflicts"), Transient),
+            rule(Code("RateLimited"), Transient),
+            rule(Code("Unexpected"), Transient),
+        ],
+    }
+};
+
 impl EmitterDeclaration for IcebergTableEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
@@ -577,7 +613,7 @@ impl EmitterDeclaration for IcebergTableEmitter {
         ],
         envelope: &[],
         properties: &[],
-        external_code: None,
+        external_code: Some(ICEBERG_EXTERNAL_CODES),
         bounds: ICEBERG_BOUNDS,
     };
 }
