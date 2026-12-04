@@ -910,12 +910,16 @@ struct BufferingReingestor {
 }
 
 /// How a [`BufferingReingestor`] runs: on which runtime, where its route's program runs, how
-/// its route flushes, and how many batches its route's entry point holds.
+/// its route flushes, how many batches its route's entry point holds, and whether each batch
+/// waits for materialized state that never arrives.
 struct BufferingReingestorSetup {
     runtime: Runtime,
     vm: nervix_vm::VmSettings,
     flush: FlushPolicy,
     entry_point_capacity: usize,
+    /// The reingestor reads the state of a materialized relay under `REQUIRED WAIT`, and the
+    /// relay never holds any, so each batch waits for it.
+    required_state: bool,
 }
 
 impl Default for BufferingReingestorSetup {
@@ -928,6 +932,7 @@ impl Default for BufferingReingestorSetup {
                 max_batch_size: "1MiB".to_string(),
             },
             entry_point_capacity: 4,
+            required_state: false,
         }
     }
 }
@@ -945,15 +950,50 @@ impl BufferingReingestor {
             vm,
             flush,
             entry_point_capacity,
+            required_state,
         } = setup;
         let domain = domain("default");
         let input_relay = named::<RelayName>("orders");
         let output_relay = named::<RelayName>("tenant_orders");
+        let state_relay = named::<RelayName>("profiles");
         let reingestor = named::<ReingestorName>("tenant_partition");
         let schema = test_schema(&[
             ("tenant", ParseAsType::String),
             ("user_id", ParseAsType::U32),
         ]);
+        let mut routing_snapshot = DomainRoutingSnapshot {
+            relay_schemas: [
+                (input_relay.clone(), schema.clone()),
+                (output_relay.clone(), schema.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            relay_parametrizations: [
+                (
+                    input_relay.clone(),
+                    ResolvedParametrization::unparametrized(),
+                ),
+                (
+                    output_relay.clone(),
+                    ResolvedParametrization::unparametrized(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..DomainRoutingSnapshot::default()
+        };
+        if required_state {
+            // The domain declares the relay materialized, and nothing ever publishes its state.
+            let state_schema = test_schema(&[("status", ParseAsType::String)]);
+            routing_snapshot.materialized_stream_specs.insert(
+                state_relay.clone(),
+                RuntimeMaterializedRelaySpec::new(
+                    state_schema.arrow_schema(),
+                    VmSchemaSensitivity::default(),
+                    ResolvedParametrization::unparametrized(),
+                ),
+            );
+        }
         // Actual UTC stays before the mapping's origin, so logical time holds still: the
         // route's 10s cadence never comes due.
         let clock_lifecycle = DomainClockLifecycle::new(domain.clone());
@@ -976,30 +1016,7 @@ impl BufferingReingestor {
                     .bind()
                     .expect("the fixture installs its controlled domain clock"),
                 shutdown: execution_shutdown,
-                routing: runtime.stage_domain_routing(
-                    &domain,
-                    DomainRoutingSnapshot {
-                        relay_schemas: [
-                            (input_relay.clone(), schema.clone()),
-                            (output_relay.clone(), schema.clone()),
-                        ]
-                        .into_iter()
-                        .collect(),
-                        relay_parametrizations: [
-                            (
-                                input_relay.clone(),
-                                ResolvedParametrization::unparametrized(),
-                            ),
-                            (
-                                output_relay.clone(),
-                                ResolvedParametrization::unparametrized(),
-                            ),
-                        ]
-                        .into_iter()
-                        .collect(),
-                        ..DomainRoutingSnapshot::default()
-                    },
-                ),
+                routing: runtime.stage_domain_routing(&domain, routing_snapshot),
 
                 parametrized_entrypoints: HashMap::default(),
                 endpoint_routes: HashMap::default(),
@@ -1013,6 +1030,16 @@ impl BufferingReingestor {
                 tasks: Vec::new(),
             },
         );
+        if required_state {
+            // The relay's state has its place on this node, so a read finds it absent rather than
+            // unplaced.
+            publish_state_identity(
+                &runtime,
+                &domain,
+                ModelKind::Relay,
+                ModelName::from(&state_relay),
+            );
+        }
         let (shutdown_tx, _) = watch::channel(false);
         let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(4));
         let fan_in = RelayRuntimeFanIn::new(broadcast.new_receiver());
@@ -1043,13 +1070,20 @@ impl BufferingReingestor {
             .domain_routing(&domain)
             .expect("the test domain routing is installed")
             .load_full();
-        let input = ExecutionBuildDeps::from_routing(&domain, &routing, vm)
+        let mut input = ExecutionBuildDeps::from_routing(&domain, &routing, vm)
             .bind_reingestor_input(
                 &plan,
                 &plan.inputs[0],
                 nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             )
             .expect("the planned reingestor input binds");
+        if required_state {
+            // The routes read none of the state: the dependency alone holds each batch.
+            input.materialized_state = vec![nervix_models::MaterializedStateDependency {
+                relay: state_relay.clone(),
+                policy: MaterializedStatePolicy::RequiredWait,
+            }];
+        }
         let output_counters = runtime
             .node_quiesce_counters(&domain, NodeRef::new(ModelKind::Reingestor, &reingestor));
         let task = runtime.spawn_reingestor_task(
@@ -1201,6 +1235,69 @@ async fn a_drop_ends_a_batch_waiting_for_a_data_worker_and_releases_each_message
         executor.snapshot().data_cpu.waiting,
         0,
         "the dropped batch gave up its place in line"
+    );
+}
+
+/// A drop of a reingestor whose batch waits under `REQUIRED WAIT` for materialized state that never
+/// arrives is answered at once: the drop ends the wait and releases each of the batch's messages
+/// as done once, and nothing of the batch reaches its route.
+#[nervix_primitives::test]
+async fn a_drop_ends_a_batch_waiting_for_required_state_and_releases_each_message_once() {
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        flush: FlushPolicy::Immediate,
+        required_state: true,
+        ..BufferingReingestorSetup::default()
+    });
+    let completion = reingestor.deliver_rows(&[1, 2, 3]).await;
+    timeout(Duration::from_secs(10), async {
+        while reingestor.output_counters.parked_work() == 0 {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the batch parks on its required state within its test deadline");
+
+    let released = timeout(
+        Duration::from_secs(10),
+        reingestor
+            .runtime
+            .discard_reingestor_tasks(&reingestor.domain, &reingestor.node(), 1),
+    )
+    .await
+    .expect("the drop's coordinator returns within its test deadline");
+    let mut expected = entity_drop::DiscardedWorkCounts::default();
+    expected.add(DiscardedWorkKind::UnprocessedMessages, 3);
+    assert_eq!(
+        released, expected,
+        "the task answers the drop with the waiting batch's three messages, each once, while the \
+         state stays absent"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(10), completion.wait())
+            .await
+            .expect("the released batch resolves its source at once"),
+        AckOutcome::Ack,
+        "the source hears its messages done"
+    );
+    let BufferingReingestor {
+        mut output_rx,
+        output_counters,
+        task,
+        ..
+    } = reingestor;
+    timeout(Duration::from_secs(10), task.into_task())
+        .await
+        .expect("the dropped task ends")
+        .expect("the dropped task does not panic");
+    assert!(
+        output_rx.try_recv().is_err(),
+        "nothing of the dropped batch reaches its route"
+    );
+    assert_eq!(
+        output_counters.parked_work(),
+        0,
+        "the dropped batch no longer waits on the state"
     );
 }
 
