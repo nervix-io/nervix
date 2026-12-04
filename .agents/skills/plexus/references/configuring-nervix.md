@@ -52,7 +52,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
-| MongoDB collection names and the lookup before each write, BSON field-name admission, native widths/date precision, conflict filters and upserts, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
+| MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, exact value bindings, duplicate-key actions, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
@@ -383,12 +383,14 @@ current connection, retry and deadline limits.
   explicit files cannot be combined with `tls=false`. A MongoDB client resolves its database from
   `database` or the `addr` path and is refused with neither; `addr` names its hosts with
   `mongodb://`, never `mongodb+srv://`.
-- Provision a MongoDB collection before its emitter writes: every write first looks it up, and a
-  missing one fails the write as a transient error retried on `RETRY POLICY`. `ON CONFLICT` names
-  mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it. Both
-  forms upsert by equality with the target values, so back them with a unique index on exactly
-  those fields; `DO UPDATE` keeps the document's unmapped fields. See
-  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb).
+- Provision a MongoDB collection before its emitter starts: each instance checks for it before it
+  becomes ready, and a missing collection, or one the client's user holds no privilege on, shows
+  the emitter as misconfigured and is checked again after `RETRY POLICY`'s `MAX`. `ON CONFLICT`
+  names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
+  Both forms upsert by equality with the target values, so back them with a unique index on
+  exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See
+  [Emitters → MongoDB](../../../../docs/src/emitters.md#mongodb) and its
+  [answers and outcomes](../../../../docs/src/emitters.md#mongodb-answers-and-outcomes).
 - Every optional `COLLECT FOR` policy follows the complete relay input list, has a positive
   duration, and is absent when immediate input execution is intended. Correlator sides are checked
   independently; ingestors never declare input collection. Treat the duration as domain-logical
