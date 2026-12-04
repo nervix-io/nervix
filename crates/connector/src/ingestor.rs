@@ -396,8 +396,8 @@ pub enum IngestorSettlement {
 }
 
 /// Services a transport session while the host holds the ingestor's loop: while its read
-/// allowance is spent, and while a payload it took waits for a place on the node's extension
-/// workers.
+/// allowance is spent, and while a payload it took waits for a permit of the node's data-path
+/// semaphore.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,

@@ -166,9 +166,10 @@ impl FaultInjection {
         node.holders.lock().retain(|held| held.place != place);
     }
 
-    /// Release every worker a scenario occupied on any node, of every class, and all the memory it
-    /// held there. Scenario cleanup calls this before it stops nodes, so a step that failed while a
-    /// class was held never leaves a node's work parked behind its shutdown.
+    /// Release every worker and permit a scenario occupied on any node, of every class and
+    /// semaphore, and all the memory it held there. Scenario cleanup calls this before it stops
+    /// nodes, so a step that failed while a place was held never leaves a node's work parked behind
+    /// its shutdown.
     pub fn release_all_execution(&self) {
         for mut node in self.inner.executions.iter_mut() {
             node.holders.lock().clear();

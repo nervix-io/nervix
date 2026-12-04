@@ -225,9 +225,9 @@ algorithm and validated iteration count. No text password-hash format is stored.
 user is created, rather than describing one node's capacity or a prerequisite for joining.
 Its definition supplies the single default, 210,000, and accepts 1 through 1,000,000 iterations.
 `PasswordCost` validates the same bound during construction, JSON decoding and archive decoding,
-before the credentials executor can receive work. `PasswordCredential` has one current profile,
-PBKDF2-HMAC-SHA-512, with the complete salt, digest and cost. Its debug representation excludes
-salt and digest. Passwords themselves are never persisted.
+before any password work reaches the password semaphore. `PasswordCredential` has one current
+profile, PBKDF2-HMAC-SHA-512, with the complete salt, digest and cost. Its debug representation
+excludes salt and digest. Passwords themselves are never persisted.
 
 The consensus publication retains the largest admitted verification cost. Creation-policy changes,
 new users and restored users raise it; lowering the creation policy does not lower verification

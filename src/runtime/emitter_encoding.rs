@@ -9,8 +9,8 @@
 //!   prepared now.
 //! - **Depends on.** The emitter's compiled codec, its buffered batches, the batch packing, the
 //!   record identities and retained payloads a write is answered through, the connector
-//!   contract's record emitter and record value type, and the node's bounded executor, whose extension
-//!   workers run the encodings a codec's transformations make unbounded.
+//!   contract's record emitter and record value type, and the node's bounded executor, whose
+//!   data-path semaphore admits the encodings a codec's transformations make unbounded.
 //! - **Must not know.** Which external system receives the records, or when the emitter publishes
 //!   them.
 
@@ -284,8 +284,8 @@ impl EmitterRuntimeError {
     }
 }
 
-/// Encodes each of `pending_rows` of `batch` with the emitter's codec, on the node's extension
-/// workers when the codec's transformations require it.
+/// Encodes each of `pending_rows` of `batch` with the emitter's codec, behind the node's data-path
+/// semaphore when the codec's transformations require it.
 pub(super) async fn encode_pending_broker_payloads(
     codec: Arc<CompiledCodec>,
     context: &EmitterConnectorContext,
