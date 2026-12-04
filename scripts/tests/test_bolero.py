@@ -557,6 +557,7 @@ class InventoryTests(unittest.TestCase):
             "kafka-destination-partitions",
             "kafka-driver-outcomes",
             "kafka-record-create-times",
+            "kafka-record-headers",
             "kafka-record-metadata",
             "pulsar-message-metadata",
             "ingestor-describe-envelope",

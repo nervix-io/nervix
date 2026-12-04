@@ -84,7 +84,7 @@ use rdkafka::{
 use rejection::KafkaConsumer;
 use retirement::KafkaConsumerHandle;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::{
     ALLOW_TOPIC_CREATION,
@@ -348,6 +348,8 @@ pub enum KafkaTopicIngestorError {
     RetirementAdmission,
     #[error("failed to initialize Kafka consumer")]
     Initialize,
+    #[error("failed to receive from {connector} topic '{topic}'", connector = ConnectorKind::Kafka)]
+    Receive { topic: String },
     #[error(
         "the {connector} start generation {accepted_generation} was accepted, but initialization \
          still requests an explicit start for generation {observed_generation}",
@@ -400,6 +402,8 @@ pub enum KafkaTopicIngestorError {
     ReadAssignment { topic: String },
     #[error("Kafka topic '{topic}' partition {partition} returned the maximum offset")]
     OffsetOverflow { topic: String, partition: i32 },
+    #[error("{connector} topic '{topic}' partition {partition} has no offset before its minimum offset", connector = ConnectorKind::Kafka)]
+    OffsetUnderflow { topic: String, partition: i32 },
     #[error("Kafka batch timeout exceeds the monotonic clock range")]
     BatchDeadline,
 }
@@ -690,7 +694,7 @@ pub struct KafkaTopicIngestor {
     assignment: KafkaConsumerAssignment,
     observed_generation: Option<u64>,
     allowance_hold: Option<KafkaAllowanceHold>,
-    /// A conversion failure after a gathered prefix, reported by the next admitted read.
+    /// A failure after a gathered prefix, reported by the next admitted read.
     pending_read_error: Option<Report<KafkaTopicIngestorError>>,
 }
 
@@ -962,10 +966,10 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         let Some(batch_timeout) = request.batch_timeout else {
             return Ok(IngestorBatch::Messages(messages));
         };
-        let deadline = Instant::now().checked_add(batch_timeout).ok_or_else(|| {
-            Report::new(IngestorError::Read { connector: KAFKA })
-                .attach(KafkaTopicIngestorError::BatchDeadline)
-        })?;
+        let Some(deadline) = Instant::now().checked_add(batch_timeout) else {
+            self.pending_read_error = Some(Report::new(KafkaTopicIngestorError::BatchDeadline));
+            return Ok(IngestorBatch::Messages(messages));
+        };
         // Only a gather that ends on a record has just polled the driver. One that waits out its
         // batch deadline or stops at a failure leaves the service a hold owes the group due from
         // the first record's poll, which is no later than the driver's last poll.
@@ -989,14 +993,9 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                             }
                         }
                         Err(error) => {
-                            if is_setup_refusal(&error)
-                                || matches!(self.offset_mode, InstanceOffsetMode::ConsumerGroup { committed_partitions: Some(_), .. })
-                            {
-                                self.pending_read_error = Some(error);
-                                ended_on_record = false;
-                                break;
-                            }
-                            warn!(error = %format_args!("{error:#}"), "failed to receive another Kafka batch message");
+                            self.pending_read_error = Some(error);
+                            ended_on_record = false;
+                            break;
                         }
                     }
                 }
@@ -1193,7 +1192,9 @@ impl KafkaTopicIngestor {
             })
             .attach(source);
         }
-        Report::new(source).change_context(KafkaTopicIngestorError::Initialize)
+        Report::new(source).change_context(KafkaTopicIngestorError::Receive {
+            topic: topic.as_str().to_string(),
+        })
     }
 
     async fn clear_assignment(&mut self) -> Result<(), Report<KafkaTopicIngestorError>> {
@@ -1742,7 +1743,7 @@ pub fn earliest_message_offsets(
     let mut topics = BTreeMap::<String, BTreeMap<i32, i64>>::new();
     for position in positions {
         let offset = position.offset.checked_sub(1).ok_or_else(|| {
-            Report::new(KafkaTopicIngestorError::UnsupportedDomainOffset {
+            Report::new(KafkaTopicIngestorError::OffsetUnderflow {
                 topic: position.topic.clone(),
                 partition: position.partition,
             })
@@ -2035,20 +2036,7 @@ mod tests {
         assignment
     }
 
-    /// Both KAFKA TOPIC sides declare ordered repeats with exact names: the record headers a
-    /// emitter writes keep every write in the order written, and a reader of the produced record
-    /// visits them in that order, a repeated name once for each of its values.
-    #[test]
-    fn written_headers_read_back_in_write_order_with_every_repeat() {
-        let mut written = Vec::new();
-        for (name, value) in [
-            ("trace", "a"),
-            ("Tenant", "x"),
-            ("trace", "b"),
-            ("tenant", "y"),
-        ] {
-            written.push((name.to_string(), value.to_string()));
-        }
+    fn read_written_headers(written: &[(String, String)]) -> Vec<(String, String)> {
         let message = rdkafka::message::OwnedMessage::new(
             Some(b"{}".to_vec()),
             None,
@@ -2056,13 +2044,69 @@ mod tests {
             rdkafka::Timestamp::NotAvailable,
             0,
             0,
-            Some(crate::KafkaTopicEmitter::owned_headers(&written)),
+            Some(crate::KafkaTopicEmitter::owned_headers(written)),
         );
         let message = KafkaTopicIngestorMessage::from_message(message)
             .assured("offset zero has a next offset");
         let mut visited = Vec::new();
-        message.visit(&mut |name, value| visited.push(format!("{name}={value}")));
-        assert_eq!(visited, ["trace=a", "Tenant=x", "trace=b", "tenant=y"]);
+        message.visit(&mut |name, value| visited.push((name.to_string(), value.to_string())));
+        visited
+    }
+
+    #[test]
+    fn written_headers_read_back_in_write_order_with_every_repeat() {
+        let written = [
+            ("trace", "a"),
+            ("Tenant", "x"),
+            ("trace", "b"),
+            ("tenant", "y"),
+            ("trace", ""),
+            ("trace", "with\0a zero byte"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(read_written_headers(&written), written);
+    }
+
+    #[derive(Debug, bolero::TypeGenerator)]
+    struct GeneratedHeaderWrite {
+        name_index: u8,
+        #[generator(bolero::generator::produce_with::<Vec<char>>().len(0_usize..=16))]
+        value: Vec<char>,
+    }
+
+    #[derive(Debug, bolero::TypeGenerator)]
+    struct GeneratedHeaderWrites {
+        #[generator(bolero::generator::produce_with::<Vec<char>>().len(0_usize..=16))]
+        custom_name: Vec<char>,
+        #[generator(bolero::generator::produce_with::<Vec<GeneratedHeaderWrite>>().len(0_usize..=8))]
+        entries: Vec<GeneratedHeaderWrite>,
+    }
+
+    #[test]
+    fn bolero_written_kafka_headers_read_back_in_exact_order() {
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .with_type::<GeneratedHeaderWrites>()
+            .for_each(|generated| {
+                // The driver exposes header names as zero-terminated UTF-8, and values by length.
+                let custom_name: String = generated
+                    .custom_name
+                    .iter()
+                    .copied()
+                    .filter(|character| *character != '\0')
+                    .collect();
+                let names = ["trace", "Trace", "", custom_name.as_str()];
+                let written: Vec<_> = generated
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let name = names[usize::from(entry.name_index) % names.len()];
+                        (name.to_string(), entry.value.iter().copied().collect())
+                    })
+                    .collect();
+                assert_eq!(read_written_headers(&written), written);
+            });
     }
 
     /// A record hands over the values of the metadata KAFKA TOPIC declares, of the declared types
@@ -2269,7 +2313,7 @@ mod tests {
                         assert_eq!(expected, None);
                         assert!(matches!(
                             report.current_context(),
-                            KafkaTopicIngestorError::UnsupportedDomainOffset { .. }
+                            KafkaTopicIngestorError::OffsetUnderflow { .. }
                         ));
                     }
                 }

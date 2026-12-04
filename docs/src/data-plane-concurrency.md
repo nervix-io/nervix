@@ -985,6 +985,18 @@ still serves both planes: commands queued behind them wait with them until the p
 tasks. So does data work in that loop, such as a batch dispatched to a branch whose input is full,
 which waits for capacity as backpressure.
 
+A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
+worker, a data-path permit or memory while its input predicates and its routes' programs run, for
+room in a route's entry point, for an error relay while one of its routes' error arms runs, and for
+required materialized state, and every one of those waits ends at the drop. A step that waits resolves none
+of the batch's acknowledgement shares before it ends, and a hand-over to an entry point reserves its
+place before it sends the batch, so the drop finds exactly what the batch still holds and releases
+it as done. It counts each message once while the batch is whole, and each route's share of a
+message once after the batch was split among its routes, as the route buffers count it. A drop that
+comes while the task still waits for its domain's routing releases what the task's relay delivered
+to it. A stop and a force flush still wait for the batch in hand, which they order behind in the data
+stream.
+
 ## Mutable Execution State
 
 Per-row mutation is kept close to the lane that orders it. A global concurrent map is an index into
