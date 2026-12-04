@@ -5113,8 +5113,10 @@ its configured name. When it refuses the lookup itself, such as for a user witho
 typed cause names the entity the same way and says that access to it was refused. The host reports
 either misconfiguration in `DESCRIBE` and waits the retry policy's maximum delay. An outage during
 lookup leaves the entity's existence unknown and uses the transient retry schedule. `DESCRIBE`
-shows a refused or undecided lookup with the cause beneath it. The same instance retries until the
-lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.
+shows a refused or undecided lookup with the cause beneath it. A lookup that keeps no typed cause
+beneath it, such as an SQS request whose TLS handshake failed, shows the description its connector
+attached to it instead, every cause of the driver's connection error. The same instance retries
+until the lookup can succeed. An emitter's `GIVE UP AFTER` still applies to the work it holds.
 
 An ingestor or an emitter whose `resume` is itself the lookup performs no separate one, and keeps
 the same typed cause beneath its resume failure. A `RABBITMQ QUEUE` ingestor registers its consumer

@@ -8,7 +8,7 @@
 
 use std::{future::Future, pin::Pin};
 
-use error_stack::{FrameKind, Report};
+use error_stack::{AttachmentKind, FrameKind, Report};
 use nervix_models::ConnectorOutcome;
 use thiserror::Error;
 
@@ -52,27 +52,41 @@ impl EntityVerificationError {
     /// How the verification `report` keeps reads to an operator, and nothing for a report that keeps
     /// none. A missing entity is named alone, because its name is what the operator provisions. A
     /// refused or undecided lookup is followed by the causes beneath it, which say what refused or
-    /// interrupted it.
+    /// interrupted it. One that keeps no cause beneath it is followed instead by the description
+    /// its owner attached to it, the one attached first where there are several: a driver failure
+    /// with no typed cause of its own, such as a TLS handshake, says what happened only there.
     pub fn description<C>(report: &Report<C>) -> Option<String> {
+        // The printable attachments a context keeps come just before it, the earliest last.
+        let mut attached: Option<String> = None;
         let mut description: Option<String> = None;
+        let mut caused = false;
         for frame in report.frames() {
             match &mut description {
-                None => {
-                    let Some(verification) = frame.downcast_ref::<Self>() else {
-                        continue;
-                    };
-                    let text = verification.to_string();
-                    match verification {
-                        Self::Missing(_) => return Some(text),
-                        Self::Refused { .. } | Self::Unavailable { .. } => {
-                            description = Some(text);
+                None => match frame.kind() {
+                    FrameKind::Attachment(AttachmentKind::Printable(attachment)) => {
+                        attached = Some(attachment.to_string());
+                    }
+                    FrameKind::Attachment(_) => {}
+                    FrameKind::Context(_) => {
+                        let Some(verification) = frame.downcast_ref::<Self>() else {
+                            // What was attached so far describes this other context.
+                            attached = None;
+                            continue;
+                        };
+                        let text = verification.to_string();
+                        match verification {
+                            Self::Missing(_) => return Some(text),
+                            Self::Refused { .. } | Self::Unavailable { .. } => {
+                                description = Some(text);
+                            }
                         }
                     }
-                }
+                },
                 Some(text) => {
                     let FrameKind::Context(cause) = frame.kind() else {
                         continue;
                     };
+                    caused = true;
                     let cause = cause.to_string();
                     // A driver's error can print its own cause, which is the next frame here.
                     if !text.ends_with(&cause) {
@@ -82,7 +96,12 @@ impl EntityVerificationError {
                 }
             }
         }
-        description
+        let mut description = description?;
+        if !caused && let Some(attached) = attached {
+            description.push_str(": ");
+            description.push_str(&attached);
+        }
+        Some(description)
     }
 }
 
@@ -205,6 +224,42 @@ mod tests {
         assert_eq!(
             EntityVerificationError::description(&report).as_deref(),
             Some("could not verify queue 'orders': driver failure: user 'guest' may not read it")
+        );
+    }
+
+    /// A verification that keeps no cause beneath it reads with what its owner attached to it, the
+    /// earliest attachment where it has several, and never with what an outer context keeps.
+    #[test]
+    fn a_verification_without_a_cause_reads_with_the_description_attached_to_it() {
+        for (verification, described) in [
+            (missing(), "queue 'orders' does not exist"),
+            (
+                refused(),
+                "access to queue 'orders' was refused: the connection failed: the certificate \
+                 names another host",
+            ),
+            (
+                unavailable(),
+                "could not verify queue 'orders': the connection failed: the certificate names \
+                 another host",
+            ),
+        ] {
+            let report = Report::new(verification)
+                .attach_printable("the connection failed: the certificate names another host")
+                .attach_printable("a later attachment of the verification")
+                .change_context(LookupFailed)
+                .attach_printable("an attachment of an outer context");
+            assert_eq!(
+                EntityVerificationError::description(&report).as_deref(),
+                Some(described)
+            );
+        }
+        let outer = Report::new(unavailable())
+            .change_context(LookupFailed)
+            .attach_printable("an attachment of an outer context");
+        assert_eq!(
+            EntityVerificationError::description(&outer).as_deref(),
+            Some("could not verify queue 'orders'")
         );
     }
 }

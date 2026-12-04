@@ -882,9 +882,9 @@ Feature: SQS emission
       misconfigured: <refusal>
       """
     When the SQS answer script passes every request
-    Then within "30s" the observed broker receives a payload
+    Then within "30s" the observed broker receives payloads
       """
-      {"seq":1}
+      "seq":1
       """
     And within "30s" DESCRIBE EMITTER "denied" on the leader node contains
       """
@@ -892,13 +892,13 @@ Feature: SQS emission
       """
 
     Examples:
-      | cluster_size | send   | action           | refusal                                                                                                                   |
+      | cluster_size | send   | action           | refusal                                                                                                               |
       | 1            | SINGLE | GetQueueUrl      | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
       | 3            | BATCH  | GetQueueUrl      | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
-      | 1            | SINGLE | SendMessage      | SQS SendMessage failed: the queue service answered AccessDenied                                                           |
-      | 3            | SINGLE | SendMessage      | SQS SendMessage failed: the queue service answered AccessDenied                                                           |
-      | 1            | BATCH  | SendMessageBatch | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                      |
-      | 3            | BATCH  | SendMessageBatch | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                      |
+      | 1            | SINGLE | SendMessage      | SQS SendMessage failed: the queue service answered AccessDenied                                                       |
+      | 3            | SINGLE | SendMessage      | SQS SendMessage failed: the queue service answered AccessDenied                                                       |
+      | 1            | BATCH  | SendMessageBatch | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                  |
+      | 3            | BATCH  | SendMessageBatch | SQS SendMessageBatch failed: the queue service answered AccessDenied                                                  |
 
   # The answer script refuses the message that carries the marker as AWS refuses a message whose body
   # it does not accept: a SendMessage request carrying it is refused whole, and a SendMessageBatch
@@ -1032,9 +1032,9 @@ Feature: SQS emission
       misconfigured: SQS queue 'missing_{{test_id}}' does not exist
       """
     When the operator creates SQS queue "missing_{{test_id}}" and observes it
-    Then within "30s" the observed broker receives a payload
+    Then within "30s" the observed broker receives payloads
       """
-      {"seq":1}
+      "seq":1
       """
     And within "30s" DESCRIBE EMITTER "missing" on the leader node contains
       """

@@ -535,6 +535,12 @@ async fn a_refused_connection_is_described_by_its_causes() {
         "{message}"
     );
     assert!(message.contains("tcp connect error"), "{message}");
+    // No typed cause says what failed, so the verification reads with the request's description,
+    // as `DESCRIBE` shows it for either direction.
+    assert_eq!(
+        EntityVerificationError::description(&report),
+        Some(format!("could not verify SQS queue '{QUEUE}': {message}"))
+    );
 }
 
 #[nervix_primitives::test]

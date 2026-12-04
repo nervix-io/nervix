@@ -297,11 +297,11 @@ Feature: SQS ingestion
       """
 
     Examples:
-      | cluster_size | action         | refusal                                                                                                                   |
+      | cluster_size | action         | refusal                                                                                                               |
       | 1            | GetQueueUrl    | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
       | 3            | GetQueueUrl    | access to SQS queue 'denied_{{test_id}}' was refused: SQS GetQueueUrl failed: the queue service answered AccessDenied |
-      | 1            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                        |
-      | 3            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                        |
+      | 1            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
+      | 3            | ReceiveMessage | SQS ReceiveMessage failed: the queue service answered AccessDenied                                                    |
 
   # A receive the service answers with a missing queue makes the ingestor look its queue up again,
   # which names the queue it cannot find until the operator creates it again.
