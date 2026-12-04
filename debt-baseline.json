@@ -2,7 +2,7 @@
   "as_casts": 3,
   "branch_inversions": 151,
   "files_over_3000_lines": 8,
-  "functions_over_complexity_30": 108,
+  "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
   "branch_inversion_sites": [

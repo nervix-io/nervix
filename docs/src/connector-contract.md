@@ -1708,6 +1708,11 @@ so retained records can be released. The operator provisions input and output to
 native configuration object; broker reachability, authentication and topic availability remain
 runtime checks.
 
+A Kafka fetch failure ends the batch being gathered. The ingestor hands any gathered records to
+the host and keeps the typed failure in its declared one-report buffer. The next admitted read
+reports it before polling Kafka, with the same failure classification as on the first fetch. The
+buffer also holds a record conversion error or a batch deadline that the clock cannot represent.
+
 librdkafka reads some properties under two names and applies the one it is handed last. The client
 declares each such pair, read from
 the vendored librdkafka 2.12.1, and accepts only the Apache Kafka Java client's name. It also

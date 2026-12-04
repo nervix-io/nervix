@@ -281,7 +281,7 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "a record conversion report after a gathered prefix",
+            holds: "a read failure report after a gathered prefix",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
