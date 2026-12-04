@@ -123,7 +123,8 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 
 The host-service contracts name services from the finite list in the rule catalog
 (`report/src/rules.rs`): `cancellation`, `dns`, `domain_offsets`, `executor`, `general_errors`,
-`metrics`, `pool`, `readiness`, `signaling`, `staging`, `status` and `tls_policy`. A new service
+`metrics`, `pool`, `readiness`, `session_retirement`, `signaling`, `staging`, `status` and
+`tls_policy`. A new service
 joins that list in the change that adds the accessor handing it over. `host_services` lists at
 least one service, each once. The narrowest contracted owner of a call decides: a function's
 contract replaces its module's, a module's replaces its parent's, and a type's contract covers

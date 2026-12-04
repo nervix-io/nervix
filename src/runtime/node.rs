@@ -41,12 +41,11 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) ingestor_quiescence:
         Arc<DashMap<DomainNodeUnitRef, Arc<IngestorQuiesceControl>, RandomState>>,
     pub(in crate::runtime) memory_pressure: MemoryPressurePause,
-    /// The retirements the MQTT ingestor instances this node runs owe their broker sessions, by
-    /// domain and ingestor. They outlive any one domain execution, so a stop, a start or a rebuild
-    /// hands each to the instance that starts next here; schedule application records, settles
-    /// and forgets them, and an instance reads its own once as it starts.
-    pub(in crate::runtime) mqtt_session_retirements:
-        DashMap<DomainNodeRef, super::ingestors::mqtt::OwedMqttSessionRetirements, RandomState>,
+    /// The retirements the cluster committed the MQTT ingestor instances of each domain owe their
+    /// broker sessions, what this node retired or paid of them, and where an instance records its
+    /// payment. Schedule application replaces the committed part with each runtime state it
+    /// applies, and an instance reads its own once as it starts.
+    pub(in crate::runtime) mqtt_session_retirements: super::ingestors::mqtt::MqttSessionRetirements,
     pub(in crate::runtime) ingestor_statuses:
         DashMap<DomainNodeUnitRef, Arc<IngestorStatus>, RandomState>,
     pub(in crate::runtime) ingestor_readiness:

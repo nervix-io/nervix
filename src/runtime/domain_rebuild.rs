@@ -296,13 +296,6 @@ impl Runtime {
         // Their futures stay indirect to bound this coordinator's debug poll frame.
         let retiring =
             self.retiring_ingestor_inputs(domain, revision.as_deref(), Some(local_node_id));
-        // The installed revision covers the whole domain, whatever units of it run here. It goes
-        // with the execution, which is removed below.
-        let previous_revision = self
-            .inner
-            .executions
-            .get(domain)
-            .map(|execution| execution.revision.clone());
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
         Box::pin(self.stop_domain_ingestors(
             domain,
@@ -310,27 +303,12 @@ impl Runtime {
             self.graceful_task_stop(),
         ))
         .await;
-        // What an MQTT ingestor instance owes its broker session here outlives the execution; the
-        // rebuild settles it only for an instance the revision no longer runs here.
-        Box::pin(self.settle_mqtt_session_retirements_for_rebuild(
-            domain,
-            revision.as_deref(),
-            Some(local_node_id),
-        ))
-        .await?;
-        // What the replaced inputs leave at their brokers is retired here, and the MQTT instances
-        // that start here owe their sessions what could not be retired. Nothing here fails the
-        // rebuild: a broker that does not answer is the transient error of the instance that
-        // retires its session as it starts. The inputs retire at once, because the previous
+        // What the replaced inputs leave at their brokers is retired here, best-effort: what an
+        // MQTT instance owes its session the cluster committed with the change, and the instance
+        // that starts next pays it wherever it runs. Nothing here fails the rebuild. The inputs retire at once, because the previous
         // execution stays installed meanwhile and the cluster ends the pause when this node takes
         // longer than it is waited for.
-        Box::pin(self.retire_rebuilt_ingestor_inputs(
-            previous_revision.as_deref(),
-            revision.as_deref(),
-            Some(local_node_id),
-            retiring,
-        ))
-        .await;
+        Box::pin(self.retire_rebuilt_ingestor_inputs(revision.as_deref(), retiring)).await;
 
         let desired_start_version = match self.inner.domains.get(domain) {
             Some(state) => state.start_version,

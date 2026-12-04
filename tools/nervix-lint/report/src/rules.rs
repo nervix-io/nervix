@@ -249,6 +249,7 @@ pub fn host_service(name: &str) -> bool {
             | "metrics"
             | "pool"
             | "readiness"
+            | "session_retirement"
             | "signaling"
             | "staging"
             | "status"

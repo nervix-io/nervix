@@ -557,6 +557,7 @@ fn host_service_catalog_names_only_the_services_a_handle_hands_over() {
         "metrics",
         "pool",
         "readiness",
+        "session_retirement",
         "signaling",
         "staging",
         "status",

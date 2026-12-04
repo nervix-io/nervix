@@ -3835,6 +3835,46 @@ scenario = "An MQTT input moves away from an unavailable endpoint without retain
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "scenario.mqtt-restarted-retirement"
+invariant = "A node restarted before an altered persistent MQTT input retired its preceding session still retires it and records the payment before the replacement subscribes, on one and three nodes."
+invocation = "scenarios"
+scenario = "A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "stress.mqtt-restarted-retirement"
+invariant = "A node restarted before an altered persistent MQTT input retired its preceding session still retires it and records the payment before the replacement subscribes, on one and three nodes."
+invocation = "stress-scenarios"
+scenario = "A restarted node still retires the MQTT session its altered topic owed before the replacement subscribes"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 1
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "scenario.mqtt-failed-over-retirement"
+invariant = "An altered persistent MQTT input failed over to another node retires the session it still owes and records the payment before the replacement subscribes."
+invocation = "scenarios"
+scenario = "A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: typed input retirement during domain rebuild and entity swap after source tasks stop. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
+examples = 1
+feature = "tests/features/runtime/mqtt_sessions.feature"
+id = "stress.mqtt-failed-over-retirement"
+invariant = "An altered persistent MQTT input failed over to another node retires the session it still owes and records the payment before the replacement subscribes."
+invocation = "stress-scenarios"
+scenario = "A failed over MQTT input retires the session its altered topic still owes before the replacement subscribes"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "Shared MQTT session retirement after the entity swap can no longer be undone, and the replacement's own retirement before its first subscription while the endpoint is unavailable. Broker I/O, async waits and concurrent registry reads are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/mqtt_sessions.feature"

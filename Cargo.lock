@@ -6596,8 +6596,7 @@ dependencies = [
 [[package]]
 name = "mqttbytes-core-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "366b6ba2b4209ca4bc5ac731ccddf570d09831981eed07e5fbd63564cf0cf1aa"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -11419,8 +11418,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-core-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249896ab27ed630590971738264baa8f722f18965d2e387c706c40a3c2a572cc"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "async-tungstenite",
  "rustls-native-certs",
@@ -11434,8 +11432,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "477c9bbfba8f3aecc7aad31c6de2eacb75822efaa18e7aeecb8d3d8e534fbf07"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "rumqttc-v5-next",
 ]
@@ -11443,8 +11440,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-v5-next"
 version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dfa6ddcc7a7dd5688f9bf78d8f81cb94f367bce56c055d8d94cf81ecb0518bf"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
 dependencies = [
  "async-tungstenite",
  "bytes",

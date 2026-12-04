@@ -1417,7 +1417,8 @@ into runtime error events and do not fail a drop or a domain rebuild, or prevent
 reachable endpoint. In an entity swap, failure to prepare the replacement's sessions the preceding
 input never connects remains an installation failure. A domain rebuild prepares none: an instance
 that owes its session a retirement reports a failed one as its transient error until a retry
-succeeds. Neither path rejects a record or confirms payload delivery.
+succeeds, and so a payment the cluster did not record, as `MqttTopicIngestorError::RecordRetirement`
+naming the instance above the cause beneath. Neither path rejects a record or confirms payload delivery.
 
 Pulsar input retirement reports `RuntimeError::RetireIngestorEntity` above the connector's
 `PulsarTopicIngestorError::RemoveSubscription`, which names the subscription and its qualified topic.
