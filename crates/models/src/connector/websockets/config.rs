@@ -193,14 +193,24 @@ impl WebsocketsClientConfig {
                 .assured("the idle deadline without pings is positive and schedulable");
             return Ok(default.duration());
         };
-        if period > ClientDeadline::LONGEST / 3 {
+        let longest_period = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the longest ping interval follows the three-interval idle derivation until its repair \
+             task declares that derivation https://app.clickup.com/t/86bd8j4cy",
+            ClientDeadline::LONGEST / 3
+        );
+        if period > longest_period {
             return Err(Report::new(
                 WebsocketsClientConfigError::IdleDerivationTooLong,
             ));
         }
-        let derived = period
-            .checked_mul(3)
-            .verified("three periods fit the checked schedulable deadline bound");
+        let derived = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the idle timeout stays three ping intervals until its repair task declares the \
+             derivation https://app.clickup.com/t/86bd8j4cy",
+            period.checked_mul(3)
+        );
+        let derived = derived.verified("three periods fit the checked schedulable deadline bound");
         Ok(derived)
     }
 

@@ -1354,7 +1354,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
     assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
     processor.stop().await;
     output
-        .stop(TaskStopWait::Teardown { grace: WAIT })
+        .stop(TaskStopWait::Finish { report_after: WAIT })
         .await
         .expect("the fixture's output relay owner stops");
 }
@@ -1695,7 +1695,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
     );
     successor.stop().await;
     output
-        .stop(TaskStopWait::Teardown { grace: WAIT })
+        .stop(TaskStopWait::Finish { report_after: WAIT })
         .await
         .expect("the fixture's output relay owner stops");
 }

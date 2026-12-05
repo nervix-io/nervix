@@ -95,13 +95,13 @@ impl Runtime {
                 }
                 RetiringUnit::EndedRelay(task) => {
                     let unit = task.unit;
-                    if let Err(error) = task.stop(self.planned_task_stop()).await {
+                    if let Err(error) = task.stop(self.graceful_task_stop()).await {
                         warn!(
                             domain = domain.as_str(),
                             relay = node.identifier.as_str(),
                             ?unit,
                             error = %format_args!("{error:#}"),
-                            "a retired transition's holding unit did not stop within its grace"
+                            "a retired transition's holding unit did not stop cleanly"
                         );
                     }
                 }

@@ -135,6 +135,7 @@ impl Arbitrary<'_> {
             relay_memory_recheck: Some(unit * 2),
             checkpoint_announcement_retry: Some(unit * 3),
             replica_confirmation_recheck: Some(unit * 4),
+            stop_report_after: Some(unit * 5),
             catch_up_concurrency: Some(count),
             catch_up_pages: Some(count),
             retained_removals: Some(count),

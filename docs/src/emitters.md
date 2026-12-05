@@ -3783,10 +3783,11 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
-| External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row with; for example `VIOLATED_CONSTRAINT` |
+| External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row or the write with; for example `VIOLATED_CONSTRAINT` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `text containing (CANNOT_PARSE_TEXT)`: record rejection<br>`text containing (CANNOT_PARSE_ESCAPE_SEQUENCE)`: record rejection<br>`text containing (CANNOT_PARSE_QUOTED_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_INPUT_ASSERTION_FAILED)`: record rejection<br>`text containing (CANNOT_PARSE_DATE)`: record rejection<br>`text containing (CANNOT_PARSE_DATETIME)`: record rejection<br>`text containing (CANNOT_PARSE_NUMBER)`: record rejection<br>`text containing (CANNOT_PARSE_UUID)`: record rejection<br>`text containing (CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_BOOL)`: record rejection<br>`text containing (CANNOT_PARSE_IPV4)`: record rejection<br>`text containing (CANNOT_PARSE_IPV6)`: record rejection<br>`text containing (CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN)`: record rejection<br>`text containing (TOO_LARGE_STRING_SIZE)`: record rejection<br>`text containing (VIOLATED_CONSTRAINT)`: record rejection<br>`text containing 413 Payload Too Large`: record rejection<br>`text containing 413 Request Entity Too Large`: record rejection<br>`text containing (AUTHENTICATION_FAILED)`: misconfigured<br>`text containing (REQUIRED_PASSWORD)`: misconfigured<br>`text containing (ACCESS_DENIED)`: misconfigured<br>`text containing (READONLY)`: misconfigured<br>`text containing (UNKNOWN_DATABASE)`: misconfigured<br>`text containing (UNKNOWN_TABLE)`: misconfigured<br>`text containing (NO_SUCH_COLUMN_IN_TABLE)`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
-| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required |
+| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's verification, an EXISTS TABLE query: connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
@@ -3913,16 +3914,35 @@ codecs format `F32` directly. A `BYTES` value is written as its own octets, whic
 stores unchanged, where schemaful JSON codecs write padded base64.
 
 ClickHouse answers a failed insert with an exception whose name its response text carries in
-parentheses, such as `(CANNOT_PARSE_NUMBER)`. The emitter treats an insert as refused for its rows
-only when that name is `CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `CANNOT_PARSE_DATE`,
-`CANNOT_PARSE_DATETIME`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_TEXT`, `TOO_LARGE_STRING_SIZE` or
-`VIOLATED_CONSTRAINT`, or when the answer's text contains `413 Payload Too Large` or `413 Request
-Entity Too Large`, as a proxy in front of ClickHouse answers an oversized body; the emitter names
-that refusal `PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as
-`error.external_code`, and a row of a request refused as too large is `destination_limit` with no
-code, since that answer names no ClickHouse exception. Every other failure is infrastructure-wide:
-another exception name, a lost connection, an expired `timeout_ms` or a failed lookup leaves the
-insert's rows unresolved, and the emitter retries them on its `RETRY POLICY`. For ClickHouse,
+parentheses, such as `(CANNOT_PARSE_NUMBER)`, and the emitter reads what the answer means from the
+exception table its entity declares, which the [capability
+reference](./connector-capabilities.md) lists as its external outcomes. Where the message quotes
+the refused row, the exception ClickHouse names last decides. A value ClickHouse cannot parse as
+its column's type (`CANNOT_PARSE_TEXT`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_DATETIME`,
+`CANNOT_PARSE_INPUT_ASSERTION_FAILED` and the other `CANNOT_PARSE_*` exceptions of a row's value),
+`CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `TOO_LARGE_STRING_SIZE` and `VIOLATED_CONSTRAINT` refuse
+the row, and so does an answer containing `413 Payload Too Large` or `413 Request Entity Too Large`,
+as a proxy in front of ClickHouse answers an oversized body; the emitter names that refusal
+`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`,
+and a row of a request refused as too large is `destination_limit` with no code, since that answer
+names no ClickHouse exception. A setup only the operator can repair is a misconfiguration:
+`AUTHENTICATION_FAILED`, `REQUIRED_PASSWORD` (which ClickHouse answers a wrong password of its
+`default` user with), `ACCESS_DENIED`, `READONLY`, `UNKNOWN_DATABASE`, `UNKNOWN_TABLE` and
+`NO_SUCH_COLUMN_IN_TABLE`. The emitter keeps the insert's rows, shows `misconfigured:` with the
+exception in `DESCRIBE` and retries at its retry policy's maximum delay. Every other answer, a lost
+connection, an expired `timeout_ms` or a failed lookup is transient: the insert's rows stay
+unresolved and the emitter retries them on its `RETRY POLICY`.
+
+Each insert names every mapped column, `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, so a
+`VALUES` column the table lacks is refused with `NO_SUCH_COLUMN_IN_TABLE` rather than its value
+being dropped. Before it first writes, and again after an answer that its table or database does not
+exist, the emitter asks `EXISTS TABLE` for its table within `timeout_ms`. A missing table shows as
+`misconfigured: table '<name>' does not exist`, and the emitter writes once the operator creates it;
+Nervix never creates it. The lookup needs the `SHOW TABLES` privilege on the table, which the
+`INSERT` privilege the emitter writes with implies, and it takes a place under the client's
+`MAX REQUESTS` like an insert.
+
+For ClickHouse,
 Postgres, and MySQL, a failed multi-row insert is classified first as record-specific or
 infrastructure-wide. Infrastructure failures retry with backpressure. A record-specific failure is
 isolated by re-executing the insert one record at a time so healthy rows land and only poison rows

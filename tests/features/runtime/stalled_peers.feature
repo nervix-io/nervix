@@ -654,9 +654,11 @@ Feature: Stalled peers
       {"user_id":42}
       """
     Then the silent endpoint "clickhouse_peer" eventually accepts a connection
+    # The emitter verifies its table before it first writes, so the silent server stalls the
+    # EXISTS TABLE lookup, which timeout_ms bounds as it bounds an insert.
     And within "20s" DESCRIBE EMITTER "to_clickhouse" on the leader node contains
       """
-      transient error: ClickHouse insert request failed
+      transient error: could not verify table 'stalled_{{test_id}}': the lookup of the ClickHouse table got no answer within timeout_ms (1s)
       """
 
     Examples:
