@@ -1030,16 +1030,16 @@ pub(super) async fn execute_filter_map_program_on_batch(
                   effects"
     )
 )]
-pub(super) async fn evaluate_output_branch_program(
+pub(super) async fn evaluate_parametrization_program(
     run: ProgramRun<'_>,
-    program: &CompiledBranchProgram,
+    program: &CompiledParametrizationProgram,
     input: &RuntimeRecordBatch,
     output: &RuntimeRecordBatch,
     keys: &[Option<BranchKey>],
     side_inputs: &HashMap<String, RuntimeValue>,
     external_partitions: Option<&[nervix_models::InheritedPartitionOrigin]>,
-) -> PlannedGeneralResult<Vec<Result<BranchKey, BranchRowError>>> {
-    let operation = MessageErrorOperation::BranchSet;
+) -> PlannedGeneralResult<Vec<Result<BranchKey, ParametrizationRowError>>> {
+    let operation = MessageErrorOperation::Parametrization;
     let row_count = output.batch().num_rows();
     let input_rows = input.batch().num_rows();
     if input_rows != row_count {
@@ -1124,7 +1124,7 @@ pub(super) async fn evaluate_output_branch_program(
     let columns = BranchKeyColumns::of(&result.batch)?;
     // A row the program did not select keeps this outcome. A failed row holds a typed value rather
     // than a report or a message, which only its reporting builds.
-    let mut outcomes = vec![Err(BranchRowError::NotSelected); row_count];
+    let mut outcomes = vec![Err(ParametrizationRowError::NotSelected); row_count];
     for (output_row, input_row) in result.selected_rows.iter().enumerate() {
         let Some(outcome) = outcomes.get_mut(input_row) else {
             return Err(Report::new(PlannedGeneralError::SelectedRowOutOfBounds {
@@ -1134,7 +1134,7 @@ pub(super) async fn evaluate_output_branch_program(
             }));
         };
         if let Some(error) = result.batch.errors().row(output_row).first() {
-            *outcome = Err(BranchRowError::Set(error.clone()));
+            *outcome = Err(ParametrizationRowError::Assignment(error.clone()));
             continue;
         }
         *outcome = Ok(columns.key(
@@ -1145,20 +1145,51 @@ pub(super) async fn evaluate_output_branch_program(
     Ok(outcomes)
 }
 
-/// Why branch construction gave one row no branch key.
+/// Why parametrization gave one row no branch key.
 ///
 /// Every failed row keeps this typed value, and its text is formatted only where the row's failure
 /// is reported, so a batch whose rows fail builds no report or message for any of them.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub(super) enum BranchRowError {
-    #[error("branch construction VM did not preserve the input row")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(outcome, reason = "a failed row reaches its route's error arms")
+)]
+pub(super) enum ParametrizationRowError {
+    #[error("parametrization VM did not preserve the input row")]
     NotSelected,
-    #[error("branch SET failed with {}: {} at {}", .0.code().as_str(), .0.reason, .0.span)]
-    Set(nervix_vm::SideError),
+    #[error("parametrization failed with {}: {} at {}", .0.code().as_str(), .0.reason, .0.span)]
+    Assignment(nervix_vm::SideError),
 }
 
-/// The fields a branch program wrote, read once for its whole batch: each field's name, the type
-/// its values are read as, and its column.
+impl ParametrizationRowError {
+    /// Builds the error record for a reingestor route from the failing assignment's compiled site.
+    pub(super) fn reingestor_message_error(
+        &self,
+        program: &CompiledParametrizationProgram,
+        execution_now: Timestamp,
+    ) -> RaisedMessageError {
+        let operation = MessageErrorOperation::Parametrization;
+        let message = self.to_string();
+        match self {
+            Self::Assignment(error) => {
+                program
+                    .program
+                    .structured_side_error(execution_now, message, error.span, operation)
+            }
+            Self::NotSelected => raised_message_error(
+                execution_now,
+                MessageErrorClass::EVALUATION,
+                message,
+                operation,
+                None,
+                std::iter::empty(),
+            ),
+        }
+    }
+}
+
+/// The fields a parametrization program wrote, read once for its whole batch: each field's name,
+/// the type its values are read as, and its column.
 struct BranchKeyColumns {
     fields: Vec<BranchKeyColumn>,
 }
@@ -1219,9 +1250,8 @@ impl BranchKeyColumns {
             };
             values.push((field.name.clone(), value));
         }
-        // A branch program writes every field of its branch's schema, and a schema declares at
-        // least one, so a key without fields is a defect of the whole program rather than of
-        // this row.
+        // A parametrization program writes a schema with at least one field. A key without
+        // fields is a defect of the whole program.
         match partition {
             Some(partition) => BranchKey::from_inherited_fields(values, partition),
             None => BranchKey::from_fields(values),

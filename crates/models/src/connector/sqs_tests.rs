@@ -210,7 +210,7 @@ fn batching_is_optional_up_to_the_largest_message_sqs_accepts() {
 }
 
 #[test]
-fn both_directions_declare_denied_access_and_a_missing_queue_as_the_operators_to_repair() {
+fn both_directions_declare_queue_key_and_credential_refusals_as_the_operators_to_repair() {
     let emit = EmitterEntityKind::Sqs(SqsEmitterEntity::Queue).capabilities();
     let external_code = emit
         .external_code
@@ -227,6 +227,23 @@ fn both_directions_declare_denied_access_and_a_missing_queue_as_the_operators_to
             "AccessDeniedException",
             SQS_NON_EXISTENT_QUEUE_CODE,
             SQS_QUEUE_DOES_NOT_EXIST_CODE,
+            "KMS.AccessDeniedException",
+            "KmsAccessDenied",
+            "KMS.DisabledException",
+            "KmsDisabled",
+            "KMS.InvalidKeyUsageException",
+            "KmsInvalidKeyUsage",
+            "KMS.NotFoundException",
+            "KmsNotFound",
+            "KMS.OptInRequired",
+            "KmsOptInRequired",
+            "InvalidSecurity",
+            "InvalidClientTokenId",
+            "SignatureDoesNotMatch",
+            "UnrecognizedClientException",
+            "MissingAuthenticationToken",
+            "IncompleteSignature",
+            "ExpiredToken",
         ] {
             assert_eq!(
                 ExternalOutcomeDeclaration::outcome_of(declared, ExternalResponseCode::Code(code)),
@@ -234,13 +251,20 @@ fn both_directions_declare_denied_access_and_a_missing_queue_as_the_operators_to
                 "{code}"
             );
         }
-        assert_eq!(
-            ExternalOutcomeDeclaration::outcome_of(
-                declared,
-                ExternalResponseCode::Code("RequestThrottled")
-            ),
-            Some(ConnectorOutcome::Transient)
-        );
+        for code in [
+            "RequestThrottled",
+            "KMS.ThrottlingException",
+            "KmsThrottled",
+            "KMS.InvalidStateException",
+            "KmsInvalidState",
+            "RequestExpired",
+        ] {
+            assert_eq!(
+                ExternalOutcomeDeclaration::outcome_of(declared, ExternalResponseCode::Code(code)),
+                Some(ConnectorOutcome::Transient),
+                "{code}"
+            );
+        }
     }
     for rule in ingest.external_outcomes() {
         assert_ne!(

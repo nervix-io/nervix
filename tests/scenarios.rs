@@ -204,7 +204,7 @@ use crate::common::{
     },
     server_process_cluster::ServerProcessCluster,
     sqs_answer_hold::SqsAnswerHold,
-    sqs_answer_script::{SqsAnswerScript, SqsRefusal},
+    sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
     status_request::{STATUS_DIAGNOSTIC_BUDGET, STATUS_REQUEST_TIMEOUT, StatusRequestError},
     suite_watchdog::{
@@ -10701,18 +10701,37 @@ async fn given_sqs_answer_script(world: &mut ScenarioWorld) {
     world.sqs_answer_script = Some(script);
 }
 
-/// From now on the answer script answers every request naming the SQS action `action` as an access
-/// the service denies.
-#[when(expr = "the SQS answer script denies access to every {string} request")]
-fn when_the_sqs_answer_script_denies_access_to_every_request(
+/// Refuses every request for the chosen action. An empty query code sends only the JSON type.
+#[when(
+    expr = "the SQS answer script refuses every {string} request with status {int}, JSON error \
+            {string} and query code {string}"
+)]
+fn when_the_sqs_answer_script_refuses_every_request(
     world: &mut ScenarioWorld,
     action: String,
+    status: u16,
+    error_type: String,
+    query_code: String,
 ) {
+    let status = http::StatusCode::from_u16(status)
+        .assured("the SQS refusal examples name valid HTTP statuses");
+    let query_code = if query_code.is_empty() {
+        None
+    } else {
+        Some(query_code)
+    };
     world
         .sqs_answer_script
         .as_ref()
-        .expect("an answer script in front of the SQS service must be configured first")
-        .deny_access_to(action);
+        .verified("the preceding Given step started the SQS answer script")
+        .refuse_requests_for(
+            action,
+            SqsRequestRefusal {
+                status,
+                error_type,
+                query_code,
+            },
+        );
 }
 
 /// From now on the answer script refuses every message whose body carries `text` with the error
