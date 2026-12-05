@@ -14067,6 +14067,70 @@ async fn query_application_progress(
     }
 }
 
+/// A failed application keeps reporting its failure until its committed runtime revision has
+/// prepared again. Wait for that revision to become ready on every node before sending records
+/// intended to exercise the replacement layout.
+#[then(
+    expr = "within {string} every node finishes the failed runtime installation reported by node \
+            {string}"
+)]
+async fn then_every_node_finishes_failed_runtime_installation(
+    world: &mut ScenarioWorld,
+    duration: String,
+    reporting_node: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the scenario declares a valid wait");
+    let reporting_node = expand_placeholders(world, &reporting_node);
+    let nodes = world.cluster().node_ids();
+    let deadline = PhaseDeadline::after(duration);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let reference = query_application_progress(world, &reporting_node, &reporting_node).await;
+        let target_revision = match &reference {
+            Ok(answer)
+                if answer.runtime_failure.is_none()
+                    && answer.runtime_prepared.is_some()
+                    && answer.runtime_prepared == answer.runtime_ready =>
+            {
+                answer.runtime_ready
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let mut waiting = Vec::new();
+        if let Some(target_revision) = target_revision {
+            for node in &nodes {
+                let answer = query_application_progress(world, node, node).await;
+                match answer {
+                    Ok(progress)
+                        if progress.runtime_failure.is_none()
+                            && progress.runtime_prepared == progress.runtime_ready
+                            && progress
+                                .runtime_ready
+                                .is_some_and(|ready| ready >= target_revision) =>
+                    {
+                        continue;
+                    }
+                    Ok(progress) => waiting.push(format!("{node}: {progress:?}")),
+                    Err(error) => waiting.push(format!("{node}: {error}")),
+                }
+            }
+        } else {
+            waiting.push(format!(
+                "{reporting_node}: failed revision has not become ready: {reference:?}"
+            ));
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        assert!(
+            !deadline.has_passed(),
+            "not every node finished the failed runtime installation within {duration:?}: \
+             {waiting:?}"
+        );
+        deadline.pause(Duration::from_millis(100)).await;
+    }
+}
+
 /// Whether `answer` reports every phase at `revision`, the runtime revision its reference node
 /// made ready, with an authoritative revision at least that runtime revision.
 fn answers_ready_revision(
