@@ -701,7 +701,12 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             checkpoints: Vec::new(),
         }),
     ));
-    drop(instances.insert_restored(changing.clone(), long_ago(), 2, ProcessorBranchSlot::Changing));
+    drop(instances.insert_restored(
+        changing.clone(),
+        long_ago(),
+        2,
+        ProcessorBranchSlot::Changing,
+    ));
     drop(instances.insert_restored(
         running.clone(),
         just_now(),
@@ -804,7 +809,12 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
         ..
     } = held_branch();
     let mut instances = ProcessorBranches::new();
-    drop(instances.insert_restored(running.clone(), just_now(), 1, ProcessorBranchSlot::Live(task)));
+    drop(instances.insert_restored(
+        running.clone(),
+        just_now(),
+        1,
+        ProcessorBranchSlot::Live(task),
+    ));
     let mut steps = UnitSteps::new();
 
     let (request, mut answer) = holder.request(&running, PartitionClaimStep::Forget);
