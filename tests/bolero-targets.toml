@@ -5331,7 +5331,7 @@ manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-mysql"
 random_iterations = 256
-source = "crates/connectors/mysql/src/table/mod.rs"
+source = "crates/connectors/mysql/src/table/tests.rs"
 test = "table::tests::bolero_mysql_insert_measure_matches_binary_parameters"
 test_target = "lib"
 
