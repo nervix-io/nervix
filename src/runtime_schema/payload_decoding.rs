@@ -325,6 +325,8 @@ impl PayloadDecoding {
 /// messages kept so far.
 struct JobCharge<'r> {
     charge: &'r mut Reservation,
+    /// The piece the job reads, which it holds from its start.
+    piece: u64,
     held: u64,
 }
 
@@ -338,13 +340,28 @@ enum Growth {
 
 impl JobCharge<'_> {
     /// Charges `bytes` more, without waiting for room.
+    ///
+    /// A growth takes as much again as the job produced beyond its piece, when the class has room
+    /// for that now, so a job that keeps a thousand small messages takes the class a logarithmic
+    /// number of times rather than once for each message, as a budgeted buffer grows. The job gives
+    /// the whole charge back once its messages are appended. A class without room for the extra
+    /// grows the charge to exactly what the job holds, and only that growth runs short or is
+    /// refused.
     fn hold(&mut self, bytes: u64) -> Result<(), Growth> {
         let held = self.held.checked_add(bytes).assured(BYTES_IN_MEMORY);
-        if let Err(report) = self.charge.grow_to(held) {
-            if let AdmissionError::ExceedsBudget { .. } = report.current_context() {
-                return Err(Growth::ExceedsClass { report });
+        if held > self.charge.bytes() {
+            let produced = held
+                .checked_sub(self.piece)
+                .assured("a job holds its piece while it runs");
+            let ahead = held.checked_add(produced).assured(BYTES_IN_MEMORY);
+            if self.charge.try_grow_to(ahead).is_err()
+                && let Err(report) = self.charge.grow_to(held)
+            {
+                if let AdmissionError::ExceedsBudget { .. } = report.current_context() {
+                    return Err(Growth::ExceedsClass { report });
+                }
+                return Err(Growth::NoRoomNow { needed: held });
             }
-            return Err(Growth::NoRoomNow { needed: held });
         }
         self.held = held;
         Ok(())
@@ -498,8 +515,10 @@ impl PayloadDecoding {
         charge: &mut Reservation,
         cancellation: Option<&Cancellation>,
     ) -> UnfoldStep {
+        let piece_bytes: u64 = piece.len().arch_into();
         let mut charge = JobCharge {
-            held: piece.len().arch_into(),
+            piece: piece_bytes,
+            held: piece_bytes,
             charge,
         };
         let input = std::mem::replace(&mut self.input, DecodingInput::Ended);
