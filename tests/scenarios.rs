@@ -16814,35 +16814,38 @@ async fn when_ingestor_dispatch_pause_is_released(world: &mut ScenarioWorld, ing
         .release_ingestor_dispatch_pause(&ingestor);
 }
 
-#[given(expr = "the decoding of ingestor {string} holds before value {int}")]
-#[when(expr = "the decoding of ingestor {string} holds before value {int}")]
-async fn given_payload_decoding_hold(world: &mut ScenarioWorld, ingestor: String, value: usize) {
-    let ingestor = world.ingestor_dispatch_ref(&ingestor);
-    world.fault_injection.hold_payload_decoding(ingestor, value);
+/// The codec a scenario's decoding hold names, as its compiled codec names itself.
+fn scenario_codec_name(world: &ScenarioWorld, codec: &str) -> nervix_models::ModelName {
+    let codec = expand_placeholders(world, codec);
+    nervix_models::ModelName::try_from(codec.as_str())
+        .assured("the scenario codec is an identifier-shaped name")
 }
 
-#[then(expr = "ingestor {string} reaches the decoding hold")]
-async fn then_payload_decoding_hold_is_reached(world: &mut ScenarioWorld, ingestor: String) {
-    let ingestor = world.ingestor_dispatch_ref(&ingestor);
+#[given(expr = "the decoding through codec {string} holds before value {int}")]
+#[when(expr = "the decoding through codec {string} holds before value {int}")]
+async fn given_payload_decoding_hold(world: &mut ScenarioWorld, codec: String, value: usize) {
+    let codec = scenario_codec_name(world, &codec);
+    world.fault_injection.hold_payload_decoding(codec, value);
+}
+
+#[then(expr = "the decoding through codec {string} reaches its hold")]
+async fn then_payload_decoding_hold_is_reached(world: &mut ScenarioWorld, codec: String) {
+    let codec = scenario_codec_name(world, &codec);
     let reached = nervix_primitives::time::timeout(
         Duration::from_secs(20),
-        world
-            .fault_injection
-            .wait_for_payload_decoding_hold(&ingestor),
+        world.fault_injection.wait_for_payload_decoding_hold(&codec),
     )
     .await;
     assert!(
         reached.is_ok(),
-        "the scenario's ingestor did not reach its armed decoding hold within twenty seconds"
+        "the scenario's decoding did not reach its armed hold within twenty seconds"
     );
 }
 
-#[when(expr = "ingestor {string} leaves the decoding hold")]
-async fn when_payload_decoding_hold_is_released(world: &mut ScenarioWorld, ingestor: String) {
-    let ingestor = world.ingestor_dispatch_ref(&ingestor);
-    world
-        .fault_injection
-        .release_payload_decoding_hold(&ingestor);
+#[when(expr = "the decoding through codec {string} leaves its hold")]
+async fn when_payload_decoding_hold_is_released(world: &mut ScenarioWorld, codec: String) {
+    let codec = scenario_codec_name(world, &codec);
+    world.fault_injection.release_payload_decoding_hold(&codec);
 }
 
 #[given(

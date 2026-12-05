@@ -93,6 +93,7 @@ mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
 mod pause;
+mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
 mod relay_memory;
@@ -156,6 +157,7 @@ pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
+use payload_decoding_hold::PayloadDecodingHold;
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
@@ -222,13 +224,6 @@ enum StartupConsensusFault {
 enum NodeDatabaseFlush {
     Armed,
     Flushed,
-}
-
-/// A hold of one ingestor's payload decoding before the value at a position.
-#[derive(Debug)]
-struct PayloadDecodingHold {
-    before_value: usize,
-    pause: TestPause,
 }
 
 /// The entity of one domain whose state a backup captures.
@@ -442,9 +437,10 @@ struct FaultInjectionState {
         DashMap<(DomainName, EmitterName), Arc<TestPause>, RandomState>,
     /// A source pauses once inside dispatch so a test can engage quiesce while its loop awaits.
     ingestor_dispatch_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
-    /// An ingestor's payload decoding holds once before the value of the given position, so a test
-    /// observes what the values before it delivered while the rest of the payload is unread.
-    payload_decoding_holds: DashMap<DomainNodeRef, Arc<PayloadDecodingHold>, RandomState>,
+    /// The next payload decoding through a codec holds once before the value of the given
+    /// position, so a test observes what the values before it delivered while the rest of the
+    /// payload is unread.
+    payload_decoding_holds: DashMap<ModelName, Arc<PayloadDecodingHold>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     ownership_handoff_preparation_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// A destination pauses after making a handoff preparation durable but before returning its
@@ -1968,39 +1964,6 @@ impl FaultInjection {
         pause.release();
     }
 
-    /// Holds the next payload decoding of `ingestor` before the value at `before_value`, once.
-    pub fn hold_payload_decoding(&self, ingestor: DomainNodeRef, before_value: usize) {
-        self.inner.payload_decoding_holds.insert(
-            ingestor,
-            Arc::new(PayloadDecodingHold {
-                before_value,
-                pause: TestPause::default(),
-            }),
-        );
-    }
-
-    pub async fn wait_for_payload_decoding_hold(&self, ingestor: &DomainNodeRef) {
-        let hold = self
-            .inner
-            .payload_decoding_holds
-            .get(ingestor)
-            .assured("the scenario arms this ingestor's decoding hold before waiting")
-            .value()
-            .clone();
-        hold.pause.wait_until_reached().await;
-    }
-
-    pub fn release_payload_decoding_hold(&self, ingestor: &DomainNodeRef) {
-        let hold = self
-            .inner
-            .payload_decoding_holds
-            .get(ingestor)
-            .assured("the scenario arms this ingestor's decoding hold before releasing it")
-            .value()
-            .clone();
-        hold.pause.release();
-    }
-
     pub fn pause_ownership_handoff_after_preparation(&self, domain: impl Into<String>) {
         self.inner.ownership_handoff_preparation_pauses.insert(
             domain.into().to_ascii_lowercase(),
@@ -2493,67 +2456,6 @@ impl FaultInjection {
         pause.reach();
         pause.wait_until_released().await;
         self.inner.ingestor_dispatch_pauses.remove(&key);
-    }
-
-    /// The position of the value before which the payload decoding of `ingestor` holds, while
-    /// a hold is armed for it that no decoding has reached yet.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "one scenario-owned decoding hold is read once per decoded set",
-            key = "one test domain and ingestor",
-            bound = "one keyed read; the guard ends before the caller continues"
-        )
-    )]
-    pub(crate) fn payload_decoding_hold(
-        &self,
-        domain: &DomainName,
-        ingestor: &IngestorName,
-    ) -> Option<usize> {
-        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone());
-        let hold = self
-            .inner
-            .payload_decoding_holds
-            .get(&key)
-            .map(|hold| hold.value().clone())?;
-        if hold.pause.claimed.load(Ordering::SeqCst) {
-            return None;
-        }
-        Some(hold.before_value)
-    }
-
-    /// Holds the payload decoding of `ingestor` until the test releases it, once: a decoding that
-    /// read every value before the armed position reaches the hold here.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "one scenario-owned decoding hold is claimed once",
-            key = "one test domain and ingestor",
-            bound = "one keyed read and removal; guards end before the test-controlled wait"
-        )
-    )]
-    pub(crate) async fn hold_payload_decoding_if_armed(
-        &self,
-        domain: &DomainName,
-        ingestor: &IngestorName,
-    ) {
-        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone());
-        let Some(hold) = self
-            .inner
-            .payload_decoding_holds
-            .get(&key)
-            .map(|hold| hold.value().clone())
-        else {
-            return;
-        };
-        if hold.pause.claimed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        hold.pause.reach();
-        hold.pause.wait_until_released().await;
-        self.inner.payload_decoding_holds.remove(&key);
     }
 
     pub(crate) async fn pause_entity_gate_response_if_armed(

@@ -567,7 +567,7 @@ Feature: JAQ codec unfolding
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
-    And the decoding of ingestor "streamed_ingestor" holds before value 3
+    And the decoding through codec "tenant_event_codec" holds before value 3
     And Kafka message is published to topic "streamed_events_{{test_id}}" partition 0
       """
       {"tenant":"acme","user_id":1}
@@ -575,7 +575,7 @@ Feature: JAQ codec unfolding
       {"tenant":"acme","user_id":3}
       {"tenant":"globex","user_id":4}
       """
-    Then ingestor "streamed_ingestor" reaches the decoding hold
+    Then the decoding through codec "tenant_event_codec" reaches its hold
     # The first two values fill an ingest group of two rows, which moves on while the decoding
     # holds before the payload's fourth value.
     And within "20s" the relay subscription receives payloads containing all fragments
@@ -583,7 +583,7 @@ Feature: JAQ codec unfolding
       key={"tenant":"acme"} | "user_id":1
       key={"tenant":"globex"} | "user_id":2
       """
-    When ingestor "streamed_ingestor" leaves the decoding hold
+    When the decoding through codec "tenant_event_codec" leaves its hold
     Then within "20s" the relay subscription receives payloads containing all fragments
       """
       key={"tenant":"acme"} | "user_id":3

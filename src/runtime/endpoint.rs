@@ -725,7 +725,6 @@ impl Runtime {
             &binding.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
-            (&binding.domain, &binding.ingestor),
         );
         let mut runs = Vec::new();
         let mut refused = None;
@@ -857,7 +856,6 @@ impl Runtime {
             &binding.codec,
             [BatchPayload::Lent(payload.payload())],
             self.ingest_group_row_bound(),
-            (&binding.domain, &binding.ingestor),
         );
         let mut runs = Vec::new();
         let mut rejected = false;

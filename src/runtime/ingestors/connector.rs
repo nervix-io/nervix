@@ -1098,12 +1098,7 @@ impl RuntimeIngestorHost {
             let payloads = messages
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
-            let mut decoding = BatchDecoding::new(
-                &self.codec,
-                payloads,
-                row_bound,
-                (&self.domain, &self.ingestor),
-            );
+            let mut decoding = BatchDecoding::new(&self.codec, payloads, row_bound);
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1304,12 +1299,7 @@ impl RuntimeIngestorHost {
             let payloads = messages
                 .iter()
                 .map(|message| BatchPayload::Lent(message.payload));
-            let mut decoding = BatchDecoding::new(
-                &self.codec,
-                payloads,
-                row_bound,
-                (&self.domain, &self.ingestor),
-            );
+            let mut decoding = BatchDecoding::new(&self.codec, payloads, row_bound);
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1547,12 +1537,7 @@ impl RuntimeIngestorHost {
         let row_bound = self.group_row_bound();
         loop {
             nervix_primitives::task::consume_budget().await;
-            let mut decoding = BatchDecoding::new(
-                &self.codec,
-                payload.kept_payloads(),
-                row_bound,
-                (&self.domain, &self.ingestor),
-            );
+            let mut decoding = BatchDecoding::new(&self.codec, payload.kept_payloads(), row_bound);
             let mut decoded = Vec::new();
             let redecided = loop {
                 nervix_primitives::task::consume_budget().await;
@@ -2045,12 +2030,8 @@ impl RuntimeIngestorHost {
             return Ok(false);
         };
         let row_bound = self.group_row_bound();
-        let mut decoding = BatchDecoding::new(
-            &self.codec,
-            retained.payload().kept_payloads(),
-            row_bound,
-            (&self.domain, &self.ingestor),
-        );
+        let mut decoding =
+            BatchDecoding::new(&self.codec, retained.payload().kept_payloads(), row_bound);
         let mut decoded = Vec::new();
         loop {
             nervix_primitives::task::consume_budget().await;

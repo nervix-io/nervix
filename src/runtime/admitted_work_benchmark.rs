@@ -475,12 +475,7 @@ impl JaqDecodingBenchmark {
                 nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
             );
             let payload = [super::BatchPayload::Lent(self.payload.as_slice())];
-            let mut decoding = super::BatchDecoding::new(
-                &self.codec,
-                payload,
-                self.row_bound,
-                (&domain, &ingestor),
-            );
+            let mut decoding = super::BatchDecoding::new(&self.codec, payload, self.row_bound);
             let mut messages = 0_usize;
             loop {
                 let event = decoding.next(&self.node, &mut collector).await;

@@ -104,9 +104,6 @@ pub(in crate::runtime) struct BatchDecoding<'p> {
     row_bound: usize,
     /// What the batch's payloads read so far, from which each piece is sized.
     history: PieceHistory,
-    /// The ingestor this batch belongs to, which a test may hold before a value.
-    #[cfg(feature = "testing")]
-    owner: (DomainName, IngestorName),
 }
 
 impl<'p> BatchDecoding<'p> {
@@ -117,10 +114,7 @@ impl<'p> BatchDecoding<'p> {
         codec: &Arc<CompiledCodec>,
         payloads: impl IntoIterator<Item = BatchPayload<'p>>,
         row_bound: usize,
-        owner: (&DomainName, &IngestorName),
     ) -> Self {
-        #[cfg(not(feature = "testing"))]
-        let _ = owner;
         let in_pieces = codec.decodes_in_pieces();
         Self {
             codec: codec.clone(),
@@ -134,8 +128,6 @@ impl<'p> BatchDecoding<'p> {
                 usize::MAX
             },
             history: PieceHistory::default(),
-            #[cfg(feature = "testing")]
-            owner: (owner.0.clone(), owner.1.clone()),
         }
     }
 
@@ -320,41 +312,36 @@ impl<'p> BatchDecoding<'p> {
     }
 
     /// How far the next job of the payload in progress goes: as many messages as the open group
-    /// has room for, and, in a test that holds the payload's decoding before a value, not past
-    /// that value, which waits for the test once every value before it was decoded.
-    async fn limit(&mut self, runtime: &Runtime, room: usize) -> SetLimit {
-        #[cfg(feature = "testing")]
-        {
-            let (domain, ingestor) = &self.owner;
-            let held_before = runtime
-                .inner
-                .fault_injection
-                .payload_decoding_hold(domain, ingestor);
-            if let Some(position) = held_before {
-                let next_position = self
-                    .current
-                    .as_ref()
-                    .and_then(|current| current.decoding.as_ref())
-                    .map(PayloadDecoding::next_position);
-                if next_position == Some(position) {
-                    runtime
-                        .inner
-                        .fault_injection
-                        .hold_payload_decoding_if_armed(domain, ingestor)
-                        .await;
-                } else {
-                    return SetLimit {
-                        messages: room,
-                        before_position: Some(position),
-                    };
-                }
-            }
+    /// has room for, and, in a test that holds the decoding through this batch's codec before a
+    /// value, not past that value, which waits for the test once every value before it was
+    /// decoded.
+    async fn limit(&self, runtime: &Runtime, room: usize) -> SetLimit {
+        let fault_injection = &runtime.inner.fault_injection;
+        let Some(position) = fault_injection.payload_decoding_hold(&self.codec.name) else {
+            return SetLimit {
+                messages: room,
+                before_position: None,
+            };
+        };
+        let next_position = match self.current.as_ref() {
+            Some(PayloadInProgress {
+                decoding: Some(decoding),
+                ..
+            }) => Some(decoding.next_position()),
+            _ => None,
+        };
+        if next_position == Some(position) {
+            fault_injection
+                .hold_payload_decoding_if_armed(&self.codec.name)
+                .await;
+            return SetLimit {
+                messages: room,
+                before_position: None,
+            };
         }
-        #[cfg(not(feature = "testing"))]
-        let _ = runtime;
         SetLimit {
             messages: room,
-            before_position: None,
+            before_position: Some(position),
         }
     }
 }

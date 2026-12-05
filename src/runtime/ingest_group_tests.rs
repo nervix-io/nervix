@@ -170,11 +170,6 @@ fn grouped_event_ingestor_metrics() -> MessageMetricsHandle {
     )
 }
 
-/// The ingestor every ingest-group decode test below decodes for.
-fn grouped_event_owner() -> (DomainName, IngestorName) {
-    (domain("default"), named("grouped_event_ingestor"))
-}
-
 /// Decodes `payloads` through `codec` into `collector`'s open group and answers every event of the
 /// batch in order, up to `Finished`. Its group closes at 1,024 rows, more than any test below
 /// decodes, so no group fills.
@@ -184,9 +179,8 @@ async fn decode_batch(
     codec: &Arc<CompiledCodec>,
     payloads: &[&[u8]],
 ) -> Vec<DecodeEvent> {
-    let (domain, ingestor) = grouped_event_owner();
     let batch = payloads.iter().map(|payload| BatchPayload::Lent(payload));
-    let mut decoding = BatchDecoding::new(codec, batch, 1_024, (&domain, &ingestor));
+    let mut decoding = BatchDecoding::new(codec, batch, 1_024);
     let mut events = Vec::new();
     loop {
         let event = decoding
@@ -642,16 +636,10 @@ async fn a_payload_that_fills_its_group_goes_on_into_the_next_one() {
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
-    let (domain, ingestor) = grouped_event_owner();
     let payload = br#"[{"user_id":1},{"user_id":2}]
 [{"user_id":3},{"user_id":4}]
 [{"user_id":5}]"#;
-    let mut decoding = BatchDecoding::new(
-        &codec,
-        [BatchPayload::Lent(payload.as_slice())],
-        2,
-        (&domain, &ingestor),
-    );
+    let mut decoding = BatchDecoding::new(&codec, [BatchPayload::Lent(payload.as_slice())], 2);
     let mut groups = Vec::new();
     let mut runs = Vec::new();
     loop {
