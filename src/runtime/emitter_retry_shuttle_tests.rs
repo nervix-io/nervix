@@ -23,9 +23,8 @@ use nervix_model_harness::shuttle::check_interleavings;
 
 use super::*;
 use crate::runtime::{
-    emitter_batch_packing::BatchEnvelope,
-    emitter_buffer::EmitterBufferedMessages,
-    emitter_record_writes::{EncodedPayload, PreparedPayload},
+    emitter_buffer::EmitterBufferedMessages, emitter_envelope::BatchEnvelope,
+    emitter_record_writes::EncodedPayload, internal_batch_payloads::PreparedPayload,
     test_fixtures::input_schema,
 };
 
@@ -163,7 +162,7 @@ fn an_attempt_in_flight_when_the_limit_runs_out_never_fails_a_confirmed_row() {
                 vec![true, true, false, false],
                 "the confirmed rows are delivered and only the unanswered ones are given up"
             );
-            // The emitter's message-error policy fails every unresolved row once.
+            // The emitter, which writes no error arm, fails every unresolved row once.
             for (acks, resolved) in batch.relay_batch().acks.iter().zip(resolved) {
                 if !resolved {
                     acks.no_ack(given_up.message.clone());

@@ -1,14 +1,14 @@
-//! The Kafka ingestor's reads that the host cancels, against librdkafka's in-process mock cluster.
+//! Kafka ingestor reads and their failures against librdkafka's in-process mock cluster.
 //!
 //! A read the host has already cancelled takes only the records its consumer holds and then ends,
 //! so a test repeats such reads until the consumer has fetched what the broker stores.
 
 use std::{num::NonZeroUsize, time::Duration};
 
-use error_stack::Report;
+use error_stack::{FrameKind, Report};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, IngestorBatch, IngestorBatchRequest, IngestorConnector,
+    BrokerIngestorConnector, IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError,
     IngestorMessage, IngestorReadCancellation, IngestorResume, RetainedIngestMetadata,
     RetainedIngestMetadataValue as Value,
 };
@@ -17,18 +17,187 @@ use nervix_models::{ClientConfigEntry, IngestorMetadataType, Timestamp};
 use nervix_primitives::time::{Instant, sleep, timeout};
 use rdkafka::{
     config::ClientConfig,
+    error::{KafkaError, RDKafkaErrorCode},
     producer::{FutureProducer, FutureRecord},
+    types::{RDKafkaApiKey, RDKafkaRespErr},
 };
 
 use super::{
-    KafkaGroupCommit, KafkaTopicIngestorError,
+    DomainOffsetPosition, KafkaGroupCommit, KafkaTopicIngestorError,
     commit_tests::{
         READ_DEADLINE, cluster, host_on, plan, publish, read_positions, subscribed_ingestor,
     },
+    earliest_message_offsets,
 };
 
 /// How long a test lets the consumer fetch before it reads again.
 const FETCH_INTERVAL: Duration = Duration::from_millis(10);
+
+#[nervix_primitives::test]
+async fn a_failed_first_fetch_keeps_the_kafka_receive_context_and_driver_error() {
+    let broker = cluster();
+    publish(&broker).await;
+    broker.request_errors(
+        RDKafkaApiKey::Fetch,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE],
+    );
+    let host = host_on(&Executor::default());
+    let mut ingestor =
+        subscribed_ingestor(&broker, &host, KafkaGroupCommit::EachAcknowledgedBatch).await;
+    let request = IngestorBatchRequest {
+        max_messages: NonZeroUsize::MIN,
+        batch_timeout: None,
+    };
+    let cancellation = IngestorReadCancellation::new();
+    let result = timeout(
+        READ_DEADLINE,
+        ingestor.next_batch(&host, request, &cancellation),
+    )
+    .await
+    .assured("the group joins and receives the broker's fetch error");
+    let Err(report) = result else {
+        panic!("a failed fetch before any record must fail the read");
+    };
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Read { connector: "kafka" }
+    );
+    assert_eq!(
+        report.downcast_ref::<KafkaError>(),
+        Some(&KafkaError::MessageConsumption(
+            RDKafkaErrorCode::MessageSizeTooLarge
+        ))
+    );
+    let operation = report
+        .downcast_ref::<KafkaTopicIngestorError>()
+        .assured("the driver error names the Kafka operation that failed");
+    assert!(matches!(operation, KafkaTopicIngestorError::Receive { topic } if topic == "orders"));
+}
+
+#[nervix_primitives::test]
+async fn a_failed_fetch_after_one_record_returns_the_record_then_reports_the_driver_error() {
+    let broker = cluster();
+    // Separate publishes give the mock broker two record batches. The second fetch still has
+    // unread data, so librdkafka passes on its error instead of treating it as end of partition.
+    publish(&broker).await;
+    publish(&broker).await;
+    broker.request_errors(
+        RDKafkaApiKey::Fetch,
+        &[
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR,
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE,
+        ],
+    );
+    let host = host_on(&Executor::default());
+    let mut ingestor =
+        subscribed_ingestor(&broker, &host, KafkaGroupCommit::EachAcknowledgedBatch).await;
+    let request = IngestorBatchRequest {
+        max_messages: NonZeroUsize::new(2).assured("gather at most two records"),
+        batch_timeout: Some(Duration::from_secs(2)),
+    };
+    let cancellation = IngestorReadCancellation::new();
+    let first = timeout(
+        READ_DEADLINE,
+        ingestor.next_batch(&host, request, &cancellation),
+    )
+    .await
+    .assured("the group joins and reads from the broker in time")
+    .assured("the gathered record is handed over before reporting the failure");
+    let IngestorBatch::Messages(messages) = first else {
+        panic!("the first read hands over the already gathered record");
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].position().offset, 1);
+    ingestor
+        .acknowledge(std::slice::from_ref(messages[0].position()))
+        .await
+        .assured("the broker commits the record already handed over");
+
+    let result = timeout(
+        Duration::from_secs(2),
+        ingestor.next_batch(&host, request, &cancellation),
+    )
+    .await
+    .assured("the next read surfaces the stored driver error without waiting for new records");
+    let Err(report) = result else {
+        panic!("the next read reports the broker's fetch failure");
+    };
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Read { connector: "kafka" }
+    );
+    assert_eq!(
+        report.downcast_ref::<KafkaError>(),
+        Some(&KafkaError::MessageConsumption(
+            RDKafkaErrorCode::MessageSizeTooLarge
+        ))
+    );
+    let positions = read_positions(&mut ingestor, &host).await;
+    assert_eq!(positions[0].offset, 2);
+}
+
+#[nervix_primitives::test]
+async fn an_unrepresentable_batch_deadline_keeps_the_first_record_and_reports_a_context() {
+    let broker = cluster();
+    publish(&broker).await;
+    let host = host_on(&Executor::default());
+    let mut ingestor =
+        subscribed_ingestor(&broker, &host, KafkaGroupCommit::EachAcknowledgedBatch).await;
+    let request = IngestorBatchRequest {
+        max_messages: NonZeroUsize::new(2).assured("gather at most two records"),
+        batch_timeout: Some(Duration::MAX),
+    };
+    let cancellation = IngestorReadCancellation::new();
+    let read = timeout(
+        READ_DEADLINE,
+        ingestor.next_batch(&host, request, &cancellation),
+    )
+    .await
+    .assured("the group joins and fetches the first record")
+    .assured("the first record is handed over even when the deadline does not fit");
+    let IngestorBatch::Messages(messages) = read else {
+        panic!("the first read hands over its record");
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].position().offset, 1);
+
+    let result = timeout(
+        READ_DEADLINE,
+        ingestor.next_batch(&host, request, &cancellation),
+    )
+    .await
+    .assured("the next read surfaces the deadline error without needing another record");
+    let Err(report) = result else {
+        panic!("the next read reports the deadline that did not fit");
+    };
+    assert_eq!(
+        report.current_context(),
+        &IngestorError::Read { connector: "kafka" }
+    );
+    assert!(report.frames().any(|frame| {
+        matches!(frame.kind(), FrameKind::Context(_))
+            && matches!(
+                frame.downcast_ref::<KafkaTopicIngestorError>(),
+                Some(KafkaTopicIngestorError::BatchDeadline)
+            )
+    }));
+}
+
+#[test]
+fn a_rejected_position_without_a_previous_offset_reports_underflow() {
+    let positions = [DomainOffsetPosition {
+        topic: "orders".to_string(),
+        partition: 3,
+        offset: i64::MIN,
+    }];
+    let Err(report) = earliest_message_offsets(&positions) else {
+        panic!("the smallest signed offset has no previous offset");
+    };
+    assert!(matches!(
+        report.current_context(),
+        KafkaTopicIngestorError::OffsetUnderflow { topic, partition: 3 } if topic == "orders"
+    ));
+}
 
 #[nervix_primitives::test]
 async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() {
@@ -44,7 +213,7 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
     }
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = super::KafkaTopicIngestor::open(&plan, &host, 0)
+    let mut ingestor = super::KafkaTopicIngestor::open(plan, &host, 0)
         .await
         .assured("the limited consumer accepts its group configuration");
     let resumed = ingestor
@@ -59,7 +228,7 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
         .await
         .assured("the broker commits the first read");
 
-    let before_hold = executor.snapshot().connector_storage.completed;
+    let before_hold = executor.connector_blocking().completed;
     let held = ingestor
         .hold_maintenance()
         .assured("a limited group consumer services its membership during a hold");
@@ -67,7 +236,7 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
         .checked_add(READ_DEADLINE)
         .assured("the test's short hold fits the monotonic clock");
     let observe_hold = async {
-        while executor.snapshot().connector_storage.completed < before_hold + 2 {
+        while executor.connector_blocking().completed < before_hold + 2 {
             sleep(FETCH_INTERVAL).await;
         }
     };

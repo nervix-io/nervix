@@ -5,7 +5,7 @@
 //! - **Owns.** Deciding each branch's partition epoch from the schedule in force and the branch
 //!   declarations of the next one, the units a transition keeps scheduled for keys placed under
 //!   the previous count, and whether a branch is still in such a transition.
-//! - **Depends on.** Scheduled vocabulary, branch declarations and the active graph's nodes.
+//! - **Depends on.** Scheduled vocabulary, parametrizations and the active graph's nodes.
 //! - **Must not know.** Runtime tasks, how a key moves between units, how a transition is observed
 //!   or when it retires.
 
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nervix_models::{
     DomainSchedule, Model, ModelKind, ModelName, NodeRef, ParametrizerName,
     ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTopology,
-    ResolvedParametrizerPartitions, Unit,
+    ResolvedParametrizerPartitions, ScheduledDomain, Unit,
 };
 
 use crate::registry::graph::ActiveNode;
@@ -57,19 +57,20 @@ impl PartitionEpochs {
     /// entities keep state per key, begins a transition from its previous count; any other changed
     /// branch begins its next epoch settled, since none of its keys has state to move.
     pub(crate) fn decide(
-        existing: Option<&DomainSchedule>,
+        existing: Option<&ScheduledDomain>,
         declared: &BTreeMap<ParametrizerName, ResolvedParametrizerPartitions>,
         topology: &PartitionTopology,
         changed_sources: &BTreeSet<ParametrizerName>,
         keyed: &BTreeSet<ParametrizerName>,
     ) -> Self {
+        let models = existing.map(|existing| &existing.schedule);
         let mut epochs = BTreeMap::new();
         for (branch, partitions) in declared {
-            let recorded = match existing {
+            let recorded = match models {
                 Some(schedule) => schedule.partition_epochs.get(branch),
                 None => None,
             };
-            let in_force = match (recorded, existing) {
+            let in_force = match (recorded, models) {
                 (Some(epoch), _) => Some(epoch.partitions),
                 (None, Some(schedule)) => scheduled_branch_partitions(schedule, branch),
                 (None, None) => None,
@@ -86,7 +87,7 @@ impl PartitionEpochs {
                     Some(count)
                         if count == *partitions
                             && !changed_sources.contains(branch)
-                            && existing.is_none_or(|schedule| {
+                            && models.is_none_or(|schedule| {
                                 schedule.partition_topology.parametrizers.get(branch)
                                     == topology.parametrizers.get(branch)
                             }) =>
@@ -112,10 +113,14 @@ impl PartitionEpochs {
             }
             let mut units = epoch.holding_units().into_iter().collect::<BTreeSet<_>>();
             if let Some(existing) = existing {
-                for node in existing.nodes.values() {
-                    if node.keeps_state_per_key() && node.partition_parametrizer() == Some(branch) {
+                for placed in existing.nodes() {
+                    if placed.node.keeps_state_per_key()
+                        && placed.node.partition_parametrizer() == Some(branch)
+                    {
                         units.extend(
-                            node.units
+                            placed
+                                .placement
+                                .units
                                 .keys()
                                 .copied()
                                 .filter(|unit| !epoch.partitions.schedules(*unit)),
@@ -187,8 +192,8 @@ mod tests {
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        CreateParametrizer, DomainName, ParametrizerPartitionEpoch, PartitionEpochNumber,
-        PartitionTransition, ScheduledNode, SchemaFingerprint,
+        CreateParametrizer, DomainName, NodeSchedule, ParametrizerPartitionEpoch,
+        PartitionEpochNumber, PartitionTransition, SchemaFingerprint,
     };
 
     use super::*;
@@ -203,7 +208,7 @@ mod tests {
         ParametrizerName::parse(name).assured("test branch names are valid")
     }
 
-    fn schedule_declaring(name: &str, count: u16) -> DomainSchedule {
+    fn schedule_declaring(name: &str, count: u16) -> ScheduledDomain {
         let declaration = CreateParametrizer {
             labels: Default::default(),
             name: parametrizer(name),
@@ -215,11 +220,11 @@ mod tests {
             ),
             eviction: None,
         };
-        let node = ScheduledNode::new(
+        let node = NodeSchedule::new(
             Model::Parametrizer(declaration),
             SchemaFingerprint::from_digest([0; 32]),
         );
-        DomainSchedule::new(
+        ScheduledDomain::new(
             DomainName::parse("payments").assured("test domain names are valid"),
             [node],
             Vec::new(),
@@ -362,7 +367,7 @@ mod tests {
     #[test]
     fn a_recorded_epoch_advances_from_its_number_and_keeps_a_settled_epoch_unchanged() {
         let mut existing = schedule_declaring("by_tenant", 8);
-        existing.partition_epochs.insert(
+        existing.schedule.partition_epochs.insert(
             parametrizer("by_tenant"),
             ParametrizerPartitionEpoch {
                 number: PartitionEpochNumber::FIRST.next(),
@@ -379,7 +384,10 @@ mod tests {
         );
         assert_eq!(
             kept.epochs.get(&parametrizer("by_tenant")),
-            existing.partition_epochs.get(&parametrizer("by_tenant"))
+            existing
+                .schedule
+                .partition_epochs
+                .get(&parametrizer("by_tenant"))
         );
         let advanced = PartitionEpochs::decide(
             Some(&existing),
@@ -404,7 +412,7 @@ mod tests {
     #[test]
     fn an_unchanged_count_keeps_a_transition_in_force_until_it_retires() {
         let mut existing = schedule_declaring("by_tenant", 8);
-        existing.partition_epochs.insert(
+        existing.schedule.partition_epochs.insert(
             parametrizer("by_tenant"),
             ParametrizerPartitionEpoch::changed(None, partitions(4), partitions(8)),
         );
@@ -417,7 +425,10 @@ mod tests {
         );
         assert_eq!(
             kept.epochs.get(&parametrizer("by_tenant")),
-            existing.partition_epochs.get(&parametrizer("by_tenant"))
+            existing
+                .schedule
+                .partition_epochs
+                .get(&parametrizer("by_tenant"))
         );
     }
 }

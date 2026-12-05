@@ -45,7 +45,7 @@ async fn a_dropped_ingestor_destroys_its_joined_consumer_on_a_connector_worker()
     publish(&broker).await;
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     ingestor
@@ -60,14 +60,14 @@ async fn a_dropped_ingestor_destroys_its_joined_consumer_on_a_connector_worker()
     broker
         .broker_round_trip_time(1, HELD_ROUND_TRIP)
         .assured("the test broker can hold its replies");
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(ingestor);
 
     connector_workers_reach(
         &executor,
         "the dropped consumer's destruction waits for its LeaveGroup answer on a connector worker",
-        |workers| workers.admitted == before.admitted + 1 && workers.running == 1,
+        |workers| workers.submitted == before.submitted + 1 && workers.active == 1,
     )
     .await;
     broker
@@ -76,7 +76,7 @@ async fn a_dropped_ingestor_destroys_its_joined_consumer_on_a_connector_worker()
     connector_workers_reach(
         &executor,
         "the destruction ends once its LeaveGroup request times out",
-        |workers| workers.completed == before.completed + 1 && workers.running == 0,
+        |workers| workers.completed == before.completed + 1 && workers.active == 0,
     )
     .await;
 }
@@ -101,7 +101,7 @@ async fn a_dropped_partition_inspector_destroys_its_consumer_on_a_connector_work
         .partitions("orders")
         .await
         .assured("the mock broker serves the test topic's metadata");
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(inspector);
 
@@ -109,7 +109,7 @@ async fn a_dropped_partition_inspector_destroys_its_consumer_on_a_connector_work
         &executor,
         "the dropped inspector's consumer is destroyed by a connector job",
         |workers| {
-            workers.admitted == before.admitted + 1 && workers.completed == before.completed + 1
+            workers.submitted == before.submitted + 1 && workers.completed == before.completed + 1
         },
     )
     .await;
@@ -122,11 +122,11 @@ async fn a_destruction_waits_for_the_busy_connector_worker() {
     let broker = cluster();
     let executor = single_connector_worker();
     let host = host_on(&executor);
-    let ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     let full = BusyConnectorWorker::fill(&executor).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(ingestor);
     full.release().await;
@@ -135,7 +135,7 @@ async fn a_destruction_waits_for_the_busy_connector_worker() {
         &executor,
         "the consumer is destroyed by a connector job once the worker frees",
         |workers| {
-            workers.admitted == before.admitted + 1 && workers.completed == before.completed + 3
+            workers.submitted == before.submitted + 1 && workers.completed == before.completed + 3
         },
     )
     .await;
@@ -150,11 +150,11 @@ async fn a_commit_waiting_for_a_place_after_its_ingestor_was_dropped_runs_and_th
     let broker = cluster();
     let executor = single_connector_worker();
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     let full = BusyConnectorWorker::fill(&executor).await;
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
     let request = GroupCommitRequest::positions(&[DomainOffsetPosition {
         topic: "orders".to_string(),
         partition: 0,
@@ -181,7 +181,7 @@ async fn a_commit_waiting_for_a_place_after_its_ingestor_was_dropped_runs_and_th
         "the commit's job runs once a place frees, and the consumer it held last is destroyed by \
          a connector job",
         |workers| {
-            workers.admitted == before.admitted + 2 && workers.completed == before.completed + 4
+            workers.submitted == before.submitted + 2 && workers.completed == before.completed + 4
         },
     )
     .await;
@@ -196,7 +196,7 @@ async fn a_commit_answered_after_its_ingestor_was_dropped_keeps_the_consumer_unt
     publish(&broker).await;
     let executor = Executor::default();
     let host = host_on(&executor);
-    let mut ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let mut ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
     ingestor
@@ -207,7 +207,7 @@ async fn a_commit_answered_after_its_ingestor_was_dropped_keeps_the_consumer_unt
     broker
         .broker_round_trip_time(1, HELD_ROUND_TRIP)
         .assured("the test broker can hold its replies");
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
     let request = GroupCommitRequest::positions(&positions)
         .assured("the delivered record has a valid next offset");
     let mut commit = Box::pin(ingestor.commits.commit(
@@ -221,7 +221,7 @@ async fn a_commit_answered_after_its_ingestor_was_dropped_keeps_the_consumer_unt
     connector_workers_reach(
         &executor,
         "the held commit runs on a connector worker",
-        |workers| workers.admitted == before.admitted + 1 && workers.running == 1,
+        |workers| workers.submitted == before.submitted + 1 && workers.active == 1,
     )
     .await;
     drop(commit);
@@ -243,9 +243,9 @@ async fn a_commit_answered_after_its_ingestor_was_dropped_keeps_the_consumer_unt
         &executor,
         "the consumer is destroyed by a connector job once its late commit ends",
         |workers| {
-            workers.admitted == before.admitted + 2
+            workers.submitted == before.submitted + 2
                 && workers.completed == before.completed + 2
-                && workers.running == 0
+                && workers.active == 0
         },
     )
     .await;
@@ -258,10 +258,10 @@ async fn a_control_job_that_outlives_its_ingestor_destroys_the_consumer_on_a_con
     let broker = cluster();
     let executor = Executor::default();
     let host = host_on(&executor);
-    let ingestor = KafkaTopicIngestor::open(&group_plan(&broker), &host, 0)
+    let ingestor = KafkaTopicIngestor::open(group_plan(&broker), &host, 0)
         .await
         .assured("the ingestor accepts its group and broker configuration");
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
     let (started, has_started) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
     let mut running = Box::pin(ingestor.control.run(&ingestor.consumer, move |_, _| {
@@ -289,7 +289,7 @@ async fn a_control_job_that_outlives_its_ingestor_destroys_the_consumer_on_a_con
         &executor,
         "the consumer the outliving control job held last is destroyed by a connector job",
         |workers| {
-            workers.admitted == before.admitted + 2 && workers.completed == before.completed + 2
+            workers.submitted == before.submitted + 2 && workers.completed == before.completed + 2
         },
     )
     .await;
@@ -309,7 +309,7 @@ async fn a_consumer_holds_the_charge_of_its_retirement_from_its_creation() {
 
     let plan = group_plan(&broker);
     let host = host_on(&executor);
-    let mut opening = Box::pin(KafkaTopicIngestor::open(&plan, &host, 0));
+    let mut opening = Box::pin(KafkaTopicIngestor::open(plan, &host, 0));
     let first_poll = poll_fn(|context| Poll::Ready(opening.as_mut().poll(context))).await;
     assert!(
         first_poll.is_pending(),
@@ -322,7 +322,7 @@ async fn a_consumer_holds_the_charge_of_its_retirement_from_its_creation() {
     let charge = u64::try_from(std::mem::size_of::<KafkaConsumer>())
         .assured("a consumer handle's size fits in u64");
     assert_eq!(executor.snapshot().commands_memory.reserved_bytes, charge);
-    let before = executor.snapshot().connector_storage;
+    let before = executor.connector_blocking();
 
     drop(ingestor);
 

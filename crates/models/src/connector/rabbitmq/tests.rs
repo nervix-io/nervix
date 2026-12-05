@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
     ClientPooling, EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError,
-    RuntimeCapability,
+    IngestorEntityKind, RuntimeCapability, ZeroMqIngestorEntity,
 };
 
 #[rstest]
@@ -168,7 +168,7 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
         declaration.acknowledgement_confirmation,
         AcknowledgementConfirmation::Written
     );
-    assert!(!declaration.executes_on_every_cluster_node);
+    assert!(!declaration.host.execution.is_every_node());
     assert_eq!(declaration.options, &[OptionDeclaration::INSTANCES]);
     let mut metadata = Vec::new();
     for field in declaration.metadata.fields() {
@@ -324,6 +324,51 @@ fn assert_emitter_buffers(bounds: DeclaredBounds) {
             overflow: BufferOverflow::Backpressure,
         }
     );
+}
+
+/// The answers the broker gives both sides mean the same there, and only an emitter has records the
+/// broker can refuse.
+#[test]
+fn each_entity_declares_what_the_brokers_answers_mean_to_it() {
+    let outcome = |answer, outcome| ExternalOutcomeDeclaration { answer, outcome };
+    let refused_access = outcome(
+        ExternalResponseCode::Number(403),
+        ConnectorOutcome::Misconfiguration,
+    );
+    let not_found = outcome(
+        ExternalResponseCode::Number(404),
+        ConnectorOutcome::Misconfiguration,
+    );
+    for declaration in [
+        RabbitMqQueueEmitter::CAPABILITIES,
+        RabbitMqExchangeEmitter::CAPABILITIES,
+    ] {
+        assert_eq!(declaration.external_code, Some(RABBITMQ_REPLY_CODES));
+    }
+    assert_eq!(
+        RABBITMQ_REPLY_CODES.outcomes,
+        &[
+            outcome(
+                ExternalResponseCode::Number(311),
+                ConnectorOutcome::RecordRejection,
+            ),
+            outcome(
+                ExternalResponseCode::Number(312),
+                ConnectorOutcome::RecordRejection,
+            ),
+            refused_access,
+            not_found,
+            outcome(
+                ExternalResponseCode::Text("PRECONDITION_FAILED - message size"),
+                ConnectorOutcome::RecordRejection,
+            ),
+        ]
+    );
+
+    let queue = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
+    assert_eq!(queue.external_outcomes(), &[refused_access, not_found]);
+    let undeclared = IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull);
+    assert!(undeclared.external_outcomes().is_empty());
 }
 
 #[test]

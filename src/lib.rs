@@ -67,7 +67,6 @@ pub mod licensing;
 pub mod memory_pressure;
 pub mod metrics;
 pub(crate) mod registry;
-mod std_collection_memory;
 pub mod resource;
 pub(crate) mod resource_interconnect;
 pub mod runtime;
@@ -76,6 +75,7 @@ pub mod runtime_schema;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_selection_tests;
 mod state_inspection_cursor;
+mod std_collection_memory;
 #[doc(hidden)]
 pub mod subscription_row;
 pub(crate) mod task_shutdown;
@@ -83,9 +83,10 @@ pub(crate) mod task_shutdown;
 #[cfg(feature = "testing")]
 pub use fault_injection::{
     BackupCutBoundary, DomainResumeBoundary, FaultInjection, ForeignExecutionObservation,
-    ModelPublicationRefusalKind, ObservedOwnershipHandoffReconciliations, RelayCapabilityRefusal,
-    RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
-    WasmCheckpointWindow, WasmStatePageOverflow, WasmStateResetRequestError,
+    ModelPublicationRefusalKind, ObservedOwnershipHandoffReconciliations,
+    OwnershipHandoffReleaseEvent, RelayCapabilityRefusal, RestoreStagingKind,
+    StandaloneTransactionBoundary, StartPlacementBoundary, WasmCheckpointWindow,
+    WasmStatePageFault, WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;
@@ -137,13 +138,9 @@ impl ConfiguredFaultInjection {
         false
     }
 
-    pub(crate) const fn overflows_wasm_state_page_reply(
-        &self,
-        _domain: &nervix_models::DomainName,
-        _processor: &nervix_models::ModelName,
-        _page: &nervix_models::WasmUnitStatePage,
-    ) -> bool {
-        false
+    /// A node built without the test harness always has the product's largest membership.
+    pub(crate) const fn lowered_membership(&self) -> Option<usize> {
+        None
     }
 }
 

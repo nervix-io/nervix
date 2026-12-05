@@ -3,15 +3,19 @@
 //!
 //! Layer: vocabulary.
 //! - **Owns.** The kinds of work a dropped entity can hold when it is destroyed, one node's count of
-//!   one kind for one entity, and the words a statement's answer names each kind with.
-//! - **Depends on.** Model kinds and names, and serialization.
+//!   one kind for one entity, the report of what a change's nodes discarded for every entity it
+//!   dropped, and the words a statement's answer names each kind with.
+//! - **Depends on.** Model kinds and names, node references and names, and serialization.
 //! - **Must not know.** How a node tears an entity down, how its report travels, or how an answer
 //!   is assembled.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
-use crate::{ModelKind, ModelName};
+use crate::{ClusterNodeName, ModelKind, ModelName, NodeRef};
 
 /// What a dropped entity held when its node destroyed it, by kind. The entity's share of every
 /// message of each kind is released as done: a source whose message the other consumers delivered
@@ -25,11 +29,14 @@ use crate::{ModelKind, ModelName};
     PartialOrd,
     Ord,
     Hash,
+    Serialize,
+    Deserialize,
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
     IntoStaticStr,
 )]
+#[rkyv(derive(PartialEq, Eq, PartialOrd, Ord))]
 #[strum(serialize_all = "snake_case")]
 pub enum DiscardedWorkKind {
     /// Records an emitter had not delivered: buffered, waiting for a retry, staged for a commit,
@@ -83,11 +90,85 @@ pub struct DiscardedWork {
     pub items: u64,
 }
 
+/// What the nodes discarded for the entities one change dropped, as the change's answer reports
+/// it: every dropped entity that runs on nodes, whatever was discarded for it, and the nodes whose
+/// discards are not known.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct DropReport {
+    /// Each dropped entity with the work discarded for it, by kind, summed over the nodes that
+    /// reported. A kind nothing was discarded of is absent.
+    #[rkyv(with = rkyv::with::AsVec)]
+    pub entities: BTreeMap<NodeRef, BTreeMap<DiscardedWorkKind, u64>>,
+    /// The nodes that did not report: they left, did not answer in time, or restarted after
+    /// applying the change.
+    pub unreported: BTreeSet<ClusterNodeName>,
+}
+
+impl DropReport {
+    /// The report of a change that dropped `dropped`, before any node reported.
+    pub fn of(dropped: impl IntoIterator<Item = NodeRef>) -> Self {
+        Self {
+            entities: dropped
+                .into_iter()
+                .map(|entity| (entity, BTreeMap::new()))
+                .collect(),
+            unreported: BTreeSet::new(),
+        }
+    }
+
+    /// Adds work one node discarded. Work of an entity this change did not drop belongs to another
+    /// change's report.
+    pub fn add(&mut self, work: DiscardedWork) {
+        let entity = NodeRef::new(work.entity_kind, work.entity);
+        let Some(discarded) = self.entities.get_mut(&entity) else {
+            return;
+        };
+        add_items(discarded, work.kind, work.items);
+    }
+
+    /// Adds everything `other` reports: its entities with what was discarded for them, and the
+    /// nodes that did not report them.
+    pub fn merge(&mut self, other: &Self) {
+        for (entity, discarded) in &other.entities {
+            let merged = self.entities.entry(entity.clone()).or_default();
+            for (kind, items) in discarded {
+                add_items(merged, *kind, *items);
+            }
+        }
+        self.unreported.extend(other.unreported.iter().cloned());
+    }
+}
+
+/// Counts `items` more of `kind`.
+pub(crate) fn add_items<Kind: Ord>(counts: &mut BTreeMap<Kind, u64>, kind: Kind, items: u64) {
+    let total = counts.entry(kind).or_default();
+    *total = nervix_primitives::expect_lint!(
+        nervix::clamped_arithmetic,
+        "an operator reads the sum of the counts a report collects, and a sum past u64::MAX reads \
+         as the most the answer can say",
+        total.saturating_add(items)
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use super::DiscardedWorkKind;
+    use meticulous::ResultExt as _;
+
+    use super::{DiscardedWork, DiscardedWorkKind, DropReport};
+    use crate::{ClusterNodeName, ModelKind, ModelName, NodeRef};
 
     const KINDS: [DiscardedWorkKind; 8] = [
         DiscardedWorkKind::UndeliveredRecords,
@@ -119,6 +200,98 @@ mod tests {
         assert_eq!(
             DiscardedWorkKind::WindowRows.describe(),
             "rows resting in a window"
+        );
+    }
+
+    fn named(name: &str) -> ModelName {
+        ModelName::parse(name).assured("the test entity name is valid")
+    }
+
+    fn node(name: &str) -> ClusterNodeName {
+        ClusterNodeName::parse(name).assured("the test node name is valid")
+    }
+
+    fn discarded(entity: &str, kind: DiscardedWorkKind, items: u64) -> DiscardedWork {
+        DiscardedWork {
+            entity_kind: ModelKind::Emitter,
+            entity: named(entity),
+            kind,
+            items,
+        }
+    }
+
+    #[test]
+    fn a_report_lists_every_dropped_entity_and_sums_each_kind_over_the_nodes() {
+        let published = NodeRef::new(ModelKind::Emitter, named("published"));
+        let archived = NodeRef::new(ModelKind::Emitter, named("archived"));
+        let mut report = DropReport::of([published.clone(), archived.clone(), published.clone()]);
+        report.add(discarded(
+            "published",
+            DiscardedWorkKind::UndeliveredRecords,
+            2,
+        ));
+        report.add(discarded(
+            "published",
+            DiscardedWorkKind::UndeliveredRecords,
+            3,
+        ));
+        report.add(discarded("published", DiscardedWorkKind::RelayMessages, 1));
+        // Another change of the domain dropped this one, so its work is not this report's.
+        report.add(discarded("other", DiscardedWorkKind::HeldRows, 7));
+        report.add(discarded("archived", DiscardedWorkKind::HeldRows, u64::MAX));
+        report.add(discarded("archived", DiscardedWorkKind::HeldRows, 1));
+        report.unreported.insert(node("node-3"));
+
+        assert_eq!(
+            report,
+            DropReport {
+                entities: BTreeMap::from([
+                    (
+                        published,
+                        BTreeMap::from([
+                            (DiscardedWorkKind::UndeliveredRecords, 5),
+                            (DiscardedWorkKind::RelayMessages, 1),
+                        ]),
+                    ),
+                    (
+                        archived,
+                        BTreeMap::from([(DiscardedWorkKind::HeldRows, u64::MAX)]),
+                    ),
+                ]),
+                unreported: BTreeSet::from([node("node-3")]),
+            }
+        );
+    }
+
+    #[test]
+    fn merged_reports_list_every_entity_kind_and_unreported_node_of_both() {
+        let published = NodeRef::new(ModelKind::Emitter, named("published"));
+        let archived = NodeRef::new(ModelKind::Emitter, named("archived"));
+        let mut first = DropReport::of([published.clone()]);
+        first.add(discarded("published", DiscardedWorkKind::HeldRows, 2));
+        first.unreported.insert(node("node-2"));
+        let mut second = DropReport::of([published.clone(), archived.clone()]);
+        second.add(discarded("published", DiscardedWorkKind::HeldRows, 3));
+        second.add(discarded("archived", DiscardedWorkKind::RelayMessages, 1));
+        second.unreported.insert(node("node-3"));
+
+        first.merge(&second);
+
+        assert_eq!(
+            first,
+            DropReport {
+                entities: BTreeMap::from([
+                    (
+                        published,
+                        BTreeMap::from([(DiscardedWorkKind::HeldRows, 5)]),
+                    ),
+                    (
+                        archived,
+                        BTreeMap::from([(DiscardedWorkKind::RelayMessages, 1)]),
+                    ),
+                ]),
+                unreported: BTreeSet::from([node("node-2"), node("node-3")]),
+            }
         );
     }
 }

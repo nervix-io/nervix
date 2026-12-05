@@ -39,7 +39,7 @@ fn tenant(name: &str) -> Option<BranchKey> {
             FieldName::parse("tenant").assured("the check uses a valid field name"),
             RuntimeValue::String(name.to_string()),
         )])
-        .assured("one field forms a concrete branch key"),
+        .assured("one field forms a branch key"),
     )
 }
 

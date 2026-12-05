@@ -65,8 +65,8 @@ Feature: LOOKUP_HASH_MAP filter-map function
         FROM WIRE SCHEMA title_lookup_wire
         TO SCHEMA title_lookup;
 
-      CREATE RELAY incoming_logs SCHEMA notification_in UNBRANCHED;
-      CREATE RELAY enriched_logs SCHEMA notification_out UNBRANCHED;
+      CREATE RELAY incoming_logs SCHEMA notification_in UNPARAMETRIZED;
+      CREATE RELAY enriched_logs SCHEMA notification_out UNPARAMETRIZED;
 
       CREATE HASH MAP titles_by_normalized
         KEY normalized_title
@@ -85,9 +85,8 @@ Feature: LOOKUP_HASH_MAP filter-map function
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_logs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE DEDUPLICATOR enrich_titles
@@ -95,15 +94,14 @@ Feature: LOOKUP_HASH_MAP filter-map function
         FILTER WHERE input.active
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO enriched_logs
           INHERIT ALL EXCEPT title, legacy
           SET title_key = lower(input.title),
               city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "region_name")
           WHERE NOT is_null(LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"))
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION enriched_logs_subscription TO enriched_logs;
 
@@ -207,8 +205,8 @@ Feature: LOOKUP_HASH_MAP filter-map function
         FROM WIRE SCHEMA title_lookup_wire
         TO SCHEMA title_lookup;
 
-      CREATE RELAY incoming_logs SCHEMA notification_in UNBRANCHED;
-      CREATE RELAY enriched_logs SCHEMA notification_out UNBRANCHED;
+      CREATE RELAY incoming_logs SCHEMA notification_in UNPARAMETRIZED;
+      CREATE RELAY enriched_logs SCHEMA notification_out UNPARAMETRIZED;
 
       CREATE HASH MAP titles_by_normalized
         KEY normalized_title
@@ -222,13 +220,12 @@ Feature: LOOKUP_HASH_MAP filter-map function
         FROM incoming_logs
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO enriched_logs
           INHERIT ALL EXCEPT title
           SET title_key = lower(input.title),
               city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "missing_city")
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -254,8 +251,8 @@ Feature: LOOKUP_HASH_MAP filter-map function
         city STRING OPTIONAL
       );
 
-      CREATE RELAY incoming_logs SCHEMA notification_in UNBRANCHED;
-      CREATE RELAY enriched_logs SCHEMA notification_out UNBRANCHED;
+      CREATE RELAY incoming_logs SCHEMA notification_in UNPARAMETRIZED;
+      CREATE RELAY enriched_logs SCHEMA notification_out UNPARAMETRIZED;
       """
     When these Plexus commands fail with "model 'enrich_titles' in domain '{{domain}}' is invalid: LOOKUP_HASH_MAP argument <argument> must be a string literal"
       """
@@ -263,13 +260,12 @@ Feature: LOOKUP_HASH_MAP filter-map function
         FROM incoming_logs
         DEDUPLICATE ON input.id
         MAX TIME 10m
-        UNBRANCHED
+        UNPARAMETRIZED
         TO enriched_logs
           INHERIT ALL EXCEPT title
           SET title_key = lower(input.title),
               city = <lookup>
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -341,10 +337,10 @@ Feature: LOOKUP_HASH_MAP filter-map function
         FROM WIRE SCHEMA title_lookup_wire
         TO SCHEMA title_lookup;
 
-      CREATE RELAY incoming_logs SCHEMA notification_in UNBRANCHED;
-      CREATE RELAY primary_logs SCHEMA notification_out UNBRANCHED;
-      CREATE RELAY mirrored_logs SCHEMA notification_out UNBRANCHED;
-      CREATE RELAY alternate_logs SCHEMA notification_out UNBRANCHED;
+      CREATE RELAY incoming_logs SCHEMA notification_in UNPARAMETRIZED;
+      CREATE RELAY primary_logs SCHEMA notification_out UNPARAMETRIZED;
+      CREATE RELAY mirrored_logs SCHEMA notification_out UNPARAMETRIZED;
+      CREATE RELAY alternate_logs SCHEMA notification_out UNPARAMETRIZED;
 
       CREATE HASH MAP titles_by_normalized
         KEY normalized_title
@@ -363,32 +359,28 @@ Feature: LOOKUP_HASH_MAP filter-map function
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_logs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION fan_out_lookups
         FROM incoming_logs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO primary_logs
           INHERIT ALL EXCEPT title, alternate
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "region_name")
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO mirrored_logs
           INHERIT ALL EXCEPT title, alternate
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.title), "region_name")
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO alternate_logs
           INHERIT ALL EXCEPT title, alternate
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.alternate), "city_name"),
               region = LOOKUP_HASH_MAP("titles_by_normalized", lower(input.alternate), "region_name")
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION primary_subscription TO primary_logs;
       CREATE SUBSCRIPTION mirrored_subscription TO mirrored_logs;
@@ -483,8 +475,8 @@ Feature: LOOKUP_HASH_MAP filter-map function
         FROM WIRE SCHEMA title_lookup_wire
         TO SCHEMA title_lookup;
 
-      CREATE RELAY incoming_logs SCHEMA notification_in UNBRANCHED;
-      CREATE RELAY enriched_logs SCHEMA notification_out UNBRANCHED;
+      CREATE RELAY incoming_logs SCHEMA notification_in UNPARAMETRIZED;
+      CREATE RELAY enriched_logs SCHEMA notification_out UNPARAMETRIZED;
 
       CREATE HASH MAP titles_by_normalized
         KEY normalized_title
@@ -503,19 +495,17 @@ Feature: LOOKUP_HASH_MAP filter-map function
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming_logs
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE JUNCTION enrich_titles
         FROM incoming_logs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO enriched_logs
           INHERIT ALL EXCEPT title, width
           SET city = LOOKUP_HASH_MAP("titles_by_normalized", lower(left(input.title, 8 / input.width)), "city_name")
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION enriched_logs_subscription TO enriched_logs;
 

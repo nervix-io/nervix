@@ -88,8 +88,8 @@ const HASH_GROUP_WIDTH: usize = 16;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "std's hash table gives every table of fewer than fifteen entries at most sixteen \
-                  buckets"
+        reason = "std's hash table gives every table of fewer than fifteen entries at most \
+                  sixteen buckets"
     )
 )]
 const HASH_SMALL_TABLE_BUCKETS: usize = 16;
@@ -141,7 +141,9 @@ fn btree_leaf_bytes<K, V>() -> Option<usize> {
         .checked_add(size_of::<V>())?
         .checked_mul(BTREE_NODE_ENTRIES)?;
     let unaligned = BTREE_LEAF_HEADER_BYTES.checked_add(entries)?;
-    let align = align_of::<usize>().max(align_of::<K>()).max(align_of::<V>());
+    let align = align_of::<usize>()
+        .max(align_of::<K>())
+        .max(align_of::<V>());
     unaligned.checked_next_multiple_of(align)
 }
 

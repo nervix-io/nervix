@@ -21,13 +21,13 @@ use std::fmt;
 
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
-use nervix_jaq::{CompiledJaqProgram, JaqFormatError, JaqInput, JaqProgramError};
+use nervix_jaq::{CompiledJaqProgram, JaqInput, JaqProgramError};
 use serde_json::Value as JsonValue;
 use tracing::trace;
 
 use super::{
-    CodecContractError, CodecError, CompiledCodec, CompiledJaqNativeCodec, CompiledWireSchema,
-    RuntimeRecordBatchBuilder, decode_json_value, decode_protobuf_payload, finish_decoded_row,
+    CodecContractError, CodecError, CompiledCodec, CompiledWireSchema, RuntimeRecordBatchBuilder,
+    decode_json_value, decode_protobuf_payload, finish_decoded_row,
 };
 
 /// Where in a payload an unfolding failure occurred. Both ordinals are zero-based.
@@ -107,10 +107,8 @@ impl UnfoldedPayload {
                 let value = match JsonValue::try_from(output) {
                     Ok(value) => value,
                     Err(error) => {
-                        let cause = Report::new(CodecError::JaqTransform {
+                        let cause = error.change_context(CodecError::JaqTransform {
                             codec: codec.name.as_str().to_string(),
-                            reason: error.to_string(),
-                            report: error,
                         });
                         return Err(CodecError::at(
                             cause,
@@ -189,8 +187,11 @@ impl CompiledCodec {
                     );
                 };
                 let values = native.format.read_values(&payload);
-                let inputs =
-                    values.map(|value| value.map_err(|error| native.read_failure(self, error)));
+                let inputs = values.map(|value| {
+                    value.change_context_lazy(|| CodecError::JaqNativeDecode {
+                        codec: self.name.as_str().to_string(),
+                    })
+                });
                 UnfoldedPayload::unfold(self, program, inputs, limit)
             }
             CompiledWireSchema::Protobuf(protobuf) => {
@@ -223,12 +224,8 @@ impl CompiledCodec {
                 codec: self.name.as_str().to_string(),
             }
         })?;
-        JaqInput::try_from(value).map_err(|error| {
-            Report::new(CodecError::ProtobufJaqInput {
-                codec: self.name.as_str().to_string(),
-                reason: error.to_string(),
-                report: error,
-            })
+        JaqInput::try_from(value).change_context_lazy(|| CodecError::ProtobufJaqInput {
+            codec: self.name.as_str().to_string(),
         })
     }
 
@@ -253,21 +250,6 @@ impl CompiledCodec {
             report: error,
         });
         CodecError::at(cause, UnfoldPosition::Input { input })
-    }
-}
-
-impl CompiledJaqNativeCodec {
-    fn read_failure(
-        &self,
-        codec: &CompiledCodec,
-        error: error_stack::Report<JaqFormatError>,
-    ) -> Report<CodecError> {
-        Report::new(CodecError::JaqNativeDecode {
-            codec: codec.name.as_str().to_string(),
-            format: self.format.name(),
-            reason: error.to_string(),
-            report: error,
-        })
     }
 }
 
@@ -530,6 +512,38 @@ mod tests {
                 }
             ),
             "{error:#}"
+        );
+        assert_eq!(builder.rows(), 0);
+    }
+
+    #[test]
+    fn names_the_format_and_the_reader_failure_of_a_malformed_input_value_once() {
+        let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+        let mut builder = codec.schema().batch_builder(1);
+
+        let error = decode(&codec, &mut builder, br#"{"user_id": secret}"#)
+            .expect_err("a value that is not JSON must be rejected");
+
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to parse payload for codec 'unfolding_codec': failed to decode JSON payload: \
+             byte offset 12: value expected (input value 0)"
+        );
+        assert_eq!(builder.rows(), 0);
+    }
+
+    #[test]
+    fn names_a_yaml_scalar_its_tag_cannot_type_without_quoting_it() {
+        let codec = unfolding_codec(CodecJaqFormat::Yaml, ".");
+        let mut builder = codec.schema().batch_builder(1);
+
+        let error = decode(&codec, &mut builder, b"user_id: !!int secret\n")
+            .expect_err("a scalar its tag cannot type must be rejected");
+
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to parse payload for codec 'unfolding_codec': failed to decode YAML payload: \
+             scalar at 1:15 is incompatible with tag int (input value 0)"
         );
         assert_eq!(builder.rows(), 0);
     }

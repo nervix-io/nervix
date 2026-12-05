@@ -24,9 +24,8 @@ async fn hold_response(world: &mut ScenarioWorld) {
         .await;
 }
 
-#[then("the licensing refresh response is held after its decision is issued")]
-async fn response_held(world: &mut ScenarioWorld) {
-    let service = world.licensing_service.as_ref().verified("fixture started");
+/// Waits until the service processed the request whose response it holds.
+async fn wait_for_held_response(service: &nervix_licensing_test_service::Service) {
     timeout(STATUS_WAIT_BUDGET, async {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -38,6 +37,26 @@ async fn response_held(world: &mut ScenarioWorld) {
     })
     .await
     .assured("the peer issued the signed decision before holding its response");
+}
+
+#[then("the licensing activation response is held after its decision is issued")]
+async fn activation_response_held(world: &mut ScenarioWorld) {
+    let service = world.licensing_service.as_ref().verified("fixture started");
+    wait_for_held_response(service).await;
+    let requests = service.requests().await;
+    assert!(
+        matches!(
+            requests.last(),
+            Some(nervix_licensing_protocol::requests::Request::Create { .. })
+        ),
+        "the held request must create an activation: {requests:?}"
+    );
+}
+
+#[then("the licensing refresh response is held after its decision is issued")]
+async fn response_held(world: &mut ScenarioWorld) {
+    let service = world.licensing_service.as_ref().verified("fixture started");
+    wait_for_held_response(service).await;
     let requests = service.requests().await;
     let Some(nervix_licensing_protocol::requests::Request::Refresh {
         state: nervix_licensing_protocol::requests::RefreshState::Committed(applied),
@@ -89,7 +108,26 @@ async fn release_response(world: &mut ScenarioWorld) {
         .await;
 }
 
-#[then("only the held refresh and the explicit replay reached the licensing service")]
+#[then("the held refresh is the only refresh before the explicit replay")]
+async fn only_held_refresh(world: &mut ScenarioWorld) {
+    let requests = super::request_identities(
+        world,
+        nervix_licensing_protocol::requests::Operation::Refresh,
+    )
+    .await;
+    let held = world
+        .placeholders
+        .get("held_refresh_request")
+        .verified("the held request was observed");
+    let expected = uuid::Uuid::parse_str(held).assured("held request identity is a UUID");
+    assert_eq!(
+        requests,
+        std::collections::BTreeSet::from([expected]),
+        "a sync reporting the in-flight decision must be covered by that refresh"
+    );
+}
+
+#[then("only the held refresh and the explicit replay attempts reached the licensing service")]
 async fn no_redundant_refresh(world: &mut ScenarioWorld) {
     use nervix_licensing_protocol::requests::Request;
     use nervix_licensing_test_service::{Fault, Tamper};
@@ -101,42 +139,73 @@ async fn no_redundant_refresh(world: &mut ScenarioWorld) {
         .filter(|request| matches!(request, Request::Refresh { .. }))
         .collect();
     let observations = service.configure(|model| model.fault_observations()).await;
-    let fault_requests: Vec<_> = observations
-        .iter()
-        .map(|observation| (observation.request_id, &observation.fault))
-        .collect();
+    let [held, replay_attempts @ ..] = refreshes.as_slice() else {
+        panic!("the service did not receive the held refresh: {requests:?}");
+    };
     assert_eq!(
-        refreshes.len(),
-        2,
-        "a sync reporting the in-flight decision must be covered by that refresh; \
-         requests={requests:?}; faults={fault_requests:?}"
-    );
-    assert_eq!(
-        refreshes[0].common().request_id.to_string(),
+        held.common().request_id.to_string(),
         *world
             .placeholders
             .get("held_refresh_request")
             .verified("held request was observed")
     );
-    let replay = observations
-        .last()
-        .verified("the replay fault was consumed");
-    assert!(matches!(replay.fault, Fault::Tamper(Tamper::PriorDecision)));
-    assert_eq!(replay.request_id, refreshes[1].common().request_id);
+    assert!(
+        !replay_attempts.is_empty(),
+        "the service must see the explicit replay"
+    );
+    let replay_ids = observations
+        .iter()
+        .filter_map(|observation| match observation.fault {
+            Fault::Tamper(Tamper::PriorDecision) => Some(observation.request_id),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    for attempt in replay_attempts {
+        assert!(
+            replay_ids.contains(&attempt.common().request_id),
+            "a refresh outside the held request and explicit replay reached the service; \
+             requests={requests:?}; faults={observations:?}"
+        );
+    }
 }
 
-#[given("the next licensing rotation response is delayed")]
-async fn delay_rotation(world: &mut ScenarioWorld) {
-    world
-        .licensing_service
-        .as_ref()
-        .verified("fixture started")
-        .configure(|model| {
-            model.script(nervix_licensing_test_service::Fault::Delay(
-                Duration::from_secs(5),
-            ));
-        })
-        .await;
+#[then("the licensing rotation response is held after its decision is issued")]
+async fn rotation_response_held(world: &mut ScenarioWorld) {
+    let service = world.licensing_service.as_ref().verified("fixture started");
+    wait_for_held_response(service).await;
+    let requests = service.requests().await;
+    assert!(
+        matches!(
+            requests.last(),
+            Some(nervix_licensing_protocol::requests::Request::RotateKey { .. })
+        ),
+        "the held request must rotate the cluster key: {requests:?}"
+    );
+}
+
+#[then("the service sends its plan hint while the rotation response is held")]
+async fn hint_sent_while_rotation_response_is_held(world: &mut ScenarioWorld) {
+    let service = world.licensing_service.as_ref().verified("fixture started");
+    timeout(STATUS_WAIT_BUDGET, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let sent = service
+                .configure(|model| {
+                    assert!(
+                        model.response_is_held(),
+                        "the rotation's response remains held"
+                    );
+                    model.notification_hints_sent() > 0
+                })
+                .await;
+            if sent {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .assured("the service sends the plan hint during the rotation");
 }
 
 #[then("the licensing rotation request has reached the service")]
@@ -377,8 +446,8 @@ async fn resume_with_capability(world: &mut ScenarioWorld) {
         .await;
 }
 
-#[then("the notification commits one verified refresh before the polling deadline")]
-async fn refreshed(world: &mut ScenarioWorld) {
+#[then("the notification applies a verified decision before the polling deadline")]
+async fn notification_verified(world: &mut ScenarioWorld) {
     timeout(Duration::from_secs(30), async {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -411,6 +480,11 @@ async fn refreshed(world: &mut ScenarioWorld) {
         refresh_after > chrono::Utc::now(),
         "this was a notification, not an already-due poll"
     );
+}
+
+#[then("the notification commits one verified refresh before the polling deadline")]
+async fn refreshed(world: &mut ScenarioWorld) {
+    notification_verified(world).await;
     let service = world.licensing_service.as_ref().verified("fixture started");
     assert!(
         service

@@ -45,6 +45,7 @@ mod batch;
 mod batch_builder;
 mod cancel;
 mod clock_event;
+mod command_reports;
 mod consumer;
 mod delivery;
 mod domain_clock;
@@ -56,6 +57,10 @@ mod fields;
 mod inspection;
 mod node_inspection;
 mod notice;
+pub use command_reports::{
+    DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
+    StopCutReason, StopEnding, StopNode, StopReport,
+};
 pub use entity_labels::{EntityLabelViewKind, EntityLabelsInspection};
 pub use node_inspection::NodeInspection;
 mod outcome;

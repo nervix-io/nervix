@@ -1,8 +1,8 @@
-//! ZeroMq emitter composition from its typed start plan.
+//! ZeroMQ push emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Opening the ZeroMq connector and pairing it with its prepared host input.
-//! - **Depends on.** Its connector engine, typed plan, host context and input preparation.
+//! - **Owns.** Converting the decided ZeroMQ push plan to its connector's plan.
+//! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
 #![cfg_attr(
@@ -10,35 +10,41 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterConnector as _;
+use nervix_connector::EmitterStartResult;
+use nervix_connector_zeromq::{ZeroMqPushEmitter, ZeroMqPushEmitterConfig};
 
-use super::*;
+use super::{
+    super::*,
+    composition::{EmitterComposition, EmitterUnit, EncodedRecords},
+};
 
 const _: () = assert!(matches!(
     ZeroMqPushEmitter::KIND,
     nervix_models::EmitterEntityKind::ZeroMq(nervix_models::ZeroMqEmitterEntity::Push)
 ));
 
-impl EmitterConnectorStarter {
-    pub(super) async fn zeromq(
-        connector: &ZeroMqPushEmitterPlan,
-        context: &EmitterConnectorContext,
-        codec: Option<&Arc<CompiledCodec>>,
-        label: &str,
-        batch: Option<EmitterBatchPolicy>,
-    ) -> EmitterRuntimeResult<Box<dyn EmitterConnector>> {
-        let opened = Self::record(
-            label,
-            codec,
-            batch,
-            ZeroMqPushEmitter::open(
-                ZeroMqPushEmitterConfig {
-                    config: connector.client.config.entries.clone(),
-                },
-                context.emitter_host(),
-            )
-            .await,
-        )?;
-        Ok(opened)
+impl EmitterComposition for ZeroMqPushEmitterPlan {
+    type Connector = ZeroMqPushEmitter;
+    type Input = EncodedRecords;
+
+    fn connector_plan(
+        &self,
+        _unit: &EmitterUnit<'_>,
+        _input: &EncodedRecords,
+    ) -> EmitterStartResult<ZeroMqPushEmitterConfig> {
+        Ok(self.connector_config())
     }
 }
+
+impl ZeroMqPushEmitterPlan {
+    /// The resolved socket settings its connector opens with.
+    fn connector_config(&self) -> ZeroMqPushEmitterConfig {
+        ZeroMqPushEmitterConfig {
+            config: self.client.config.entries.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "zeromq_properties.rs"]
+mod properties;

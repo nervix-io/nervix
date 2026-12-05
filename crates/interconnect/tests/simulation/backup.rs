@@ -98,7 +98,7 @@ impl SectionSet {
                     kind: ModelKind::Relay,
                     identifier: ModelName::parse("state").assured("fixture relay is valid"),
                     unit: nervix_models::Unit::SINGLE,
-                    branch_key: nervix_models::RemoteBranchKey::Unbranched,
+                    branch_key: nervix_models::RemoteBranchKey::Unparametrized,
                 },
                 None,
             ),

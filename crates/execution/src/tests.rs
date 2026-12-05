@@ -8,31 +8,36 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets, MemoryClass, OperationLimits,
-    StorageClass, WorkerCounts,
+    CpuClass, CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor,
+    MemoryBudgets, MemoryClass, OperationLimits, WorkerCounts,
 };
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+mod blocking_clock;
 
 fn one() -> NonZeroUsize {
     NonZeroUsize::MIN
 }
 
-fn small_executor() -> Executor {
-    Executor::new(ExecutionConfig {
+fn small_config() -> ExecutionConfig {
+    ExecutionConfig {
         workers: WorkerCounts {
             control_cpu: one(),
-            credentials_cpu: one(),
             data_cpu: one(),
-            extension_cpu: one(),
             bulk_cpu: one(),
-            consensus_storage: one(),
-            filesystem_storage: one(),
-            connector_storage: crate::ConnectorStorageWorkers::resolve(Some(one()))
-                .expect("one worker fits the primitive permit bound"),
         },
+        permits: CpuPermitCounts {
+            data_path: one(),
+            password: one(),
+        },
+        connector_blocking_permits: Some(one()),
         budgets: MemoryBudgets::default(),
         limits: OperationLimits::default(),
-    })
-    .expect("the default budgets hold the default operation limits")
+    }
+}
+
+fn small_executor() -> Executor {
+    Executor::new(small_config()).expect("the default budgets hold the default operation limits")
 }
 
 #[nervix_primitives::test]
@@ -44,9 +49,7 @@ async fn default_limits_validate_together() {
         ByteUnit::Mebibyte(192).as_u64()
     );
     assert_eq!(snapshot.control_cpu.workers, 1);
-    assert_eq!(snapshot.consensus_storage.workers, 1);
-    assert_eq!(snapshot.filesystem_storage.workers, 2);
-    assert_eq!(snapshot.connector_storage.workers, 2);
+    assert_eq!(executor.connector_blocking().available, 256);
 }
 
 #[test]
@@ -204,35 +207,55 @@ fn charged_bytes_keep_their_own_size_and_the_room_their_only_holder_keeps() {
 }
 
 #[test]
-fn connector_worker_capacity_is_a_validated_node_capability() {
-    use nervix_models::{NodeCapabilities, SettingClass as _, SettingDefinition as _};
+fn connector_permits_and_blocking_threads_are_resolved_together() {
+    use nervix_models::{NodeCapabilities, SettingClass as _, SettingDefinition};
 
-    use crate::ConnectorStorageWorkers;
-
-    let default = ConnectorStorageWorkers::resolve(None).expect("the default capacity is valid");
-    let explicit = ConnectorStorageWorkers::resolve(Some(NonZeroUsize::MIN))
-        .expect("one worker fits the primitive permit bound");
-    let copied = explicit;
-    assert_eq!(copied, explicit);
-    assert_eq!(default.value().get(), 2);
-    assert_eq!(explicit.value().get(), 1);
+    let resolve = |cpus| {
+        let cpus = std::num::NonZeroU64::new(cpus);
+        let overrides = crate::ExecutionOverrides::default();
+        let workers = crate::WorkerSettings::resolve(&overrides, cpus)
+            .expect("the CPU count fits")
+            .counts();
+        let permits = crate::PermitSettings::resolve(&overrides, cpus)
+            .expect("the CPU count fits")
+            .counts();
+        (workers, permits)
+    };
+    let low_cpu = resolve(8);
+    let high_cpu = resolve(300);
+    // Three hundred CPUs give three hundred class workers, three hundred data-path permits, one
+    // password permit and the consensus lane: 602 protected threads, beside two ordinary I/O slots.
+    for ((workers, semaphores), explicit, threads, permits) in [
+        (low_cpu, None, 512, 256),
+        (low_cpu, NonZeroUsize::new(400), 800, 400),
+        (low_cpu, Some(one()), 512, 1),
+        (high_cpu, None, 1208, 604),
+    ] {
+        let capacity = crate::BlockingCapacity::resolve(workers, semaphores, explicit)
+            .expect("the node derives one coherent blocking profile");
+        assert_eq!(capacity.threads().get(), threads);
+        assert_eq!(capacity.connector_permits().value().get(), permits);
+        assert!(capacity.shared_threads().get() - permits >= 2);
+        assert_eq!(
+            capacity.protected_threads().get(),
+            workers.cpu_total().expect("these CPU counts fit")
+                + semaphores.total().expect("these permit counts fit")
+                + 1,
+        );
+    }
+    let (low_cpu, low_permits) = low_cpu;
     assert_eq!(
-        ConnectorStorageWorkers::NAME,
-        "execution-connector-storage-workers"
+        <crate::ConnectorBlockingPermits as SettingDefinition>::Class::NAME,
+        NodeCapabilities::NAME,
     );
-    assert_eq!(
-        <ConnectorStorageWorkers as nervix_models::SettingDefinition>::Class::NAME,
-        NodeCapabilities::NAME
-    );
-    let error = ConnectorStorageWorkers::resolve(Some(NonZeroUsize::MAX))
-        .expect_err("a capability claim must fit the primitive's permit representation");
+    let error = crate::BlockingCapacity::resolve(low_cpu, low_permits, Some(NonZeroUsize::MAX))
+        .expect_err("a connector permit count must fit the primitive");
     assert_eq!(
         error.current_context(),
-        &ExecutionConfigError::WorkerCountTooLarge {
-            class: "connector_storage",
-            workers: usize::MAX,
+        &ExecutionConfigError::ConnectorPermitsTooLarge {
+            permits: usize::MAX,
             maximum: nervix_primitives::sync::Semaphore::MAX_PERMITS,
-        }
+        },
     );
 }
 
@@ -999,6 +1022,162 @@ async fn an_operation_growing_step_by_step_runs_again_a_logarithmic_number_of_ti
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
+/// A charge of no bytes takes nothing of its class, however full the class is, and grows, splits and
+/// joins like any other.
+#[nervix_primitives::test]
+async fn a_charge_of_no_bytes_takes_nothing_and_grows_splits_and_joins_like_any_other() {
+    let executor = small_executor();
+    let reserved = || executor.memory(MemoryClass::Bulk).reserved_bytes;
+    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let whole = executor
+        .reserve(MemoryClass::Bulk, capacity)
+        .await
+        .expect("an idle class grants its whole capacity");
+    let nothing = executor.charge_nothing(MemoryClass::Bulk);
+    let required = executor
+        .reserve(MemoryClass::Bulk, 0)
+        .await
+        .expect("a full class grants no bytes at once");
+    let optional = executor
+        .try_reserve(MemoryClass::Bulk, 0)
+        .expect("a full class grants no bytes at once");
+    assert_eq!(reserved(), capacity);
+    drop(whole);
+    assert_eq!(
+        reserved(),
+        0,
+        "the charges of no bytes hold none of the class"
+    );
+
+    let (first, second) = nothing
+        .split(0)
+        .expect("a charge of no bytes splits into two");
+    let mut joined = first
+        .merge(second)
+        .expect("both parts come from one budget")
+        .merge(required)
+        .expect("both charges come from one budget")
+        .merge(optional)
+        .expect("both charges come from one budget");
+    assert_eq!(joined.bytes(), 0);
+    joined
+        .grow_to(4096)
+        .expect("an idle class has room for the growth");
+    assert_eq!(reserved(), 4096);
+    let joined = executor
+        .charge_nothing(MemoryClass::Bulk)
+        .merge(joined)
+        .expect("both charges come from one budget");
+    let (none, all) = joined.split(0).expect("no bytes are part of any charge");
+    drop(none);
+    assert_eq!(all.bytes(), 4096);
+    assert_eq!(reserved(), 4096);
+    drop(all);
+    assert_eq!(reserved(), 0);
+}
+
+/// An allowance within an allowance of its class is a part of the outer one's share. A charge that
+/// share has no room for, taken or grown within the inner allowance, is the outer operation's
+/// shortfall, so the outer operation runs again within the share it needed. It is never mistaken for
+/// a charge larger than the class.
+#[nervix_primitives::test]
+async fn an_operation_runs_again_within_the_share_an_allowance_within_its_own_needs() {
+    const FIRST: u64 = 4096;
+    const GROWN: u64 = 8192;
+    let executor = small_executor();
+    let mut shares = Vec::new();
+    executor
+        .within_allowance(MemoryClass::Bulk, 0, |outer| {
+            shares.push(outer.memory(MemoryClass::Bulk).reserved_bytes);
+            async move {
+                outer
+                    .within_allowance(MemoryClass::Bulk, 0, |inner| async move {
+                        let mut charge = inner.reserve(MemoryClass::Bulk, FIRST).await?;
+                        charge.grow_to(GROWN)
+                    })
+                    .await?
+            }
+        })
+        .await
+        .expect("the class holds the share the inner allowance needs")
+        .expect("the operation finishes within the share it needs");
+    assert_eq!(
+        shares,
+        vec![0, FIRST, GROWN],
+        "the outer operation runs again within the share its inner allowance needed"
+    );
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+}
+
+/// A charge within an allowance that is itself within one is refused at once when the whole class
+/// could never hold it.
+#[nervix_primitives::test]
+async fn a_charge_larger_than_its_class_is_refused_within_an_allowance_within_an_allowance() {
+    let executor = small_executor();
+    let beyond = executor
+        .memory(MemoryClass::Bulk)
+        .capacity_bytes
+        .checked_add(1)
+        .expect("a class's capacity fits u32");
+    let mut attempts = 0_u32;
+    let refused = executor
+        .within_allowance(MemoryClass::Bulk, 0, |outer| {
+            attempts += 1;
+            async move {
+                outer
+                    .within_allowance(MemoryClass::Bulk, 0, |inner| async move {
+                        inner.reserve(MemoryClass::Bulk, beyond).await.map(drop)
+                    })
+                    .await?
+            }
+        })
+        .await
+        .expect("the outer share is granted")
+        .expect_err("no class grants more than its capacity");
+    assert!(matches!(
+        refused.current_context(),
+        AdmissionError::ExceedsBudget { .. }
+    ));
+    assert_eq!(
+        attempts, 1,
+        "a charge no share could hold runs nothing again"
+    );
+}
+
+/// An operation that took its share together with another charge of the class draws from the share
+/// alone, and both go back to the class.
+#[nervix_primitives::test]
+async fn an_allowance_of_a_part_of_one_charge_draws_from_that_part_alone() {
+    let executor = small_executor();
+    let held = executor
+        .reserve(MemoryClass::Bulk, 12_288)
+        .await
+        .expect("the empty bulk class grants the charge");
+    let (kept, share) = held.split(4096).expect("the charge holds both parts");
+    let allowance = executor.allowance_of(share);
+    let drawn = allowance
+        .reserve(MemoryClass::Bulk, 8192)
+        .await
+        .expect("the share has room");
+    let refused = allowance
+        .reserve(MemoryClass::Bulk, 1)
+        .await
+        .expect_err("the share has no room for another byte");
+    assert_eq!(crate::Shortfall::of(&refused), Some(8193));
+    assert_eq!(allowance.allowance_shortfall(MemoryClass::Bulk), Some(8193));
+    assert_eq!(
+        executor.next_share(MemoryClass::Bulk, 8192, 8193),
+        16_384,
+        "the operation runs again within at least twice what it had"
+    );
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 12_288);
+    drop(drawn);
+    drop(allowance);
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 4096);
+    drop(kept);
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+}
+
 /// A charge drawn from an allowance keeps the allowance's share of the class held for as long as
 /// it lives, and growing it past the share reports the share the operation needs.
 #[nervix_primitives::test]
@@ -1109,20 +1288,21 @@ async fn a_growing_charge_counts_its_own_bytes_and_keeps_its_starting_room() {
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
-/// Busy workers are backpressure: a storage job that finds the class's one worker busy waits for
+/// Busy workers are backpressure: a consensus job that finds its ordered lane busy waits for
 /// it, however many jobs already wait, and runs once it frees, whatever the job does.
 #[nervix_primitives::test]
-async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_it_frees() {
+async fn a_consensus_job_waits_for_its_lane_and_runs_once_it_frees() {
     let executor = small_executor();
+    let lane = executor.ordered_consensus_io();
     let (started, has_started) = nervix_primitives::sync::oneshot::channel();
     let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
     let occupying = executor
         .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .expect("the untouched bulk class has room");
-    let occupied = executor.clone();
+    let occupied = lane.clone();
     let running = nervix_primitives::task::spawn(async move {
         occupied
-            .run_storage(StorageClass::Filesystem, occupying, move |_charge, _| {
+            .run(occupying, move |_charge, _| {
                 started
                     .send(())
                     .expect("the test waits for the occupying job");
@@ -1139,13 +1319,11 @@ async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_
     let first_charge = executor
         .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .expect("the bulk class has room for the first waiting job");
-    let first_submitter = executor.clone();
+    let first_submitter = lane.clone();
     let first = nervix_primitives::task::spawn(async move {
-        first_submitter
-            .run_storage(StorageClass::Filesystem, first_charge, |_charge, _| ())
-            .await
+        first_submitter.run(first_charge, |_charge, _| ()).await
     });
-    while executor.snapshot().filesystem_storage.waiting < 1 {
+    while lane.snapshot().waiting < 1 {
         nervix_primitives::task::consume_budget().await;
         nervix_primitives::task::yield_now().await;
     }
@@ -1153,11 +1331,7 @@ async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_
     let second_charge = executor
         .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .expect("the bulk class has room for the second waiting job");
-    let mut second = Box::pin(executor.run_storage(
-        StorageClass::Filesystem,
-        second_charge,
-        |_charge, _| "waited",
-    ));
+    let mut second = Box::pin(lane.run(second_charge, |_charge, _| "waited"));
     let first_poll = std::future::poll_fn(|context| {
         std::task::Poll::Ready(std::future::Future::poll(second.as_mut(), context))
     })
@@ -1167,7 +1341,7 @@ async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_
         "a job behind a waiting job waits too instead of being refused"
     );
     assert_eq!(
-        executor.snapshot().filesystem_storage.waiting,
+        lane.snapshot().waiting,
         2,
         "every job that found the worker busy counts as waiting"
     );
@@ -1184,14 +1358,14 @@ async fn a_storage_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_
         .await
         .expect("the second waiting job runs once the worker takes it");
     assert_eq!(waited, "waited");
-    let snapshot = executor.snapshot();
+    let snapshot = lane.snapshot();
     assert_eq!(
-        snapshot.filesystem_storage.waiting, 0,
+        snapshot.waiting, 0,
         "a job a worker took no longer counts as waiting"
     );
-    assert_eq!(snapshot.filesystem_storage.completed, 3);
-    assert_eq!(snapshot.filesystem_storage.running, 0);
-    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.completed, 3);
+    assert_eq!(snapshot.running, 0);
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
 /// The same for a CPU class: a job that finds the class's one worker busy waits for it, behind
@@ -1248,67 +1422,44 @@ async fn a_cpu_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_it_f
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
 
-/// A snapshot read by class name returns that class's own counts, for every storage class and
-/// through the name a CPU or storage class widens into.
+/// Every admitted CPU job appears in the snapshot for its own class.
 #[nervix_primitives::test]
-async fn a_snapshot_reads_each_worker_class_by_its_name() {
+async fn a_snapshot_reads_each_cpu_class_by_its_name() {
     let executor = small_executor();
-    let submitted = [
-        StorageClass::Consensus,
-        StorageClass::Filesystem,
-        StorageClass::Filesystem,
-        StorageClass::Connector,
-        StorageClass::Connector,
-        StorageClass::Connector,
-    ];
-    for class in submitted {
+    for class in [CpuClass::Control, CpuClass::Data, CpuClass::Bulk] {
         nervix_primitives::task::consume_budget().await;
-        let charge = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-            .expect("the bulk class has room for one job at a time");
+        let charge = executor.charge_nothing(MemoryClass::Bulk);
         executor
-            .run_storage(class, charge, |_charge, _| ())
+            .run_cpu(class, charge, |_, _| ())
             .await
-            .expect("an idle storage class runs the job");
+            .expect("the class has room");
+        assert_eq!(executor.snapshot().cpu_class(class).admitted, 1);
     }
-
-    let snapshot = executor.snapshot();
-    let admitted_by_class = [
-        (StorageClass::Consensus, 1),
-        (StorageClass::Filesystem, 2),
-        (StorageClass::Connector, 3),
-    ];
-    for (class, admitted) in admitted_by_class {
-        let read = snapshot.storage_class(class);
-        assert_eq!(
-            read.admitted, admitted,
-            "{class:?} counts only its own jobs"
-        );
-        assert_eq!(
-            snapshot.worker_class(crate::WorkerClassName::from(class)),
-            read,
-            "the widened name of {class:?} reads the same class"
-        );
-    }
-    assert_eq!(
-        snapshot.storage_class(StorageClass::Consensus),
-        snapshot.consensus_storage
-    );
-    assert_eq!(
-        snapshot.storage_class(StorageClass::Filesystem),
-        snapshot.filesystem_storage
-    );
-    assert_eq!(
-        snapshot.storage_class(StorageClass::Connector),
-        snapshot.connector_storage
-    );
-    assert_eq!(
-        snapshot.worker_class(crate::WorkerClassName::from(crate::CpuClass::Bulk)),
-        snapshot.bulk_cpu
-    );
 }
 
-async fn connector_storage_isolation() {
+/// Every job a CPU semaphore admits appears in the snapshot for its own semaphore, and gives its
+/// permit back by the time its caller hears the outcome.
+#[nervix_primitives::test]
+async fn a_snapshot_reads_each_cpu_semaphore_by_its_name() {
+    let executor = small_executor();
+    for semaphore in [CpuSemaphore::DataPath, CpuSemaphore::Password] {
+        nervix_primitives::task::consume_budget().await;
+        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        let observed = executor.clone();
+        let running_inside = executor
+            .run_behind(semaphore, charge, move |_, _| {
+                observed.snapshot().semaphore(semaphore).running
+            })
+            .await
+            .expect("the semaphore has a free permit");
+        assert_eq!(running_inside, 1, "the job holds its permit while it runs");
+        let state = executor.snapshot().semaphore(semaphore);
+        assert_eq!((state.admitted, state.completed), (1, 1));
+        assert_eq!((state.running, state.waiting), (0, 0));
+    }
+}
+
+async fn connector_blocking_isolation() {
     let executor = small_executor();
     let (started, has_started) = nervix_primitives::sync::oneshot::channel();
     let (release, released) = nervix_primitives::sync::oneshot::channel();
@@ -1318,7 +1469,9 @@ async fn connector_storage_isolation() {
     let occupied = executor.clone();
     let running = nervix_primitives::task::spawn(async move {
         occupied
-            .run_storage(StorageClass::Connector, charge, move |_, _| {
+            .connector_blocking_permit()
+            .await
+            .run(charge, move |_, _| {
                 started.send(()).expect("the test awaits worker admission");
                 released
                     .blocking_recv()
@@ -1330,35 +1483,210 @@ async fn connector_storage_isolation() {
     has_started
         .await
         .expect("the connector reports its admission");
-    let snapshot = executor.snapshot();
-    assert_eq!(snapshot.connector_storage.running, 1);
-    assert_eq!(snapshot.filesystem_storage.running, 0);
-    assert_eq!(snapshot.consensus_storage.running, 0);
-    for class in [StorageClass::Filesystem, StorageClass::Consensus] {
-        let charge = executor
-            .try_reserve(MemoryClass::Commands, 1)
-            .expect("each independent job can reserve its envelope");
-        executor
-            .run_storage(class, charge, |_, _| ())
-            .await
-            .expect("an occupied connector worker cannot hold other storage classes");
-        assert_eq!(executor.snapshot().connector_storage.running, 1);
-    }
+    assert_eq!(executor.connector_blocking().available, 0);
+    executor
+        .run_blocking(executor.charge_nothing(MemoryClass::Commands), |_, _| ())
+        .await
+        .expect("the held connector leaves room for an ordinary file operation");
+    executor
+        .ordered_consensus_io()
+        .run(executor.charge_nothing(MemoryClass::Commands), |_, _| ())
+        .await
+        .expect("the held connector leaves the consensus lane available");
+    assert_eq!(executor.connector_blocking().available, 0);
     release
         .send(())
         .expect("the connector remains held until both jobs finish");
     running.await.expect("the connector supervisor is joined");
-    let snapshot = executor.snapshot();
-    assert_eq!(snapshot.connector_storage.running, 0);
-    assert_eq!(snapshot.connector_storage.completed, 1);
-    assert_eq!(snapshot.filesystem_storage.completed, 1);
-    assert_eq!(snapshot.consensus_storage.completed, 1);
-    assert_eq!(snapshot.commands_memory.reserved_bytes, 0);
+    assert_eq!(executor.connector_blocking().available, 1);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
 #[nervix_primitives::test]
-async fn a_blocked_connector_leaves_filesystem_and_consensus_workers_available() {
-    connector_storage_isolation().await;
+async fn a_blocked_connector_leaves_file_io_and_consensus_available() {
+    connector_blocking_isolation().await;
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+#[nervix_primitives::test]
+async fn a_panicking_connector_call_returns_its_permit_and_charge() {
+    let executor = small_executor();
+    let charge = executor
+        .reserve(MemoryClass::Commands, 64)
+        .await
+        .expect("the test job fits its budget");
+    let failure = executor
+        .connector_blocking_permit()
+        .await
+        .run::<()>(charge, |_, _| panic!("the test simulates a driver panic"))
+        .await
+        .expect_err("the caller receives a typed failure");
+    assert!(matches!(
+        failure.current_context(),
+        crate::ExecutionError::JobPanicked { .. }
+    ));
+    assert_eq!(executor.connector_blocking().available, 1);
+    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+#[test]
+fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
+    use std::time::Duration;
+
+    use nervix_primitives::{runtime::Builder, sync::oneshot, task, time::timeout};
+
+    let runtime = Builder::new_current_thread()
+        .max_blocking_threads(3)
+        .enable_all()
+        .build()
+        .expect("the fixture has three shared blocking threads");
+    runtime.block_on(async {
+        let config = small_config();
+        let settings = crate::RuntimeThreadSettings::resolve(
+            Default::default(),
+            None,
+            config.workers,
+            config.permits,
+            config.connector_blocking_permits,
+            None,
+        )
+        .expect("the fixture's capacity is valid");
+        let blocking = settings
+            .start_protected_blocking()
+            .expect("the fixture's protected runtime starts");
+        let executor = Executor::with_blocking_runtime(config, blocking)
+            .expect("the fixture uses the node's protected dispatch");
+        let mut jobs = Vec::new();
+        let mut releases = Vec::new();
+        for connector in [true, false, false] {
+            task::consume_budget().await;
+            let (entered, started) = oneshot::channel();
+            let (release, released) = oneshot::channel::<()>();
+            let executor = executor.clone();
+            jobs.push(task::spawn(async move {
+                let charge = executor.charge_nothing(MemoryClass::Management);
+                let hold = move |_, _: &crate::Cancellation| {
+                    entered.send(()).expect("the fixture observes this job");
+                    let _ = released.blocking_recv();
+                };
+                if connector {
+                    executor
+                        .connector_blocking_permit()
+                        .await
+                        .run(charge, hold)
+                        .await
+                } else {
+                    executor.run_blocking(charge, hold).await
+                }
+            }));
+            releases.push(release);
+            timeout(Duration::from_secs(10), started)
+                .await
+                .expect("all three I/O operations run concurrently")
+                .expect("the job signals its start");
+        }
+
+        assert_eq!(executor.connector_blocking().available, 0);
+        let lane = executor.ordered_consensus_io();
+        let cpu = executor.run_cpu(
+            CpuClass::Control,
+            executor.charge_nothing(MemoryClass::Management),
+            |_, _| "control",
+        );
+        let append = lane.run(executor.charge_nothing(MemoryClass::Commands), |_, _| {
+            "write"
+        });
+        let result = timeout(Duration::from_secs(10), async { (cpu.await, append.await) }).await;
+        drop(releases);
+        for job in jobs {
+            job.await
+                .expect("the fixture's job is joined")
+                .expect("the I/O operation completes");
+        }
+        let (cpu, append) = result.expect("CPU and consensus do not wait behind shared I/O");
+        assert_eq!(cpu.expect("the control job runs"), "control");
+        assert_eq!(append.expect("the ordered write runs"), "write");
+        assert_eq!(executor.connector_blocking().available, 1);
+    });
+}
+
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+#[test]
+fn embedded_node_io_uses_its_capacity_when_the_host_runtime_is_full() {
+    use std::time::Duration;
+
+    use nervix_primitives::{runtime::Builder, sync::oneshot, task, time::timeout};
+
+    let host = Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("the host runtime has one blocking thread");
+    let config = ExecutionConfig {
+        connector_blocking_permits: Some(one()),
+        ..ExecutionConfig::default()
+    };
+    let profile = crate::RuntimeThreadSettings::resolve(
+        crate::RuntimeThreadOverrides::default(),
+        None,
+        config.workers,
+        config.permits,
+        config.connector_blocking_permits,
+        None,
+    )
+    .expect("the node's settings are valid");
+    let blocking = profile
+        .start_embedded_blocking()
+        .expect("the node's own I/O pool opens");
+    host.block_on(async {
+        let node = Executor::with_blocking_runtime(config, blocking.clone())
+            .expect("node executor starts");
+        let ambient = Executor::default();
+        let (entered, started) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let occupying = task::spawn(async move {
+            ambient
+                .run_blocking(
+                    ambient.charge_nothing(MemoryClass::Commands),
+                    move |_, _| {
+                        entered
+                            .send(())
+                            .expect("the host job signals when it starts");
+                        released.blocking_recv()
+                    },
+                )
+                .await
+                .expect("the host job completes")
+        });
+        timeout(Duration::from_secs(10), started)
+            .await
+            .expect("the host thread starts")
+            .expect("the signal arrives");
+        let result = timeout(Duration::from_secs(10), async {
+            let connector = node.connector_blocking_permit().await;
+            connector
+                .run(node.charge_nothing(MemoryClass::Commands), |_, _| {
+                    "connector"
+                })
+                .await
+                .expect("the connector uses the node's own pool");
+            node.run_blocking(node.charge_nothing(MemoryClass::Commands), |_, _| "files")
+                .await
+                .expect("file work uses the node's own pool")
+        })
+        .await;
+        release.send(()).expect("the host job is still held");
+        occupying
+            .await
+            .expect("the fixture joins its host job")
+            .expect("the host job was released");
+        assert_eq!(
+            result.expect("node I/O completes while the host pool is full"),
+            "files"
+        );
+    });
+    blocking.shutdown();
 }
 
 #[cfg(feature = "shuttle")]
@@ -1371,7 +1699,53 @@ mod shuttle_checks {
     use nervix_primitives::sync::StdArc;
 
     use super::*;
-    use crate::{CpuClass, ExecutionError, StorageClass};
+    use crate::ExecutionError;
+
+    #[test]
+    fn shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter() {
+        check_random_and_pct(|| {
+            shuttle::future::block_on(async {
+                let executor = small_executor();
+                let held = executor.connector_blocking_permit().await;
+                let mut first = Box::pin(executor.connector_blocking_permit());
+                let mut cancelled = Box::pin(executor.connector_blocking_permit());
+                let mut last = Box::pin(executor.connector_blocking_permit());
+                for waiting in [&mut first, &mut cancelled, &mut last] {
+                    assert!(
+                        std::future::poll_fn(|cx| {
+                            Poll::Ready(waiting.as_mut().poll(cx).is_pending())
+                        })
+                        .await
+                    );
+                }
+                assert_eq!(executor.connector_blocking().waiting, 3);
+                drop(cancelled);
+                assert_eq!(executor.connector_blocking().waiting, 2);
+                let release = nervix_primitives::task::spawn(async move { drop(held) });
+                let first = first.await;
+                assert!(
+                    std::future::poll_fn(|cx| { Poll::Ready(last.as_mut().poll(cx).is_pending()) })
+                        .await
+                );
+                drop(first);
+                drop(last.await);
+                release
+                    .await
+                    .expect("the participant gives the permit back");
+
+                // Race the first poll of a fresh waiter with the release on another participant.
+                let held = executor.connector_blocking_permit().await;
+                let release = nervix_primitives::task::spawn(async move { drop(held) });
+                drop(executor.connector_blocking_permit().await);
+                release
+                    .await
+                    .expect("the participant gives the permit back");
+                let state = executor.connector_blocking();
+                assert_eq!(state.waiting, 0);
+                assert_eq!(state.available, 1);
+            })
+        });
+    }
 
     struct ReservationProbe {
         started: nervix_primitives::sync::oneshot::Receiver<()>,
@@ -1403,16 +1777,8 @@ mod shuttle_checks {
 
     fn assert_every_permit_returned(executor: &Executor) {
         let snapshot = executor.snapshot();
-        for (class, workers) in [
-            ("control_cpu", snapshot.control_cpu),
-            ("credentials_cpu", snapshot.credentials_cpu),
-            ("data_cpu", snapshot.data_cpu),
-            ("extension_cpu", snapshot.extension_cpu),
-            ("bulk_cpu", snapshot.bulk_cpu),
-            ("consensus_storage", snapshot.consensus_storage),
-            ("filesystem_storage", snapshot.filesystem_storage),
-            ("connector_storage", snapshot.connector_storage),
-        ] {
+        for (class, workers) in snapshot.worker_classes() {
+            let class = class.as_str();
             assert_eq!(
                 workers.running, 0,
                 "{class} must return every worker permit"
@@ -1615,7 +1981,7 @@ mod shuttle_checks {
     #[test]
     fn shuttle_occupied_connector_leaves_filesystem_and_consensus_execution_untouched() {
         check_random_and_pct(|| {
-            shuttle::future::block_on(super::connector_storage_isolation());
+            shuttle::future::block_on(super::connector_blocking_isolation());
         });
     }
 
@@ -2282,6 +2648,7 @@ mod shuttle_checks {
     fn consensus_admission_order_invariant() {
         shuttle::future::block_on(async {
             let executor = small_executor();
+            let lane = executor.ordered_consensus_io();
             let order = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(Vec::new()));
             let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
             let mut held = Some(released);
@@ -2292,23 +2659,19 @@ mod shuttle_checks {
                 let reservation = executor
                     .try_reserve(MemoryClass::Commands, 1024)
                     .assured("the commands class has room for every ordered job");
-                let submitted = executor.clone();
+                let submitted = lane.clone();
                 let job_order = StdArc::clone(&order);
                 let gate = held.take();
                 let (admitted, is_admitted) = nervix_primitives::sync::oneshot::channel();
                 submissions.push(nervix_primitives::task::spawn(async move {
                     announce_after_first_pending(
-                        submitted.run_storage(
-                            StorageClass::Consensus,
-                            reservation,
-                            move |_charge, _| {
-                                if let Some(gate) = gate {
-                                    gate.blocking_recv()
-                                        .assured("the test releases the first admitted job");
-                                }
-                                job_order.lock().push(index);
-                            },
-                        ),
+                        submitted.run(reservation, move |_charge, _| {
+                            if let Some(gate) = gate {
+                                gate.blocking_recv()
+                                    .assured("the test releases the first admitted job");
+                            }
+                            job_order.lock().push(index);
+                        }),
                         admitted,
                     )
                     .await
@@ -2320,18 +2683,18 @@ mod shuttle_checks {
                 let submitted_so_far = index
                     .checked_add(1)
                     .assured("the test submits a fixed eight jobs");
-                let snapshot = executor.snapshot();
+                let snapshot = lane.snapshot();
                 assert_eq!(
-                    snapshot.consensus_storage.admitted,
+                    snapshot.admitted,
                     u64::try_from(submitted_so_far).assured("eight jobs fit in u64")
                 );
-                assert_eq!(snapshot.consensus_storage.waiting, index);
+                assert_eq!(snapshot.waiting, index);
                 assert_live_reservations_fit(&executor);
             }
 
-            let waiting_snapshot = executor.snapshot();
-            assert_eq!(waiting_snapshot.consensus_storage.running, 1);
-            assert_eq!(waiting_snapshot.consensus_storage.waiting, 7);
+            let waiting_snapshot = lane.snapshot();
+            assert_eq!(waiting_snapshot.running, 1);
+            assert_eq!(waiting_snapshot.waiting, 7);
             release
                 .send(())
                 .assured("the first consensus job remains held while its followers wait");

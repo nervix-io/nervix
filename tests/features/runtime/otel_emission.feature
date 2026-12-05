@@ -36,7 +36,7 @@ Feature: OTEL emission
       FROM WIRE SCHEMA audit_event_wire
       TO SCHEMA audit_event
       ENCODE event_ts AS RFC3339;
-      CREATE RELAY audit_events SCHEMA audit_event UNBRANCHED;
+      CREATE RELAY audit_events SCHEMA audit_event UNPARAMETRIZED;
       CREATE VHOST edge otel-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT audit_ingress
       ON edge
@@ -47,9 +47,8 @@ Feature: OTEL emission
       TIMESTAMP NOW
       TO audit_events
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main
       CONFIG {
@@ -80,7 +79,6 @@ Feature: OTEL emission
         'deployment.environment.name' = '{{test_id}}'
       }
       SCOPE 'nervix/audit' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE OTEL TRACES EMITTER audit_trace_to_otel
       FROM audit_events
@@ -106,7 +104,6 @@ Feature: OTEL emission
         'deployment.environment.name' = '{{test_id}}'
       }
       SCOPE 'nervix/audit' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -180,7 +177,7 @@ Feature: OTEL emission
       TO SCHEMA request_count
       ENCODE window_start AS RFC3339,
              window_end AS RFC3339;
-      CREATE RELAY request_counts SCHEMA request_count UNBRANCHED;
+      CREATE RELAY request_counts SCHEMA request_count UNPARAMETRIZED;
       CREATE VHOST edge otel-metric-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT metric_ingress
       ON edge
@@ -190,9 +187,8 @@ Feature: OTEL emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_count_codec
       TO request_counts
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_http
       CONFIG {
@@ -220,7 +216,6 @@ Feature: OTEL emission
       ATTRIBUTES { 'http.route' = input.route }
       RESOURCE { 'service.name' = 'nervix-cucumber' }
       SCOPE 'nervix/metrics' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE OTEL METRICS EMITTER request_count_to_otel_grpc
       FROM request_counts
@@ -235,7 +230,6 @@ Feature: OTEL emission
       ATTRIBUTES { 'http.route' = input.route }
       RESOURCE { 'service.name' = 'nervix-cucumber' }
       SCOPE 'nervix/metrics' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -306,7 +300,7 @@ Feature: OTEL emission
       FROM WIRE SCHEMA latency_point_wire
       TO SCHEMA latency_point
       ENCODE observed_at AS RFC3339;
-      CREATE RELAY latency_points SCHEMA latency_point UNBRANCHED;
+      CREATE RELAY latency_points SCHEMA latency_point UNPARAMETRIZED;
       CREATE VHOST edge otel-points-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT point_ingress
       ON edge
@@ -316,9 +310,8 @@ Feature: OTEL emission
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING latency_point_codec
       TO latency_points
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main
       CONFIG {
@@ -336,7 +329,6 @@ Feature: OTEL emission
         'value' = input.temperature
       }
       RESOURCE { 'service.name' = 'nervix-cucumber' } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE OTEL METRICS EMITTER latency_to_otel
       FROM latency_points
@@ -350,7 +342,6 @@ Feature: OTEL emission
         'explicit_bounds' = input.explicit_bounds
       }
       RESOURCE { 'service.name' = 'nervix-cucumber' } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """

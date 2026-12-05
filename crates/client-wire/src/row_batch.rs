@@ -125,7 +125,7 @@ impl RowBatchBuilder {
     }
 
     /// The rows written so far.
-    pub(crate) fn is_branched(&self) -> bool {
+    pub(crate) fn is_parametrized(&self) -> bool {
         self.branch_key.is_some()
     }
 

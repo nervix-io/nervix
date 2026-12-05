@@ -158,7 +158,6 @@ impl SectionEncoding {
     pub(crate) fn working(&self) -> Option<u64> {
         self.projection.checked_add(self.writer)
     }
-
 }
 
 /// What decoding one snapshot section into a batch takes, by the steps of Arrow's IPC reader, at
@@ -191,6 +190,18 @@ impl SectionDecoding {
     )
 )]
 pub(crate) const SHARED_BUFFER_BYTES: u64 = 64;
+
+/// What a decoded snapshot section keeps of each byte it was encoded in: the reader copies the
+/// section's body whole into one allocation and builds every column over that copy in place.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "Arrow's IPC reader copies a section's body into one buffer and builds every \
+                  column over it zero-copy"
+    )
+)]
+pub(crate) const SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE: u64 = 1;
 
 /// Which budget and which limits one Arrow body is produced and consumed under. A body's carriage
 /// is a property of the path it travels, so a relay batch and a sealed snapshot section never
@@ -364,25 +375,29 @@ impl RuntimeRecordBatch {
             .merge(encoded)
             .change_context(ArrowBodyError::Admission)?;
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |reservation, cancellation| {
-                let (working, encoded) = reservation
-                    .split(working_bytes)
-                    .change_context(ArrowBodyError::Admission)?;
-                cancellation
-                    .check()
-                    .change_context(ArrowBodyError::Cancelled)?;
-                let batch = project().map_err(ArrowBodyError::encoding)?;
-                cancellation
-                    .check()
-                    .change_context(ArrowBodyError::Cancelled)?;
-                let written = write_admitted_body(&batch.batch, encoded, limit);
-                // The projection's columns end before their charge goes back with the section.
-                drop(batch);
-                match written {
-                    BodyWrite::Written(body) => Ok((body?, working)),
-                    BodyWrite::Short { .. } => Err(Report::new(ArrowBodyError::Admission)),
-                }
-            })
+            .run_cpu(
+                CpuClass::Bulk,
+                reservation,
+                move |reservation, cancellation| {
+                    let (working, encoded) = reservation
+                        .split(working_bytes)
+                        .change_context(ArrowBodyError::Admission)?;
+                    cancellation
+                        .check()
+                        .change_context(ArrowBodyError::Cancelled)?;
+                    let batch = project().map_err(ArrowBodyError::encoding)?;
+                    cancellation
+                        .check()
+                        .change_context(ArrowBodyError::Cancelled)?;
+                    let written = write_admitted_body(&batch.batch, encoded, limit);
+                    // The projection's columns end before their charge goes back with the section.
+                    drop(batch);
+                    match written {
+                        BodyWrite::Written(body) => Ok((body?, working)),
+                        BodyWrite::Short { .. } => Err(Report::new(ArrowBodyError::Admission)),
+                    }
+                },
+            )
             .await
             .change_context(ArrowBodyError::Execution)?
     }
@@ -517,6 +532,7 @@ impl RuntimeRecordBatch {
     ) -> Option<SectionDecoding> {
         let census = SchemaCensus::of(schema)?;
         let kept = encoded
+            .checked_mul(SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE)?
             .checked_add(census.decoded_structures()?)?
             .checked_add(SHARED_BUFFER_BYTES)?;
         Some(SectionDecoding {
@@ -621,7 +637,8 @@ impl SchemaCensus {
     fn decoded_structures(&self) -> Option<u64> {
         let schema = std_shared_allocation_bytes::<ArrowSchema>()?;
         let fields = shared_slice::<arrow_schema::FieldRef>(self.columns)?;
-        let per_node = std_shared_allocation_bytes::<ArrowField>()?.checked_add(decoded_array_bytes()?)?;
+        let per_node =
+            std_shared_allocation_bytes::<ArrowField>()?.checked_add(decoded_array_bytes()?)?;
         let nodes = self.nodes.checked_mul(per_node)?;
         let columns = self
             .columns
@@ -641,7 +658,9 @@ impl SchemaCensus {
     fn decoding_scratch(&self) -> Option<u64> {
         let data = std::mem::size_of::<arrow_data::ArrayData>();
         let per_node = data
-            .checked_add(ARRAY_DATA_BUFFERS.checked_mul(std::mem::size_of::<arrow_buffer::Buffer>())?)?
+            .checked_add(
+                ARRAY_DATA_BUFFERS.checked_mul(std::mem::size_of::<arrow_buffer::Buffer>())?,
+            )?
             .checked_add(data)?;
         let nodes = self.nodes.checked_mul(per_node)?;
         let batches = FIRST_GROWN_ELEMENTS
@@ -891,7 +910,8 @@ async fn decode_body_within(
             contract.carriage.cpu_class(),
             reservation,
             move |charge, cancellation| {
-                let decoded = decode_sections(body.as_ref(), &contract, decoded_limit, cancellation);
+                let decoded =
+                    decode_sections(body.as_ref(), &contract, decoded_limit, cancellation);
                 (decoded, charge)
             },
         )
@@ -1075,7 +1095,7 @@ mod framing_tests {
             .charge_owned(MemoryClass::Relay, section.bytes)
             .await
             .assured("the relay budget holds a three-row body");
-        let filled = crate::runtime::FilledCpuClass::fill(&executor, CpuClass::Data).await;
+        let filled = crate::runtime::FilledCpuPlace::fill(&executor, CpuClass::Data).await;
         let mut decoding = Box::pin(schema.decode_arrow_body(
             &executor,
             input,
@@ -1480,7 +1500,7 @@ mod decoding_charge_tests {
     use arrow_array::{ArrayRef, BooleanArray, Int64Array, ListArray, StringArray};
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field};
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
 
@@ -1498,7 +1518,9 @@ mod decoding_charge_tests {
             let ids = (0..rows)
                 .map(|row| (row % 3 != 0).then(|| i64::try_from(row).assured("a small row")))
                 .collect::<Int64Array>();
-            let flags = (0..rows).map(|row| Some(row % 2 == 0)).collect::<BooleanArray>();
+            let flags = (0..rows)
+                .map(|row| Some(row % 2 == 0))
+                .collect::<BooleanArray>();
             let texts = (0..rows)
                 .map(|row| (row % 4 != 1).then(|| "t".repeat(row % 50)))
                 .collect::<StringArray>();
@@ -1567,7 +1589,9 @@ mod decoding_charge_tests {
             assert_eq!(decoded.batch, batch, "the section decodes to its batch");
             let allocated = u64::try_from(stats.bytes_allocated + stats.bytes_reallocated)
                 .assured("a test decoding's allocations fit u64");
-            let charge = decoding.total().assured("a test decoding's charge fits u64");
+            let charge = decoding
+                .total()
+                .assured("a test decoding's charge fits u64");
             assert!(
                 allocated <= charge,
                 "decoding {} rows from {encoded} bytes allocates {allocated} bytes, past its \

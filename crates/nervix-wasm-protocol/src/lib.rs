@@ -282,7 +282,7 @@ pub enum OutputColumnRef {
     Uninitialized,
 }
 
-/// The state a guest saves for one branch instance.
+/// The state a guest saves for one branch.
 ///
 /// A snapshot carries durable computation state only. Everything an instance uses to execute —
 /// buffered input with its ACK tokens, output it has not emitted, timeout handles, and a latched

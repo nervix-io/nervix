@@ -8,11 +8,11 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}', 'idle_timeout_ms' = '250' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "60s" DESCRIBE INGESTOR "socket_events" on the leader node contains
@@ -34,7 +34,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE SIGNALING PROTOCOL bounded_handshake FORMAT JSON ON CONNECT
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.open' ACCEPT DATA WAIT JAQ '.ready' TIMEOUT 30s;
@@ -42,7 +42,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -66,7 +66,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE SIGNALING PROTOCOL bounded_handshake FORMAT JSON ON CONNECT
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.open' ACCEPT DATA WAIT JAQ '.ready' TIMEOUT 1s;
@@ -74,7 +74,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "10s" DESCRIBE INGESTOR "socket_events" on the leader node contains
@@ -96,11 +96,11 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}', 'ping_interval_ms' = '100' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -129,11 +129,11 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT socket CONFIG { 'endpoint' = '{{websocket_peer}}', 'max_message_size' = '16' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -150,6 +150,10 @@ Feature: Outbound WebSocket connection bounds
 
   Scenario Outline: A WebSocket signaling handshake the peer <behavior> ends its connection with Close status <status> before the reconnect on <cluster_size> nodes
     Given a WebSocket bounds peer <behavior> its first signaling handshake
+    # A peer that closes with 1008 is a misconfiguration, which waits the node's longest reconnect wait.
+    And node-1 starts with runtime-reconnect-max = 1s
+    And node-2 starts with runtime-reconnect-max = 1s
+    And node-3 starts with runtime-reconnect-max = 1s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -157,7 +161,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE SIGNALING PROTOCOL guarded_handshake FORMAT JSON ON CONNECT
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.ready' FAIL JAQ '.error' TIMEOUT 1s;
@@ -165,7 +169,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -193,7 +197,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE SIGNALING PROTOCOL oversized_handshake FORMAT JSON ON CONNECT
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.ready' TIMEOUT 1s;
@@ -201,7 +205,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}', 'max_message_size' = '16' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then the WebSocket bounds peer's unread connection ends with Close status 1011 before any message
@@ -224,7 +228,7 @@ Feature: Outbound WebSocket connection bounds
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY received SCHEMA event UNBRANCHED;
+      CREATE RELAY received SCHEMA event UNPARAMETRIZED;
       CREATE SIGNALING PROTOCOL held_handshake FORMAT JSON ON CONNECT
         SEND JAQ '{op: "subscribe"}'
         WAIT JAQ '.ready' TIMEOUT 30s;
@@ -232,7 +236,7 @@ Feature: Outbound WebSocket connection bounds
         CONFIG { 'endpoint' = '{{websocket_peer}}', 'ping_interval_ms' = '500', 'idle_timeout_ms' = '30000' };
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """

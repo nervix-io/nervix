@@ -1064,13 +1064,15 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime) fn install_schedule_state_identities(&self, schedule: &DomainSchedule) {
-        let nodes = schedule
-            .nodes
-            .values()
-            .map(|node| ExecutionNode::from_scheduled(node, schedule))
+    pub(in crate::runtime) fn install_schedule_state_identities(
+        &self,
+        scheduled: &ScheduledDomain,
+    ) {
+        let nodes = scheduled
+            .nodes()
+            .map(|placed| ExecutionNode::from_scheduled(placed, scheduled))
             .collect::<Vec<_>>();
-        self.install_state_identities_from_nodes(&schedule.domain, nodes.iter());
+        self.install_state_identities_from_nodes(scheduled.domain(), nodes.iter());
     }
 
     /// Before cluster assignment, preserve an existing guest-state generation while installing
@@ -1126,13 +1128,12 @@ impl Runtime {
     pub(in crate::runtime) fn install_state_identities_from_graph(
         &self,
         domain: &DomainName,
-        nodes: &[ScheduledNode],
+        nodes: &[NodeSchedule],
     ) {
-        let schedule = DomainSchedule::new(domain.clone(), nodes.to_vec(), Vec::new());
-        let nodes = schedule
-            .nodes
-            .values()
-            .map(|node| ExecutionNode::from_scheduled(node, &schedule))
+        let scheduled = ScheduledDomain::new(domain.clone(), nodes.to_vec(), Vec::new());
+        let nodes = scheduled
+            .nodes()
+            .map(|placed| ExecutionNode::from_scheduled(placed, &scheduled))
             .collect::<Vec<_>>();
         self.install_state_identities_from_unplaced_nodes(domain, nodes.iter());
     }
@@ -1341,6 +1342,11 @@ impl Runtime {
                 .replicated_materialized_stream_states
                 .remove(&placement);
         }
+        // Every unit this revision places here took what was prepared for it. What is left was
+        // prepared by an application that failed, for a unit this one places elsewhere.
+        self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| &placement.domain != domain || placement.branch_key.is_some());
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -1472,7 +1478,6 @@ impl Runtime {
 
     pub(in crate::runtime) fn clear_runtime_state_for_domain(&self, domain: &DomainName) {
         self.inner.state_replication_routing.retire_domain(domain);
-        self.clear_mqtt_session_retirements(domain);
         self.forget_drop_ledger(domain);
         self.inner
             .reingestor_discards
@@ -1530,6 +1535,9 @@ impl Runtime {
                 .replicated_materialized_stream_states
                 .remove(&placement);
         }
+        self.inner
+            .restored_materialized_stream_states
+            .retain(|placement, _| &placement.domain != domain);
         #[cfg_attr(
             nervix_lint,
             expect(

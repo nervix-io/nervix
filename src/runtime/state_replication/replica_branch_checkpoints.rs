@@ -231,7 +231,7 @@ impl ReplicaBranchCheckpoints {
 
     /// The steps of the next round: one for every waiting branch this node may install a
     /// checkpoint of while `named` is the lifecycle it holds, and that it may not hold at its newest
-    /// known revision yet, or whose announcement it has to acknowledge. A waiting concrete branch
+    /// known revision yet, or whose announcement it has to acknowledge. A waiting branch
     /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
     /// lifecycle that names it brings it back.
     pub(super) fn plan(&mut self, named: &NamedBranches) -> Vec<BranchStep> {
@@ -299,7 +299,7 @@ impl ReplicaBranchCheckpoints {
     }
 
     /// Whether this node may install a checkpoint of `branch` while `named` is the lifecycle it
-    /// holds. A concrete branch has to be named; unbranched work is never evicted, so its state is
+    /// holds. A branch has to be named; unparametrized work is never evicted, so its state is
     /// installed whatever the lifecycle names.
     fn may_install(named: &NamedBranches, branch: Option<&BranchKey>) -> bool {
         match branch {

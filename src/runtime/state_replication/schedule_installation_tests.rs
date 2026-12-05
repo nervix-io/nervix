@@ -9,8 +9,9 @@
 )]
 
 use nervix_models::{
-    ClusterSchedule, CreateRelay, CreateSchema, DomainSchedule, DomainStatus, ParseAsType,
-    RelayBranching, ResolvedBranching, ScheduledNode, SchemaField, SchemaFingerprint, SchemaName,
+    ClusterSchedule, CreateRelay, CreateSchema, DomainStatus, NodeSchedule, ParseAsType,
+    RelayParametrization, ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint,
+    SchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -28,7 +29,7 @@ impl InstallationFixture {
         let domain = domain("recovery_installation");
         let source = named::<ClusterNodeName>("node-1");
         let schema = named::<SchemaName>("event");
-        let schema_node = ScheduledNode::new(
+        let schema_node = NodeSchedule::new(
             nervix_models::Model::Schema(CreateSchema {
                 labels: Default::default(),
                 name: schema.clone(),
@@ -41,23 +42,22 @@ impl InstallationFixture {
             }),
             SchemaFingerprint::from_digest([3; 32]),
         );
-        let relay = ScheduledNode::new(
+        let relay = NodeSchedule::new(
             nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("events"),
                 schema,
                 buffer: nonzero!(4usize),
-                branching: RelayBranching::unbranched(),
+                parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
             }),
             SchemaFingerprint::from_digest([3; 32]),
         )
-        .with_resolved_branching(Some(ResolvedBranching::unbranched()))
+        .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
         .placed_on(Some(source.clone()), vec![source]);
         let node = relay.identity();
-        let schedule = DomainSchedule::new(domain.clone(), vec![schema_node, relay], Vec::new());
-        let fingerprint = ExecutionRevision::ownership_fingerprint(&schedule)
-            .assured("the complete current schedule has an ownership fingerprint");
+        let schedule = ScheduledDomain::new(domain.clone(), vec![schema_node, relay], Vec::new());
+        let fingerprint = single_unit_base(&schedule, &node);
         Self {
             domain,
             node,
@@ -109,11 +109,11 @@ async fn installation_racing_recovery_resolves_the_exact_node() {
     let runtime = Runtime::new();
     let waiting_runtime = runtime.clone();
     let domain = fixture.domain.clone();
-    let node = fixture.node.clone();
+    let unit = NodeUnitRef::new(fixture.node.clone(), nervix_models::Unit::SINGLE);
     let fingerprint = fixture.fingerprint;
     let waiter = nervix_primitives::task::spawn(async move {
         waiting_runtime
-            .installed_forced_recovery_node(&domain, &node, fingerprint)
+            .installed_forced_recovery_node(&domain, &unit, fingerprint)
             .await
     });
     fixture.install(&runtime).await;
@@ -169,8 +169,9 @@ async fn installed_recovery_schedule_retains_fingerprint_and_node_validation() {
         ),
     ] {
         nervix_primitives::task::consume_budget().await;
+        let unit = NodeUnitRef::new(node, nervix_models::Unit::SINGLE);
         let outcome = runtime
-            .installed_forced_recovery_node(&fixture.domain, &node, fingerprint)
+            .installed_forced_recovery_node(&fixture.domain, &unit, fingerprint)
             .await;
         let failure = match outcome {
             Ok(_) => panic!("a recovery must match the installed schedule and its node"),

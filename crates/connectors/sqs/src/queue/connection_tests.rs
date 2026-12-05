@@ -1,9 +1,9 @@
 //! How an SQS client reaches the service, observed against a local DNS authority and loopback
 //! listeners that stand in for the service's addresses.
 //!
-//! A stand-in answers every request with one `GetQueueUrl` answer of the AWS JSON protocol and
-//! closes the connection after it, so each request opens a new connection. The real service, and
-//! the HTTPS clients' certificate checks, are the Cucumber suite's.
+//! A stand-in answers every request with one canned answer of the AWS JSON protocol and closes the
+//! connection after it, so each request opens a new connection. The real service, and the HTTPS
+//! clients' certificate checks, are the Cucumber suite's.
 
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -12,30 +12,40 @@ use std::{
 };
 
 use aws_sdk_sqs::{
-    error::SdkError, operation::get_queue_url::GetQueueUrlError, types::error::QueueDoesNotExist,
+    error::{ErrorMetadata, SdkError},
+    operation::get_queue_url::GetQueueUrlError,
+    types::error::QueueDoesNotExist,
 };
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector as _, DeadlineElapsed, EmitterOpenError, EmitterRecord,
-    EmitterRecordId, EmitterWriteError, HostServiceError, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector as _, IngestorError, IngestorHost, IngestorReadCancellation, IngestorResume,
-    RecordEmitter as _,
+    BrokerIngestorConnector as _, DeadlineElapsed, EmitterConnector as _, EmitterLifecycle as _,
+    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterResume, EmitterWriteError,
+    EntityVerificationError, EntityVerificationResult, HostServiceError, IngestorBatch,
+    IngestorBatchRequest, IngestorConnector as _, IngestorError, IngestorHost,
+    IngestorReadCancellation, IngestorResume, MissingExternalEntity, RecordEmitter as _,
 };
-use nervix_connector_fake::FakeIngestorHost;
+use nervix_connector_fake::{FakeEmitterHost, FakeIngestorHost};
 use nervix_dns::{DnsConfiguration, DnsLookupError, DnsLookupFailure, DnsResolver, NameServers};
-use nervix_models::{ClientConfigEntry, DeadlineKey, SqsQueueName, Timestamp};
+use nervix_models::{
+    ClientConfigEntry, ConnectorOutcome, DeadlineKey, ExternalErrorCode, RejectedErrorClass,
+    SQS_EMITTER_OUTCOMES, SqsQueueName, SqsSend, Timestamp,
+};
 use nervix_primitives::{
     net::{TcpListener, TcpSocket, TcpStream},
     task::JoinHandle,
 };
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
+use rustls_pki_types::pem::Error as PemError;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::queue::{
-    EmptyCaFile, InvalidSqsClientKey, SQS, SqsQueueEmitter, SqsQueueIngestor,
-    SqsQueueIngestorError, SqsQueueIngestorPlan,
-    connection::{SqsClientConfig, SqsRequest},
+    BatchEntryFailure, EmptyCaFile, InvalidSqsClientKey, SQS, SqsPublishError, SqsQueueEmitter,
+    SqsQueueEmitterConfig, SqsQueueIngestor, SqsQueueIngestorError, SqsQueueIngestorPlan,
+    UnresolvedBatch,
+    address::{MissingSqsQueueUrl, QueueAddress, SQS_QUEUE},
+    answer::SqsAnswer,
+    connection::{SqsClientConfig, SqsRequest, SqsServiceClient},
 };
 
 /// The fixture name every check resolves.
@@ -88,7 +98,7 @@ impl Fixture {
     }
 
     /// The handle of one ingestor on a node whose resolver is this fixture's: the one service an
-    /// SQS ingestor takes from its node, when its plan is composed.
+    /// SQS ingestor takes from its node when it opens.
     pub(crate) fn ingestor_host(&self) -> IngestorHost {
         FakeIngestorHost::default().with_dns(self.dns()).host()
     }
@@ -118,18 +128,44 @@ pub(crate) fn client_config(endpoint: &str) -> Vec<ClientConfigEntry> {
     ]
 }
 
-/// What a stand-in service answers each `GetQueueUrl` request with.
+/// What a stand-in service answers each request with.
 #[derive(Clone, Copy, Debug)]
-enum QueueAnswer {
-    /// The URL of the queue.
+pub(crate) enum QueueAnswer {
+    /// The URL of the queue, as a `GetQueueUrl` answer.
     Url,
+    /// A `GetQueueUrl` answer without the queue's URL.
+    NoUrl,
     /// AWS's refusal for a queue it does not have: the JSON protocol's error type, and the
     /// query-compatible code the SDK classifies the answer by.
     DoesNotExist,
     /// The same refusal from an SQS-compatible service that sends only the JSON protocol's error
     /// type, as ElasticMQ does.
     DoesNotExistByType,
+    /// AWS's refusal of a request the client's credentials are not allowed: the JSON protocol's
+    /// error type of its access check, and the query-compatible code the SDK names it by.
+    AccessDenied,
+    /// The refusal of the message a `SendMessage` request carried, by a code that covers several
+    /// refusals and the text that tells this one apart.
+    RefusedMessage,
+    /// A `SendMessageBatch` answer that refuses its one entry as [`Self::RefusedMessage`] refuses
+    /// a whole request.
+    RefusedEntry,
+    /// A batch the service partly accepted before refusing an entry over access to the key.
+    BatchKeyAccessDenied,
+    /// A `SendMessage` answer that took the message.
+    Sent,
+    /// A `SendMessageBatch` answer that took its one entry.
+    SentEntry,
+    /// AWS's refusal of a request beyond the rate it takes, which holds the request back for now.
+    Throttled,
+    /// A `SendMessageBatch` answer that fails its one entry on the service's own side.
+    EntryFailedByService,
+    /// A batch answer with one success, one refusal, one temporary failure and one omission.
+    PartialBatch,
 }
+
+/// What the service's message repeats of the request, which no report may show.
+const REPEATED_PAYLOAD: &str = "payload-7f3a";
 
 impl QueueAnswer {
     /// The body of every refusal for a queue the service does not have.
@@ -138,6 +174,10 @@ impl QueueAnswer {
         r#""message":"The specified queue does not exist."}"#
     );
 
+    /// The message the service refuses a message's body with, which repeats what the body holds.
+    const REFUSED_MESSAGE: &str =
+        "One or more parameters are invalid. Reason: Message body must not hold payload-7f3a.";
+
     /// The whole HTTP response, after which the stand-in closes the connection.
     fn response(self) -> String {
         match self {
@@ -145,6 +185,7 @@ impl QueueAnswer {
                 let body = format!(r#"{{"QueueUrl":"http://{SERVICE}/000000000000/{QUEUE}"}}"#);
                 Self::http_response("200 OK", "", &body)
             }
+            Self::NoUrl => Self::http_response("200 OK", "", "{}"),
             Self::DoesNotExist => Self::http_response(
                 "400 Bad Request",
                 "x-amzn-query-error: AWS.SimpleQueueService.NonExistentQueue;Sender\r\n",
@@ -153,6 +194,72 @@ impl QueueAnswer {
             Self::DoesNotExistByType => {
                 Self::http_response("400 Bad Request", "", Self::DOES_NOT_EXIST_BODY)
             }
+            Self::AccessDenied => Self::http_response(
+                "400 Bad Request",
+                "x-amzn-query-error: AccessDenied;Sender\r\n",
+                concat!(
+                    r#"{"__type":"com.amazon.coral.service#AccessDeniedException","#,
+                    r#""message":"User: nervix is not authorized to perform this action"}"#
+                ),
+            ),
+            Self::RefusedMessage => {
+                let body = format!(
+                    r#"{{"__type":"com.amazonaws.sqs#InvalidParameterValue","message":"{}"}}"#,
+                    Self::REFUSED_MESSAGE
+                );
+                Self::http_response(
+                    "400 Bad Request",
+                    "x-amzn-query-error: InvalidParameterValue;Sender\r\n",
+                    &body,
+                )
+            }
+            Self::RefusedEntry => {
+                let body = format!(
+                    r#"{{"Successful":[],"Failed":[{{"Id":"m0","SenderFault":true,"Code":"InvalidParameterValue","Message":"{}"}}]}}"#,
+                    Self::REFUSED_MESSAGE
+                );
+                Self::http_response("200 OK", "", &body)
+            }
+            Self::BatchKeyAccessDenied => Self::http_response(
+                "200 OK",
+                "",
+                concat!(
+                    r#"{"Successful":[{"Id":"m0","MessageId":"sent","MD5OfMessageBody":"unchecked"}],"#,
+                    r#""Failed":[{"Id":"m1","SenderFault":true,"Code":"KMS.AccessDeniedException"}]}"#
+                ),
+            ),
+            Self::Sent => Self::http_response(
+                "200 OK",
+                "",
+                r#"{"MessageId":"message-1","MD5OfMessageBody":"unchecked"}"#,
+            ),
+            Self::SentEntry => Self::http_response(
+                "200 OK",
+                "",
+                r#"{"Successful":[{"Id":"m0","MessageId":"message-1","MD5OfMessageBody":"unchecked"}],"Failed":[]}"#,
+            ),
+            Self::Throttled => Self::http_response(
+                "400 Bad Request",
+                "x-amzn-query-error: RequestThrottled;Sender\r\n",
+                concat!(
+                    r#"{"__type":"com.amazonaws.sqs#RequestThrottled","#,
+                    r#""message":"Rate exceeded"}"#
+                ),
+            ),
+            Self::EntryFailedByService => Self::http_response(
+                "200 OK",
+                "",
+                r#"{"Successful":[],"Failed":[{"Id":"m0","SenderFault":false,"Code":"InternalError","Message":"We encountered an internal error."}]}"#,
+            ),
+            Self::PartialBatch => Self::http_response(
+                "200 OK",
+                "",
+                concat!(
+                    r#"{"Successful":[{"Id":"m0","MessageId":"message-1","MD5OfMessageBody":"unchecked"}],"#,
+                    r#""Failed":[{"Id":"m1","SenderFault":true,"Code":"InvalidMessageContents"},"#,
+                    r#"{"Id":"m2","SenderFault":false,"Code":"ServiceUnavailable","Message":"payload-7f3a"}]}"#
+                ),
+            ),
         }
     }
 
@@ -168,7 +275,7 @@ impl QueueAnswer {
 
 /// A service on `listener` that answers `connections` connections, one request each, with
 /// `answer`, and returns the requests as they arrived. It stops listening after the last one.
-fn stand_in(
+pub(crate) fn stand_in(
     listener: TcpListener,
     connections: usize,
     answer: QueueAnswer,
@@ -260,6 +367,82 @@ fn message_of<C>(report: &error_stack::Report<C>) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// Looks `QUEUE` up through `client` as an emitter's verification does, and returns the URL the
+/// lookup resolved.
+async fn look_up(
+    client: &SqsServiceClient,
+) -> error_stack::Result<String, EntityVerificationError> {
+    let mut address = QueueAddress::Unresolved;
+    address.look_up(client, QUEUE, SQS_EMITTER_OUTCOMES).await?;
+    let url = address
+        .resolved()
+        .verified("a lookup that succeeded resolved the address");
+    Ok(url.to_owned())
+}
+
+/// What the host's verification of `ingestor`'s queue finds once a resume made it ready: nothing
+/// where the ingestor holds its queue's URL, and what its lookup found otherwise.
+async fn verify_ingestor(
+    ingestor: &mut SqsQueueIngestor,
+    host: &IngestorHost,
+) -> Option<EntityVerificationResult> {
+    let verification = ingestor.verify_entity(host)?;
+    Some(verification.await)
+}
+
+/// What the host's verification of `emitter`'s queue finds once a resume made it ready, as
+/// [`verify_ingestor`] reads an ingestor's.
+async fn verify_emitter(emitter: &mut SqsQueueEmitter) -> Option<EntityVerificationResult> {
+    let verification = emitter.verify_entity()?;
+    Some(verification.await)
+}
+
+/// The verification failure of a lookup that decided nothing about `QUEUE`.
+fn undecided() -> EntityVerificationError {
+    EntityVerificationError::Unavailable {
+        kind: SQS_QUEUE,
+        name: QUEUE.to_string(),
+    }
+}
+
+/// A listener on a loopback port, and the port.
+pub(crate) async fn loopback() -> (TcpListener, u16) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback port is available");
+    let port = listener
+        .local_addr()
+        .expect("a bound listener has an address")
+        .port();
+    (listener, port)
+}
+
+/// An emitter sending `send` requests through `client` to `QUEUE` at the stand-in on `port`, whose
+/// URL its verification already resolved.
+fn emitter_of(client: SqsServiceClient, port: u16, send: SqsSend) -> SqsQueueEmitter {
+    SqsQueueEmitter {
+        client,
+        address: QueueAddress::Resolved(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}")),
+        queue: SqsQueueName::parse(QUEUE).assured("fixture queue name is valid"),
+        send,
+    }
+}
+
+/// The one record every publish check sends.
+fn the_record() -> EmitterRecord {
+    record_with_id(0)
+}
+
+fn record_with_id(id: usize) -> EmitterRecord {
+    EmitterRecord::new(
+        EmitterRecordId::new(id),
+        None,
+        b"{\"user_id\":42}".to_vec(),
+        Vec::new(),
+        Timestamp::from_unix_nanos(0),
+    )
+}
+
 #[nervix_primitives::test]
 async fn requests_reach_the_answer_that_accepts_signed_for_the_configured_host() {
     let fixture = Fixture::start().await;
@@ -281,19 +464,16 @@ async fn requests_reach_the_answer_that_accepts_signed_for_the_configured_host()
     let client = SqsQueueEmitter::client_from_config(&config, fixture.dns())
         .await
         .expect("the emitter client configuration is valid");
-    let queue_url = SqsQueueEmitter::queue_url(&client, QUEUE)
+    let queue_url = look_up(&client)
         .await
         .expect("the answer that accepts returns the queue URL");
     assert_eq!(queue_url, format!("http://{SERVICE}/000000000000/{QUEUE}"));
     let host = fixture.ingestor_host();
     let mut ingestor = open_ingestor(&config, &host).await;
-    assert_eq!(
-        ingestor
-            .resume(&host)
-            .await
-            .expect("the ingestor reaches the same answer"),
-        IngestorResume::Ready
-    );
+    verify_ingestor(&mut ingestor, &host)
+        .await
+        .expect("an ingestor that has not resolved its queue looks it up")
+        .expect("the ingestor reaches the same answer");
 
     let requests = service.await.expect("the stand-in does not panic");
     assert_eq!(requests.len(), 2);
@@ -341,7 +521,7 @@ async fn a_literal_endpoint_is_dialled_without_a_lookup() {
     )
     .await
     .expect("the emitter client configuration is valid");
-    SqsQueueEmitter::queue_url(&client, QUEUE)
+    look_up(&client)
         .await
         .expect("the literal address returns the queue URL");
 
@@ -372,14 +552,11 @@ async fn a_host_that_does_not_resolve_is_the_typed_cause_of_the_queue_lookup_fai
     .await
     .expect("the emitter client configuration is valid");
 
-    let report = SqsQueueEmitter::queue_url(&client, QUEUE)
+    let report = look_up(&client)
         .await
         .expect_err("a host that does not resolve cannot be reached");
 
-    assert_eq!(
-        report.current_context(),
-        &EmitterOpenError::Initialize { connector: SQS }
-    );
+    assert_eq!(report.current_context(), &undecided());
     assert_eq!(
         report
             .downcast_ref::<DnsLookupError>()
@@ -404,17 +581,30 @@ async fn a_refused_connection_is_described_by_its_causes() {
     .await
     .expect("the emitter client configuration is valid");
 
-    let report = SqsQueueEmitter::queue_url(&client, QUEUE)
+    let report = look_up(&client)
         .await
         .expect_err("a closed port refuses the connection");
 
+    assert_eq!(report.current_context(), &undecided());
     assert!(report.downcast_ref::<DnsLookupError>().is_none());
+    assert!(
+        matches!(
+            report.downcast_ref::<SdkError<GetQueueUrlError>>(),
+            Some(SdkError::DispatchFailure(_))
+        ),
+        "the report keeps the original dispatch failure"
+    );
     let message = message_of(&report).expect("the failure carries its description");
     assert!(
         message.starts_with("SQS GetQueueUrl failed: dispatch failure: "),
         "{message}"
     );
     assert!(message.contains("tcp connect error"), "{message}");
+    // Verification uses the request's safe description for the diagnosis shown by `DESCRIBE`.
+    assert_eq!(
+        EntityVerificationError::description(&report),
+        Some(format!("could not verify SQS queue '{QUEUE}': {message}"))
+    );
 }
 
 #[nervix_primitives::test]
@@ -432,10 +622,104 @@ async fn a_service_response_keeps_its_short_description() {
         (),
     );
 
-    let failure = client.failed(SqsRequest::QueueLookup, &error);
+    let failure = client.failed(SqsRequest::QueueLookup, error);
 
     assert!(failure.lookup_failure().is_none());
     assert_eq!(failure.description(), "service error");
+}
+
+#[nervix_primitives::test]
+async fn a_service_answer_is_the_typed_cause_of_the_failure_and_its_code_stays_beside_it() {
+    let fixture = Fixture::start().await;
+    let client = SqsClientConfig::parse(&client_config("http://127.0.0.1:9324"))
+        .expect("the client configuration is valid")
+        .client(fixture.dns())
+        .await;
+    let denied = SdkError::<GetQueueUrlError, ()>::service_error(
+        GetQueueUrlError::generic(
+            ErrorMetadata::builder()
+                .code("AccessDenied")
+                .message("not authorized to read payload-7f3a")
+                .build(),
+        ),
+        (),
+    );
+
+    let failure = client.failed(SqsRequest::QueueLookup, denied);
+    let answer = failure
+        .answer()
+        .verified("the service named a code")
+        .clone();
+    let report = failure.report(EntityVerificationError::Refused {
+        kind: SQS_QUEUE,
+        name: QUEUE.to_string(),
+    });
+
+    assert_eq!(answer.external_code().as_str(), "AccessDenied");
+    assert_eq!(report.downcast_ref::<SqsAnswer>(), Some(&answer));
+    assert!(
+        matches!(
+            report.downcast_ref::<SdkError<GetQueueUrlError, ()>>(),
+            Some(SdkError::ServiceError(_))
+        ),
+        "the report keeps the original SDK refusal without rendering it"
+    );
+    assert_eq!(
+        report
+            .downcast_ref::<ExternalErrorCode>()
+            .map(ExternalErrorCode::as_str),
+        Some("AccessDenied")
+    );
+    assert_eq!(
+        message_of(&report),
+        Some("SQS GetQueueUrl failed: the queue service answered AccessDenied")
+    );
+    assert!(
+        !format!("{report:#}").contains(REPEATED_PAYLOAD)
+            && !format!("{report:?}").contains(REPEATED_PAYLOAD),
+        "the service's message is never printed: {report:?}"
+    );
+
+    let unanswered = SdkError::<GetQueueUrlError, ()>::dispatch_failure(
+        aws_sdk_sqs::error::ConnectorError::io("connection refused".into()),
+    );
+    assert!(
+        client
+            .failed(SqsRequest::QueueLookup, unanswered)
+            .answer()
+            .is_none(),
+        "a request no response answered has no answer"
+    );
+}
+
+#[nervix_primitives::test]
+async fn an_undecodable_response_keeps_its_cause_without_printing_its_body() {
+    let fixture = Fixture::start().await;
+    let client = SqsClientConfig::parse(&client_config("http://127.0.0.1:9324"))
+        .expect("the client configuration is valid")
+        .client(fixture.dns())
+        .await;
+    let raw = SdkError::<GetQueueUrlError, &str>::response_error(
+        std::io::Error::other(REPEATED_PAYLOAD),
+        REPEATED_PAYLOAD,
+    );
+    let report = client
+        .failed(SqsRequest::QueueLookup, raw)
+        .report(undecided());
+
+    assert!(
+        matches!(
+            report.downcast_ref::<SdkError<GetQueueUrlError, &str>>(),
+            Some(SdkError::ResponseError(_))
+        ),
+        "the original SDK error is still available by type"
+    );
+    assert_eq!(
+        message_of(&report),
+        Some("SQS GetQueueUrl failed: response error")
+    );
+    assert!(!format!("{report:#}").contains(REPEATED_PAYLOAD));
+    assert!(!format!("{report:?}").contains(REPEATED_PAYLOAD));
 }
 
 /// A bound endpoint that refuses connections and keeps its address reserved for this check.
@@ -498,12 +782,7 @@ async fn a_send_that_cannot_connect_fails_the_publish_without_answering_a_record
         )
         .await
         .expect("the emitter client configuration is valid");
-        let mut connector = SqsQueueEmitter {
-            client,
-            queue_url: Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}")),
-            queue: SqsQueueName::parse(QUEUE).assured("fixture queue name is valid"),
-            send,
-        };
+        let mut connector = emitter_of(client, port, send);
         let record = EmitterRecord::new(
             EmitterRecordId::new(0),
             None,
@@ -521,11 +800,108 @@ async fn a_send_that_cannot_connect_fails_the_publish_without_answering_a_record
             .expect("a refused connection fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: SQS }
+            &EmitterWriteError::Publish {
+                connector: SQS.keyword()
+            }
         );
         let message = message_of(&failure).expect("the failure carries its description");
         assert!(message.starts_with(operation), "{message}");
         assert!(message.contains("tcp connect error"), "{message}");
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_partial_batch_publish_settles_only_the_answered_records() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::PartialBatch);
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .expect("the emitter client configuration is valid");
+    let mut connector = emitter_of(client, port, SqsSend::Batch);
+    let records = (0..4).map(record_with_id).collect();
+
+    let outcome = connector.publish(records).await.into_parts();
+
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    assert_eq!(outcome.rejected.len(), 1);
+    assert_eq!(outcome.rejected[0].id, EmitterRecordId::new(1));
+    assert_eq!(
+        outcome.rejected[0].error.external_code,
+        ExternalErrorCode::new("InvalidMessageContents")
+    );
+    assert_eq!(
+        outcome.rejected[0].error.message,
+        "the queue service refused the message with InvalidMessageContents"
+    );
+    let report = outcome
+        .infrastructure_error
+        .expect("a temporary failure and an omitted result leave the publish unresolved");
+    assert_eq!(
+        report.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("ServiceUnavailable").as_ref()
+    );
+    assert_eq!(
+        report
+            .downcast_ref::<SqsAnswer>()
+            .map(SqsAnswer::external_code),
+        ExternalErrorCode::new("ServiceUnavailable")
+    );
+    let batch = report
+        .downcast_ref::<UnresolvedBatch>()
+        .expect("the publish failure keeps the typed per-entry reasons");
+    assert!(matches!(
+        batch.reasons.as_slice(),
+        [
+            BatchEntryFailure::Failed { index: 2, answer },
+            BatchEntryFailure::Omitted { index: 3 },
+        ] if answer.code() == "ServiceUnavailable"
+    ));
+    let description = format!("{report:#}");
+    assert!(
+        description.contains("SQS batch entry m2 failed with ServiceUnavailable"),
+        "{description}"
+    );
+    assert!(
+        description.contains("SQS omitted a result for batch entry m3"),
+        "{description}"
+    );
+    assert!(!description.contains(REPEATED_PAYLOAD));
+    assert!(!format!("{report:?}").contains(REPEATED_PAYLOAD));
+    service.await.expect("the stand-in does not panic");
+}
+
+#[nervix_primitives::test]
+async fn a_publish_without_a_verified_queue_url_returns_an_unresolved_record() {
+    let fixture = Fixture::start().await;
+    let endpoint = RefusedEndpoint::reserve();
+    let port = endpoint.port();
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .expect("the emitter client configuration is valid");
+    for send in [SqsSend::Single, SqsSend::Batch] {
+        let mut connector = emitter_of(client.clone(), port, send);
+        connector.address = QueueAddress::Unresolved;
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let report = outcome
+            .infrastructure_error
+            .expect("the write has no queue URL");
+        assert!(matches!(
+            report.downcast_ref::<SqsPublishError>(),
+            Some(SqsPublishError::UnresolvedQueueUrl)
+        ));
+        assert!(format!("{report:#}").contains("the SQS queue URL has not been resolved"));
+        assert!(connector.needs_resume());
     }
 }
 
@@ -544,7 +920,9 @@ async fn a_ca_file_that_cannot_be_read_is_a_configuration_failure() {
 
     assert_eq!(
         report.current_context(),
-        &EmitterOpenError::InvalidConfiguration { connector: SQS }
+        &EmitterOpenError::InvalidConfiguration {
+            connector: SQS.keyword()
+        }
     );
     assert_eq!(
         report
@@ -570,19 +948,86 @@ async fn a_ca_file_that_cannot_be_read_is_a_configuration_failure() {
     );
 }
 
-/// An ingestor instance of the client `config` declares, composed and opened with `host`, polling
-/// the queue every check looks up.
+fn ingestor_plan(config: &[ClientConfigEntry]) -> SqsQueueIngestorPlan {
+    SqsQueueIngestorPlan {
+        config: config.to_vec(),
+        queue: SqsQueueName::try_from(QUEUE).assured("the fixture queue is named orders"),
+    }
+}
+
+/// Opens an ingestor instance with the client configuration and the queue every check looks up.
 pub(crate) async fn open_ingestor(
     config: &[ClientConfigEntry],
     host: &IngestorHost,
 ) -> SqsQueueIngestor {
-    let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-    let plan = SqsQueueIngestorPlan::new(config, queue, host)
+    SqsQueueIngestor::open(ingestor_plan(config), host, 0)
         .await
-        .expect("the ingestor client configuration is valid");
-    SqsQueueIngestor::open(&plan, host, 0)
+        .unwrap_or_else(|error| panic!("the ingestor could not open locally: {error:#}"))
+}
+
+#[nervix_primitives::test]
+async fn an_emitter_keeps_the_queue_url_its_first_verification_resolved() {
+    let fixture = Fixture::start().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
-        .expect("opening an ingestor sends no request")
+        .unwrap_or_else(|error| panic!("could not bind the SQS fixture: {error}"));
+    let port = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("could not read the SQS fixture address: {error}"))
+        .port();
+    fixture.answer(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let service = stand_in(listener, 1, QueueAnswer::Url);
+
+    let plan = SqsQueueEmitterConfig {
+        config: client_config(&format!("http://{SERVICE}:{port}")),
+        queue: SqsQueueName::try_from(QUEUE).assured("the fixture queue is named orders"),
+        send: SqsSend::Single,
+    };
+    let host = FakeEmitterHost::default().with_dns(fixture.dns()).host();
+    let mut emitter = SqsQueueEmitter::open(plan, host)
+        .await
+        .unwrap_or_else(|error| panic!("the emitter could not open locally: {error:#}"));
+    assert_eq!(fixture.authority.questions_for(SERVICE), 0);
+    assert!(emitter.needs_resume());
+    let resumed = emitter.resume().await;
+    assert!(
+        matches!(&resumed, Ok(EmitterResume::Ready)),
+        "resuming acquires nothing: {resumed:?}"
+    );
+    let verified = verify_emitter(&mut emitter)
+        .await
+        .expect("an emitter that has not resolved its queue looks it up");
+    assert!(
+        verified.is_ok(),
+        "the first queue lookup resolves the emitter's queue: {verified:?}"
+    );
+    assert!(!emitter.needs_resume());
+    let requests = service
+        .await
+        .unwrap_or_else(|error| panic!("the SQS fixture did not finish: {error}"));
+    let [request] = requests.as_slice() else {
+        panic!("the emitter should send one queue lookup");
+    };
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("x-amz-target: amazonsqs.getqueueurl")
+    );
+
+    let suspended = emitter.suspend().await;
+    assert!(
+        suspended.is_ok(),
+        "suspending the emitter failed: {suspended:?}"
+    );
+    let resumed = emitter.resume().await;
+    assert!(
+        matches!(&resumed, Ok(EmitterResume::Ready)),
+        "resume must keep the queue URL after the endpoint is gone: {resumed:?}"
+    );
+    assert!(
+        verify_emitter(&mut emitter).await.is_none(),
+        "an emitter that holds its queue's URL sends no lookup"
+    );
 }
 
 /// A request for the next batch, which an ingestor that has not looked its queue up never sends.
@@ -594,7 +1039,7 @@ pub(crate) fn batch_request() -> IngestorBatchRequest {
 }
 
 #[nervix_primitives::test]
-async fn an_ingestor_looks_its_queue_up_once_when_it_first_resumes() {
+async fn an_ingestor_looks_its_queue_up_once_its_first_resume_made_it_ready() {
     let fixture = Fixture::start().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -623,9 +1068,13 @@ async fn an_ingestor_looks_its_queue_up_once_when_it_first_resumes() {
         ingestor
             .resume(&host)
             .await
-            .expect("the stand-in returns the queue URL"),
+            .expect("resuming acquires nothing"),
         IngestorResume::Ready
     );
+    verify_ingestor(&mut ingestor, &host)
+        .await
+        .expect("an ingestor that has not resolved its queue looks it up")
+        .expect("the stand-in returns the queue URL");
     assert!(!ingestor.needs_resume());
     let requests = service.await.expect("the stand-in does not panic");
     assert_eq!(requests.len(), 1);
@@ -644,10 +1093,14 @@ async fn an_ingestor_looks_its_queue_up_once_when_it_first_resumes() {
             .expect("an ingestor that has its queue's URL sends no request"),
         IngestorResume::Ready
     );
+    assert!(
+        verify_ingestor(&mut ingestor, &host).await.is_none(),
+        "an ingestor that holds its queue's URL sends no lookup"
+    );
 }
 
 #[nervix_primitives::test]
-async fn an_ingestor_that_cannot_reach_the_service_opens_and_fails_its_resume() {
+async fn an_ingestor_that_cannot_reach_the_service_opens_and_fails_its_verification() {
     let fixture = Fixture::start().await;
     let endpoint = RefusedEndpoint::reserve();
     let port = endpoint.port();
@@ -655,19 +1108,16 @@ async fn an_ingestor_that_cannot_reach_the_service_opens_and_fails_its_resume() 
     let mut ingestor =
         open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), &host).await;
 
-    let report = ingestor
-        .resume(&host)
+    let report = verify_ingestor(&mut ingestor, &host)
         .await
+        .expect("an ingestor that has not resolved its queue looks it up")
         .expect_err("a refused connection cannot return the queue URL");
 
+    assert_eq!(report.current_context(), &undecided());
     assert_eq!(
-        report.current_context(),
-        &IngestorError::Resume { connector: SQS }
+        report.current_context().outcome(),
+        ConnectorOutcome::Transient
     );
-    assert!(matches!(
-        report.downcast_ref::<SqsQueueIngestorError>(),
-        Some(SqsQueueIngestorError::ResolveQueue { queue }) if queue == QUEUE
-    ));
     assert!(report.downcast_ref::<DnsLookupError>().is_none());
     let message = message_of(&report).expect("the failure carries its description");
     assert!(
@@ -681,52 +1131,153 @@ async fn an_ingestor_that_cannot_reach_the_service_opens_and_fails_its_resume() 
 }
 
 #[nervix_primitives::test]
-async fn a_queue_the_service_does_not_have_fails_the_resume_with_its_name() {
+async fn a_queue_the_service_does_not_have_fails_the_verification_of_both_directions_by_name() {
     let fixture = Fixture::start().await;
-    for answer in [QueueAnswer::DoesNotExist, QueueAnswer::DoesNotExistByType] {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+    for (answer, code) in [
+        (
+            QueueAnswer::DoesNotExist,
+            "AWS.SimpleQueueService.NonExistentQueue",
+        ),
+        (QueueAnswer::DoesNotExistByType, "QueueDoesNotExist"),
+    ] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 2, answer);
+        let config = client_config(&format!("http://127.0.0.1:{port}"));
+        let client = SqsQueueEmitter::client_from_config(&config, fixture.dns())
             .await
-            .expect("a loopback port is available");
-        let port = listener
-            .local_addr()
-            .expect("a bound listener has an address")
-            .port();
-        let service = stand_in(listener, 1, answer);
+            .expect("the emitter client configuration is valid");
         let host = fixture.ingestor_host();
-        let mut ingestor =
-            open_ingestor(&client_config(&format!("http://127.0.0.1:{port}")), &host).await;
+        let mut ingestor = open_ingestor(&config, &host).await;
 
-        let report = ingestor
-            .resume(&host)
+        let emitter_report = look_up(&client)
             .await
             .expect_err("the service does not have the queue");
+        let ingestor_report = verify_ingestor(&mut ingestor, &host)
+            .await
+            .expect("an ingestor that has not resolved its queue looks it up")
+            .expect_err("the service does not have the queue");
 
-        assert_eq!(
-            report.current_context(),
-            &IngestorError::Resume { connector: SQS },
-            "{answer:?}"
-        );
-        let missing = report
-            .downcast_ref::<SqsQueueIngestorError>()
-            .expect("the lookup failure stays typed beneath the resume failure");
-        assert!(
-            matches!(missing, SqsQueueIngestorError::MissingQueue { queue } if queue == QUEUE),
-            "{answer:?}: {report:?}"
-        );
-        assert_eq!(missing.to_string(), "SQS queue 'orders' does not exist");
+        for report in [&emitter_report, &ingestor_report] {
+            assert_eq!(
+                report.current_context(),
+                &EntityVerificationError::Missing(MissingExternalEntity {
+                    kind: SQS_QUEUE,
+                    name: QUEUE.to_string(),
+                }),
+                "{answer:?}"
+            );
+            assert_eq!(
+                report.current_context().outcome(),
+                ConnectorOutcome::Misconfiguration
+            );
+            assert_eq!(
+                EntityVerificationError::description(report).as_deref(),
+                Some("SQS queue 'orders' does not exist"),
+                "{answer:?}"
+            );
+            assert_eq!(
+                report
+                    .downcast_ref::<ExternalErrorCode>()
+                    .map(ExternalErrorCode::as_str),
+                Some(code),
+                "{answer:?}: the answer's code stays beside the failure"
+            );
+        }
         assert!(ingestor.needs_resume(), "{answer:?}");
         let requests = service.await.expect("the stand-in does not panic");
         assert_eq!(
             requests.len(),
-            1,
+            2,
             "{answer:?}: the SDK does not retry a refusal the service answered"
         );
     }
 }
 
+#[nervix_primitives::test]
+async fn a_lookup_the_service_denies_is_a_refused_access_to_the_queue_in_both_directions() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 2, QueueAnswer::AccessDenied);
+    let config = client_config(&format!("http://127.0.0.1:{port}"));
+    let client = SqsQueueEmitter::client_from_config(&config, fixture.dns())
+        .await
+        .expect("the emitter client configuration is valid");
+    let host = fixture.ingestor_host();
+    let mut ingestor = open_ingestor(&config, &host).await;
+
+    let emitter_report = look_up(&client)
+        .await
+        .expect_err("the service denies the lookup");
+    let ingestor_report = verify_ingestor(&mut ingestor, &host)
+        .await
+        .expect("an ingestor that has not resolved its queue looks it up")
+        .expect_err("the service denies the lookup");
+
+    for report in [&emitter_report, &ingestor_report] {
+        assert_eq!(
+            report.current_context(),
+            &EntityVerificationError::Refused {
+                kind: SQS_QUEUE,
+                name: QUEUE.to_string(),
+            }
+        );
+        assert_eq!(
+            report.current_context().outcome(),
+            ConnectorOutcome::Misconfiguration
+        );
+        assert_eq!(
+            EntityVerificationError::description(report).as_deref(),
+            Some(
+                "access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the queue \
+                 service answered AccessDenied"
+            )
+        );
+        assert_eq!(
+            report
+                .downcast_ref::<ExternalErrorCode>()
+                .map(ExternalErrorCode::as_str),
+            Some("AccessDenied")
+        );
+    }
+    assert!(
+        ingestor.needs_resume(),
+        "a refused lookup leaves the ingestor to look its queue up again"
+    );
+    let requests = service.await.expect("the stand-in does not panic");
+    assert_eq!(requests.len(), 2);
+}
+
+#[nervix_primitives::test]
+async fn a_lookup_answered_without_a_url_decides_nothing_about_the_queue() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::NoUrl);
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .expect("the emitter client configuration is valid");
+
+    let report = look_up(&client)
+        .await
+        .expect_err("an answer without a URL resolves nothing");
+
+    assert_eq!(report.current_context(), &undecided());
+    let missing = report
+        .downcast_ref::<MissingSqsQueueUrl>()
+        .verified("the answer without a URL stays the typed cause");
+    assert_eq!(missing.to_string(), "SQS queue 'orders' has no URL");
+    assert_eq!(
+        EntityVerificationError::description(&report).as_deref(),
+        Some("could not verify SQS queue 'orders': SQS queue 'orders' has no URL")
+    );
+    service.await.expect("the stand-in does not panic");
+}
+
 /// The content of a CA file Smithy's TLS context cannot take as a trust store, and what the client
 /// configuration reports for it.
-const UNTRUSTABLE_CA_FILES: [(&str, &str); 3] = [
+const UNTRUSTABLE_CA_FILES: [(&str, &str); 5] = [
     (
         "a certificate section that is not base64",
         "-----BEGIN CERTIFICATE-----\n!this is not base64!\n-----END CERTIFICATE-----\n",
@@ -734,6 +1285,14 @@ const UNTRUSTABLE_CA_FILES: [(&str, &str); 3] = [
     (
         "base64 that is not a certificate",
         "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    ),
+    (
+        "a malformed certificate header",
+        "-----BEGIN CERTIFICATE private-header\n",
+    ),
+    (
+        "a certificate section without an end marker",
+        "-----BEGIN PRIVATE-MARKER-----\nAAAA\n",
     ),
     ("no certificate", "no certificate is written here\n"),
 ];
@@ -764,38 +1323,34 @@ async fn a_ca_file_smithy_cannot_trust_fails_the_client_configuration_of_both_di
         let report = match emitter {
             Ok(client) => {
                 // A request builds the connector, and with it the trust store.
-                let lookup = SqsQueueEmitter::queue_url(&client, QUEUE).await;
+                let lookup = look_up(&client).await;
                 panic!("a CA file with {case} configured an emitter, whose lookup gave {lookup:?}");
             }
             Err(report) => report,
         };
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SQS },
+            &EmitterOpenError::InvalidConfiguration {
+                connector: SQS.keyword()
+            },
             "{case}"
         );
         assert_untrusted_ca_file(&report, case);
 
-        let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
         let host = fixture.ingestor_host();
-        let plan = SqsQueueIngestorPlan::new(&config, queue, &host).await;
-        let report = match plan {
-            Ok(plan) => {
-                let mut ingestor = SqsQueueIngestor::open(&plan, &host, 0)
-                    .await
-                    .expect("opening an ingestor sends no request");
-                let resume = ingestor.resume(&host).await;
+        let opened = SqsQueueIngestor::open(ingestor_plan(&config), &host, 0).await;
+        let report = match opened {
+            Ok(mut ingestor) => {
+                let verified = verify_ingestor(&mut ingestor, &host).await;
                 panic!(
-                    "a CA file with {case} configured an ingestor, whose resume gave {resume:?}"
+                    "a CA file with {case} configured an ingestor, whose lookup gave {verified:?}"
                 );
             }
             Err(report) => report,
         };
         assert!(
-            matches!(
-                report.current_context(),
-                SqsQueueIngestorError::ClientConfig
-            ),
+            report.downcast_ref::<SqsQueueIngestorError>()
+                == Some(&SqsQueueIngestorError::ClientConfig),
             "{case}: {report:?}"
         );
         assert_untrusted_ca_file(&report, case);
@@ -821,6 +1376,29 @@ fn assert_untrusted_ca_file<C>(report: &error_stack::Report<C>, case: &str) {
     );
     let empty = report.downcast_ref::<EmptyCaFile>().is_some();
     assert!(refused_by_tls || empty, "{case}: {report:?}");
+    let parser_error = report.downcast_ref::<PemError>();
+    if case == "a certificate section that is not base64" {
+        assert!(matches!(parser_error, Some(PemError::Base64Decode(_))));
+        assert!(!format!("{report:#}").contains("!this is not base64!"));
+    }
+    if case == "base64 that is not a certificate" {
+        assert!(report.downcast_ref::<rustls::Error>().is_some());
+        assert!(!format!("{report:#}").contains("AAAA"));
+    }
+    let delimiter = match (case, parser_error) {
+        ("a malformed certificate header", Some(PemError::IllegalSectionStart { line })) => line,
+        (
+            "a certificate section without an end marker",
+            Some(PemError::MissingSectionEnd { end_marker }),
+        ) => end_marker,
+        ("a malformed certificate header" | "a certificate section without an end marker", _) => {
+            panic!("{case} should keep the original parser error");
+        }
+        _ => return,
+    };
+    let delimiter_bytes = format!("{delimiter:?}");
+    assert!(!format!("{report:#}").contains(&delimiter_bytes));
+    assert!(!format!("{report:?}").contains(&delimiter_bytes));
 }
 
 /// How long a check waits for a request that a deadline must end. Generous, because the deadline
@@ -867,10 +1445,13 @@ async fn a_queue_lookup_the_service_never_answers_ends_within_timeout_ms_after_o
 
     let host = fixture.ingestor_host();
     let mut ingestor = open_ingestor(&config, &host).await;
-    let resumed = nervix_primitives::time::timeout(GENEROUS_BUDGET, ingestor.resume(&host))
-        .await
-        .expect("a lookup the service never answers ends within the client's timeout_ms");
-    let report = resumed.expect_err("a service that never answers returns no queue URL");
+    let verified =
+        nervix_primitives::time::timeout(GENEROUS_BUDGET, verify_ingestor(&mut ingestor, &host))
+            .await
+            .expect("a lookup the service never answers ends within the client's timeout_ms")
+            .expect("an ingestor that has not resolved its queue looks it up");
+    let report = verified.expect_err("a service that never answers returns no queue URL");
+    assert_eq!(report.current_context(), &undecided());
     let elapsed = report.downcast_ref::<DeadlineElapsed>().copied();
     assert_eq!(
         elapsed.map(|elapsed| (elapsed.operation, elapsed.key, elapsed.bound)),
@@ -889,17 +1470,11 @@ async fn a_queue_lookup_the_service_never_answers_ends_within_timeout_ms_after_o
     let client = SqsQueueEmitter::client_from_config(&config, fixture.dns())
         .await
         .expect("the emitter client configuration is valid");
-    let looked_up = nervix_primitives::time::timeout(
-        GENEROUS_BUDGET,
-        SqsQueueEmitter::queue_url(&client, QUEUE),
-    )
-    .await
-    .expect("a lookup the service never answers ends within the client's timeout_ms");
+    let looked_up = nervix_primitives::time::timeout(GENEROUS_BUDGET, look_up(&client))
+        .await
+        .expect("a lookup the service never answers ends within the client's timeout_ms");
     let report = looked_up.expect_err("a service that never answers returns no queue URL");
-    assert_eq!(
-        report.current_context(),
-        &EmitterOpenError::Initialize { connector: SQS }
-    );
+    assert_eq!(report.current_context(), &undecided());
     assert_eq!(
         report
             .downcast_ref::<DeadlineElapsed>()
@@ -940,14 +1515,14 @@ async fn a_session_token_is_sent_with_the_requests_of_both_directions() {
     let client = SqsQueueEmitter::client_from_config(&config, fixture.dns())
         .await
         .expect("a client with a session token is valid");
-    SqsQueueEmitter::queue_url(&client, QUEUE)
+    look_up(&client)
         .await
         .expect("the stand-in returns the queue URL");
     let host = fixture.ingestor_host();
     let mut ingestor = open_ingestor(&config, &host).await;
-    ingestor
-        .resume(&host)
+    verify_ingestor(&mut ingestor, &host)
         .await
+        .expect("an ingestor that has not resolved its queue looks it up")
         .expect("the stand-in returns the queue URL to the ingestor too");
 
     let requests = service.await.expect("the stand-in does not panic");
@@ -979,19 +1554,19 @@ async fn a_client_must_name_its_region_and_credentials_in_both_directions() {
         };
         assert_eq!(
             report.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: SQS },
+            &EmitterOpenError::InvalidConfiguration {
+                connector: SQS.keyword()
+            },
             "{missing}"
         );
-        let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-        let plan = SqsQueueIngestorPlan::new(&config, queue, &fixture.ingestor_host()).await;
-        let Err(report) = plan else {
+        let opened =
+            SqsQueueIngestor::open(ingestor_plan(&config), &fixture.ingestor_host(), 0).await;
+        let Err(report) = opened else {
             panic!("an ingestor client without {missing} was configured");
         };
         assert!(
-            matches!(
-                report.current_context(),
-                SqsQueueIngestorError::ClientConfig
-            ),
+            report.downcast_ref::<SqsQueueIngestorError>()
+                == Some(&SqsQueueIngestorError::ClientConfig),
             "{missing}: {report:?}"
         );
     }
@@ -1020,14 +1595,13 @@ async fn a_ca_file_holding_a_certificate_configures_both_directions() {
     SqsQueueEmitter::client_from_config(&config, fixture.dns())
         .await
         .expect("an emitter trusting a CA certificate is configured");
-    let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-    SqsQueueIngestorPlan::new(&config, queue, &fixture.ingestor_host())
+    SqsQueueIngestor::open(ingestor_plan(&config), &fixture.ingestor_host(), 0)
         .await
         .expect("an ingestor trusting a CA certificate is configured");
 }
 
 #[nervix_primitives::test]
-async fn a_plan_composed_on_a_node_without_its_resolver_names_the_resolver() {
+async fn an_ingestor_opened_on_a_node_without_its_resolver_names_the_resolver() {
     let cases = [
         (client_config("http://127.0.0.1:9324"), "a valid client"),
         // Entries that name no endpoint are a configuration failure of their own: the node's
@@ -1035,16 +1609,22 @@ async fn a_plan_composed_on_a_node_without_its_resolver_names_the_resolver() {
         (Vec::new(), "a client that names no endpoint"),
     ];
     for (config, case) in cases {
-        let queue = SqsQueueName::try_from(QUEUE).expect("a fixed queue name is valid");
-        let plan =
-            SqsQueueIngestorPlan::new(&config, queue, &FakeIngestorHost::default().host()).await;
-        let Err(report) = plan else {
-            panic!("{case} was composed into a plan on a node without its resolver");
+        let host = FakeIngestorHost::default().host();
+        let opened = SqsQueueIngestor::open(ingestor_plan(&config), &host, 0).await;
+        let Err(report) = opened else {
+            panic!("{case} opened on a node without its resolver");
         };
 
         assert_eq!(
             report.current_context(),
-            &SqsQueueIngestorError::NodeResolverUnavailable,
+            &IngestorError::Open {
+                connector: SQS.keyword()
+            },
+            "{case}"
+        );
+        assert_eq!(
+            report.downcast_ref::<SqsQueueIngestorError>(),
+            Some(&SqsQueueIngestorError::NodeResolverUnavailable),
             "{case}"
         );
         assert_eq!(
@@ -1153,12 +1733,7 @@ async fn a_send_the_service_never_answers_ends_within_timeout_ms_in_both_modes()
         let client = SqsQueueEmitter::client_from_config(&config, fixture.dns())
             .await
             .expect("the emitter client configuration is valid");
-        let mut connector = SqsQueueEmitter {
-            client,
-            queue_url: Some(format!("http://127.0.0.1:{port}/000000000000/{QUEUE}")),
-            queue: SqsQueueName::parse(QUEUE).assured("fixture queue name is valid"),
-            send,
-        };
+        let mut connector = emitter_of(client, port, send);
         let record = EmitterRecord::new(
             EmitterRecordId::new(0),
             None,
@@ -1180,7 +1755,9 @@ async fn a_send_the_service_never_answers_ends_within_timeout_ms_in_both_modes()
             .expect("a send the service never answers fails the publish");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: SQS }
+            &EmitterWriteError::Publish {
+                connector: SQS.keyword()
+            }
         );
         assert_eq!(
             failure.downcast_ref::<DeadlineElapsed>().map(|elapsed| (
@@ -1192,5 +1769,284 @@ async fn a_send_the_service_never_answers_ends_within_timeout_ms_in_both_modes()
             "{send:?}: {failure:?}"
         );
         assert_eq!(message_of(&failure), Some(message), "{send:?}");
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_message_the_service_refuses_is_rejected_alike_under_send_single_and_send_batch() {
+    let fixture = Fixture::start().await;
+    for (send, answer, target) in [
+        (
+            SqsSend::Single,
+            QueueAnswer::RefusedMessage,
+            "x-amz-target: amazonsqs.sendmessage\r\n",
+        ),
+        (
+            SqsSend::Batch,
+            QueueAnswer::RefusedEntry,
+            "x-amz-target: amazonsqs.sendmessagebatch\r\n",
+        ),
+    ] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 1, answer);
+        let client = SqsQueueEmitter::client_from_config(
+            &client_config(&format!("http://127.0.0.1:{port}")),
+            fixture.dns(),
+        )
+        .await
+        .expect("the emitter client configuration is valid");
+        let mut connector = emitter_of(client, port, send);
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert!(outcome.delivered.is_empty(), "{send:?}");
+        assert!(
+            outcome.infrastructure_error.is_none(),
+            "{send:?}: a refused message fails no request: {:?}",
+            outcome.infrastructure_error
+        );
+        let [rejected] = outcome.rejected.as_slice() else {
+            panic!("{send:?}: the refused message is rejected");
+        };
+        assert_eq!(rejected.id, EmitterRecordId::new(0));
+        assert_eq!(
+            rejected.error.class,
+            RejectedErrorClass::Refused,
+            "{send:?}"
+        );
+        assert_eq!(
+            rejected.error.external_code,
+            ExternalErrorCode::new("InvalidParameterValue"),
+            "{send:?}"
+        );
+        assert_eq!(
+            rejected.error.message,
+            "the queue service refused the message with InvalidParameterValue",
+            "{send:?}: both request shapes word the rejection alike"
+        );
+        assert!(!rejected.error.message.contains(REPEATED_PAYLOAD));
+        assert!(!connector.needs_resume(), "{send:?}");
+        let requests = service.await.expect("the stand-in does not panic");
+        assert!(
+            requests[0].to_ascii_lowercase().contains(target),
+            "{send:?}: {}",
+            requests[0]
+        );
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_message_the_service_takes_is_delivered_under_send_single_and_send_batch() {
+    let fixture = Fixture::start().await;
+    for (send, answer) in [
+        (SqsSend::Single, QueueAnswer::Sent),
+        (SqsSend::Batch, QueueAnswer::SentEntry),
+    ] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 1, answer);
+        let client = SqsQueueEmitter::client_from_config(
+            &client_config(&format!("http://127.0.0.1:{port}")),
+            fixture.dns(),
+        )
+        .await
+        .expect("the emitter client configuration is valid");
+        let mut connector = emitter_of(client, port, send);
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)], "{send:?}");
+        assert!(outcome.rejected.is_empty(), "{send:?}");
+        assert!(
+            outcome.infrastructure_error.is_none(),
+            "{send:?}: {:?}",
+            outcome.infrastructure_error
+        );
+        service.await.expect("the stand-in does not panic");
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_batch_key_refusal_leaves_only_the_unaccepted_entry_for_retry() {
+    let fixture = Fixture::start().await;
+    let (listener, port) = loopback().await;
+    let service = stand_in(listener, 1, QueueAnswer::BatchKeyAccessDenied);
+    let client = SqsQueueEmitter::client_from_config(
+        &client_config(&format!("http://127.0.0.1:{port}")),
+        fixture.dns(),
+    )
+    .await
+    .assured("the fixture supplies each required SQS client key with a valid value");
+    let mut connector = emitter_of(client, port, SqsSend::Batch);
+    let outcome = connector
+        .publish(vec![the_record(), record_with_id(1)])
+        .await
+        .into_parts();
+
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    assert!(outcome.rejected.is_empty());
+    let Some(failure) = outcome.infrastructure_error else {
+        panic!("the key refusal should leave the second entry unresolved");
+    };
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: SQS.keyword()
+        }
+    );
+    assert_eq!(
+        failure
+            .downcast_ref::<ExternalErrorCode>()
+            .map(ExternalErrorCode::as_str),
+        Some("KMS.AccessDeniedException")
+    );
+    service
+        .await
+        .assured("the fixture serves one completed request");
+}
+
+/// A send the service holds back for now, or whose one entry it fails on its own side, fails the
+/// publish for the host to retry, keeping the code the service answered with, and the emitter
+/// keeps the queue's URL.
+#[nervix_primitives::test]
+async fn a_send_the_service_holds_back_fails_the_publish_for_a_retry_in_both_modes() {
+    let fixture = Fixture::start().await;
+    for (send, answer, code) in [
+        (SqsSend::Single, QueueAnswer::Throttled, "RequestThrottled"),
+        (SqsSend::Batch, QueueAnswer::Throttled, "RequestThrottled"),
+        (
+            SqsSend::Batch,
+            QueueAnswer::EntryFailedByService,
+            "InternalError",
+        ),
+    ] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 1, answer);
+        let client = SqsQueueEmitter::client_from_config(
+            &client_config(&format!("http://127.0.0.1:{port}")),
+            fixture.dns(),
+        )
+        .await
+        .expect("the emitter client configuration is valid");
+        let mut connector = emitter_of(client, port, send);
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert!(outcome.delivered.is_empty(), "{send:?} {answer:?}");
+        assert!(outcome.rejected.is_empty(), "{send:?} {answer:?}");
+        let failure = outcome
+            .infrastructure_error
+            .expect("a send the service holds back fails the publish");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Publish {
+                connector: SQS.keyword()
+            },
+            "{send:?} {answer:?}"
+        );
+        assert_eq!(
+            failure
+                .downcast_ref::<ExternalErrorCode>()
+                .map(ExternalErrorCode::as_str),
+            Some(code),
+            "{send:?} {answer:?}"
+        );
+        assert!(
+            !connector.needs_resume(),
+            "{send:?} {answer:?}: the emitter keeps the queue's URL"
+        );
+        service.await.expect("the stand-in does not panic");
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_send_the_service_denies_fails_the_publish_as_misconfigured_in_both_modes() {
+    let fixture = Fixture::start().await;
+    for (send, request) in [
+        (SqsSend::Single, "SQS SendMessage failed"),
+        (SqsSend::Batch, "SQS SendMessageBatch failed"),
+    ] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 1, QueueAnswer::AccessDenied);
+        let client = SqsQueueEmitter::client_from_config(
+            &client_config(&format!("http://127.0.0.1:{port}")),
+            fixture.dns(),
+        )
+        .await
+        .expect("the emitter client configuration is valid");
+        let mut connector = emitter_of(client, port, send);
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert!(outcome.delivered.is_empty(), "{send:?}");
+        assert!(outcome.rejected.is_empty(), "{send:?}");
+        let failure = outcome
+            .infrastructure_error
+            .expect("a denied send fails the publish");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Misconfigured {
+                connector: SQS.keyword()
+            },
+            "{send:?}"
+        );
+        assert_eq!(
+            message_of(&failure),
+            Some(format!("{request}: the queue service answered AccessDenied").as_str())
+        );
+        assert_eq!(
+            failure
+                .downcast_ref::<ExternalErrorCode>()
+                .map(ExternalErrorCode::as_str),
+            Some("AccessDenied"),
+            "{send:?}"
+        );
+        assert!(
+            !connector.needs_resume(),
+            "{send:?}: a denied send keeps the queue's URL"
+        );
+        service.await.expect("the stand-in does not panic");
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_send_to_a_queue_the_service_does_not_have_leaves_the_emitter_to_look_it_up_again() {
+    let fixture = Fixture::start().await;
+    for send in [SqsSend::Single, SqsSend::Batch] {
+        let (listener, port) = loopback().await;
+        let service = stand_in(listener, 1, QueueAnswer::DoesNotExistByType);
+        let client = SqsQueueEmitter::client_from_config(
+            &client_config(&format!("http://127.0.0.1:{port}")),
+            fixture.dns(),
+        )
+        .await
+        .expect("the emitter client configuration is valid");
+        let mut connector = emitter_of(client, port, send);
+
+        let outcome = connector.publish(vec![the_record()]).await.into_parts();
+
+        assert!(outcome.delivered.is_empty(), "{send:?}");
+        assert!(outcome.rejected.is_empty(), "{send:?}");
+        let failure = outcome
+            .infrastructure_error
+            .expect("a send to a missing queue fails the publish");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Misconfigured {
+                connector: SQS.keyword()
+            },
+            "{send:?}"
+        );
+        assert_eq!(
+            failure
+                .downcast_ref::<ExternalErrorCode>()
+                .map(ExternalErrorCode::as_str),
+            Some("QueueDoesNotExist"),
+            "{send:?}"
+        );
+        assert!(
+            connector.needs_resume(),
+            "{send:?}: the emitter looks its queue up again before it sends anything more"
+        );
+        service.await.expect("the stand-in does not panic");
     }
 }

@@ -21,7 +21,7 @@ Feature: MQTT emission
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
         CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
-        CREATE RELAY notifications SCHEMA notification BRANCHED BY by_mqtt_notifications;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -32,10 +32,9 @@ Feature: MQTT emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        BRANCHED BY by_mqtt_notifications
+        PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
@@ -45,7 +44,6 @@ Feature: MQTT emission
         CREATE MQTT TOPIC EMITTER mqtt_notifications_out FROM notifications TO mqtt_main TOPIC 'notifications_out_{{test_id}}' QOS 1 MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
         START;
       """
@@ -103,8 +101,8 @@ Feature: MQTT emission
       );
       CREATE SCHEMA user_id_branch ( user_id I64 );
       CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
-      CREATE RELAY notifications SCHEMA notification BRANCHED BY by_kafka_notifications;
-      CREATE RELAY emitter_errors SCHEMA emitter_error BRANCHED BY by_kafka_notifications;
+      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
+      CREATE RELAY emitter_errors SCHEMA emitter_error PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -116,10 +114,9 @@ Feature: MQTT emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          BRANCHED BY by_kafka_notifications
+          PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_stallable_addr}}',
@@ -133,7 +130,7 @@ Feature: MQTT emission
         INHERIT ALL
         <batch>
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO emitter_errors
+        ON ANY ERROR SEND TO emitter_errors
           SET error_code = error.class,
               source_user_id = input.user_id
         ON GENERAL ERROR LOG;
@@ -190,7 +187,7 @@ Feature: MQTT emission
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -202,9 +199,8 @@ Feature: MQTT emission
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_filtered_addr}}',
@@ -218,7 +214,6 @@ Feature: MQTT emission
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -264,7 +259,7 @@ Feature: MQTT emission
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-pairing-ingress-{{test_id}}'
@@ -274,9 +269,8 @@ Feature: MQTT emission
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_addr}}',
@@ -288,7 +282,6 @@ Feature: MQTT emission
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -343,7 +336,7 @@ Feature: MQTT emission
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_ingress CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-window-ingress-{{test_id}}'
@@ -353,9 +346,8 @@ Feature: MQTT emission
         ON QUIESCE DROP DECODE USING notification_batch_codec
         TO notifications
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_filtered_addr}}',
@@ -368,7 +360,6 @@ Feature: MQTT emission
           ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -429,7 +420,7 @@ Feature: MQTT emission
       CREATE SCHEMA held_event ( sequence I64 );
       CREATE WIRE JSON SCHEMA held_wire MODE STRICT ( sequence integer );
       CREATE WIRE JSON CODEC held_codec FROM WIRE SCHEMA held_wire TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST edge mqtt-held-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT held_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -438,9 +429,8 @@ Feature: MQTT emission
         TIMESTAMP NOW
         TO held_events
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_held CONFIG {
         'addr' = '{{mqtt_stallable_addr}}',
@@ -452,7 +442,6 @@ Feature: MQTT emission
         ENCODE USING held_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -482,7 +471,7 @@ Feature: MQTT emission
       | 3            |
 
   @mqtt_publish_refusal
-  Scenario Outline: A publish the MQTT broker refuses follows ON MESSAGE ERROR with the broker's reason code
+  Scenario Outline: An unauthorized MQTT publish is misconfigured and keeps the broker code when it gives up
     Given MQTT is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -504,8 +493,8 @@ Feature: MQTT emission
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge mqtt-refusal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -513,20 +502,19 @@ Feature: MQTT emission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_main CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'refused_publisher_{{test_id}}'
       };
       CREATE MQTT TOPIC EMITTER refused FROM events
         TO mqtt_main TOPIC 'refused_{{test_id}}' <qos>
-          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s GIVE UP AFTER 10s
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -541,14 +529,31 @@ Feature: MQTT emission
       """
       [{"seq":1}]
       """
-    Then within "30s" the relay subscription receives payloads containing all fragments
+    Then within "30s" DESCRIBE EMITTER "refused" on the leader node contains
       """
-      "seq":1 | "error_code":"refused" | "operation":"publish" | "external_code":"135"
+      misconfigured: MQTT publish failed: v5 pub<answer> returned non-success reason: NotAuthorized
+      """
+    And within "30s" DESCRIBE EMITTER "refused" on the leader node contains
+      """
+      reconnect backoff: 1s
+      """
+    And the last command output owner is saved as placeholder "mqtt_refusal_owner"
+    And node "{{mqtt_refusal_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually reaches at least 2
+      """
+      emitter="refused"
+      connector="MQTT"
+      entity="TOPIC"
+      operation="publish"
+      outcome="misconfigured"
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1 | "error_code":"unavailable" | "operation":"publish" | "external_code":"135"
       """
 
     Examples:
-      | cluster_size | qos   | mode                               |
-      | 1            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     |
-      | 3            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     |
-      | 1            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
-      | 3            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
+      | cluster_size | qos   | mode                               | answer |
+      | 1            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     | ack    |
+      | 3            | QOS 1 | ACK SEQUENTIAL ACK TIMEOUT 30s     | ack    |
+      | 1            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | rec    |
+      | 3            | QOS 2 | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | rec    |

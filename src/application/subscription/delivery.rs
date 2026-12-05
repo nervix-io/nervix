@@ -484,9 +484,9 @@ mod tests {
         let column = UInt32Array::from(user_ids.to_vec());
         let batch = RecordBatch::try_new(StdArc::new(schema), vec![StdArc::new(column)])
             .assured("the column matches the one-field schema");
-        let unbranched = vec![None; user_ids.len()];
+        let unparametrized = vec![None; user_ids.len()];
         let frames = encoder
-            .encode(&batch, &unbranched, SubscriptionRowSelection::All)
+            .encode(&batch, &unparametrized, SubscriptionRowSelection::All)
             .assured("the test rows match the subscription's row schema");
         let Ok([frame]) = <[SubscriptionRowFrame; 1]>::try_from(frames) else {
             panic!("a handful of rows fits one frame");

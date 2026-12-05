@@ -45,13 +45,13 @@ fn an_unaddressable_instance_count_is_refused_before_unit_materialization() {
     );
 }
 
-fn graph(instances: IngestorInstances, branched: bool) -> super::super::graph::ActiveGraph {
+fn graph(instances: IngestorInstances, parametrized: bool) -> super::super::graph::ActiveGraph {
     let mut source = ingestor_statement(
         "source",
         "events",
         "json",
         "broker",
-        if branched { &["value"] } else { &[] },
+        if parametrized { &["value"] } else { &[] },
     );
     let IngestorInput::Transport(input) = &mut source.input else {
         unreachable!("the fixture reads Kafka")
@@ -68,13 +68,13 @@ fn graph(instances: IngestorInstances, branched: bool) -> super::super::graph::A
         client_model("broker"),
         Model::Ingestor(source),
     ];
-    if branched {
+    if parametrized {
         let mut branch = branch_for_relay("events", "row");
         let Model::Parametrizer(declaration) = &mut branch else {
             unreachable!("the fixture declares a branch")
         };
         declaration.partitions = ParametrizerPartitions::Direct(nonzero!(4u16));
-        models.extend([branch, relay_branched_by_relay_branch("events", "row")]);
+        models.extend([branch, relay_parametrized_by_relay_branch("events", "row")]);
     } else {
         models.push(relay("events", "row"));
     }
@@ -98,8 +98,8 @@ fn one_instance_exposes_its_single_execution_and_several_instances_keep_distinct
         .assured("the fixture topology resolves");
     let identity = NodeRef::new(ModelKind::Ingestor, named::<ModelName>("source"));
     let source = schedule
-        .nodes
-        .get_mut(&identity)
+        .placement
+        .of_mut(&identity)
         .expect("the source is scheduled");
     assert_eq!(
         source.units.keys().copied().collect::<Vec<_>>(),
@@ -127,7 +127,7 @@ fn one_instance_exposes_its_single_execution_and_several_instances_keep_distinct
             &crate::registry::uniform_records(std::slice::from_ref(&owner)),
         )
         .assured("the fixture topology resolves");
-    let source = &schedule.nodes[&identity];
+    let source = schedule.placement.of(&identity);
     assert!(source.sole_unit().is_none());
     assert!(source.assigned_single_node().is_none());
     assert_eq!(source.units.len(), 3);
@@ -146,7 +146,7 @@ fn independent_instances_spread_primaries_and_keep_their_own_replicas() {
             &crate::registry::uniform_records(&nodes),
         )
         .assured("the fixture topology resolves");
-    let source = &schedule.nodes[&NodeRef::new(ModelKind::Ingestor, named::<ModelName>("source"))];
+    let source = node_placement(&schedule, ModelKind::Ingestor, "source");
     assert_eq!(
         source.units.keys().copied().collect::<Vec<_>>(),
         (0..3)
@@ -199,23 +199,25 @@ fn per_partition_groups_bind_only_the_corresponding_instance_and_relay_unit() {
             &crate::registry::uniform_records(&[named("node-1"), named("node-2"), named("node-3")]),
         )
         .assured("the fixture topology resolves");
-    assert_eq!(schedule.placement_groups.len(), 4);
-    for group in &schedule.placement_groups {
+    let groups = &schedule.schedule.placement_groups;
+    assert_eq!(groups.len(), 4);
+    for group in groups {
         for member in &group.members {
             assert_eq!(
-                schedule.nodes[&member.node]
-                    .unit(member.unit)
+                schedule
+                    .placement
+                    .unit(member)
                     .expect("every group member is scheduled")
-                    .primary_node,
-                group.primary_node
+                    .primary_node
+                    .as_ref(),
+                schedule.placement.group_primary(group)
             );
         }
     }
     assert_eq!(
-        schedule
-            .placement_groups
+        groups
             .iter()
-            .filter_map(|group| group.primary_node.clone())
+            .filter_map(|group| schedule.placement.group_primary(group).cloned())
             .collect::<BTreeSet<_>>()
             .len(),
         3

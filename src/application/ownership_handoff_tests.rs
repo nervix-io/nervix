@@ -1,11 +1,14 @@
-//! Tests of what a planned handoff's destination checks before it prepares the moved state, before
-//! it confirms a prepared move and before it activates one.
+//! Tests of what a planned handoff's commit counts on, of how its commit is told in the committed
+//! schedule, and of what its destination checks before it prepares the moved state, before it
+//! confirms a prepared move and before it activates one.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of a destination's refusal to become a new placement destination while its
-//!   own process incarnation is terminating, at preparation and at confirmation, and of its refusal
-//!   to activate a move prepared for an earlier run of itself.
+//! - **Owns.** Coverage of the runs a handoff's commit counts on, of the committed schedule that
+//!   holds a handoff's move, of what a failed schedule write says about the move it commits, of a
+//!   destination's refusal to become a new placement destination while its own process incarnation
+//!   is terminating, at preparation and at confirmation, and of its refusal to activate a move
+//!   prepared for an earlier run of itself.
 //! - **Depends on.** The ownership handoff control plane and the server test fixture.
 //! - **Must not know.** Connector implementations or runtime execution details.
 
@@ -14,21 +17,269 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
+use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
+use nervix_consensus::{
+    ConsensusConflict, ConsensusError, ConsensusTransactionError, LeadershipObservation,
+    TransactionMutationError,
+};
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
     PrepareOwnershipHandoffStateRequest as RemotePrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, CoordinationIdentity, DomainName, ModelKind, ModelName, NodeRef,
+    ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName, ModelKind,
+    ModelName, NodeRef, NodeSchedule, NodeUnitRef, ScheduledDomain, ScheduledUnit,
+    SchemaFingerprint, Unit,
 };
 use nervix_recovery::Discarded as _;
 
-use super::super::test_fixtures::{TestService, build_test_service};
+use super::{
+    super::{
+        domain_lifecycle::DomainAlterError,
+        test_fixtures::{TestService, build_test_service, named},
+        transaction::TransactionCommitError,
+    },
+    PlannedMoveCommit, mark_complete_ownership_transitions, ownership_fingerprints,
+    planned_handoff_dependencies, planned_ownership_moves,
+};
 use crate::runtime::OwnershipHandoffError;
+
+fn conflict() -> ConsensusError {
+    ConsensusError::Conflict(ConsensusConflict::Reason(
+        "the planning inputs changed".to_string(),
+    ))
+}
+
+/// The refusals of a schedule write that the state machine decided, or that Raft gave before its
+/// log held the entry.
+fn known_refusals() -> Vec<ConsensusError> {
+    vec![
+        conflict(),
+        ConsensusError::LogRetentionSaturated {
+            retained: 2,
+            cap: 1,
+            waited: Duration::from_secs(1),
+        },
+        ConsensusError::LeadershipLost {
+            observed: LeadershipObservation::UnconfirmedLease { term: 3 },
+        },
+    ]
+}
+
+/// The failures of a schedule write whose entry may be in the log.
+fn unknown_outcomes() -> Vec<ConsensusError> {
+    vec![
+        ConsensusError::LeadershipLost {
+            observed: LeadershipObservation::NoLeader,
+        },
+        ConsensusError::LeadershipLost {
+            observed: LeadershipObservation::Leader(named("node-2")),
+        },
+        ConsensusError::RaftWrite,
+        ConsensusError::RaftStorage,
+        ConsensusError::UnexpectedResponse,
+    ]
+}
+
+#[test]
+fn only_a_write_known_to_be_refused_lets_the_move_s_hold_go_at_once() {
+    for refusal in known_refusals() {
+        let message = refusal.to_string();
+        assert_eq!(
+            PlannedMoveCommit::of_failed_write(&Report::new(refusal)),
+            PlannedMoveCommit::NotRecorded,
+            "{message}"
+        );
+    }
+    for failure in unknown_outcomes() {
+        let message = failure.to_string();
+        assert_eq!(
+            PlannedMoveCommit::of_failed_write(&Report::new(failure)),
+            PlannedMoveCommit::MayBeRecorded,
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_commit_is_judged_by_the_write_beneath_its_report() {
+    let context = || DomainAlterError::EntityGate {
+        domain: named("default"),
+        operation: "ownership handoff",
+        reason: "the schedule could not be published".to_string(),
+    };
+    for refusal in known_refusals() {
+        assert_eq!(
+            PlannedMoveCommit::of_failed_commit(&Report::new(refusal).change_context(context())),
+            PlannedMoveCommit::NotRecorded
+        );
+    }
+    for failure in unknown_outcomes() {
+        assert_eq!(
+            PlannedMoveCommit::of_failed_commit(&Report::new(failure).change_context(context())),
+            PlannedMoveCommit::MayBeRecorded
+        );
+    }
+    assert_eq!(
+        PlannedMoveCommit::of_failed_commit(&Report::new(context())),
+        PlannedMoveCommit::NotRecorded,
+        "a commit that failed before its write proposed nothing"
+    );
+}
+
+#[test]
+fn a_failed_transaction_step_is_judged_by_its_proposal() {
+    let of_step = |cause: Report<ConsensusTransactionError>| {
+        PlannedMoveCommit::of_failed_transaction_step(
+            &cause.change_context(TransactionCommitError::Proposal),
+        )
+    };
+    for refusal in known_refusals() {
+        assert_eq!(
+            of_step(Report::new(refusal).change_context(ConsensusTransactionError::Consensus)),
+            PlannedMoveCommit::NotRecorded
+        );
+    }
+    for failure in unknown_outcomes() {
+        assert_eq!(
+            of_step(Report::new(failure).change_context(ConsensusTransactionError::Consensus)),
+            PlannedMoveCommit::MayBeRecorded
+        );
+    }
+    assert_eq!(
+        of_step(Report::new(ConsensusTransactionError::Mutation(
+            TransactionMutationError::StepConflict {
+                id: "transaction".to_string(),
+                reason: "the planning inputs changed".to_string(),
+            },
+        ))),
+        PlannedMoveCommit::NotRecorded,
+        "the state machine applied the proposal and refused it"
+    );
+    assert_eq!(
+        of_step(Report::new(ConsensusTransactionError::InvalidResponse)),
+        PlannedMoveCommit::MayBeRecorded
+    );
+}
+
+fn node(raw: &str) -> ClusterNodeName {
+    ClusterNodeName::parse(raw).assured("the test node name is valid")
+}
+
+/// A domain of one ingestor with one instance on each of `assignments`, whose first node owns it
+/// and whose others keep its replicas.
+fn instanced_ingestor_domain(assignments: &[&[&str]]) -> ScheduledDomain {
+    let model = Arbitrary::new(&[], Domain::Vocabulary)
+        .model_of(ModelVariant::Ingestor)
+        .try_map_resource_versions(|_, _| Ok::<_, ()>(1_u64))
+        .assured("the fixture pins its resources");
+    let mut units = Vec::new();
+    for index in 0_u64.. {
+        if units.len() == assignments.len() {
+            break;
+        }
+        units.push(Unit::try_instance(index).assured("a small instance index fits its unit"));
+    }
+    let mut ingestor =
+        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32])).with_units(&units);
+    for (unit, assigned) in units.into_iter().zip(assignments) {
+        let assigned = assigned.iter().map(|raw| node(raw)).collect::<Vec<_>>();
+        ingestor
+            .placement
+            .place_unit(unit, assigned.first().cloned(), assigned);
+    }
+    let domain = DomainName::parse("default").assured("the test domain name is valid");
+    ScheduledDomain::new(domain, [ingestor], Vec::new())
+}
+
+/// A regroup captures the ingestor's state on every former owner and prepares it on the owner and
+/// the replicas of each new instance. One that restarts holds none of it any more.
+#[test]
+fn a_regrouped_ingestor_counts_on_every_node_that_captures_or_prepares_its_state() {
+    let current = instanced_ingestor_domain(&[&["node-1", "node-4"]]);
+    let planned = instanced_ingestor_domain(&[&["node-1", "node-4"], &["node-2", "node-5"]]);
+
+    let dependencies = planned_handoff_dependencies(Some(&current), Some(&planned));
+
+    assert_eq!(
+        dependencies.runs,
+        BTreeSet::from(["node-1", "node-2", "node-4", "node-5"].map(node))
+    );
+    assert!(dependencies.units.is_empty());
+    assert!(
+        planned_handoff_dependencies(Some(&current), Some(&current))
+            .runs
+            .is_empty(),
+        "a schedule that moves nothing counts on no run"
+    );
+}
+
+/// A commit whose answer was lost is told from the committed schedule: what was prepared for a move
+/// is kept only while that schedule holds the move exactly as its own operation planned it.
+#[test]
+fn a_move_is_found_committed_only_as_its_own_operation_planned_it() {
+    let current = instanced_ingestor_domain(&[&["node-1"]]);
+    let mut committed = instanced_ingestor_domain(&[&["node-2"]]);
+    let moved = planned_ownership_moves(Some(&current), Some(&committed))
+        .pop()
+        .verified("the fixture moves its one instance");
+    let moved_unit = NodeUnitRef::new(moved.entity.clone(), moved.unit);
+    mark_complete_ownership_transitions(Some(&current), &mut committed);
+    let operation = committed
+        .placement
+        .unit(&moved_unit)
+        .and_then(|unit| unit.ownership_transition.as_ref())
+        .verified("the planned move records its transition")
+        .id
+        .clone();
+    let target_of = |scheduled: &ScheduledDomain| {
+        ownership_fingerprints(scheduled)
+            .assured("the fixture domain is encodable")
+            .target(&moved_unit)
+    };
+    let planned_target = target_of(&committed);
+    let holds_move = |scheduled: &ScheduledDomain, operation: &str, target: [u8; 32]| {
+        let fingerprints =
+            ownership_fingerprints(scheduled).assured("the fixture domain is encodable");
+        moved.belongs_to_committed_transition(scheduled, &fingerprints, operation, target)
+    };
+    let changed = |change: &dyn Fn(&mut ScheduledUnit)| {
+        let mut scheduled = committed.clone();
+        let unit = scheduled
+            .placement
+            .unit_mut(&moved_unit)
+            .verified("the fixture places its one instance");
+        change(unit);
+        scheduled
+    };
+
+    assert!(holds_move(&committed, &operation, planned_target));
+    assert!(!holds_move(&committed, "another-operation", planned_target));
+    assert!(!holds_move(&current, &operation, planned_target));
+
+    let mut unscheduled = committed.clone();
+    unscheduled.placement.remove_unit(&moved_unit);
+    for another in [
+        changed(&|unit| unit.primary_node = Some(node("node-3"))),
+        changed(&|unit| unit.ownership_transition = None),
+        unscheduled,
+    ] {
+        assert!(
+            !holds_move(&another, &operation, planned_target),
+            "the committed unit is not the one the state was prepared for"
+        );
+        let own_target = target_of(&another);
+        assert!(
+            !holds_move(&another, &operation, own_target),
+            "the committed unit does not hold the move"
+        );
+    }
+}
 
 #[nervix_primitives::test]
 async fn a_terminating_destination_refuses_to_prepare_a_planned_handoff() {

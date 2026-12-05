@@ -117,10 +117,10 @@ impl GeneratorCadenceObservation {
 
     fn record(&mut self, payload: String) {
         let Some((key, row)) = payload.split_once(" payload=") else {
-            panic!("generator output has no concrete branch key: {payload}");
+            panic!("generator output has no branch key: {payload}");
         };
         let Some(key) = key.strip_prefix("key=") else {
-            panic!("generator output has no concrete branch key: {payload}");
+            panic!("generator output has no branch key: {payload}");
         };
         let key = match serde_json::from_str::<Value>(key) {
             Ok(key) => key,

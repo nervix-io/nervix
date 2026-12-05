@@ -2,8 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The node's shared MySQL pool and how its driver counts and hands over the
-//!   connections the keeper of its declared minimum restores, the multi-row insert every write
+//! - **Owns.** The MySQL driver pool and how it counts and hands over connections for the
+//!   host's minimum maintenance, the multi-row insert every write
 //!   becomes under the emitter's `BATCH` limits and the placeholders one statement binds, its bind
 //!   parameters and their exact encoded size, the `ON DUPLICATE KEY` clause of a conflict action,
 //!   TLS file installation, configured operation deadlines and server-error classification.
@@ -33,7 +33,7 @@
     )
 )]
 
-use std::{num::NonZeroUsize, ops::Range};
+use std::{future::Future, num::NonZeroUsize, ops::Range, time::Duration};
 
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array,
@@ -52,9 +52,10 @@ use mysql_async::{
 use nervix_connector::{
     ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
     EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, MappedEmitterMember, MappedEmitterRows, MeasuredRequest,
-    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
-    RowEmitter, RowRequest, RowRequestLimits, client_config_value, client_tls_paths,
+    EmitterWriteError, EmitterWriteResult, KeptPool, MappedEmitterMember, MappedEmitterRows,
+    MeasuredRequest, PerRecordOutcome, PoolMinimum, PooledClient, PooledClientHost,
+    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
+    client_config_value, client_tls_paths,
 };
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, EmitterBatchPolicy, ExternalErrorCode,
@@ -66,7 +67,6 @@ use nervix_primitives::{
 };
 use tracing::{debug, trace};
 
-mod pool_minimum;
 mod pool_policy;
 
 impl nervix_connector::EmitterConnector for MySqlTableEmitter {
@@ -81,7 +81,6 @@ impl nervix_connector::EmitterConnector for MySqlTableEmitter {
 #[path = "client_tests.rs"]
 mod client_tests;
 
-use pool_minimum::{KeptPool, PoolMinimum, PoolMinimumError};
 use pool_policy::MySqlPoolPolicy;
 
 const MYSQL: &str = "mysql";
@@ -92,11 +91,11 @@ const MEASURED_REQUEST: &str = "MySQL insert";
 /// What separates one row's placeholders from the next in a multi-row insert.
 const ROW_SEPARATOR: &str = ", ";
 
-/// The node's shared MySQL pool, with the task that keeps it at its declared minimum.
+/// The node's shared MySQL pool and its configured minimum-connection policy.
 pub struct MySqlPool {
     pool: ConfiguredPool,
-    /// Stopped when the shared client closes, together with the pool it keeps.
-    _minimum: PoolMinimum,
+    minimum: Option<NonZeroUsize>,
+    maintenance_interval: Duration,
 }
 
 /// One connection borrowed from the shared pool, returned to it when this is dropped.
@@ -200,6 +199,14 @@ impl PooledClient for MySqlPool {
     ) -> EmitterStartResult<Self> {
         Self::open(config, bounds).await
     }
+
+    fn minimum_maintenance(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let minimum = self.minimum?;
+        // The driver retains returned idle connections up to MIN. The host runs the additional
+        // checkouts that bring an idle pool below MIN back to its declared size.
+        let maintenance = PoolMinimum::new(self.pool.clone(), minimum, self.maintenance_interval);
+        Some(maintenance.run())
+    }
 }
 
 /// What one MySQL emitter inserts with, from its typed emitter plan.
@@ -278,16 +285,27 @@ impl MySqlWriteError {
     }
 
     /// The rejection of the row this record error refused, carrying the server's error number and
-    /// SQLSTATE as the code its error route reads as `error.external_code`.
+    /// SQLSTATE as the code its error route reads as `error.external_code`. A row whose packet is
+    /// above the server's `max_allowed_packet` is over the destination's limit.
     fn record_rejection(
         &self,
         position: EmitterRecordPosition,
         occurred_at: Timestamp,
     ) -> RejectedEmitterMember<EmitterRecordPosition> {
-        let external_code = match self {
-            Self::Server { state, code } => server_code(*code, state),
-            _ => None,
+        let (external_code, above_packet_limit) = match self {
+            Self::Server { state, code } => {
+                (server_code(*code, state), *code == ER_NET_PACKET_TOO_LARGE)
+            }
+            _ => (None, false),
         };
+        if above_packet_limit {
+            return RejectedEmitterMember::over_destination_limit(
+                position,
+                occurred_at,
+                self.record_reason(),
+                external_code,
+            );
+        }
         RejectedEmitterMember::external(position, occurred_at, self.record_reason(), external_code)
     }
 
@@ -356,12 +374,28 @@ fn server_code(code: u16, state: &str) -> Option<ExternalErrorCode> {
 /// its column cannot hold, and a violated `CHECK` constraint name the rows of one insert, although
 /// the server reports the last two under the generic SQLSTATE `HY000`.
 fn is_record_server_error(state: &str, code: u16) -> bool {
-    state.starts_with("22") || state.starts_with("23") || matches!(code, 1153 | 1366 | 3819)
+    state.starts_with("22")
+        || state.starts_with("23")
+        || matches!(code, ER_NET_PACKET_TOO_LARGE | 1366 | 3819)
 }
+
+/// The error number of `ER_NET_PACKET_TOO_LARGE`, which the server answers a packet above its
+/// `max_allowed_packet` with.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the MySQL server error message reference assigns ER_NET_PACKET_TOO_LARGE the \
+                  error number 1153"
+    )
+)]
+const ER_NET_PACKET_TOO_LARGE: u16 = 1153;
 
 /// The driver's pool as the keeper of its declared minimum counts and draws on it.
 impl KeptPool for ConfiguredPool {
+    const CONNECTOR: ConnectorKind = MySqlPool::CONNECTOR;
     type Checkout = Conn;
+    type CheckoutError = MySqlWriteError;
 
     /// The driver counts a connection from the moment it starts opening it until it closes it,
     /// whether the connection is idle, checked out or being recycled.
@@ -373,10 +407,8 @@ impl KeptPool for ConfiguredPool {
     }
 
     /// The driver hands over a connection it holds idle before it opens a new one.
-    async fn check_out(&self) -> Result<Conn, Report<PoolMinimumError>> {
-        self.connection()
-            .await
-            .change_context(PoolMinimumError::CheckOut)
+    async fn check_out(&self) -> Result<Conn, Report<MySqlWriteError>> {
+        self.connection().await
     }
 }
 
@@ -436,10 +468,10 @@ impl MySqlPool {
             None => validation.await,
         };
         validated.change_context(initialized())?;
-        let kept_minimum = PoolMinimum::keep(pool.clone(), minimum, policy.maintenance_interval());
         Ok(Self {
             pool,
-            _minimum: kept_minimum,
+            minimum: NonZeroUsize::new(minimum),
+            maintenance_interval: policy.maintenance_interval(),
         })
     }
 
@@ -459,7 +491,8 @@ impl MySqlPool {
     /// Preserve the URL's TLS policy while installing the explicitly declared files.
     fn options(config: &[ClientConfigEntry]) -> EmitterStartResult<OptsBuilder> {
         let invalid = || EmitterOpenError::InvalidConfiguration { connector: MYSQL };
-        let address = client_config_value(config, "addr", MYSQL).change_context(invalid())?;
+        let address =
+            client_config_value(config, "addr", ConnectorKind::MySql).change_context(invalid())?;
         let options = Opts::from_url(&address).change_context(invalid())?;
         let paths = client_tls_paths(config);
         if paths.is_empty() {
@@ -1221,6 +1254,42 @@ mod tests {
         assert!(!diagnostic.contains("secret-row-value"));
     }
 
+    /// A row whose packet is above `max_allowed_packet` is over the destination's limit; a value
+    /// its column cannot hold stays the server's refusal.
+    #[test]
+    fn a_packet_above_max_allowed_packet_is_over_the_destination_limit() {
+        let position = EmitterRecordPosition {
+            batch_index: 0,
+            row_index: 0,
+        };
+        let classes = [("08S01", 1153), ("22001", 1406)].map(|(state, code)| {
+            let report = MySqlWriteError::report_execute(mysql_async::Error::Server(
+                mysql_async::ServerError {
+                    state: state.to_string(),
+                    code,
+                    message: "Got a packet bigger than 'max_allowed_packet' bytes".to_string(),
+                },
+            ));
+            let rejection = report
+                .current_context()
+                .record_rejection(position, Timestamp::from_unix_nanos(1));
+            (rejection.error.class, rejection.error.external_code)
+        });
+        assert_eq!(
+            classes,
+            [
+                (
+                    nervix_models::RejectedErrorClass::DestinationLimit,
+                    ExternalErrorCode::new("1153 (08S01)")
+                ),
+                (
+                    nervix_models::RejectedErrorClass::Refused,
+                    ExternalErrorCode::new("1406 (22001)")
+                ),
+            ]
+        );
+    }
+
     /// A failed write the server answered keeps the code it answered with, which a write the
     /// emitter gives up on reports as `error.external_code`; a failure no server answered has none.
     #[test]
@@ -1794,9 +1863,22 @@ mod tests {
             checkout: policy.checkout(None),
         };
         MySqlPool {
-            _minimum: PoolMinimum::keep(pool.clone(), 0, policy.maintenance_interval()),
             pool,
+            minimum: None,
+            maintenance_interval: policy.maintenance_interval(),
         }
+    }
+
+    #[test]
+    fn mysql_supplies_maintenance_only_for_a_positive_minimum() {
+        let zero_minimum = refused_pool();
+        assert!(zero_minimum.minimum_maintenance().is_none());
+
+        let positive_minimum = MySqlPool {
+            minimum: Some(NonZeroUsize::MIN),
+            ..zero_minimum
+        };
+        assert!(positive_minimum.minimum_maintenance().is_some());
     }
 
     fn table_config() -> MySqlTableEmitterConfig {
@@ -1895,7 +1977,7 @@ mod tests {
         };
 
         assert!(
-            matches!(report.current_context(), PoolMinimumError::CheckOut),
+            matches!(report.current_context(), MySqlWriteError::CheckOut),
             "the checkout names its own failure: {report:?}"
         );
         assert!(

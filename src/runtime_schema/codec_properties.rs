@@ -190,11 +190,13 @@ impl CodecCase {
                 let mut fields = Vec::with_capacity(order.len());
                 for index in &order {
                     let field = &schema.model.fields[*index];
-                    let ty = json_wire_type(&field.ty);
+                    let duration_as_text = exact_duration_as_text(arbitrary, &field.ty);
+                    let ty = json_wire_type(&field.ty, duration_as_text);
                     // A rule on a list field governs its innermost elements, as on a scalar.
                     let encoding = match field.ty.innermost_element() {
                         ParseAsType::Datetime => Some(CodecEncoding::Rfc3339),
                         ParseAsType::Bytes => Some(CodecEncoding::Base64),
+                        ParseAsType::Duration => Some(exact_duration_rule(duration_as_text)),
                         _ => None,
                     };
                     if let Some(encoding) = encoding {
@@ -211,7 +213,7 @@ impl CodecCase {
                 }
                 GeneratedWireSchema::Json(CreateJsonWireSchema {
                     labels: Default::default(),
-                    name: wire_name.clone(),
+                    name: wire_name,
                     strictness,
                     fields,
                 })
@@ -220,11 +222,17 @@ impl CodecCase {
                 let mut fields = Vec::with_capacity(order.len());
                 for index in &order {
                     let field = &schema.model.fields[*index];
-                    let ty = cbor_wire_type(&field.ty);
-                    if *field.ty.innermost_element() == ParseAsType::Datetime {
+                    let duration_as_text = exact_duration_as_text(arbitrary, &field.ty);
+                    let ty = cbor_wire_type(&field.ty, duration_as_text);
+                    let encoding = match field.ty.innermost_element() {
+                        ParseAsType::Datetime => Some(CodecEncoding::Rfc3339),
+                        ParseAsType::Duration => Some(exact_duration_rule(duration_as_text)),
+                        _ => None,
+                    };
+                    if let Some(encoding) = encoding {
                         encoding_rules.push(CodecEncodingRule {
                             field: field.name.clone(),
-                            encoding: CodecEncoding::Rfc3339,
+                            encoding,
                         });
                     }
                     fields.push(WireSchemaField {
@@ -235,7 +243,7 @@ impl CodecCase {
                 }
                 let definition = CreateCborWireSchema {
                     labels: Default::default(),
-                    name: wire_name.clone(),
+                    name: wire_name,
                     strictness,
                     fields,
                 };
@@ -248,7 +256,8 @@ impl CodecCase {
                     let innermost = field.ty.innermost_element();
                     let bytes_as_text =
                         *innermost == ParseAsType::Bytes && arbitrary.entropy().flag();
-                    let ty = avro_wire_type(&field.ty, bytes_as_text);
+                    let duration_as_text = exact_duration_as_text(arbitrary, &field.ty);
+                    let ty = avro_wire_type(&field.ty, bytes_as_text, duration_as_text);
                     if bytes_as_text {
                         encoding_rules.push(CodecEncodingRule {
                             field: field.name.clone(),
@@ -261,6 +270,12 @@ impl CodecCase {
                             encoding: CodecEncoding::Rfc3339,
                         });
                     }
+                    if *innermost == ParseAsType::Duration {
+                        encoding_rules.push(CodecEncodingRule {
+                            field: field.name.clone(),
+                            encoding: exact_duration_rule(duration_as_text),
+                        });
+                    }
                     fields.push(WireSchemaField {
                         name: field.name.clone(),
                         ty,
@@ -269,11 +284,27 @@ impl CodecCase {
                 }
                 GeneratedWireSchema::Avro(CreateAvroWireSchema {
                     labels: Default::default(),
-                    name: wire_name.clone(),
+                    name: wire_name,
                     strictness,
                     fields,
                 })
             }
+        };
+        Self::compiled(schema, format, wire, encoding_rules)
+    }
+
+    /// The codec of `format` for `schema` that reads and writes `wire` under `encoding_rules`,
+    /// which must be a shape the registry accepts.
+    pub(crate) fn compiled(
+        schema: GeneratedSchema,
+        format: SchemafulFormat,
+        wire: GeneratedWireSchema,
+        encoding_rules: Vec<CodecEncodingRule>,
+    ) -> Self {
+        let wire_name = match &wire {
+            GeneratedWireSchema::Json(definition) => definition.name.clone(),
+            GeneratedWireSchema::Cbor(definition) => definition.name.clone(),
+            GeneratedWireSchema::Avro(definition) => definition.name.clone(),
         };
         let wire_format = match format {
             SchemafulFormat::Json => CodecWireFormat::Json {
@@ -323,7 +354,7 @@ impl CodecCase {
 
     /// Decodes `payloads` in order into one batch, as one ingest group decodes them, answering for
     /// each payload whether it decoded into its one message.
-    fn decode_group(&self, payloads: &[Vec<u8>]) -> GroupDecoding {
+    pub(crate) fn decode_group(&self, payloads: &[Vec<u8>]) -> GroupDecoding {
         let mut builder = self.codec.schema().batch_builder(payloads.len());
         let mut decoder = JsonDecoder::default();
         let mut accepted = Vec::with_capacity(payloads.len());
@@ -354,9 +385,9 @@ impl CodecCase {
 }
 
 /// The payloads one group decoded and the batch it decoded them into.
-struct GroupDecoding {
-    accepted: Vec<bool>,
-    batch: RuntimeRecordBatch,
+pub(crate) struct GroupDecoding {
+    pub(crate) accepted: Vec<bool>,
+    pub(crate) batch: RuntimeRecordBatch,
 }
 
 /// A failure a decoder reports for the payload it was handed, not one of the codec's own contract.
@@ -376,8 +407,25 @@ fn assert_typed_decode_failure(refused: &error_stack::Report<CodecError>) {
     );
 }
 
-/// The JSON representation for one internal field; text interchange is declared by the codec.
-fn json_wire_type(ty: &ParseAsType) -> JsonType {
+/// Whether a field of `ty` writes its `DURATION` values as ISO 8601 text rather than as whole
+/// nanoseconds, the two rules that carry every duration exactly; drawn only for a field that holds
+/// durations.
+fn exact_duration_as_text(arbitrary: &mut Arbitrary<'_>, ty: &ParseAsType) -> bool {
+    *ty.innermost_element() == ParseAsType::Duration && arbitrary.entropy().flag()
+}
+
+/// The rule that carries every duration exactly in the representation drawn for its field.
+fn exact_duration_rule(as_text: bool) -> CodecEncoding {
+    if as_text {
+        CodecEncoding::Iso8601
+    } else {
+        CodecEncoding::Nanos
+    }
+}
+
+/// The JSON representation for one internal field; text interchange is declared by the codec, and
+/// a `DURATION` travels as ISO 8601 text or a whole number of nanoseconds.
+fn json_wire_type(ty: &ParseAsType, duration_as_text: bool) -> JsonType {
     match ty {
         ParseAsType::U8
         | ParseAsType::I8
@@ -391,12 +439,14 @@ fn json_wire_type(ty: &ParseAsType) -> JsonType {
         ParseAsType::Datetime | ParseAsType::String | ParseAsType::Bytes => JsonType::String,
         ParseAsType::Bool => JsonType::Boolean,
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => JsonType::Array,
-        ParseAsType::Duration => unreachable!("the codec domains declare no DURATION at any depth"),
+        ParseAsType::Duration if duration_as_text => JsonType::String,
+        ParseAsType::Duration => JsonType::Integer,
     }
 }
 
-/// The CBOR wire type the registry binds to an internal field of type `ty`.
-fn cbor_wire_type(ty: &ParseAsType) -> CborType {
+/// The CBOR wire type the registry binds to an internal field of type `ty`, a `DURATION` as text
+/// or an integer.
+fn cbor_wire_type(ty: &ParseAsType, duration_as_text: bool) -> CborType {
     match ty {
         ParseAsType::U8
         | ParseAsType::I8
@@ -411,7 +461,8 @@ fn cbor_wire_type(ty: &ParseAsType) -> CborType {
         ParseAsType::Bool => CborType::Boolean,
         ParseAsType::Bytes => CborType::Bytes,
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => CborType::Array,
-        ParseAsType::Duration => unreachable!("the codec domains declare no DURATION at any depth"),
+        ParseAsType::Duration if duration_as_text => CborType::Text,
+        ParseAsType::Duration => CborType::Integer,
     }
 }
 
@@ -479,11 +530,11 @@ fn assert_schemaful_batch(
 
 /// The Avro wire type the registry binds to an internal field of type `ty`: an array for each list
 /// level, around the item its innermost element binds, a `BYTES` element written as `string`
-/// under `BASE64` when `bytes_as_text`.
-fn avro_wire_type(ty: &ParseAsType, bytes_as_text: bool) -> AvroType {
+/// under `BASE64` when `bytes_as_text`, and a `DURATION` as `string` or `long`.
+fn avro_wire_type(ty: &ParseAsType, bytes_as_text: bool, duration_as_text: bool) -> AvroType {
     match ty {
         ParseAsType::Array { element, .. } | ParseAsType::Vec { element } => {
-            AvroType::array_of(avro_wire_type(element, bytes_as_text))
+            AvroType::array_of(avro_wire_type(element, bytes_as_text, duration_as_text))
         }
         ParseAsType::Bool => AvroType::Boolean,
         ParseAsType::I32 => AvroType::Int,
@@ -501,7 +552,8 @@ fn avro_wire_type(ty: &ParseAsType, bytes_as_text: bool) -> AvroType {
         | ParseAsType::U64 => {
             unreachable!("the Avro domain declares no narrow or unsigned integer at any depth")
         }
-        ParseAsType::Duration => unreachable!("the codec domains declare no DURATION at any depth"),
+        ParseAsType::Duration if duration_as_text => AvroType::String,
+        ParseAsType::Duration => AvroType::Long,
     }
 }
 

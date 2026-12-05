@@ -68,13 +68,13 @@ pub(super) struct ProcessorUnitAttach {
     step: EntitySwapStepIndex<ProcessorUnitSwap>,
     had_old_task: bool,
     replacement: Option<ProcessorReplacementPlan>,
-    old_spec: Arc<BranchedProcessorNodeSpec>,
+    old_spec: Arc<ParametrizedProcessorNodeSpec>,
 }
 
 /// The replacement a processor unit starts where it runs on this node.
 struct ProcessorReplacementPlan {
-    template: BranchInstanceTemplate,
-    spec: Arc<BranchedProcessorNodeSpec>,
+    template: BranchTemplate,
+    spec: Arc<ParametrizedProcessorNodeSpec>,
     /// Whether the unit holds only keys the previous partition count placed in it.
     holding: bool,
 }
@@ -136,6 +136,21 @@ impl Runtime {
         self.inner
             .fault_injection
             .pause_entity_swap_while_replacing_if_armed(local_node_id, domain, entity)
+            .await;
+    }
+
+    /// A test holds the swap here, where it has bound the placement of the reassigned `entity` to
+    /// the roles the change gives this node and has done nothing else of the entity's step yet.
+    #[cfg(feature = "testing")]
+    pub(super) async fn hold_rebound_entity(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        local_node_id: &ClusterNodeName,
+    ) {
+        self.inner
+            .fault_injection
+            .pause_rebound_entity_if_armed(local_node_id, domain, entity)
             .await;
     }
 
@@ -238,9 +253,9 @@ impl Runtime {
                     schema.arrow_schema(),
                     schema.vm_sensitivity(),
                     desired_node
-                        .resolved_branching
+                        .resolved_parametrization
                         .clone()
-                        .assured("the schedule resolves every relay branch declaration"),
+                        .assured("the schedule resolves every relay parametrization"),
                 );
                 let owners = RelayOwnerRoutes::new(desired_node.unit_execution_nodes());
                 let publication =
@@ -510,7 +525,7 @@ impl Runtime {
                 .remove(entity)
                 .unwrap_or_default();
             let old_entrypoints = execution
-                .branched_entrypoints
+                .parametrized_entrypoints
                 .remove(&entity.identifier)
                 .unwrap_or_default();
             if !old_tasks.is_empty() || !old_entrypoints.is_empty() {
@@ -543,7 +558,7 @@ impl Runtime {
         Ok(())
     }
 
-    /// Starts the tasks and branched entrypoints `revision` plans for the reingestor `entity`,
+    /// Starts the tasks and parametrized entrypoints `revision` plans for the reingestor `entity`,
     /// where this node runs it. The swap stopped the previous reingestor before its main hold.
     pub(super) async fn swap_reingestor_entity(
         &self,
@@ -618,8 +633,8 @@ impl Runtime {
                 return Err(reingestor_swap_unavailable());
             };
             execution
-                .branched_entrypoints
-                .extend(runtimes.branched_entrypoints);
+                .parametrized_entrypoints
+                .extend(runtimes.parametrized_entrypoints);
             execution.reingestor_tasks.extend(runtimes.tasks);
         }
         Ok(())
@@ -1008,7 +1023,7 @@ impl Runtime {
             plan.template,
             inputs,
             unit_swap.take_handoffs(),
-            self.inner.branch_instance_expiration_scan_interval,
+            self.inner.branch_expiration_scan_interval,
         );
         execution.node_tasks.insert(owner, task);
         unit_swap.record_replacement(mode, registered);

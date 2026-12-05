@@ -29,6 +29,12 @@ together without losing nanosecond precision. Canonical Plexus may render a dura
 several spans, and that text is accepted wherever a duration literal is expected. The following
 clause remains separate: for example, `PERIOD 1m 30s SKEW 250ms` names two durations.
 
+A clause writes this form for a length of time that is a fixed part of its statement, such as
+`TTL 5m` or `FLUSH EACH 100ms`. A `DURATION` value, which a field holds and an expression computes,
+has a literal of its own with fewer spellings, described under [Duration
+Literals](filter-map-functions.md#duration-literals) in Expression Functions;
+[Durations](schemas-and-codecs.md#durations) describes the type.
+
 Each consumer still applies its own bounds. Cluster parameters use the limits in
 [Node Settings](node-settings.md#committed-parameter-changes); paced domain periods and skews
 use the limits below.
@@ -133,6 +139,9 @@ Domain lifecycle commands apply to the active domain:
 - `STOP;`
 - `STOP ENFORCE AFTER <duration>;`
 - `STOP CANCEL AFTER <duration>;`
+- `CANCEL '<id>';`
+- `ENFORCE '<id>';`
+- `SHOW OPERATIONS;`
 
 `START` and `STOP` switch the domain's processing on and off; they change none of its
 configuration, so they never run inside a transaction. Between `BEGIN` and `COMMIT`, queuing either
@@ -189,15 +198,76 @@ A `STOP` that finds the domain stopping joins its stop as a request of its own. 
 `ENFORCE` of any request ends the stop for all of them, and a `CANCEL` withdraws only its own
 request. The licensing stop is one more request, forced 60 seconds after the expiry in committed
 licensing time, which no `CANCEL` withdraws. While a domain stops, it refuses every other change:
-`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation wait until the stop ends or is
-called off.
+`START`, `ALTER`, transactions, `DROP`, `BACKUP` and relocation are refused until the stop ends or
+is called off, and the refusal names every waiting request with the two commands that end it.
+
+#### Ending A Waiting Operation By Hand
+
+A `STOP` that waits can be ended at any time, from any session, by the id of its request. The id is
+the execution reference the statement was sent under. It is printed as soon as the statement begins
+to wait, and `SHOW OPERATIONS`, `DESCRIBE DOMAIN`, `SHOW CLUSTER STATUS` and the domain record that
+clients receive list it with since when it waits.
+
+- `CANCEL '<id>';` withdraws that request, as its `CANCEL AFTER` would. Other requests of the same
+  stop keep waiting. Once no request is left the stop is called off: the domain runs on, intake
+  resumes and nothing is cut. The withdrawn `STOP` fails, names the `CANCEL` that withdrew it and
+  what it was still waiting for.
+- `ENFORCE '<id>';` ends the stop at once, as an `ENFORCE AFTER` that came due would. Every request
+  of that stop answers, names the request that was enforced and lists what was cut. The `ENFORCE`
+  itself answers with the same typed stop report.
+
+Each id ends exactly once: a cancel, an enforce and the stop's own completion are decided in one
+order by the cluster, and a command that comes after the decision is refused because the operation
+is not waiting. An unknown id, a command that finished and a command that waits for nothing are
+refused the same way. The licensing stop has no id, so nothing calls it off. `CANCEL` and `ENFORCE`
+run as durable commands under execution references of their own, so a leader change neither loses
+nor repeats them, and they never run inside a transaction.
+
+`SHOW OPERATIONS;` lists every waiting request of the cluster, then what each waiting operation
+still has in motion per node and entity. It is served by the leader, which knows what a stop waits
+for. Its typed result has two sections: `operations` with `id` (absent for the licensing stop),
+`kind` (`stop`), `domain`, `since` and `clause`, and `waits` with `domain`, `node`, `entity_kind`,
+`entity`, `waits_for` and `items`.
 
 Every answer says how the stop ended and what it cut, node by node and entity by entity. A stop
 that cut nothing answers `stopped domain '<domain>': every message in motion finished`; an enforced
-one names the request that enforced it. A clause per reason then lists the cuts, each as
-`<node>: <kind> '<entity>': <what> (<count>)`: `cut by enforcement` for work in motion an
-enforcement ended, `cut because it cannot be saved yet` for the held kinds of step 3, and
-`discarded with the ingestor session` for what a paused ingestor's buffer retained.
+one names the request that enforced it. A clause per reason then lists the cuts, each entity once
+with every kind it lost, as `<node>: <kind> '<entity>': <what> (<count>), <what> (<count>)`: `cut by
+enforcement` for work in motion an enforcement ended, `cut because it cannot be saved yet` for the
+held kinds of step 3, and `discarded with the ingestor session` for what a paused ingestor's buffer
+retained. A node has at most one count of an entity for each kind.
+
+Work in motion is listed under the state it was in, the states `DESCRIBE DOMAIN` names while the
+stop waits. Each count has its own unit:
+
+| In the answer | What it counts |
+| --- | --- |
+| `steps and batches in hand` | Steps a node was running, and batches it had queued, collected or buffered for a route |
+| `batches being delivered` | Batches a relay held for consumers that take them; a batch waiting for attached and for detached consumers counts once for each of the two |
+| `a relay admitting a batch` | The relay itself, once, when it took a batch while its node looked at what the domain held |
+| `records still to publish` | Records an emitter held to publish and its connector had not confirmed, the records of a publish on the wire included |
+| `publishes on the wire` | Publish attempts an emitter had on the wire, each one attempt however many records it carries |
+
+An emitter's records are counted one by one, as `records still to publish` and as the undelivered
+records of a retry alike. A record counts until its connector confirms it as delivered, however much
+of its batch is left. A rejected record counts until its message error is handled, and a record a
+connector staged counts until its commit ends. What confirms a record is its connector's own, and a
+stop looks no further: an HTTP emitter confirms each record with its successful response, and a
+broker's emitter with what its `MODE` and its client wait for. A `DROP` of the emitter counts its
+undelivered records the same way.
+
+The counts of these states overlap. A record whose publish is on the wire is still to be published
+and is still part of the step that publishes it, so `STOP ENFORCE AFTER 0s;` can answer `cut by
+enforcement: node-1: emitter 'published': steps and batches in hand (1), records still to publish
+(1), publishes on the wire (1)` for one record. The counts of different states never add up to a
+number of records: read each as what its own state held. A completed stop waited for all motion, so
+it lists a relay admitting a batch or a publish on the wire only when held work moved again after
+its drain had rested, such as a retry that published; nobody enforced that cut, and its clause says
+`cut while still in motion`.
+
+The command's outcome carries the same facts as a typed [stop
+report](client-session-protocol.md#drop-and-stop-reports): the ending, the request that enforced it
+and every node's cuts, so a program reads what was cut without reading the answer's text.
 While the domain stops, `DESCRIBE DOMAIN` lists its stop requests and what the stop waits for per
 node and entity, and `SHOW CLUSTER STATUS` lists every stopping domain the same way under
 `[stops]`; what a stop waits for is known to its owner, the leader, so another node names the
@@ -334,7 +404,7 @@ polls and generators during quiescing do not stop or re-anchor the cadence.
 `COLLECT FOR`, `FLUSH EACH`, and the Iceberg `COMMIT EACH` are domain-logical durations, in
 emitters exactly as in every other flush-based node. A paced domain's `TIME RATE` therefore
 accelerates or slows them, and a stopped clock cannot silently turn any of them into a wall-clock
-wait. Each source relay and concrete branch owns its collection deadline; each concrete output
+wait. Each source relay and branch owns its collection deadline; each concrete output
 branch owns its route deadline. A deadline starts only when data enters an empty buffer and is
 cleared when that buffer is released by time, size, force flush, shutdown, or error handling. For
 `COMMIT EACH` that buffer is the Iceberg emitter's staged rows: its deadline starts when a flush
@@ -391,7 +461,7 @@ the helper that performs this arithmetic, which the shared C binding exposes to 
 
 Each accepted unit of domain work reads its domain clock once and uses that execution-time snapshot
 for every expression in the unit. This applies to ingestion, processor input and output programs,
-branching, deduplication, ordering, correlation and window expressions, inferencer mappings,
+parametrization, deduplication, ordering, correlation and window expressions, inferencer mappings,
 emitter filters, construction, `VALUES` and SQS FIFO-group expressions, and subscription filters.
 Buffered emitter batches and retries retain the snapshot assigned when the batch was accepted.
 Processor flushes, scheduled callbacks, and other later executions receive a new snapshot when that
@@ -413,7 +483,7 @@ physical monotonic wait.
 ## Automatic Model-Alteration Quiescing
 
 Nervix derives a quiesce level from the complete validated model diff. `ALTER SCHEMA`,
-`ALTER WIRE ... SCHEMA`, relay schema changes, and relay branching changes use an internal paused
+`ALTER WIRE ... SCHEMA`, relay schema changes, and relay parametrization changes use an internal paused
 lifecycle state when their domain is running. Dynamic changes such as relay capacity do not pause
 the domain. There is no Plexus `PAUSE` or `RESUME` statement.
 

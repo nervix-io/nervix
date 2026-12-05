@@ -49,7 +49,7 @@ separately from [execution and concurrency evidence](./execution-primitives.md#v
 | --- | --- | --- |
 | Vocabulary | Expression Models in `nervix-models` | `Expression`, `RouteConstruction`, `Assignment`, `Invocation`, and `JsonPath`. A builtin name is a validated `BuiltinFunctionName` identifier, not a closed set, and a UDF name is a `UdfName`. |
 | Language | `nervix-plexus` | Parsing a call as a generic `name(args)` or `udf::name(args)` into those Models. The grammar has no function-name table; completion emits a typed builtin or UDF expectation at a call position. |
-| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, or admitted through the node's bounded executor onto its data or extension workers. |
+| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, on the node's data workers, or behind its data-path semaphore, admitted through the bounded executor. |
 | Engines and infrastructure | `nervix-roto` | Compiling a typed UDF program on the node's bulk workers, and the `FunctionInjector` that answers the VM's UDF calls over Arrow arrays under a watchdog. |
 | Decisions | Registry validation and resource planning | Compiling every expression it can check with the same compiler the runtime uses when a statement is applied, then selecting scheduled UDF programs and lowering generator and emitter routes, source filters, HTTP fields, ordering groups and emitter mappings against their declared scopes. |
 | Data plane | Runtime plan binding and hosts | Binding runtime programs against installed schemas once per typed node revision, projecting carrier batches into VM input, supplying the execution context and injectors, turning row errors into structured message errors, and owning branch-local window accumulators. |
@@ -61,7 +61,7 @@ typed code, its existing stable code spelling through `code()`, the operation sp
 message. Registry validation adds the owning model and route while retaining the VM report.
 Runtime plan binding likewise adds its operation above the original VM report: a
 `RuntimeVmCompileError` names the program and its node, such as a filter, a FILTER-MAP route, an
-output branch construction or a generator output, and its caller names the domain above that. A
+route parametrization or a generator output, and its caller names the domain above that. A
 lowering, `LOOKUP_HASH_MAP` or materialized-state binding failure stays beneath the same program
 context instead of being rendered into its text. Roto UDF setup
 returns `UdfError` reports; its injected calls return VM runtime reports, retaining an underlying
@@ -89,9 +89,9 @@ Registry validation refuses an undeclared bound through the same `WindowCollecti
 
 Registry planning converts the validated scheduled Models into typed processor specifications.
 Before a node revision is installed, runtime plan binding lowers every processor expression against
-the installed schemas, branch declarations, lookups and UDF catalog. The complete map of bound
-processor plans is published with the domain routing snapshot. Processor supervisors and concrete
-branch tasks consume those plans and never read the active graph or a semantic Model.
+the installed schemas, parametrizations, lookups and UDF catalog. The complete map of bound
+processor plans is published with the domain routing snapshot. Processor supervisors and branch
+tasks consume those plans and never read the active graph or a semantic Model.
 
 ## The Expression Pipeline
 
@@ -125,7 +125,7 @@ lowering fixes the scopes a bare field name reads and writes:
 | `lower_transforming_route` | Transforming routes, which begin empty and may `INHERIT` | read and write `output` |
 | `lower_set_only_route` | Set-only constructions, such as a set-only processor route or a materialized-state `DEFAULT` | write `output` only |
 | `lower_generated_route` | Generator routes | read `generated`, write `output` |
-| `lower_branch_construction` | `BRANCHED BY ... SET` | read and write `branch` |
+| `lower_parametrization` | `PARAMETRIZED BY ... SET` | read and write `branch` |
 | `lower_finalized_output_filter` | A route `WHERE` over finalized output | read `output` only |
 | `lower_route_construction` | A construction under a scope policy its caller chooses, such as a correlator route, an emitter `VALUES` mapping, or an error record | set by the caller |
 | `lower_expression` | One standalone expression, such as a subscription `WHERE` | set by the caller |
@@ -380,15 +380,15 @@ revision and its publication.
 
 | Program | Compiled for execution |
 | --- | --- |
-| Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every concrete branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
-| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every concrete branch |
-| Ingestor `FILTER WHERE`, routes, and `BRANCHED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
-| Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `BRANCHED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
+| Routes of junctions, deduplicators, reorderers, inferencers, correlators, window processors and WASM processors, and processor `FROM ... WHERE` and `FILTER WHERE` | Once when the installed typed processor revision is bound, before its domain routing snapshot is published. Every branch shares the plan's programs and prepared artifacts. A valid route that needs no VM program records that prepared absence and uses direct Arrow projection. |
+| `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
+| Ingestor `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
+| Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
 | Emitter `FROM ... WHERE`, routes, computed envelope values, HTTP request fields, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
-| Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every concrete branch |
-| Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each concrete branch task retains those compiled programs and the exact materialized source branch. |
+| Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every branch |
+| Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each branch task retains those compiled programs and the exact materialized source branch. |
 | Materialized-state `DEFAULT` | Compiled and executed in one step when the default binds |
-| `ON MESSAGE ERROR SEND TO ... SET` | The registry lowers the ordered assignments before installation. The domain execution or its replacement binds the lowered program once. It reads the original eligible input, the exact captured state, the optional partial output and structured error fields for each failed record. A route update installs a new prepared program; delivery never compiles one. |
+| The `WHERE` and the `SEND TO ... SET` of an `ON ... ERROR` arm | The registry lowers the condition and the ordered assignments before installation. The domain execution or its replacement binds each lowered program once. It reads the original eligible input, the exact captured state, the optional partial output and structured error fields for each failed record. A change of the arms installs new prepared programs; handling an error never compiles one. |
 | Subscription `WHERE` | When the subscription is created |
 
 Emitter `KEY` programs and branch-dependent SQS `FIFO GROUP` programs bind separately for each
@@ -458,9 +458,8 @@ and invocation argument.
    the step that failed, and hands back the acknowledgements of every message of the batch with
    it; the report is rendered only when the error policy reports the failure.
 
-A branch construction program keeps the same split: a row whose branch `SET` recorded an error keeps
-that `SideError` as its own typed outcome, which its route's error handling formats only if it
-reports the row, while a `RuntimeError` fails the whole batch.
+A parametrization program keeps the same split. A row whose key assignment failed keeps its
+`SideError` as a typed outcome for its route. A `RuntimeError` fails the whole batch.
 
 ## Implementation Map
 
@@ -495,8 +494,8 @@ All paths are relative to the repository root.
 | `crates/nervix-vm/benches/` | The Criterion harness, workload shapes, and allocation probe |
 | `crates/nervix-roto/src/lib.rs` | The UDF injector and its watchdog |
 | `src/registry/validation/` | Apply-time compilation, including `window_route.rs` and the sketch budget in `processor/sketch.rs` |
-| `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and branch constructions before a node binds them |
-| `src/registry/message_error_plan.rs` | Resolving the schemas, branch contracts and flush policies of DLQ routes and lowering their ordered assignments from scheduled Models |
+| `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and parametrizations before a node binds them |
+| `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, branch contracts and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
 | `src/runtime/entrypoint_routes.rs` | Binding lowered ingestor and reingestor programs to a node's schemas, state, lookups, and UDFs |
 | `src/runtime/message_error_plan.rs` | Binding each error-route VM program once to installed relay services and node-local capabilities |
 | `src/runtime/vm_compile.rs` | Runtime compilation and message-error sites |
@@ -526,12 +525,16 @@ group's input rows before its argument columns, keeping each archived Arrow sect
 rows' identities fit one identity record. A section whose sealing fails stages nothing and leaves
 the checkpoint as it was, so a restore the node refused only for room seals the same section again.
 
-Retained input keys may repeat, and argument rows are unbranched. The relay restore boundary
-applies one-record-per-concrete-branch validation after this shared decoder; that relay invariant
+Retained input keys may repeat, and argument rows are unparametrized. The relay restore boundary
+applies one-record-per-branch validation after this shared decoder; that relay invariant
 does not restrict retained window rows. A relay's restored row views stay within its 8 MiB metadata
 ceiling, while a branch reopening its window charges the row views of every retained row to the
-independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining more rows than that ceiling reopens after a restart or a
-restore. Relay snapshot transfers use quota-owned files independently of the window's encoding.
+independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining
+more rows than that ceiling reopens after a restart or a restore. The branch reads in place what the
+rows of both sections keep and takes it as one charge before it opens either section, so windows
+that reopen beside each other wait for each other's room and never hold it while they wait. A window
+the whole class could not hold is refused at once. Relay snapshot transfers use quota-owned files
+independently of the window's encoding.
 
 ## Worked Example: `clamp`
 
@@ -557,7 +560,7 @@ field.
    Its arm execution is `WholeBatch`, because two comparison bitmaps and two selections cost less
    than narrowing a batch to the selected rows.
 4. **Type check.** `builtin_output_type` requires three arguments of one identical, ordered type
-   (numeric, `STRING`, or `DATETIME`) and returns that type:
+   (numeric, `STRING`, `DATETIME`, or `DURATION`) and returns that type:
    - an `I32` bound beside an `I64` value is a `type_mismatch`
    - a `BOOL` value is `unsupported_function`
 
@@ -569,13 +572,13 @@ field.
 6. **Execute.** `execute_builtin` calls `extremum::clamp`:
    - **Comparisons.** For integers and floats it compares the value with each bound in one pass
      over the value buffers, with IEEE 754 rules, so a NaN value is neither below nor above
-     anything. For `STRING` and `DATETIME` it calls Arrow's `lt` and `gt`.
+     anything. For `STRING`, `DATETIME`, and `DURATION` it calls Arrow's `lt` and `gt`.
    - **Selection.** Two `zip` selections pick the bound or the value for each row. `nullif` then
      nulls every row that has a null argument or invalid bounds.
    - **Errors.** It returns bitmaps of the rows whose bounds are invalid. The runtime builds a
      `SideError` with `InvalidClampBounds` only for the set bits of those bitmaps, so a clean batch
      allocates no error at all.
-7. **Report.** A failed row reaches the route's `ON MESSAGE ERROR` policy. Its error has the code
+7. **Report.** A failed row is offered to the route's error arms. Its error has the code
    `evaluation`, the kind `invalid_argument`, the operation `set`, and the operation index `0`. The
    runtime built its field set when it compiled the route: the assigned field and every field the
    expression reads, sorted as `input.budget_ms`, `input.latency_ms`, and `output.bounded`.
@@ -800,37 +803,40 @@ The VM's entry point alone decides where a program runs:
 
 | Condition | Where it runs |
 | --- | --- |
-| At most `vm-inline-row-limit` rows (1,024 by default), and no injected function whose `FunctionExecutionPolicy` is `Extension` | Inline, on the caller's task |
+| At most `vm-inline-row-limit` rows (1,024 by default), and no injected function whose `FunctionExecutionPolicy` is `Unbounded` | Inline, on the caller's task |
 | More than the configured inline row limit, and no such function | On the node's data workers, admitted through the bounded executor |
-| Any `Inject` instruction whose injector's `FunctionExecutionPolicy` is `Extension` | On the node's extension workers, admitted through the bounded executor, whatever the batch size. Every UDF call does this. |
+| Any `Inject` instruction whose injector's `FunctionExecutionPolicy` is `Unbounded` | Behind the node's data-path semaphore, on a blocking thread, admitted through the bounded executor, whatever the batch size. Every UDF call does this. |
 
 The node resolves worker, queue and memory capacities once at startup;
 [Execution Capabilities](node-settings.md#execution-capabilities) defines the local bounds.
 A caller binds the operation to request work or to `AcceptedWork` and awaits the result; it chooses
-neither the class nor the charge. An admitted execution is charged to the relay memory class for
+neither the class or semaphore nor the charge. An admitted execution is charged to the relay memory class for
 the bytes the batch's columns hold, the usual order of what the program builds from them, and never more
 than one relay batch may decode into. A batch Arrow cannot measure is charged that bound. A UDF
-runs operator-supplied native code the node cannot bound, so its executions take the extension
-class: one that never returns holds an extension worker and leaves the data workers, which relay
-bodies are encoded and decoded on, their whole capacity.
+runs operator-supplied native code the node cannot bound, so its executions run behind the
+data-path semaphore: one that never returns holds one data-path permit and leaves the data workers,
+which relay bodies are encoded and decoded on, their whole capacity.
 
-Programs for accepted data wait when every worker of their class is busy. This includes processor
+Programs for accepted data wait when every worker of their class is busy, or every data-path permit
+is held. This includes processor
 keys, filters, routes and window programs; ingestor, emitter, reingestor and generator programs;
 inference inputs; WASM output routes; and error-record assignments. Busy workers produce no
-runtime error, error-policy outcome or retry. The branch keeps its input and state, takes no more
+runtime error, error-policy outcome or retry, and neither do held permits. The branch keeps its input and state, takes no more
 input while waiting, and passes backpressure towards its source. The owner ends the wait on
 teardown under its existing lifecycle deadline. Logical timers due meanwhile are applied in order
 afterwards.
 
-Request programs, including statement constants and session subscription predicates, retain
-immediate typed `RuntimeError::ExecutionNotAdmitted` refusal when they need a worker and its queue
-is full. A waiting accepted job takes a freed place ahead of a later request. An admitted job's
+Request programs, including statement constants and session subscription predicates, wait for a
+worker or a permit the same way, within their own limit (a statement's deadline, a request's
+lifetime); `RuntimeError::ExecutionNotAdmitted` answers one only when the executor admits no more
+work or its charge is larger than its whole memory class. Workers and permits go to the jobs that
+asked first, so a waiting accepted job takes a freed place ahead of a later request. An admitted job's
 panic still returns `RuntimeError::ExecutionPanicked`; actual cancellation and evaluation failures
 keep the planned step's existing handling.
 
 The compiling node resolves these admission and cache capabilities once and carries them in the
 compiled program. Set `--vm-inline-row-limit 0` to admit every nonempty batch to Data workers;
-Extension calls keep their Extension class. Cache capacities affect reuse and admission affects
+programs that call a UDF keep running behind the data-path semaphore. Cache capacities affect reuse and admission affects
 where work runs; neither changes row errors or expression results. See
 [Engine And Connector Host Capabilities](node-settings.md#engine-and-connector-host-capabilities).
 
@@ -1052,25 +1058,36 @@ The reference owns each family's contract. These notes describe its implementati
     branch-free lanes for shifts.
   - Classification never fails.
 - **Temporal.** A `DATETIME` is signed nanoseconds since the epoch in an Arrow UTC timestamp.
-  A `DURATION` is a signed count of nanoseconds in an Arrow `Duration(Nanosecond)` array. It
-  compares and orders through Arrow's comparison kernels, as a `DATETIME` does, and converts to
-  and from no other type by a cast.
-  - `TemporalArithmetic` in the catalog names the six binary forms the two types take, and both
-    the compiler's typing and the runtime's dispatch classify an operator and its operand types
-    through it; unary `-` types a `DURATION` to itself. Every form is exact `i64` arithmetic on nanoseconds: `datetime::duration` reads a
-    `DATETIME` or `DURATION` operand as an `I64` array over the same value and validity buffers,
-    without a copy and in the operand's own column or scalar shape, and runs the checked integer
-    sums and differences, the explicit SIMD lanes of the `I64` operators. Negation is the checked
-    integer negation. A lane whose result leaves `i64` fails, so an instant outside the `DATETIME`
-    range and a duration longer than a `DURATION` holds are row errors, never wrapped values.
-  - `duration_floor`, `duration_ceil`, and `duration_round` divide by one unit prepared as a
-    `SignedDivisor` once per call, and round from the truncated quotient and remainder;
-    `to_duration` multiplies in `i128` and fails a lane that does not fit `i64`.
+  - `TemporalArithmetic` in the catalog names the six binary forms a `DATETIME` and a `DURATION`
+    take, and both the compiler's typing and the runtime's dispatch classify an operator and its
+    operand types through it. Every form is exact `i64` arithmetic on nanoseconds:
+    `datetime::duration` reads a `DATETIME` or `DURATION` operand as an `I64` array over the same
+    value and validity buffers, without a copy and in the operand's own column or scalar shape, and
+    runs the checked integer sums and differences, the explicit SIMD lanes of the `I64` operators. A
+    lane whose result leaves `i64` fails, so an instant outside the `DATETIME` range and a duration
+    longer than a `DURATION` holds are row errors, never wrapped values.
   - Fixed units compute in checked lanes.
   - Calendar units and zones use Jiff with the IANA database it bundles, and never read the host's
     zone or locale.
   - Time zones, formats, units, and widths resolve once when the call is lowered.
   - `now()` and every execution-local instant come from the execution context.
+- **Durations.** A `DURATION` is a signed count of nanoseconds in an Arrow `Duration(Nanosecond)`
+  array, with a scalar register type of its own.
+  - A literal lowers to its nanoseconds and stays a scalar operand. Unary `-` is the checked integer
+    negation, so it fails only for the shortest duration, and `+` and `-` are the forms of
+    `TemporalArithmetic` above. Every other arithmetic operator over a duration is a compile error
+    that names the operand types.
+  - It is one of the ordered types. Comparisons, `BETWEEN`, and `clamp` run Arrow's comparison
+    kernels over it as over a `DATETIME`, list extremes and positions compare its elements as
+    integers, an `IN` set holds it as native `i64` members, and window ordering and sketches read it
+    as one typed slice per run.
+  - `duration_floor`, `duration_ceil`, and `duration_round` divide by one unit prepared as a
+    `SignedDivisor` once per call, and round from the truncated quotient and remainder, so they
+    never fail. `to_duration` multiplies in `i128` and fails a lane that does not fit `i64`.
+  - The compiler refuses what would change a duration in silence: a cast to or from any other type,
+    alone or as a list element, a `JSON_VALUE` target, and every numeric function and aggregate.
+  - A folded operator or conversion applies the lane contract of its kernel, as [Folding, Sharing,
+    And Scalar Values](#folding-sharing-and-scalar-values) describes.
 - **Strings.**
   - `length`, `bit_length`, `octet_length`, and `trim` read or copy contiguous slices.
   - `LIKE` and `ILIKE` are Arrow kernels behind a pattern-length bound.
@@ -1170,7 +1187,7 @@ Processor and materialized relay tasks retain the installed domain clock that su
 snapshot. Filtered subscriptions retain its lifecycle owner so a subscription opened before
 `START DOMAIN` follows the subsequently installed generation. Each subscription generation also
 retains the node's executor and supplies it directly to predicate evaluation, preserving bounded
-admission for extension calls. Batch evaluation reads these publications directly; it does not
+admission for UDF calls. Batch evaluation reads these publications directly; it does not
 discover its clock through the runtime registry.
 
 ### Deterministic And Volatile Functions
@@ -1205,11 +1222,11 @@ The injectors:
 - **UDFs.** `nervix-roto`'s `UdfExecutor` answers UDF calls:
   - It receives one call per batch or selection, and masks rows whose required arguments are null
     or already failed.
-  - Every execution that calls a UDF runs on the node's extension workers, and a panic there is a
-    batch error.
+  - Every execution that calls a UDF runs behind the node's data-path semaphore, and a panic there
+    is a batch error.
   - It reports per-row errors as side errors, and fails the batch for a trap, a wrong type or row
     count, an unexplained null, or a call that returns after its 5-second watchdog.
-  - The watchdog is checked only after the call returns. It cannot reclaim a worker from native
+  - The watchdog is checked only after the call returns. It cannot reclaim a permit from native
     code that never returns, as [User-Defined Functions](./udfs.md) explains.
 
 WASM processors are not VM functions. `nervix-wasm` does not depend on the VM. A WASM processor's
@@ -1276,7 +1293,7 @@ exposing accumulator values or sketch contents.
 
 ### Branch Ownership And Accumulation
 
-A window and every accumulator in it are fields of the live window of exactly one concrete branch.
+A window and every accumulator in it are fields of the live window of exactly one branch.
 Only that branch's task changes them, through `&mut self`, without a lock. What leaves the task is
 an immutable publication. See [Window and WASM
 state](./data-plane-concurrency.md#window-and-wasm-state).
@@ -1426,7 +1443,7 @@ When the processor is applied, `processor/sketch.rs` requires these declarations
 
 - `MAX STATE SIZE`
 - duration `WIDTH` and `STEP`
-- for a branched window, a branch that declares `MAX INSTANCES`
+- for a parametrized window, `MAX BRANCHES` on its parametrizer
 
 It rejects a route when `1024 + reservations * (maximum panes + 1)` bytes exceed that size. The
 extra pane is the merged sketch built at emission.
@@ -1440,8 +1457,8 @@ At run time, `check_admission` charges a branch before any state changes. The ch
 - the branch key
 - every sketch in every active pane, plus the merged sketch
 
-A run that does not fit is retried one row at a time. A single row that still does not fit is
-refused through the node's message-error policy, which logs it and leaves it unacknowledged. More
+A run that does not fit is retried one row at a time. A single row that still does not fit belongs
+to no route: it is reported as `LOG` reports an error and left unacknowledged. More
 active panes than the maximum is refused the same way. Restoring a snapshot passes the same check.
 Only a window that declares `MAX STATE SIZE` is charged, and every sketch window must declare it.
 Histogram buckets are not charged, as the reference
@@ -1520,16 +1537,18 @@ window emitted before the failing one keep their output.
 
 An internal type reaches every layer that lists the types, and a statement Nervix accepts must not
 fail later in a corner that forgot it. Treat this as the checklist for a new internal type, the
-way `DURATION` was added; every step lands in the same change.
+way `DURATION` was added. Every step lands in the same change, except that a boundary may first
+refuse the type and carry it in a later change, as the codecs, WASM guests and UDFs did.
 
 1. **Vocabulary.** Add the `ParseAsType` variant, its place in `scalar_variants()`, its `Display`
    and canonical spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type
    that crosses layers as a scalar, such as a literal, a branch key field or a binding, is one
    semantic vocabulary type, as `DurationValue` is, never a raw integer.
-2. **Language.** Add the type keyword to the shared token definition, the schema type parser and
-   the expression's declared types. A literal for the type is one shared grammar primitive, read by
-   expressions and relay bindings alike, with positive, negative and completion-context tests and
-   a clean `just plexus-completion-walk`.
+2. **Language.** Add the type keyword to the shared token definition, the schema type parser and the
+   types an expression may declare in a cast or a JSON read. A literal for the type is one shared
+   grammar primitive, read by expressions, relay bindings and the branch selection of a state read
+   alike, with positive, negative and completion-context tests and a clean `just
+   plexus-completion-walk`.
 3. **Stored shapes and the interconnect.** A new `ParseAsType` or `Literal` variant changes the
    registry's Model archive header, the consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)), the
@@ -1544,24 +1563,45 @@ way `DURATION` was added; every step lands in the same change.
    every catch-all arm the type would otherwise fall into in silence: a generic array, the cast
    kernel, a JSON target.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
-   key-text forms, the reverse Arrow mapping, the IPC field layouts a peer's stream is held to,
-   the client Row encoder, deduplication and reorder key parts, and window argument values.
-6. **Decisions.** Every boundary that cannot carry the type refuses it when the statement is
-   created, with a typed error naming the field: codecs and their wire bindings, WASM guest schemas,
-   UDF signatures, and connector mapped values, which declare it rejected.
-7. **Clients.** Add the session cell to `session.fbs`, its row views and its text and JSON
+   key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
+   stream is held to, the client Row encoder, deduplication and reorder key parts, and window
+   argument values. Add it to the projection of runtime values into a program's input columns, which
+   is how a program reads it from materialized state, a branch key or a lookup: a type missing there
+   compiles and then fails every message.
+6. **Decisions.** Every boundary either carries the type in a representation it declares or refuses
+   it when the statement is created, with a typed error naming the field: codecs and their wire
+   bindings, WASM guest schemas, UDF signatures, inferencer tensors, header writes and envelope
+   properties, and connector mapped values, which declare it rejected.
+7. **Carrying it across a boundary.** Where a boundary carries the type:
+   - A codec binds it and converts it as [Adding A Wire Type Or An Encoding
+     Rule](./wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out, and its value
+     has one form in the JSON view of JAQ and protobuf programs.
+   - A WASM guest takes it as a `ProcessorTypeKind` of the guest protocol, whose FlatBuffers
+     identifier changes with it, so a guest built against the previous protocol is refused. The
+     generated guest code, the SDK's Arrow mapping, the host's type conversions both ways, the
+     reference guests and the checked-in chaos guest follow in the same change.
+   - A UDF takes it as a Roto column type that holds the Arrow values without conversion, with the
+     operations that mean something for the type and their per-row errors.
+8. **Clients.** Add the session cell to `session.fbs`, its row views and its text and JSON
    renderings, the host `FieldType`, every binding with its typed stub and the C header, every
-   conformance probe and host suite, the conformance ledger and the client-wire corpus.
-8. **Generators and properties.** Add the type to every generator in `nervix-arbitrary` and to the
-   generators that enumerate the value variants themselves (interconnect, backup, runtime-state and
-   client properties), keep it out of the domains of the boundaries that refuse it, such as the
-   codec domains, register the round-trip and malformed-input properties it needs, and advance the
-   domain version of every target whose generated domain grows.
-9. **Documentation.** The internal type list in [Schemas And
-   Codecs](./schemas-and-codecs.md#internal-schemas), the literal and each function's type list in
-   [Expression Functions](./filter-map-functions.md), the binding table in [Wire Schema
-   Binding](./wire-schema-binding.md#the-binding-rule), the client manuals and host guides, and the
-   Plexus skill.
+   conformance probe and host suite, the conformance ledger and the client-wire corpus. The web
+   console's schema and UDF editors list `scalar_variants()`; check the forms that offer a choice by
+   type.
+9. **Generators and properties.** Add the type to every generator in `nervix-arbitrary` and to the
+   generators and oracles that enumerate the value variants themselves (interconnect, backup,
+   runtime-state, generated-batch and client properties), keep it out of the domains of the
+   boundaries that refuse it, and register the round-trip and malformed-input properties it needs.
+   Advance the domain version of every target whose generated domain grows, the targets that draw
+   the type only through a generated schema, statement or expression included, with the register
+   and its pins.
+10. **Documentation.** The type table and the type's own section in [Schemas And
+    Codecs](./schemas-and-codecs.md#internal-schemas); the literal, the type names in messages, the
+    limits and each function's type list in [Expression Functions](./filter-map-functions.md); the
+    binding table in [Wire Schema Binding](./wire-schema-binding.md#the-binding-rule); the
+    mapped-value tables of [Emitters](./emitters.md); [User-Defined Functions](./udfs.md) and [WASM
+    Processor Guests](./wasm-processor-guests.md); the client manual and every host guide; the
+    chapters that list what the stored shapes and the interconnect's contract hold; and the Plexus
+    skill.
 
 ## Adding A Function
 
@@ -1673,10 +1713,10 @@ The complete user-facing limits are in [Limits](./filter-map-functions.md#limits
 
 - Validation compiles to reject invalid statements, while installation compiles the programs
   selected by the typed revision against local schemas and capabilities.
-- Branched processor routes compile before publication and share their prepared patterns and
-  sets across concrete branch tasks of the same installed node revision.
-- A message-error route binds once per installed revision; each failed record executes that bound
-  program with its captured inputs.
+- Parametrized processor routes compile before publication and share their prepared patterns and
+  sets across branch tasks of the same installed node revision.
+- The programs of an error arm bind once per installed revision; each failed record executes the
+  bound programs its error reaches with its captured inputs.
 - The text functions listed under [Allocation And Result Bounds](#allocation-and-result-bounds)
   build their columns without the size check.
 - A statement that makes a batch's program slow is bounded only by the input and the limits above.

@@ -21,7 +21,7 @@ Feature: Relay fan-out
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED CAPACITY 1;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 1;
 
       CREATE ZEROMQ CLIENT zeromq_fanout
         CONFIG {
@@ -37,15 +37,13 @@ Feature: Relay fan-out
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       CREATE ZEROMQ PUSH EMITTER zeromq_fanout_out FROM notifications TO zeromq_fanout MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       START;

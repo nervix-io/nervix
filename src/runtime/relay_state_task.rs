@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The state task's lifetime and stop, applying the unit's batches to its replicated
 //!   materialized state as the latest record by timestamp, expiring and evicting the unit's
-//!   branches by the relay's TTL and `MAX INSTANCES`, and, while the relay's branch changes its
+//!   branches by the relay's TTL and `MAX BRANCHES`, and, while the relay's branch changes its
 //!   partition count, the order in which the unit's claims, parked batches and holder steps apply.
 //! - **Depends on.** The relay's fan-in, its replicated materialized state, the relay interaction,
 //!   the domain clock, the unit's ownership freeze and its partition moves.
@@ -19,8 +19,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "relay membership and channel installation establish retained concrete branch \
-                  and delivery handles"
+        reason = "relay membership and channel installation establish retained branch and \
+                  delivery handles"
     )
 )]
 
@@ -198,7 +198,7 @@ impl RelayStateRun {
     }
 
     /// Records the activity of `key` at `now`, evicting the least recently active branches past the
-    /// relay's `MAX INSTANCES`.
+    /// relay's `MAX BRANCHES`.
     async fn track(&mut self, key: &Option<BranchKey>, now: Timestamp) -> ControlFlow<()> {
         if (key
             .as_ref()
@@ -303,15 +303,13 @@ impl RelayStateRun {
                 };
                 match self.moves.as_mut() {
                     Some(moves) => {
-                        moves
-                            .answer_holder(
-                                &self.runtime,
-                                &mut self.state,
-                                &mut self.branches,
-                                request,
-                                now,
-                            )
-                            .await;
+                        moves.answer_holder(
+                            &self.runtime,
+                            &mut self.state,
+                            &mut self.branches,
+                            request,
+                            now,
+                        );
                     }
                     None => {
                         let subject = RemoteOperationSubject::entity(
@@ -319,10 +317,7 @@ impl RelayStateRun {
                             ModelKind::Relay,
                             ModelName::from(&self.relay),
                         );
-                        request
-                            .response
-                            .send(Err(RemoteOperationFailure::not_ready(subject)))
-                            .means_peer_left("partition claimant");
+                        request.reject(RemoteOperationFailure::not_ready(subject));
                     }
                 }
                 ControlFlow::Continue(())
@@ -432,7 +427,7 @@ impl Runtime {
         } = spec;
         let runtime = self.clone();
         let domain = domain.clone();
-        let expiration_scan_interval = self.inner.branch_instance_expiration_scan_interval;
+        let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
         // While its branch's keys move between units, the unit's claim tasks report through its own

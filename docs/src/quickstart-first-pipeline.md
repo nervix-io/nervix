@@ -84,10 +84,10 @@ Relays are the named streams that connect runtime nodes. Each relay carries reco
 schema. See [Streams And State](relay.md).
 
 ```plexus
-CREATE RELAY orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
 ```
 
-`UNBRANCHED` means one shared stream. [Branched Processing](./quickstart-branched-processing.md)
+`UNPARAMETRIZED` means one shared stream. [Parametrized Processing](./quickstart-branched-processing.md)
 introduces the alternative.
 
 ## Declare The External Connections
@@ -123,9 +123,8 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
   ON QUIESCE SUSPEND DECODE USING order_codec
   TO orders
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -142,8 +141,9 @@ Reading top to bottom:
   [The Working Message](working-message.md).
 - Every route needs an explicit flush policy — `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`. There are no hidden defaults.
-- `ON MESSAGE ERROR LOG` is the route's per-record error policy;
-  `ON GENERAL ERROR LOG` is the node-wide policy
+- The route writes no error arm, so a record that fails on it is reported and not acknowledged; a
+  later step handles such records instead. `ON GENERAL ERROR LOG` is the node-wide policy for
+  failures that belong to no record
   ([Runtime Node Error Policies](plexus-overview.md#runtime-node-error-policies)).
 
 ## Emit To Redis
@@ -160,7 +160,6 @@ CREATE REDIS PUBSUB EMITTER redis_orders
     ENCODE USING order_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 ```
 
@@ -209,7 +208,7 @@ CREATE WIRE JSON CODEC order_codec
   FROM WIRE SCHEMA order_wire
   TO SCHEMA order_record;
 
-CREATE RELAY orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY orders SCHEMA order_record UNPARAMETRIZED;
 
 CREATE KAFKA CLIENT kafka_local
   CONFIG {
@@ -230,9 +229,8 @@ CREATE KAFKA TOPIC INGESTOR kafka_orders
   ON QUIESCE SUSPEND DECODE USING order_codec
   TO orders
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE REDIS PUBSUB EMITTER redis_orders
@@ -242,7 +240,6 @@ CREATE REDIS PUBSUB EMITTER redis_orders
     ENCODE USING order_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

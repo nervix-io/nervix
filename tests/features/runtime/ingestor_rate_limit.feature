@@ -35,7 +35,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_count_{{test_id}}'
@@ -43,7 +43,7 @@ Feature: Ingestor rate limits
         MODE <mode>
         RATE LIMIT 2 PER 1s BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
@@ -102,7 +102,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -115,7 +115,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT <allowance>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -144,6 +144,69 @@ Feature: Ingestor rate limits
       | 1            | 9 OF payload.bytes PER 15s BURST 10 | 13333ms        |
       | 3            | 9 OF payload.bytes PER 15s BURST 10 | 13333ms        |
 
+  # A held consumer's group service is due half of max.poll.interval.ms after its last poll, the
+  # cadence on which the Kafka driver wakes a consumer that waits for records. The 7.5-second hold
+  # before the second record ends before the 10 seconds half of the 20-second interval leaves, so
+  # the consumer runs no control job: it never pauses fetching, polls the group or resumes. In MODE
+  # NO ACK the driver commits on its own cadence, so nothing else runs a control job meanwhile.
+  Scenario Outline: A rate-limited Kafka ingestor whose hold ends within half its poll interval never pauses fetching
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_short_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}',
+        'session.timeout.ms' = '6000',
+        'max.poll.interval.ms' = '20000',
+        'heartbeat.interval.ms' = '500'
+      };
+      CREATE KAFKA TOPIC INGESTOR limited
+        FROM kafka_main TOPIC 'rate_short_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'rate_short_{{test_id}}' START AT EARLIEST
+        MODE NO ACK
+        RATE LIMIT 2 PER 15s BURST 1
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" Kafka consumer group "rate_short_{{test_id}}" eventually has 1 consumers
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" saves the number of connector calls as placeholder "control_jobs"
+    When the rate limit start is recorded
+    And these Kafka messages are rapidly published to topic "rate_short_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":2}
+      """
+    Then within "45s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      """
+    And arrival 2 came no sooner than "7500ms" after the recorded rate limit start
+    And node "{{ingestor_owner}}" still has the number of connector calls in placeholder "control_jobs"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @kafka_allowance_rebalance @deloxide_stress
   Scenario Outline: A rate-limited Kafka ingestor pauses a partition that leaves and returns during a hold
     Given Kafka is running
@@ -159,7 +222,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'session.timeout.ms' = '6000',
@@ -172,7 +235,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1 PER 30s BURST 1
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -228,7 +291,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR layered
         FROM kafka_main TOPIC 'rate_layered_{{test_id}}'
@@ -237,7 +300,7 @@ Feature: Ingestor rate limits
         RATE LIMIT 4 PER 1s BURST 1
         RATE LIMIT 60 PER 1m BURST 3
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
@@ -296,15 +359,14 @@ Feature: Ingestor rate limits
       CREATE SCHEMA measured (seq I64, bytes U64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA measured UNBRANCHED;
+      CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE INGESTOR byte_limited
         FROM rabbit_main QUEUE 'rate_bytes_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 3s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 9 OF payload.bytes PER 5s BURST 9
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL SET bytes = payload.bytes UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL SET bytes = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
@@ -372,7 +434,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
         'region' = 'us-east-1',
@@ -384,7 +446,7 @@ Feature: Ingestor rate limits
         MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 2 PER 1h BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -427,12 +489,12 @@ Feature: Ingestor rate limits
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
-      CREATE RELAY events SCHEMA order_in UNBRANCHED;
+      CREATE RELAY events SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR row_limited FROM SCHEMA order_in
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         RATE LIMIT 2 OF payload.rows PER 1s BURST 4
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -491,12 +553,12 @@ Feature: Ingestor rate limits
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
-      CREATE RELAY events SCHEMA order_in UNBRANCHED;
+      CREATE RELAY events SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR burst_limited FROM SCHEMA order_in
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         RATE LIMIT 2 OF payload.rows PER 1s BURST 2
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -543,7 +605,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64, note STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, note string OPTIONAL);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR oversized_in
         FROM kafka_main TOPIC 'rate_oversized_{{test_id}}'
@@ -551,7 +613,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 16
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
@@ -603,7 +665,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64, note STRING OPTIONAL);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer, note string OPTIONAL);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR measured_in
         FROM kafka_main TOPIC 'rate_measure_{{test_id}}'
@@ -611,7 +673,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1KiB OF payload.bytes - (10 AS U64) PER 1s BURST 1KiB
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       """
@@ -662,14 +724,14 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR altered_in
         FROM kafka_main TOPIC 'rate_altered_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_altered_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -771,7 +833,7 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}-rate-refusal.example.com;
       CREATE HTTP ENDPOINT http_ingress ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
@@ -787,7 +849,7 @@ Feature: Ingestor rate limits
       """
       CREATE <entity> INGESTOR refused FROM <body> RATE LIMIT 10 PER 1s BURST 10 ON QUIESCE <quiesce>
         DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -811,13 +873,13 @@ Feature: Ingestor rate limits
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
       CREATE RABBITMQ QUEUE INGESTOR held_queue FROM rabbit_main QUEUE 'orders'
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 10 PER 1s BURST 10
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT"
       """

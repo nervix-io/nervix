@@ -287,14 +287,21 @@ impl FrameWriter {
         }
     }
 
-    async fn send_frame(&mut self, payload: ChargedBytes) -> Result<(), Report<TransportError>> {
+    async fn send_frame(
+        &mut self,
+        payload: ChargedBytes,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
         let length = u32::try_from(payload.len()).map_err(|_| {
             Report::new(TransportError::Encode(
                 "duplex frame exceeds u32 bytes".to_string(),
             ))
         })?;
-        self.send_all(Bytes::copy_from_slice(&length.to_be_bytes()))
-            .await?;
+        self.send_all(
+            Bytes::copy_from_slice(&length.to_be_bytes()),
+            end_stream && payload.is_empty(),
+        )
+        .await?;
         let mut offset = 0;
         while offset < payload.len() {
             nervix_primitives::task::consume_budget().await;
@@ -309,12 +316,17 @@ impl FrameWriter {
                 .slice(offset, end)
                 .verified("the slice bounds were checked against the frame payload");
             offset = end;
-            self.send_all(Bytes::from_owner(chunk)).await?;
+            self.send_all(Bytes::from_owner(chunk), end_stream && end == payload.len())
+                .await?;
         }
         Ok(())
     }
 
-    async fn send_all(&mut self, mut body: Bytes) -> Result<(), Report<TransportError>> {
+    async fn send_all(
+        &mut self,
+        mut body: Bytes,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
         while !body.is_empty() {
             nervix_primitives::task::consume_budget().await;
             self.stream.reserve_capacity(body.len());
@@ -335,14 +347,17 @@ impl FrameWriter {
                 nervix_primitives::task::consume_budget().await;
             };
             let ready = assigned.min(body.len());
+            let data = body.split_to(ready);
             self.stream
-                .send_data(body.split_to(ready), false)
+                .send_data(data, end_stream && body.is_empty())
                 .map_err(TransportError::from)?;
             // Capacity is assigned only once the peer's flow-control window has room for these
             // bytes, so this records the peer accepting them rather than this side wanting to send.
             self.send_progress.record_accepted();
         }
-        self.stream.reserve_capacity(0);
+        if !end_stream {
+            self.stream.reserve_capacity(0);
+        }
         Ok(())
     }
 
@@ -504,7 +519,7 @@ impl<M: InterconnectDuplexRequest> DuplexSender<M> {
         let bytes = u64::try_from(frame.len())
             .assured("supported targets have a pointer width no larger than u64");
         self.writer
-            .send_frame(frame)
+            .send_frame(frame, false)
             .await
             .map_err(|error| RequestError::stream_with_cause(error, self.node.clone(), M::NAME))?;
         Ok(bytes)
@@ -668,6 +683,7 @@ impl ClientConnection {
         path: &str,
         class: PoolClass,
         opening: ChargedBytes,
+        end_with_opening: bool,
         deadline: Option<crate::ExchangeDeadline>,
     ) -> Result<OpenedDuplexStream, Report<TransportError>> {
         if self.closed.is_cancelled() {
@@ -707,7 +723,7 @@ impl ClientConnection {
                     .map_err(TransportError::from)?
             };
             let mut writer = FrameWriter::new(stream);
-            writer.send_frame(opening).await?;
+            writer.send_frame(opening, end_with_opening).await?;
             let response = response.await.map_err(TransportError::from)?;
             let status = response.status();
             if !status.is_success() {
@@ -752,6 +768,7 @@ impl TransportState {
             class,
             subquota,
             body,
+            end_with_opening,
             setup,
             admission,
         } = request;
@@ -771,7 +788,7 @@ impl TransportState {
         let lease = self.lease(node_id, class, subquota, deadline).await?;
         let OpenedDuplexStream { writer, body } = lease
             .connection
-            .open_duplex_raw(self, DUPLEX_PATH, class, body, deadline)
+            .open_duplex_raw(self, DUPLEX_PATH, class, body, end_with_opening, deadline)
             .await?;
         let frame_limit = class.payload_limit(&self.executor);
         let reader =
@@ -913,7 +930,7 @@ impl TransportState {
                     return Err(TransportError::with_cause(error, TransportError::Decode));
                 }
             };
-            writer.send_frame(frame).await?;
+            writer.send_frame(frame, false).await?;
         }
         writer.finish()?;
         Ok(())

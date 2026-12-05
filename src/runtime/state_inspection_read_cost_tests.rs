@@ -15,7 +15,7 @@
 use ahash::HashMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    FieldName, ModelKind, RelayName, ResolvedBranching, SchemaFingerprint, SessionBounds,
+    FieldName, ModelKind, RelayName, ResolvedParametrization, SchemaFingerprint, SessionBounds,
     StateInspectionBranchSelection, StateInspectionSettings, Timestamp, Unit,
 };
 use nervix_primitives::{
@@ -121,7 +121,7 @@ async fn measure() {
         RuntimeMaterializedRelaySpec::new(
             schema.arrow_schema(),
             VmSchemaSensitivity::default(),
-            ResolvedBranching::unbranched(),
+            ResolvedParametrization::unparametrized(),
         ),
     )]
     .into_iter()

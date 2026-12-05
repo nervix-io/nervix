@@ -198,7 +198,7 @@ Feature: Web console transaction inspector
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event_v1 ( seq I64 );
-      CREATE RELAY events SCHEMA event_v1 UNBRANCHED;
+      CREATE RELAY events SCHEMA event_v1 UNPARAMETRIZED;
       START;
       """
     And the web console is opened on the leader node
@@ -224,7 +224,7 @@ Feature: Web console transaction inspector
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event_v1 ( seq I64 );
-      CREATE RELAY events SCHEMA event_v1 UNBRANCHED;
+      CREATE RELAY events SCHEMA event_v1 UNPARAMETRIZED;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -251,15 +251,14 @@ Feature: Web console transaction inspector
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA reading_record (sensor STRING, value I64);
-      CREATE RELAY readings SCHEMA reading_record UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY enriched_readings SCHEMA reading_record UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading_record UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY enriched_readings SCHEMA reading_record UNPARAMETRIZED;
       CREATE JUNCTION enrich_readings FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         USING MATERIALIZED STATE readings REQUIRED SKIP
         TO enriched_readings
           INHERIT ALL
-          FLUSH EACH 250ms MAX BATCH SIZE 512kb
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -315,7 +314,7 @@ Feature: Web console transaction inspector
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE SCHEMA retained_after_reconnect"
 
-  Scenario: A branched affected graph names its exact branch group
+  Scenario: A parametrized affected graph names its exact branch group
     Given a 1 node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
@@ -324,10 +323,10 @@ Feature: Web console transaction inspector
       CREATE SCHEMA branch_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA branch_key TTL 5m;
       CREATE PARAMETRIZER by_user SCHEMA branch_key TTL 5m;
-      CREATE RELAY a_tenant SCHEMA branch_event BRANCHED BY by_tenant;
-      CREATE RELAY b_user SCHEMA branch_event BRANCHED BY by_user;
-      CREATE RELAY c_tenant SCHEMA branch_event BRANCHED BY by_tenant;
-      CREATE RELAY d_user SCHEMA branch_event BRANCHED BY by_user;
+      CREATE RELAY a_tenant SCHEMA branch_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY b_user SCHEMA branch_event PARAMETRIZED BY by_user;
+      CREATE RELAY c_tenant SCHEMA branch_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY d_user SCHEMA branch_event PARAMETRIZED BY by_user;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -418,7 +417,7 @@ Feature: Web console transaction inspector
     When selector ".prompt-row input" is filled with "BEGIN;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".transaction-indicator" contains "Inspect"
-    When selector ".prompt-row input" is filled with "CREATE RELAY pending_events SCHEMA pending_schema UNBRANCHED;"
+    When selector ".prompt-row input" is filled with "CREATE RELAY pending_events SCHEMA pending_schema UNPARAMETRIZED;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE RELAY pending_events"
     When selector ".transaction-indicator" is pressed with "Enter"
@@ -448,11 +447,11 @@ Feature: Web console transaction inspector
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA gated_event (value I64);
-      CREATE RELAY intake SCHEMA gated_event UNBRANCHED;
-      CREATE RELAY output_a SCHEMA gated_event UNBRANCHED;
-      CREATE RELAY output_b SCHEMA gated_event UNBRANCHED;
-      CREATE JUNCTION route_a FROM intake UNBRANCHED TO output_a INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION route_b FROM intake UNBRANCHED TO output_b INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY intake SCHEMA gated_event UNPARAMETRIZED;
+      CREATE RELAY output_a SCHEMA gated_event UNPARAMETRIZED;
+      CREATE RELAY output_b SCHEMA gated_event UNPARAMETRIZED;
+      CREATE JUNCTION route_a FROM intake UNPARAMETRIZED TO output_a INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION route_b FROM intake UNPARAMETRIZED TO output_b INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And the web console is opened on the leader node

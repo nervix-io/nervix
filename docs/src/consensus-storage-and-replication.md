@@ -102,6 +102,28 @@ and topology records. An applied command therefore reserves 16 MiB from the Comm
 and moving batch descriptors. The reservation is released after synchronization. This keeps a
 multi-mebibyte report atomic without making storage memory proportional to retained history.
 
+### A Leader's Catch-Up
+
+A node leads from the moment it is elected, and it may not have applied yet what its predecessors
+wrote. It commits their last entries together with the first entry of its own tenure and applies
+them after that. A leader that decides a proposal from its applied state in that moment may
+contradict a change its log already holds, and the state machine refuses the proposal. Such a leader
+first waits for its caught-up tenure, the `Proposer` operation the licensing operations and the
+[judgement of lost runs](./interconnect.md#judging-a-run-lost) use.
+
+A leader has caught up once the newest entry it applied is one its own tenure wrote. A new leader's
+first entry follows everything its predecessors left in its log, and entries apply in log order. The
+leader's node is part of an entry's leader identity, so two leaders of one term are told apart. A
+process that restarts before anyone replaced it resumes the tenure it led and writes no first entry
+again; it has caught up once it also applied the end of the log it found when it opened its store.
+
+A leader that caught up is answered at once, from what its node knows about itself: it asks no other
+node, and a cluster that cannot reach a quorum changes nothing for it. The wait has no limit of its
+own. It ends once the node caught up, when its caller gives up, and, as a loss of leadership, with
+the tenure and with the node's consensus. A leader cut off before its first entry commits therefore
+waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
+they return what their node applied, and wait for nothing.
+
 ### Storage Working Sets
 
 Every storage operation charged to the Commands class reserves the same 16 MiB working set: an
@@ -162,6 +184,11 @@ A crash or lost connection after durable application but before delivery of the 
 the client uncertain even though the command took effect; persistent administrative requests use
 their stable execution reference to join or retrieve that result.
 
+An activation log entry carries its admitted command reference. The state machine reads the
+signed decision and binding from that execution and stores the activation and the completed
+effect together. Consensus recovery and snapshot installation preserve that effect even when
+the license is later released and the activation's final reply is still being recorded.
+
 Transaction tombstone removal evaluates age and the current applying command records together in
 the state machine. An applying transaction request retains its finished target, and an applying
 ordinary command retains its internal transactions, including planning refresh attempts, by their
@@ -202,15 +229,15 @@ metrics.
 
 ### Coordinated WASM Reset Publications
 
-A Plexus reset first records a typed ordered transaction step with its captured planning inputs,
-statement identity, and reset scope. That record changes no processor Model or schedule by itself;
+A Plexus reset first records a typed ordered transaction step with what it read of the domain, its
+statement identity, and reset scope. That record changes no processor Model or unit by itself;
 the coordinator uses its retained execution reference for the `Publishing` and `Ready` mutations.
 If the leader stops after recording the step, transaction recovery resumes that same reference.
 An expired outer command reference is refused at admission rather than starting a new step.
 
 A coordinated WASM state reset stores its command execution reference, exact branch scope, phase,
-and advanced guest-state generation in the domain schedule. The first applied schedule phase,
-`Publishing`, is the irreversible authority boundary: after that applied response, restart and
+and advanced guest-state generation in the record of each unit the scope selects. The first applied
+phase, `Publishing`, is the irreversible authority boundary: after that applied response, restart and
 leader failover continue the new generation even when its fresh initial checkpoint is not usable
 yet. Repeating the same request rejoins that publication rather than appending another generation.
 
@@ -222,7 +249,7 @@ revision before the new guest checkpoint is offered. Once the guest checkpoint i
 owner and every assigned replica, a second consensus mutation changes the same reset to `Ready`.
 Success is returned only after every live node applies that phase while the selected relay scope
 remains fenced. A follower or offline replica that skips the intermediate runtime activation still
-catches up through the ordered schedule records and cannot accept a checkpoint from the replaced
+catches up through the ordered unit records and cannot accept a checkpoint from the replaced
 generation. Thus a pre-publication failure leaves the old schedule authoritative, while a
 post-publication failure is recovered as committed but not yet usable rather than rolled back or
 acknowledged early. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
@@ -548,8 +575,9 @@ the replacement and current-shape validation succeed.
 | `<db-path>/consensus` | The dedicated consensus database and journal: log entries, votes and log metadata, applied state-machine records, snapshot manifests, installation markers, and snapshot sections. |
 
 The databases have independent journals, memtables, rotation, and synchronization. A consensus
-`SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both use
-the bounded storage executor, but consensus has its own single ordered worker.
+`SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both
+submit blocking calls through the executor. The consensus store owns one ordered lane with a
+protected blocking thread so it can work even when file and connector calls use the shared pool.
 
 The archived command and response shapes include conditional orphaned model-pause recovery under
 an exact mutation lease, its typed outcome and its mutation-fence and restore-installation
@@ -559,31 +587,48 @@ status, keeping the start version, start mode, clock, schedule and incremental s
 
 The archived command shapes also include the start of a domain, which only a `START` command
 execution proposes. Under that execution's exact mutation lease, one applied revision checks the
-restore start gate, the licensing stop gate and the domain planning inputs the start was placed
-against, refuses a domain that is not stopped, marks the domain running at its next start version
+restore start gate, the licensing stop gate and [what the start was placed
+against](#what-a-change-of-a-domain-depends-on), refuses a domain that is not stopped, marks the domain running at its next start version
 with the resolved start point, paced mapping and clock authority, and records its own applied
 revision in the execution's `START` effect. A repeated proposal for an execution that already
-recorded its start applies nothing, so a resumed execution never starts the domain twice. A
-planning-input conflict is a typed refusal the execution answers by placing and proposing again.
+recorded its start applies nothing, so a resumed execution never starts the domain twice. A start
+whose reads changed is a typed refusal the execution answers by placing and proposing again.
 Transaction commit plans and step effects hold no lifecycle step.
+
+A change of a domain's schedule, and the transaction step that makes one, carry the leadership a
+planned move's hold was taken under when they commit such a move. One applied revision refuses the
+entry as a typed conflict unless that leadership's term wrote it, whatever the change read, so a
+leader that was replaced and elected again commits no move [it held
+before](./control-plane.md#the-hold-of-a-planned-move). A transaction step recorded before is answered
+as recorded. A change that commits no planned move carries no leadership.
+
+Two commands record and withdraw the verdict that a member's recorded run is lost, which the leader
+[judges from its own probes](./interconnect.md#judging-a-run-lost). Each names the run and the
+tenure that judged it, and one applied revision checks both: an entry the tenure's term did not
+write, a node that is not a member, and a run the node's committed record does not name are typed
+refusals that change nothing. Recording a verdict that stands keeps its time and term, and
+withdrawing one that does not stand changes nothing. A verdict ends in the same applied revision
+that replaces its run's record with a new run's, or that removes the record when the node's
+admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_bfe352c69af44e98_logs`, `raft_bfe352c69af44e98_meta`, `raft_bfe352c69af44e98_state` and
-`raft_bfe352c69af44e98_snapshots`, named by the stored-shape marker `bfe352c69af44e98` ([Keyspace
+`raft_072c680a1e8fe09f_logs`, `raft_072c680a1e8fe09f_meta`, `raft_072c680a1e8fe09f_state` and
+`raft_072c680a1e8fe09f_snapshots`, named by the stored-shape marker `072c680a1e8fe09f` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
 validates their complete pair before returning the record. The parameters also carry the coherent remote acknowledgement
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
-capabilities carry runtime capacities, the UDF watchdog among the engine capabilities, local shutdown
-budgets, listener bounds and the size of the volume that holds the node's database directory.
+capabilities carry runtime capacities and the local relay and replica cadences. They also carry
+the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
 `DESCRIBE INFERENCER`, `SHOW WASM PROCESSOR ... STATE`, `SHOW INFERENCER ... STATE`,
 a `DESCRIBE WASM PROCESSOR` that names only its processor, and the separate JSON
-and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec encoding, a Pulsar
+and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec encoding and each codec's duration rules with their rounding words, a Pulsar
 subscription's required type, an owned Pulsar subscription's required start position, a Kafka
 consumer group's required start position, the serialized Sentry platform field, an ingestor's
 `TIMESTAMP AT metadata.<field>` source, the separate `NATS STREAM` ingestor and emitter entities, an SQS QUEUE emitter's `SEND` request shape, the receive
@@ -591,27 +636,37 @@ count an SQS QUEUE ingestor's `ACK PARALLEL MAX` declares, the session and quali
 MQTT TOPIC ingestor writes beside its delivery mode, the quality of service an MQTT TOPIC emitter
 writes beside its publishing mode, its retained-publication flag and MQTT 5 property mappings, a
 `REDIS PUBSUB` ingestor's `CHANNEL` or `PATTERN` subscription, the ordered `RATE LIMIT` clauses
-an ingestor body writes, an emitter's `INSTANCES` declaration, the `DURATION` type with the
-duration literals expressions, subscription bindings and branch selections hold,
+an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms each route and emitter
+writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
+selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the branch partition count every
-resolved branch declaration of the committed schedule carries, and the partition epoch the
-committed schedule records for every branch whose count changed. It identifies
+resolved parametrization of the committed Models carries, and the partition epoch the
+committed Models record for every branch whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
-changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, or one part of a
-construction where it stands, including the typed `payload` expression scope and a
+changes one part of its entity's body (`SET RATE LIMIT` and `DROP RATE LIMIT` among them), an envelope clause or the properties, one part of a
+construction where it stands, or a list of error arms, including the typed `payload` expression scope and a
 `RESET WASM PROCESSOR ... STATE` that names its processor and scope and takes its domain from
 the transaction, as the step effect and commit plan step keep it too. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
 host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
-announcement keeps unrelated command variants within the inline payload-size bound. Its state metadata
-requires the current `ClusterState` encoding, 60. The state carries the endpoint pause response
+announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
+`g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
+and the leader term that recorded it. Record-family tags `s` and `U` hold [each domain's Models and
+the record of each of its units](#domain-schedule-records). Record-family tag `M` holds, under each domain's name, the
+MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
+generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
+that generation clears. Its state metadata
+requires the current `ClusterState` encoding, 74. The state carries the outcome a `CANCEL` or
+`ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
+revision and effective targets of a completed drop step, the drop report and the stop report a
+command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
-parameters, the durable restore installation gate and the unit-keyed committed
-schedule in which a relay of a partitioned branch is scheduled as one unit per partition.
+parameters, the durable restore installation gate and the committed schedule, in which a relay of a
+partitioned branch is scheduled as one unit per partition.
 The current shape also requires inferencer state bindings and their initial expressions, each inferencer's working memory,
 the `DURATION` type with the duration literals its Models hold,
 typed ingestor and emitter instancing, exact-unit placement-group members
@@ -623,10 +678,8 @@ headers are archived as fixed-width 64-bit values with checked native decoding. 
 recovery and snapshot installation therefore retain their complete magnitudes. See
 [Archived Counts](./typed-states.md#archived-counts).
 
-The committed domain schedule stores the current unit map on every scheduled node. Each unit owns
-its placement, ownership transition and WASM generations. The state metadata's encoding check
-rejects a database written without this schedule shape before state-machine recovery reads its
-records; the node's state must then be recreated.
+The state metadata's encoding check rejects a database written in another shape before
+state-machine recovery reads its records; the node's state must then be recreated.
 
 This layout has one current shape. A consensus database containing an unknown keyspace, a malformed
 current archive, or incomplete or inconsistent current state fails with `invalid consensus record
@@ -642,9 +695,11 @@ installed or retained during replay, catch-up, or snapshot installation.
 Recovery accepts exactly the records the state writer stores. Each state record sits under the
 canonical encoding of its key, so a key spelled another way, or one with bytes after its encoding,
 is refused instead of being read as a neighbouring record. A record whose value names its own
-identity must name the key it is stored under: a domain, a schedule's domain and each of its nodes,
+identity must name the key it is stored under: a domain, a domain's Models and each of their nodes,
 a user, a resource version, node status or upload, a transaction, its commit plan header or impact
-report header, and a command execution. The state keyspace holds those records and the metadata and
+report header, and a command execution. A unit's record names a node the Models of its domain
+schedule. A verdict that a run is lost names the run its node's record
+names, and a node without a record has none. The state keyspace holds those records and the metadata and
 nothing else, so a record no family owns is refused as well. Recovered resource records hold at
 most one upload for each resource version, and an expired command execution's reference carries
 the issue time its expiry is ordered by. A transaction is in a state its transitions reach: an
@@ -653,6 +708,92 @@ finished one queues none and keeps the identity and admission of exactly as many
 accepted, a commit's results apply consecutive statements from the first and its
 progress stays inside the queue, and a failure names a statement the transaction accepted. Every
 log read checks that a log record is stored under its own entry's index.
+
+### Domain Schedule Records
+
+The committed schedule of a domain is one record of its Models and one record for each of its units,
+each under a generation that rises with every write of it:
+
+| Tag | Key | Value |
+|---|---|---|
+| `s` | The domain | The domain's Models: each node's Model, resolved parametrization and schema fingerprint, the hard colocation groups, the partition epochs and the partition topology |
+| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, resets and recovery attempts |
+| `M` | The domain | The MQTT session retirements its ingestor instances owe: each instance unit with the generation of the Models write the debt arose at |
+
+The Models say nothing about where a unit runs, and a Model nothing schedules, such as a schema, has
+no unit. The placement of a hard colocation group is the placement of its members. A domain left
+without Models keeps the record, so one generation of the Models never names two writes of them. A
+unit that is removed and created again starts at its first generation beside a later generation of
+the Models, since only a change of the Models removes a unit.
+
+One log entry makes one change of a domain. It carries what the change depends on and what it
+writes: the Models only when it replaces or clears them, and each unit it places, alters or removes.
+The state machine makes the whole change or none of it in one revision. Each record the change
+writes takes its next generation, and every other record keeps the one it has: moving one unit
+stores that unit's record, and editing a label stores the Models. A change that places a unit of a
+node its Models do not schedule, or that writes the Models of another domain, was planned wrongly and
+is refused whole.
+
+The write that replaces or clears a domain's Models also derives, in the same revision, what its MQTT
+topic ingestor instances owe their broker sessions. An ingestor whose sessions are persistent before
+and after the change, and whose topic or quality of service changes, owes a retirement for every
+instance index the preceding input had, at the generation of that write, since each session may still
+hold the preceding subscription. An unchanged input keeps what it owes, and a clean session, a removed
+ingestor or a domain left without Models owes nothing. A change that writes only placement leaves the
+debts alone. The instance that retires its session records the payment with
+`PayMqttSessionRetirement`, which clears the debt only when it names the generation the debt arose at,
+so a payment never clears a debt a later change owes again. It also names the node that pays, and is
+refused unless the committed placement runs the instance on that node: an instance a move or a
+failover left behind cannot pay, so it never subscribes after the node now running the instance read
+the debt as owed. A payment advances the runtime revision,
+and every node reads the debts with the runtime state. [Connector Crates And The Connector
+Contract](connector-contract.md) owns how an instance pays.
+
+An applying transaction step keeps the domain's whole schedule as its effect found it, until the step
+finishes. Undoing the step puts that schedule back, writing only the records that differ from it, and
+conflicts when they changed while the undoing was decided. While the transaction owns the domain, only
+an observed partition topology can be written beside the step. What it derived from the step's Models
+goes with them and is observed again.
+
+A node reads the committed records of one revision together: the Models of a domain beside where its
+units run. [Execution Plans](execution-plans.md) are built from that pair, whose two parts stay
+apart.
+
+### What A Change Of A Domain Depends On
+
+A change names everything it depends on, and the state machine compares exactly that when it applies
+the change. It is refused with a typed conflict naming the first input that changed, and nothing it
+did not read refuses it:
+
+| Input | Read by |
+|---|---|
+| The domain's lifecycle and configuration, without its labels and its stop requests and reports | Every change |
+| The generation of the Models | Every change |
+| The generation of each unit the change writes, of every unit of an ingestor it moves a unit of, and of every member of a hard colocation group it moves a member of | Every change that writes units |
+| The generation of every unit of a node the change defines otherwise, labels apart, of every unit of an ingestor whose source it observed otherwise, and of every member of a hard colocation group it forms | A change of the Models |
+| The generation of every unit whose node rules admit other nodes than they did, which the plan judged where it is | A change of the Models of an executing domain |
+| The generation of every unit of the processor | A guest-state reset |
+| Each cluster node a unit leaves or takes, and when the unit's owner changes every node it is assigned to before or after: whether the node is a member and a voter, its cordon, the verdict that its run is lost, and its committed record | Every change that places or moves units of a node that stays in the Models |
+| The run of every node the gate of the ownership handoff holds something on and of every node state is captured or prepared on for it: whether the node is a member, the verdict that its run is lost, and the run its record names | A change that moves units behind a planned handoff |
+| The run of every node that holds the gate of the reset, which only those runs can activate | A guest-state reset |
+| The generation of a unit, and the run of the node that owns it, for each unit whose owner answered a question the change was decided from | The end of a partition transition, and the admission of a recovery of refused guest state |
+| The resource catalog | A change of the Models, and a change of the catalog |
+| The cluster parameters | A change of the Models or of a placement, a change of the catalog, and a start |
+| Every unit, and each cluster node that keeps one or will own the domain's clock | A start |
+
+A change that records another guest-state lifetime of units that stay where they are, such as a
+reset, places nothing on a cluster node. A listener that runs on every node has no owner that hands
+anything over: a change of it reads the nodes it leaves and takes, and a start reads none of its
+nodes. A node that holds only the gate of a model change is no input either, because each node
+fences its own swap when it applies the change.
+
+A cordon, a join, a restart or a new record of a node therefore refuses no change that neither uses
+the node nor counts on its run. A cordon of a node, or a new record of the same run, refuses no change
+that counts on the run alone, and a change of one unit refuses no move of a unit that does not move
+with it. A definition of a node, or an observation of an ingestor's source, never commits behind a
+move of its units that it was not planned for, so what a move prepared stays good. A transaction's
+commit plan keeps what each of its steps depends on, each derived from what the steps before it
+write, and a resumed commit is refused only when one of those inputs changed.
 
 ### Keyspace Names And The Stored-Shape Marker
 
@@ -947,8 +1088,9 @@ Current state metadata includes the optional committed cluster parameter record;
 the unseeded bootstrap state. The first bootstrap submits the complete seed through Raft. Later
 parameter commands atomically compare their policy/model/resource snapshot, replace the record
 and record durable command progress. Their apply advances the coherent runtime revision and its
-existing schedule notification. Model planning inputs include the parameter record. Every new
-model or schedule publication compares that complete record, including its revision, inside the
+existing schedule notification. What a [change of the Models or of a
+placement](#what-a-change-of-a-domain-depends-on) depends on includes the parameter record. Every new
+publication of one compares that complete record, including its revision, inside the
 serialized state-machine application before changing the graph. A parameter publication that
 applies first therefore conflicts with a plan captured before it, even if another publication
 restores the same values. Transaction commit admission, new step effects, and rollback use this
@@ -982,8 +1124,8 @@ snapshot/replay and restore validate metadata under the policy captured with tha
 [Node Settings](node-settings.md#consensus-capacities) lists the local consensus capacity and
 pacing options. The composition root supplies them to storage, the append network factory,
 retention and membership operations. The node and dedicated consensus database each receive
-explicit cache, journal, worker and open-file options through their existing bounded
-storage-executor job. Every keyspace of both databases opens with a fixed 64 MiB memtable, which
+explicit cache, journal, worker and open-file options through their executor blocking jobs.
+Every keyspace of both databases opens with a fixed 64 MiB memtable, which
 the engine records when it creates the keyspace and reuses on every later open. The engine sets no
 total memtable cap and Nervix does not limit either database at runtime, so memtable memory stays
 outside the startup memory check.

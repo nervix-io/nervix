@@ -6,8 +6,8 @@ use std::{collections::VecDeque, time::Duration};
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use nervix_models::{
-    CommandExecutionReference, ErrorPolicies, MessageErrorPolicy, ModelKind, ModelName,
-    ParametrizerName, ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, GeneralErrorPolicy, ModelKind, ModelName, ParametrizerName,
+    ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -44,25 +44,39 @@ struct OpenBranch {
     latency: i64,
 }
 
-/// A window processor over `events`, branched by tenant, whose three-message windows count each
+/// A window processor over `events`, parametrized by tenant, whose three-message windows count each
 /// branch's latencies into `summaries`.
 struct OpenWindowFixture {
     processor: ModelName,
     input_relay: RelayName,
     input_schema: Arc<CompiledSchema>,
     plan: WindowAccumulatorPlan,
-    template: BranchInstanceTemplate,
+    template: BranchTemplate,
 }
 
 /// A processor task the fixture started, with the channels that drive it.
 struct RunningProcessor {
     commands: mpsc::Sender<ProcessorNodeCommand>,
+    reads: mpsc::Sender<ProcessorUnitRead>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl OpenWindowFixture {
     fn new() -> Self {
+        Self::compiled_with(nervix_vm::CompileOptions::default())
+    }
+
+    /// The same window processor whose aggregate runs every batch on the executor's data class,
+    /// so a branch whose batch finds that class full waits for a place before it takes a command.
+    fn offloaded() -> Self {
+        Self::compiled_with(nervix_vm::CompileOptions {
+            settings: offloaded_vm_settings(),
+            ..nervix_vm::CompileOptions::default()
+        })
+    }
+
+    fn compiled_with(options: nervix_vm::CompileOptions) -> Self {
         let processor = named::<ModelName>("open_windows");
         let input_relay = named::<RelayName>("events");
         let output_relay = named::<RelayName>("summaries");
@@ -78,7 +92,7 @@ impl OpenWindowFixture {
             &output_relay,
             &relay_schemas,
             None,
-            nervix_vm::CompileOptions::default(),
+            options,
         )
         .expect("the window aggregate compiles against its relays");
         let plan = WindowAccumulatorPlan::new([&compiled.route], None, None);
@@ -87,7 +101,7 @@ impl OpenWindowFixture {
             processor: processor.clone(),
             input_relays: vec![input_relay.clone()],
             input_collect_policies: HashMap::default(),
-            error_policies: ErrorPolicies::handled_by_log(),
+            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -99,7 +113,6 @@ impl OpenWindowFixture {
                         output_relay: output_relay.clone(),
                         construction: nervix_models::RouteConstruction::default(),
                         flush_policy: None,
-                        message_error_policy: MessageErrorPolicy::Log,
                         compiled_program: None,
                     }],
                 },
@@ -113,7 +126,7 @@ impl OpenWindowFixture {
                 compiled_aggregates: vec![compiled],
             },
         };
-        let template = BranchInstanceTemplate {
+        let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
             owner: NodeUnitRef::new(
                 NodeRef::new(ModelKind::WindowProcessor, RelayName::from(&processor)),
@@ -122,8 +135,8 @@ impl OpenWindowFixture {
             root_relay: input_relay.clone(),
             parametrizer: Some(named::<ParametrizerName>("by_tenant")),
             branch_ttl: None,
-            branch_max_instances: None,
-            error_policies: ErrorPolicies::handled_by_log(),
+            branch_max_branches: None,
+            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 output_relay,
                 RelayProcessorRelayTemplate {
@@ -204,7 +217,7 @@ impl OpenWindowFixture {
             .expect("the runtime has a state store");
         let mut lifetimes = Vec::with_capacity(branches.len());
         for branch in branches {
-            lifetimes.push(BranchInstanceSnapshotEntry {
+            lifetimes.push(BranchSnapshotEntry {
                 key: branch.key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
@@ -324,7 +337,26 @@ impl OpenWindowFixture {
         input: &RelayBroadcast<RelayRecordBatch>,
         handoffs: Vec<ProcessorBranchHandoff>,
     ) -> RunningProcessor {
-        self.spawn(runtime, domain, input, handoffs, false)
+        self.spawn(
+            runtime,
+            domain,
+            input,
+            handoffs,
+            false,
+            Duration::from_secs(60),
+        )
+    }
+
+    /// Start the processor's task over `input` on `runtime`, scanning its branches for expiry
+    /// every `interval`.
+    fn start_scanning_every(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        input: &RelayBroadcast<RelayRecordBatch>,
+        interval: Duration,
+    ) -> RunningProcessor {
+        self.spawn(runtime, domain, input, Vec::new(), false, interval)
     }
 
     /// Start the processor's task over `input` on `runtime` as a unit in its template's partition
@@ -335,7 +367,14 @@ impl OpenWindowFixture {
         domain: &DomainName,
         input: &RelayBroadcast<RelayRecordBatch>,
     ) -> RunningProcessor {
-        self.spawn(runtime, domain, input, Vec::new(), true)
+        self.spawn(
+            runtime,
+            domain,
+            input,
+            Vec::new(),
+            true,
+            Duration::from_secs(60),
+        )
     }
 
     fn spawn(
@@ -345,9 +384,11 @@ impl OpenWindowFixture {
         input: &RelayBroadcast<RelayRecordBatch>,
         handoffs: Vec<ProcessorBranchHandoff>,
         in_transition: bool,
+        expiration_scan_interval: Duration,
     ) -> RunningProcessor {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
+        let (reads, read_rx) = mpsc::channel(1);
         let claim_reports = if in_transition {
             Some(commands.clone())
         } else {
@@ -363,13 +404,15 @@ impl OpenWindowFixture {
             shutdown_rx,
             ProcessorNodeChannels {
                 commands: command_rx,
+                reads: read_rx,
                 claim_reports,
             },
             handoffs,
-            Duration::from_secs(60),
+            expiration_scan_interval,
         ));
         RunningProcessor {
             commands,
+            reads,
             shutdown,
             task,
         }
@@ -441,16 +484,16 @@ impl RunningProcessor {
         selection: nervix_models::StateInspectionBranchSelection,
     ) -> error_stack::Result<Vec<Option<BranchKey>>, BranchStateReadError> {
         let (response, answer) = oneshot::channel();
-        self.commands
-            .send(ProcessorNodeCommand::SelectStateBranches {
+        self.reads
+            .send(ProcessorUnitRead::SelectStateBranches {
                 selection,
                 response,
             })
             .await
-            .expect("the processor takes its command");
+            .expect("the processor takes its read");
         let selected = timeout(WAIT, answer)
             .await
-            .expect("the processor answers its command")
+            .expect("the processor answers its read")
             .expect("the processor keeps its response")?;
         let mut keys = Vec::with_capacity(selected.branches.len());
         for branch in selected.branches {
@@ -491,7 +534,7 @@ impl RunningProcessor {
 async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
-    template: &BranchInstanceTemplate,
+    template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     last_persisted_lru_lsm: &mut u64,
 ) -> error_stack::Result<(), ProcessorBranchTaskError> {
@@ -736,7 +779,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         .await
         .expect("the processor takes the catalog its peers answered");
 
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionClaim(
@@ -961,7 +1004,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         "a processor that never formed a lifecycle restores no branch"
     );
 
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -991,21 +1034,28 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         })
         .await
         .expect("the processor takes its checkpoint");
-    // The processor's commands hold one at a time, so this inspection is taken only once the
-    // processor took the checkpoint, which follows the build.
-    let (response, inspected) = oneshot::channel();
+    // The processor's commands hold one at a time, so a second command is taken only once the
+    // processor took the checkpoint, which waits for the build.
+    let (response, second_checkpoint) = oneshot::channel();
     timeout(
         WAIT,
-        processor
-            .commands
-            .send(ProcessorNodeCommand::SelectStateBranches {
-                selection: Selection::All,
-                response,
-            }),
+        processor.commands.send(ProcessorNodeCommand::Checkpoint {
+            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            response,
+        }),
     )
     .await
     .expect("the processor takes the checkpoint while its new branch waits")
     .expect("the processor takes its command");
+    // Reads go on beside the build the checkpoint waits for.
+    assert_eq!(
+        processor
+            .inspected_branches(Selection::All)
+            .await
+            .expect("a processor whose checkpoint waits for a build still names its branches"),
+        Vec::new(),
+        "the new branch is not installed while its build waits"
+    );
     assert!(
         executor.snapshot().bulk_cpu.waiting >= 1,
         "the new branch still waits for a place while the checkpoint follows it"
@@ -1022,17 +1072,16 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         vec![(alpha.clone(), 1)],
         "a checkpoint that followed the build names the branch it built"
     );
-    let inspected = timeout(WAIT, inspected)
+    timeout(WAIT, second_checkpoint)
         .await
-        .expect("the inspection after the checkpoint is answered")
-        .expect("the processor keeps the inspection's response")
-        .expect("the processor names its branches");
-    let mut keys = Vec::with_capacity(inspected.branches.len());
-    for branch in inspected.branches {
-        keys.push(branch.key);
-    }
+        .expect("the command taken behind the checkpoint is answered after it")
+        .expect("the processor keeps the second checkpoint's response")
+        .expect("the processor checkpoints its branches again");
     assert_eq!(
-        keys,
+        processor
+            .inspected_branches(Selection::All)
+            .await
+            .expect("the processor names its branches"),
         vec![alpha.clone()],
         "an inspection after the build names the branch it built"
     );
@@ -1180,7 +1229,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     // The pending restore leaves this input in the relay until the checkpoint's drain delivers it.
@@ -1299,7 +1348,7 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -1380,7 +1429,7 @@ async fn a_processor_stopped_while_its_restore_waits_for_a_place_ends_at_once() 
             }],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let waiting = fixture.start(&runtime, &domain, &input, Vec::new());
     let refused = waiting
@@ -1447,7 +1496,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
 
     let restoring = fixture.start(&runtime, &domain, &input, Vec::new());
@@ -1669,13 +1718,13 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
             ],
         )
         .await;
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
     for selection in [
         Selection::All,
-        Selection::Unbranched,
+        Selection::Unparametrized,
         Selection::Branch(beta_fingerprint),
     ] {
         let refusal = processor
@@ -1713,11 +1762,18 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     );
     assert_eq!(
         processor
-            .inspected_branches(Selection::Unbranched)
+            .inspected_branches(Selection::Unparametrized)
             .await
-            .expect("a restored processor answers a read of its unbranched state"),
+            .expect("a restored processor answers a read of its unparametrized state"),
         Vec::<Option<BranchKey>>::new(),
-        "a branched processor holds no unbranched state"
+        "a parametrized processor holds no unparametrized state"
     );
     processor.stop().await;
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_unit_steps_loop_tests.rs"]
+mod unit_steps;

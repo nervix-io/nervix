@@ -2,13 +2,6 @@
 
 *Plexus, the Nervix graph definition language.*
 
-Processor state inspection reports `not_ready` when installation or forget changes a branch catalog
-between its partition census and owner page, or when two holders identify no installed claimant.
-It returns no partial page or inflated counts. A census that exceeds the session byte budget is
-`reply_too_large`. A full Bulk class holds an inspection back until it has room, within the read
-deadline, and is never a refusal; unavailable owners and expired read deadlines retain their
-existing typed outcomes. These refusals contain no branch field values.
-
 Secure random values come from `nervix-crypto`. Its pinned AWS-LC generator returns complete
 random bytes or aborts if sufficient entropy cannot be obtained; it has no recoverable entropy
 failure to classify as a record, authentication or transport rejection. No default value replaces
@@ -59,7 +52,7 @@ including through transaction planning and commit wrappers. Resource resolution,
 worker admission and cancellation have distinct contexts. Admission failure never claims that a
 key failed validation. Rendered WebSockets and Prometheus values retain their owning configuration
 errors; the public projection uses their value-free key contexts. Redis's capacity refusal keeps
-the ingestor plan's typed range error beneath `OfflineClientConfigError` for
+the ingestor's typed range error beneath `OfflineClientConfigError` for
 `subscription_buffer_messages`. See [Connector Contract](connector-contract.md) for the offline boundary.
 
 Kafka's offline check retains `rdkafka::error::KafkaError` beneath `OfflineClientConfigError`.
@@ -116,9 +109,10 @@ input.
 MongoDB TLS preparation retains `MongoDbTlsError` beneath the client-initialization context
 and preserves filesystem, executor and native driver causes. Its contexts name the operation and
 certificate/key role without copying PEM contents or configured paths into diagnostic text.
-Native client construction uses filesystem-worker admission before the driver reads or parses
-TLS files. Admission/cancellation stays an initialization failure; a native TLS refusal retains
-the driver's typed cause beneath its configuration context.
+Native client construction is an ordinary blocking call through the node's executor, charged
+before the driver reads or parses TLS files. A refused charge, a failed dispatch or a cancellation
+stays an initialization failure; a native TLS refusal retains the driver's typed cause beneath its
+configuration context.
 Explicit files combined with `tls=false` fail offline under the value-free `addr` key context.
 The registry's `ConnectorDeclarationIssue::MongoDbFieldName` refuses a NUL byte in a mapped BSON
 key at CREATE and ALTER; its debug-formatted key escapes control characters in the diagnostic.
@@ -151,11 +145,11 @@ Reingestor preflight reports `RegistryError::ReingestorParametrizationConflict` 
 output matches an input relay's parametrization. The command error identifies the reingestor,
 the parametrization, and both relay names.
 
-Connector-storage worker capacity crosses the typed node-capability setting boundary before
-executor construction. A claim exceeding the primitive's permit representation returns
-`ExecutionConfigError::WorkerCountTooLarge` with its class, requested count and maximum; the
-nonzero semantic value already excludes an empty pool. Defaults and explicit claims use that
-same validation boundary.
+The connector blocking limit crosses the typed node-capability setting boundary before executor
+construction. A value exceeding the primitive's permit representation returns
+`ExecutionConfigError::ConnectorPermitsTooLarge` with the requested count and maximum. The
+nonzero value excludes an empty semaphore. The derived thread count and its stack claim also pass
+addressability checks before either native pool starts.
 
 Setting construction preserves the definition owner's typed report. `Setting<D>::new` and
 `resolve` run the same validation for explicit and default values against typed context; an
@@ -172,7 +166,7 @@ typed path/location context over the original parse cause; rendering includes th
 Emitter branch TTL/LRU retirement is a normal lifetime outcome. It NoACKs only unresolved
 host-owned rows, releases their prepared content and parked materialized-state wait, and
 preserves acknowledgements transferred to a connector. `EmitterBranchRetentionError` retains
-typed domain-clock and physical-deadline causes; a branched input without its concrete key has
+typed domain-clock and physical-deadline causes; a parametrized input without its concrete key has
 a distinct failure. An unavailable clock postpones a maintenance scan and records a transient
 failure; it never turns held rows into decode rejections or blocks a physical retry or stop
 deadline. New input whose retention activity cannot be established follows the emitter's
@@ -321,16 +315,22 @@ is transient and keeps the emitter instance for its next policy attempt. Readine
 clear pending-work failures; only a successful publish or commit clears the host's task failure.
 
 A materialized snapshot's open takes each section's bytes and its decoder's scratch as one bulk
-charge, which it waits for while it holds nothing else of the class. A container already held in
-memory under a bulk charge carries its decoders' scratch, taken with it as one charge. The decoded
-columns and row metadata the snapshot keeps are drawn from one state-read share, which the open
-waits for while it holds nothing of that class; an open that outgrows its share gives everything
-back and opens the container again within the share it needed. Memory pressure therefore delays a
+charge, which it waits for while it holds nothing else of the class. The decoded columns and row
+metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
+holds nothing of that class; an open that outgrows its share gives everything back and opens the
+container again within the share it needed. A container another node transferred, whole in memory,
+declares exactly that share, which its open takes first; it then takes the container and its
+decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
+memory. A stored window's input and argument sections declare their shares the same way, and the
+window takes both as one charge before it opens either section. Memory pressure therefore delays a
 snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
 a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath
-`MaterializedSnapshotError::Admission`. A decoder that draws from the share of an operation such as
-a backup's capture or a restore's conversion reports a shortfall, which that operation gives
-everything back for and waits on.
+`MaterializedSnapshotError::Admission`, or beneath `WindowSnapshotError::Admission` for a window's
+whole share. A processor whose window the node's state-read memory could never hold logs that
+refusal beneath `WindowProcessorError::RestoreSnapshotEntry` at every restore attempt, and takes no
+input until the pool is large enough; a state inspection of the window answers `reply_too_large`. A
+decoder that draws from the share of an operation such as a backup's capture or a restore's
+conversion reports a shortfall, which that operation gives everything back for and waits on.
 
 Interconnect rkyv decoders take the room their decoding needs together with the encoded input,
 as one charge waited for while the decoder holds nothing else of the class. Their local reports
@@ -363,7 +363,7 @@ A failure of one row or one record is a typed value in its batch's outcome too. 
 returns the row errors of a batch beside its result, each a `SideError` with its reason and
 expression span. An emitter answers a write with the records it delivered, the records it rejected,
 each with a structured message error, and at most one infrastructure failure of the attempt, which
-is a report; a record in neither list stays unresolved. Branch construction keeps the outcome of
+is a report; a record in neither list stays unresolved. Parametrization keeps the outcome of
 each row. None of these builds a report or formats a message per row: the typed value becomes a
 structured message error only where a route's policy reports it, and hot paths do not allocate a
 formatted diagnostic when the variant already names the failure. An ingestor poll and a decode are
@@ -425,7 +425,7 @@ attempt, so reporting an immediate local refusal does not create an unpaced retr
 ### Foreign Interfaces
 
 A foreign trait that accepts only a standard error receives one that holds the whole report, never
-a clone of the report's current context. The DNS hooks hand Hyper, Reqwest, Smithy, MQTT and Redis
+a clone of the report's current context. The DNS hooks hand Hyper, Reqwest, Smithy and MQTT
 a `DnsLookupReport`, and the owner's own lookup, `DnsLookupError::find_in`, recovers the typed
 failure from the causes the library wraps around it. The node's command-line value parsers return a
 refusal that displays the whole chain, because clap prints only the plain `Display` of the error a
@@ -454,7 +454,7 @@ and the command-history reclamation report a failed commit resume, inactive-tran
 tombstone removal or history reclamation with that whole chain.
 
 Reports remain typed until these reporting decisions; sensitivity rules continue to apply to every
-context. A boundary renders a failure once and reuses the text: a failed dead-letter dispatch
+context. A boundary renders a failure once and reuses the text: an error arm that fails
 renders its report once and uses that chain in both its runtime event and its negative
 acknowledgement. Clock arithmetic and attachment, ingestor cadence and lifecycle, Kafka partition
 inspection, relay dispatch and acknowledgement delivery, and state checkpoint publication and
@@ -541,12 +541,12 @@ generation as committed. Successful replies build no failure context.
 | Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: the task retries it after a backoff, holds its input, and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
 | Connector crates and host | Integration-specific configuration, decoding, external ingestor and emitter outcomes; host-owned routing, retry, flush, and acknowledgement failures | Separate a record rejection from an ingestor or emitter failure and follow the configured retry or acknowledgement contract. [Connector Crates And The Connector Contract](./connector-contract.md) owns those contracts. |
 | Materialized state and lookups | Dependency resolution, field and schema checks, defaults, lookup evaluation, snapshot opening, and state exchange | Use a declared absence policy only for unavailable state; report a genuine failed read or invalid state. |
-| Ingest grouping and relay batching | Route grouping, branch-key construction, Arrow batch assembly, relay admission, and delivery failures | Keep the affected concrete branch and fail or retry the correct in-memory attempt. |
+| Ingest grouping and relay batching | Route grouping, branch-key construction, Arrow batch assembly, relay admission, and delivery failures | Keep the affected branch and fail or retry the correct in-memory attempt. |
 | Client ingestor endpoint | Whether a submitted batch is a canonical Arrow IPC stream of the input schema (`ClientBatchError`), whether the node had capacity to validate it, and how its acknowledgement root resolved | Answer the batch as not admitted with its defect or a temporary refusal, or with its terminal outcome, and end a producer with the reason its attachment ended. |
 | Registry, placement, and planning | Invalid domain models, references, capabilities, branch relationships, flush contracts, schedules, and placements | Reject the command before activating an invalid graph or refuse a relocation plan. |
 | Runtime installation | A committed revision this node cannot plan or apply, a domain execution it cannot build or change (`RuntimeError::BuildDomainExecution` above the `ExecutionBuildError` step that failed), and ingestors that do not start once their revision is prepared | Plan the retry of each domain from the schedule its execution runs, and report the whole chain with the failed command, the domain's instantiation error and the runtime event. |
 | Backup archive format | Records that do not encode or exceed their size limit, and archives whose structure, record headers, record values, section lengths or digests do not match what the manifest declares | Refuse to write an archive, or refuse a whole archive naming the section and the check that failed. |
-| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the branching their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, branch and field of the key. |
+| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the parametrization their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, branch and field of the key. |
 | Interconnect | Authentication, framing, limits, transport, and the class and subject of a remote operation failure | Distinguish a transport failure from a peer's rejection, absence, unreadiness, or executed failure. |
 | Deadlock detector and diagnostic run | A detector that cannot be installed or is installed twice (`InstallError`), a diagnostic run that cannot install it or record its starting evidence (`DiagnosticError`), and evidence that does not encode, decode, fit its bounds, write or read (`EvidenceError`) | Refuse to start a diagnostic process, or refuse a whole evidence file naming the check that failed. A deadlock finding is not one of these errors: it is a diagnostic result that ends the process with its own status. |
 | Native client and its edges | A call that could not connect, was refused or cancelled, was answered outside the protocol, or lost its session (`ClientError`), above the transport status, the codec's report, a local archive's I/O error, or the failure that left a command or upload uncertain | Retry, recover the session, recover an uncertain command or upload by its reference or identity, or display the whole chain; the CLI and the C binding classify from the current context. |
@@ -616,8 +616,9 @@ express, such as encoding rules on `SYSLOG` or a JAQ-transformed format without 
 error names by codec. The execution-graph description keeps the JSON encoder's or decoder's error
 beneath its own when the public wire form cannot be written or read. It keeps a typed columnar
 JSON writer error beneath a named codec encode failure. Unsupported columns and invalid string
-offsets fail batch preparation with the codec name. Required nulls identify their field and row;
-write failures retain their source without quoting a payload value. Registry planning keeps an
+offsets fail batch preparation with the codec name. A required null, and a duration its field's form
+cannot write, identify their field and the row being written, inside a list too; write failures
+retain their source without quoting a payload value. Registry planning keeps an
 alteration's report beneath its invalid-model refusal of the named Model, and the refusal quotes the
 rejection's message, so a failed `ALTER` shows the same reason the vocabulary gave. `SHOW CREATE`
 answers a Model canonical Plexus cannot spell with a fixed diagnostic.
@@ -671,18 +672,34 @@ its typed diagnostic code, stable code spelling, operation span, and safe messag
 the model and route context without losing that cause. Roto setup returns `UdfError` reports and
 Roto's VM injector returns runtime reports, so a failing Arrow operation can remain in the chain.
 Jaq returns `JaqProgramError` or `JaqFormatError` reports for compilation, evaluation, and format
-conversion. A codec or runtime caller retains that report under its operation context. VM row
+conversion, and each names its failure once. `JaqFormatError` names the format and whether a payload
+was decoded (`Decode`) or encoded (`Encode`); the reader's, the writer's or the value conversion's
+own error is the frame beneath it, never a copy of its text in a field. A CBOR byte string, which
+JSON cannot hold, renders as `failed to decode CBOR payload: jaq output contains a binary string,
+which is not valid JSON`. A failure with nothing beneath it is a variant of its own: a payload that
+holds no value (`NoValue`) or more than one (`MultipleValues`) where one is read, and a `RAW` value
+that is not a string (`RawRequiresString`). No context quotes the payload: the YAML reader's error
+quotes a scalar its tag cannot type, so `YamlScalarTagConflict` stands beneath `Decode` in its place
+with the scalar's position and tag. `JaqProgramError` keeps the error of a JSON value that cannot
+become a program's input or state beneath `InputConversion` or `StateConversion`, and a jaq value
+with no JSON form keeps the UTF-8 or number-parse error beneath `InvalidJsonText` or
+`InvalidJsonNumber`: their typed fields carry the position for a caller, and only the error beneath
+states it in the rendered chain. Its `Compile` and
+`Eval` variants carry jaq's own description as their reason, with nothing beneath them, because
+jaq's compiler and evaluation errors borrow the program text or hold jaq values and implement no
+error trait; an evaluation's description can quote the values the program failed on. A codec or
+runtime caller retains that report under its operation context. VM row
 errors remain typed values in the batch outcome and are formatted only when a message error is
 reported; this conversion does not turn them into report allocations per row.
 
 A compile failure fails validation or binding as a report. An evaluation failure of one row is a
-row error in the batch's outcome, which the route's `ON MESSAGE ERROR` policy receives as a message
+row error in the batch's outcome, which the route's error arms receive as a message
 error with the `evaluation` class, and only a failure of the batch as a whole is a runtime report.
 [Row Errors And Batch Errors](./vm-functions.md#row-errors-and-batch-errors) owns which failure is
 which.
 
 Binding a lowered program on a node returns a `RuntimeVmCompileError` report that names the
-program and its node: a filter, a FILTER-MAP route, an output branch construction, a WASM output
+program and its node: a filter, a FILTER-MAP route, route parametrization, a WASM output
 construction or its refused `INVOKE`, and a generator output. The lowering, `LOOKUP_HASH_MAP`,
 materialized-state binding or VM compile failure stays beneath it. The binding names no domain;
 its caller adds that context above it, as the processor plan, the entrypoint binding, and an
@@ -730,8 +747,9 @@ revision restores the save under the active clock at `START`.
 Before a schemaful codec is accepted, the registry refuses a wire field that cannot carry its
 internal field with `RegistryError::IncompatibleSchema`, naming the codec and the field: a type
 mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `VEC` levels, a
-`DATETIME` or `BYTES` value or list element that travels as text without its `ENCODE` rule, or a
-`BASE64` rule on bytes the format carries natively. A rule whose field's innermost elements are not
+`DATETIME` or `BYTES` value or list element that travels as text without its `ENCODE` rule, a
+`DURATION` value or list element without a duration rule its wire type carries, or a `BASE64` rule
+on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
@@ -741,7 +759,11 @@ wire field or `ON INGESTION` program; a `FieldDecodeError` or `FieldEncodeError`
 does not fit its field; a `SyslogDecodeError` or `SyslogEncodeError` for a syslog frame; the Arrow
 builder's `RuntimeSchemaError`; or the CBOR, Avro, simd-json, protobuf or UTF-8 error that failed.
 Schemaful CBOR rejects a tagged item, a non-text map key, and a duplicate map key with a typed
-`FieldDecodeError` beneath the codec and field context. A CBOR value that cannot fit an internal
+`FieldDecodeError` beneath the codec and field context. A `DURATION` its rule cannot read carries
+`RuntimeSchemaError::DurationValue` with the conversion's `Iso8601Refusal` or `ReadRefusal`
+beneath, and one its rule cannot write fails its own row with `FieldEncodeError::DurationWrite`, or
+the JSON writer's `JsonWriteError::Duration`, above the `WriteRefusal` that names the unit; neither
+report holds the value. A CBOR value that cannot fit an internal
 Arrow field carries `RuntimeSchemaError::CborValueTypeMismatch` with its CBOR kind and expected
 internal type. CBOR header inspection retains a typed read, syntax or depth cause if it cannot
 finish on a payload the value decoder otherwise accepts.
@@ -759,6 +781,17 @@ such as a simd-json, CBOR, Avro, protobuf, I/O, UTF-8 or timestamp error, leaves
 its own message: `error-stack` records a context's source as the frame beneath it, so the rendered
 chain names each cause once.
 
+A JAQ-native codec names only itself and keeps the jaq report beneath, which names the format and
+the reader's or writer's failure: `failed to parse payload for codec 'events_codec': failed to
+decode JSON payload: byte offset 12: value expected (input value 0)`, or `failed to encode payload
+for codec 'events_codec': failed to encode TOML payload: ...` beneath the emitter's record. A
+program that does not compile, fails or yields a value with no JSON form keeps its
+`JaqProgramError` beneath `InvalidJaqTransformation` or `JaqTransform`, and a decoded protobuf
+message that cannot become the program's input keeps it beneath `ProtobufJaqInput`. An `ON
+INGESTION` evaluation failure is the exception: `JaqIngestionEvaluation` keeps the report out of the
+rendered chain and records it at trace level, because the evaluator's description can quote the
+values it failed on.
+
 Schemaful JSON parsing has one codec decode failure carrying the simd-json source. Malformed
 syntax, invalid UTF-8, and invalid escapes enter through that failure; object shape, missing or
 unexpected fields, nullability, declared wire representations, integer ranges, datetime parsing, base64, and
@@ -767,7 +800,9 @@ the codec and field when one is known and never attach the rejected payload valu
 
 Registry validation checks each `ENCODE` rule against its internal field and declared wire
 representation. `RFC3339` applies to datetime text, and `BASE64` to byte text in JSON or AVRO
-strings; a CBOR or AVRO native `bytes` field accepts no rule. A refusal names the codec and field,
+strings; a CBOR or AVRO native `bytes` field accepts no rule. `ISO8601` applies to duration text,
+and `NANOS`, `MICROS`, `MILLIS` and `SECONDS` to a duration in each format's integer or float
+type or in a JSON or CBOR array; the grammar takes a rounding word only after a coarse unit. A refusal names the codec and field,
 including unknown fields, duplicate rules and incompatible types. Canonical base64 decoding retains
 the typed binary-builder failure beneath the codec's field context without including the encoded
 input.
@@ -786,7 +821,7 @@ In endpoint `MODE ACK`, the public HTTP or WebSocket reply exposes exactly the s
 submission outcome's class and cause labels. A codec or local route refusal is HTTP 400 with
 `processing_failed` / `rejected`; downstream NACK has the same cause with HTTP 503. Capacity,
 timeout and interruption retain their existing typed client causes. No rendered report, payload,
-or error detail enters that object. Decode rejection and route error policies still consume the
+or error detail enters that object. Decode rejection and error arms still consume the
 full typed report through their normal owner. Invalid request durations and ACK quiesce contracts
 are entrypoint-planning errors naming the ingestor and clause. A WebSocket ACK without a declared
 signaling protocol fails planning; an outbound format that cannot encode every outcome fails
@@ -898,10 +933,10 @@ host as the caller wrote it and one `DnsLookupFailure`, the closed set that
 through one of the resolver's hooks receives the `DnsLookupError` itself and keeps it among the
 causes of its own connection error, where `DnsLookupError::find_in` recovers it. The HTTP request
 emitter, RabbitMQ, Syslog, WebSocket, Redis, MQTT, ClickHouse, SQS and the native session client keep
-it beneath their own failure, as the paragraphs below describe. HTTP polling keeps the Reqwest
-error and its causes beneath its own failure, so its diagnostic names the lookup failure as well,
-though no scenario asserts it. Prometheus, Sentry, OTEL and Iceberg report their failed request,
-export or catalog call without it, so their diagnostics do not name the lookup failure.
+it beneath their own failure, as the paragraphs below describe. HTTP polling and Prometheus keep the
+Reqwest error and its causes beneath their own failure, so their diagnostics name the lookup failure
+as well, though no scenario asserts it. Sentry, OTEL and Iceberg report their failed request, export
+or catalog call without it, so their diagnostics do not name the lookup failure.
 
 During cluster startup, a node that has recovered Raft peer endpoints logs a failed lookup of its
 configured bootstrap host at `warn` and continues with the recovered seeds. A node without recovered
@@ -919,13 +954,12 @@ configuration still fails startup, in the startup preflight, as `PreflightError:
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
-them. `IngestorError` names the connector and the operation that failed: opening, reading,
-acknowledging, rejecting, suspending, resuming or closing. `EmitterOpenError` separates an invalid
-configuration and a missing external entity from a failed initialization. `EmitterWriteError`
-separates a failed publish or commit from a destination that refuses the write as the emitter is
-configured; the host retries both on the emitter's retry policy, because neither says anything is
-wrong with the records, and shows the second as the emitter's misconfiguration until an operator
-repairs it or `GIVE UP AFTER` passes. `EmitterFinishError` reports a finish that did not send
+them. `IngestorError` names the connector and the failed operation or reports a setup problem
+through `Misconfigured`. `EmitterOpenError`, `EmitterLifecycleError` and `EmitterWriteError` let
+the host distinguish setup problems from transient failures. The host keeps unresolved work,
+publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the maximum
+retry delay from the first failure. A transient failure uses the ordinary retry schedule.
+`GIVE UP AFTER` still applies to emitters. `EmitterFinishError` reports a finish that did not send
 everything the emitter's client still held when the emitter stopped: `Unsent` when the deadline passed,
 with the count of records the client still held, and `Flush` when the client failed while it sent
 them. The host does not retry a finish; a stop that asked for it fails, and teardown records it as
@@ -952,8 +986,15 @@ Syslog TLS material reports keep the file, certificate or rustls cause, and stre
 remain beneath the connection failure. Its configured accept capability maps socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
 injector follows the same typed path. WebSocket signaling compilation and execution retain jaq,
-frame encoding and transport causes. The runtime's Syslog ingestor-plan and signaling compilation
-errors keep those reports as typed fields while preserving their startup messages.
+frame encoding and transport causes beneath a context that names only which program failed, by
+its clause and number or by the text the protocol declares it with, and the format, so a rendered
+chain names each cause once. A `FAIL JAQ` rejection carries what the matcher produced from the
+peer's message as a typed `SignalingRejectionReason`: external data, kept to its first 512 bytes. A
+`CAPTURE` program that produces no object has a failure of its own. A handshake that outlasts its
+`TIMEOUT` names the matchers it still waited for and keeps the timer's expiry attached, so the
+timeout remains the innermost context `DESCRIBE INGESTOR` shows. The runtime's Syslog ingestor-plan
+and signaling compilation errors keep those reports as typed fields while preserving their startup
+messages.
 
 A Syslog listener that cannot decode the subject of a verified TLS client certificate keeps the
 X.509 parser's typed cause beneath `SyslogConnectionError::TlsPeerCertificate`. It ends that
@@ -998,26 +1039,43 @@ its client does not follow.
 HTTP request-field compilation retains the VM report beneath the emitter's request-field context
 and attaches its safe message for diagnostics; an invalid request program never starts the emitter.
 
-A Prometheus query that fails is a `PrometheusQueryIngestorError` beneath `IngestorError::Read`: a request
-that could not be sent, a response whose announced length or body exceeds the ingestor's
-`MAX BODY SIZE`, a body that could not be read, a payload that does not decode, a query the API
-refuses, a status with nothing of the API's in its body, or a result a query ingestor does not read.
+A Prometheus query that fails is a `PrometheusQueryIngestorError` beneath `IngestorError::Read`, or
+beneath `IngestorError::Misconfigured` where only an operator repairs it: a request that could not be
+sent, a response whose announced length or body exceeds the ingestor's `MAX BODY SIZE`, a body that
+could not be read, a payload that does not decode, a query the API refuses, a status with nothing of
+the API's in its body, or a result a query ingestor does not read.
 The oversized response is `ResponseTooLarge`, which names the bound and never the body, such as
-`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A refused query is `QueryRejected`, whose
-HTTP status, `errorType` and `error` are typed fields read from the answer, and whose `error` is as
+`Prometheus query response exceeds MAX BODY SIZE 16MiB`. A payload that does not decode is
+`DecodeResponse`. The decoder's `serde_json::Error` can quote the payload, so it is an opaque typed
+attachment of that failure, which no rendering shows. A refused query is a `PrometheusRejection`,
+whose HTTP status, `errorType` and `error` are typed fields read from the answer: the `errorType` is
+the vocabulary's `PrometheusErrorType` or another word as the server wrote it, and the `error` is as
 long as the API wrote it within that bound. A status whose body holds neither, such as a proxy's page
 in front of the API, is `QueryStatus`, and a body that could not be read stays beneath it. A
 result that is not a vector of float samples is `UnsupportedResultType`, which carries the
 vocabulary's `PrometheusUnsupportedResult`: a `matrix`, `scalar` or `string` result, or a native
 histogram among the samples, which fails the whole poll.
 
+The crate classifies a refusal once, where its status and its `errorType` still have their types,
+against the [outcomes](connector-contract.md#failure-and-observation) the query entity declares: by
+the status, or else by the `errorType`. A `401` or `403` and a `bad_data` are misconfigurations, and
+everything else is transient, an answer the entity declares neither way included. A rejection that is
+transient is `QueryRejected`, and one that is a misconfiguration `QueryMisconfigured`, which names the
+query as the statement writes it. A status that is a misconfiguration is the whole failure: a body
+that could not be read is no cause of it, so `DESCRIBE INGESTOR` shows the status. Only a transient
+failure keeps the back-off hint its answer stated.
+
 The request URL carries the PromQL and the evaluation instant, and an API root can carry
 credentials, so a request that could not be sent keeps Reqwest's error stripped of its URL beneath
-`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain as the
-ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next poll queries again. A
-sample whose value or instant cannot be read fails only its own record, reported beside the poll's
-other messages. A value of `NaN`, `+Inf` or `-Inf` is not such a failure: it reaches the codec as the
-API's string, and a codec that refuses it reports a decode rejection.
+`QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a
+transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next
+poll queries again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:`
+line and polls again after the node's longest reconnect wait. A sample whose value or instant cannot
+be read ends no poll: the connector hands its `InvalidSampleValue` or `InvalidTimestamp` over
+beneath `IngestorError::Decode`, and the host consumes it as a
+[decode rejection](#decode-rejections) whose refuser is the connector, while the samples beside it
+go on. A value of `NaN`, `+Inf` or `-Inf` is no such sample: it reaches the codec as the API's
+string, and a codec that refuses it is the refuser of its decode rejection.
 
 Iceberg object storage retains the Iceberg storage error contract when it installs the node's
 HTTP resolver. Invalid object URLs are `DataInvalid`, and an unsupported Azure connection string
@@ -1025,12 +1083,20 @@ is `FeatureUnsupported`. Building the storage HTTP client or an OpenDAL operatio
 `Unexpected`, with the underlying error retained as its source. Those failures enter the existing
 emitter failure and retry path; they do not release a staged record's acknowledgement before commit.
 
+The RabbitMQ connector names itself in every failure by the keyword `ConnectorKind` declares for it,
+`RABBITMQ`, and a queue or an exchange by its entity's phrase, as in `RABBITMQ QUEUE 'orders' does
+not exist`. The text of an elapsed deadline names its step without the connector, which the context
+above it names, as in `the AMQP handshake with the broker did not finish within connect_timeout_ms
+1s`.
+
 A RabbitMQ connection that fails is a `RabbitMqConnectError`, owned by the connector's connection
 module: an invalid address, with the address owner's typed reason beneath it, such as an address
 that names no host or port 0; an invalid CA file; an incomplete client identity; a client
 certificate or private key file that cannot be read, keeping the connector contract's file failure
 beneath it, or that holds no PEM certificate or key, naming which; a lookup failure that keeps the
-resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection; a socket the
+resolver's `DnsLookupFailure` as a typed field; no address that accepted a connection, keeping why each
+address it tried took none as a typed attachment, the error the system returned or the share of the
+budget it did not answer within; a socket the
 node could not hold the second handle on that ends an unopened connection; a failed or overdue TLS
 handshake; a broker that refused the TLS session, carrying the TLS alert it sent as a typed field
 whether that alert ended the handshake or, under TLS 1.3, the first read of the AMQP handshake; a
@@ -1039,18 +1105,36 @@ broker host where one is involved. An overdue step keeps the elapsed `connect_ti
 typed cause. The address refusal never repeats the address, which can carry credentials, and the
 CREATE-time check of the same address keeps the same typed reason beneath the client's key error. A step of opening the entity's channel that fails or runs out of the same deadline is
 reported beneath the ingestor's or emitter's own context for that step, with the elapsed deadline as its
-typed cause and its text leading the report. The ingestor keeps these beneath its connect and resume
-contexts, so `DESCRIBE INGESTOR` shows the deepest cause, such as the resolver's own lookup error or
-the deadline that ran out. The emitter changes them into a configuration failure for an invalid
-address, CA file, client identity or deadline key and an initialization failure otherwise, leading
-with the failure's chain, down to a `connect_timeout_ms` it ran out of, which `DESCRIBE EMITTER`
-shows. Neither
+typed cause and its text leading the report. A handshake or a channel step the broker ended with an
+answer, by closing the connection or the channel, keeps that answer, a `BrokerAnswer` with its reply
+code and text, as the typed cause beneath the step. A step no broker answered, such as one its
+connection was lost under, keeps Lapin's error, typed, as the attachment that leads its report, so
+the step's own context stays the deepest cause. The ingestor keeps these beneath its connect and
+resume contexts, so `DESCRIBE INGESTOR` shows the deepest cause, such as the resolver's own lookup
+error, the deadline that ran out or the broker's answer. The emitter changes them into a
+configuration failure for an invalid address, CA file, client identity or deadline key and an
+initialization failure otherwise, leading with the failure's chain, down to the broker's answer or a
+`connect_timeout_ms` it ran out of, which `DESCRIBE EMITTER` shows. Neither
 attaches credentials from the address. A `NO ACK` round trip that runs out of the client's
 `timeout_ms` fails the write as a publish failure with the elapsed deadline as its typed cause and
 its text leading the report.
 
-RabbitMQ consumption keeps a failed Lapin receive, ACK or NACK as the typed cause beneath
-`RabbitMqQueueIngestorError`; the host reports that chain through its ordinary ingestor-failure boundary.
+The crate reads every answer of the broker once, against the outcomes RabbitMQ's vocabulary
+declares, and changes it into the contract's own classification where the answer still has its type.
+A 403 or 404 close is `IngestorError::Misconfigured`, `EmitterLifecycleError::ResumeMisconfigured`
+or `EmitterWriteError::Misconfigured`, and any other close keeps the operation's own failure, so a
+virtual host the broker does not have or does not let the user into, 530 `NOT_ALLOWED`, is a resume
+failure. A queue or an exchange the broker answers a lookup for is `EntityVerificationError`:
+`Missing` for 404, `Refused` for 403 and `Unavailable` for anything else, an elapsed deadline
+included, each naming the entity and keeping its cause. A queue ingestor's consumer is that lookup,
+and an answer that decides nothing stays its `RabbitMqQueueIngestorError::Consume`. A publish
+answered with 404 keeps `MissingExternalEntity` beneath its misconfigured write, naming the exchange.
+A resume or a write the broker answered carries the reply code as its external code.
+
+RabbitMQ consumption keeps the typed cause of a failed receive, ACK or NACK beneath
+`RabbitMqQueueIngestorError`: the broker's answer, a `BrokerAnswer`, where the broker closed the
+channel or the connection, as every other step of the crate keeps it, and Lapin's error where no
+broker answered. The host reports that chain through its ordinary ingestor-failure boundary.
 A requested batch deadline that cannot be represented is `RabbitMqQueueIngestorError::BatchDeadline`.
 If a stream failure or invalid deadline follows gathered deliveries, the reader hands those
 deliveries to the host before reporting the deferred failure on its next read. A parallel
@@ -1062,27 +1146,43 @@ A RabbitMQ publish that ends with the broker closing the emitter's channel is cl
 broker's own reason, which the emitter reads from its connection. A refusal of a message body larger
 than `max_message_size` is a `RabbitMqRecordError`, owned by the RabbitMQ emitter, which carries the
 body size and the limit as typed fields and becomes a record rejection of that message with class
-`refused` and operation `publish`, reaching every member of a batch message. Any other close, a
+`destination_limit` and operation `publish`, reaching every member of a batch message. Its close
+carries the 406 of every failed precondition, so the declared reply text is what identifies it. A
+close with 403 or 404 fails the attempt as a misconfiguration, which the emitter retries after its
+policy's `MAX`. Any other close, a
 lost connection, and a close whose reason never arrives fail the attempt as an infrastructure
-failure, which the emitter retries on its backoff.
+failure, which the emitter retries on its backoff. A write the broker answered keeps that
+`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RABBITMQ answered 403:
+ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`. A write no
+broker answered, such as one whose connection was lost, keeps Lapin's error, typed, as the
+attachment `DESCRIBE EMITTER` shows.
 
 A message the broker returns unrouted under `MANDATORY`, carried by a publisher confirm under `ACK` or
 before the round trip that ends a `NO ACK` write, is a record rejection with class `refused` and
-operation `publish` whose message names the broker's reply code and text, such as `rabbitmq
-returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer than an AMQP
+operation `publish` whose message is a `RabbitMqRecordError` naming the broker's reply code and text,
+such as `RABBITMQ returned the message unrouted with reply code 312: NO_ROUTE`. A routing key longer
+than an AMQP
 short string carries is a `RabbitMqRecordError` keeping the driver's `ShortStringError` as its
 source and the key's length as a typed field, and becomes the same kind of rejection before the
 message is written. A return the emitter cannot attribute to a message of its write fails the
 attempt instead, because no record can be named as unrouted. Under `ACK`, returns are attributed
-across the bounded confirmation window rather than to the confirm carrying them. An unmatched
-return keeps its reply code and text in `RabbitMqConfirmationError`; a nack or disabled confirms
-uses that same typed owning context. No payload is included. An incomplete mandatory attribution
-is an infrastructure failure, including during size-refusal recovery, so an unresolved positive
-answer cannot disappear when the publisher replaces its channel. An exchange emitter whose passive check
-finds no exchange fails to open with `EmitterOpenError::MissingExternalEntity`, naming the exchange
-and keeping the broker's `NOT_FOUND` answer, a `lapin::Error`, as its typed cause; `DESCRIBE EMITTER`
-shows it as `RabbitMQ exchange '<name>' does not exist`. Any other failure of that check is an
-initialization failure. Both are retried on the emitter's backoff.
+across the bounded confirmation window rather than to the confirm carrying them. The RabbitMQ
+emitter's own write failures are `RabbitMqWriteError`: an unmatched return in either mode, keeping
+its reply code and text and attaching the code as the write's external code; a nack; disabled
+confirms; an incomplete mandatory attribution; a channel the broker closed for a size refusal before
+it confirmed a message written ahead of the refused one; and an exchange record without the routing
+key its `ROUTING KEY` computes, which is a misconfigured write. Each leads its report with its own text, and none includes a payload. An
+incomplete mandatory attribution is an infrastructure failure, including during size-refusal
+recovery, so an unresolved positive answer cannot disappear when the publisher replaces its channel.
+A confirmation window that stopped waiting keeps the window's `ConfirmationWindowError` as its typed
+cause and leads with the window's own text, such as `the broker did not answer within ACK TIMEOUT
+30s`, as every brokered emitter does. An emitter whose passive check
+finds no queue or exchange fails its verification with `EntityVerificationError::Missing`, naming it
+and keeping the broker's `NOT_FOUND` answer, a `BrokerAnswer`, as its typed cause; `DESCRIBE EMITTER`
+shows it as `RABBITMQ QUEUE '<name>' does not exist` or `RABBITMQ EXCHANGE '<name>' does not exist`
+on its `misconfigured:` line. A check that runs out of `connect_timeout_ms`, or that the connection
+fails, decides nothing and is retried on the emitter's backoff, and `DESCRIBE EMITTER` shows it with
+its cause.
 
 The registry refuses a `ROUTING KEY` that does not compute an exact, non-null, non-sensitive
 `STRING` as `ConnectorDeclarationIssue::EnvelopeValue`, the issue envelope values share, with the
@@ -1094,39 +1194,81 @@ Syslog emission and WebSocket-client ingestion retain DNS failures from the node
 their existing infrastructure contexts: `EmitterOpenError::Initialize` while a Syslog sender opens
 and `IngestorError::Resume` while a WebSocket ingestor connects or reconnects. The resolver's typed
 missing-name, no-address, timeout, invalid-name or transport cause stays in the error report.
-Address, TLS and WebSocket-upgrade failures remain connection outcomes. A WebSocket peer whose
+Address and TLS failures of a Syslog sender remain connection outcomes. A WebSocket peer whose
 upgrade answer contradicts the request's subprotocol offer fails resume with the connector's typed
 refusal, which keeps the transport's refusal attached for typed inspection and prints no
 subprotocol, since an offer can carry a credential. None is a record rejection, and a DNS result
 by itself never marks a Syslog record delivered.
 
-Redis command connections receive the node resolver through the driver's DNS hook. The command
-pool takes that resolver from the node when its host opens it, and a node that runs without one
-fails the open with `RedisClientError::MissingNodeResolver` above the host handle's
-`HostServiceError::DnsNotInstalled`. A failed
-initial or later pool connection keeps the resolver's typed failure in
-`RedisClientError::Resolve`; a later failure sits beneath `EmitterWriteError::Publish` for the
-emitter host to retry. No caller waits on the connections a pool opens to restore its
-`POOL SIZE MIN`, so the pool itself is the only witness of a restoration that fails: it reports
-`PoolMinimumError::NotRestored`, naming the minimum, above the checkout's `DeadlineElapsed` for
-`connect_timeout_ms`, at `debug`, and tries again.
-A Pub/Sub ingestor resolves before opening its dedicated stream and retains `DnsLookupError` beneath
-`RedisPubSubIngestorError::Resolve` and `IngestorError::Resume`. A refused address, failed TLS name
-check or failed Redis protocol setup is also a connection failure. None rejects an input message
-or changes Redis Pub/Sub's server-acceptance boundary for `PUBLISH`.
+Opening a WebSocket connection tries each address the endpoint resolves to, and the connector keeps
+why each attempt failed as a typed `AttemptFailure` that names its address: an upgrade the server
+answered with a status other than `101 Switching Protocols`, which carries that status; a failure of
+TLS, which keeps the rustls error; a connection that could not be made or broke, which keeps the
+driver's error; or an attempt that ran out of its share of `connect_timeout_ms`. Every failure the
+server answered is classified by the [outcomes](connector-contract.md#failure-and-observation) the
+entity declares: a `401`, a `403` and a failure of TLS end the resume beneath
+`IngestorError::Misconfigured`, and everything else ends it beneath `IngestorError::Resume`. A
+misconfiguration decides the opening even where another address failed for another reason.
+Otherwise, an opening that ran out of its deadline keeps `DeadlineElapsed`, and any other keeps its
+last attempt. The other attempts stay attached, and the deciding failure is the innermost cause,
+which `DESCRIBE INGESTOR` shows, such as `the WebSocket endpoint at 203.0.113.7:443 refused the
+upgrade with HTTP status 403 Forbidden`. A failure prints the address of the attempt, and neither the
+endpoint's path nor its query.
+
+A Close from the peer keeps its status code and reason as the typed cause, and the declared outcome
+of the code decides what it is beneath: `IngestorError::Misconfigured` for `1008`, and otherwise the
+failure of the operation, which is `Read` after readiness and `Resume` while the peer's signaling
+handshake runs. A frame the protocol's `FAIL JAQ` guard rejects is no answer of the transport and
+stays a `Resume` failure.
+
+A Redis subscription and a command connection of one client open through one owner, so each failure
+has one typed form in both directions. `RedisClientError` says why the client or the connection could
+not be opened, above the cause that names it: `Resolve` above the resolver's `DnsLookupError`,
+`Connect` above the `RedisAttemptError` of the last address tried, which carries the address and the
+I/O or handshake failure, `NotEstablished` above the `DeadlineElapsed` of the step that ran out of
+`connect_timeout_ms`, and `Tls` above the `TlsClientConfigError` that says what the client's TLS files
+or the host's trust store lack. `InvalidAddress` keeps the driver's own cause, and `UnverifiedTls`
+refuses an address that asks for TLS without verification when a connection is opened. A Pub/Sub
+ingestor keeps these beneath `RedisPubSubIngestorError::Client` and `IngestorError::Open` while it
+opens, and beneath `RedisPubSubIngestorError::Connect` and `IngestorError::Resume` while it connects.
+The command pool takes its resolver from the node when its host opens it, and a node that runs without
+one fails the open with `RedisCommandPoolError::MissingNodeResolver` above the host handle's
+`HostServiceError::DnsNotInstalled`. The same pool error type owns `CommandSetup` and `CommandCheck`,
+which retain Redis's typed reply when it refuses the login or the database selection, or does not
+answer a `PING` with `PONG`, while the connection opens or when a checkout tests it.
+The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::Client` when it
+opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
+`RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
+failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
+so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
+within its own deadline while `bb8` opens connections in the background. A timeout reports the
+authentication or permission refusal Redis last gave if the pool has no established connection. Other
+timeouts keep
+the checkout's `DeadlineElapsed` beneath `EmitterWriteError::Publish` for the emitter host to retry.
+The pool replenishes `POOL SIZE MIN` in the background. When restoration fails, the pool
+reports `PoolMinimumError::NotRestored`, naming the minimum, above the checkout's
+`DeadlineElapsed` for `connect_timeout_ms`, at `debug`, and tries again. A refused address, failed TLS
+name check or failed Redis protocol setup is a connection failure, or a misconfiguration where Redis
+refused the login, the database selection or the `PING`: none rejects an input message or changes Redis Pub/Sub's server-acceptance
+boundary for `PUBLISH`.
 
 A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
 A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
 outside the bounded channel's range is `InvalidBufferCapacity`, and an invalid idle deadline keeps
 `ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These are ingestor configuration
-failures before a subscription opens, not record rejections.
+failures beneath `IngestorError::Open`, before a subscription is established, not record rejections.
 
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
 them from the client's effective entries and checks them again: an invalid value fails opening the
-pool with `RedisClientError::InvalidPoolLifetime`, naming the key above the schema's
+pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
 not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection.
+
+When a `PUBLISH` reply leaves a record unresolved, the emitter keeps the typed `RedisError` beneath
+`EmitterWriteError::Publish` or `Misconfigured`. The report carries any code Redis gave the reply,
+such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. Ingestor and emitter diagnostic
+labels use the declared connector name `REDIS`.
 
 A Postgres client's pool keys are refused at `CREATE CLIENT` unless `pool_acquire_timeout_ms`,
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` are positive, schedulable whole milliseconds and
@@ -1151,6 +1293,19 @@ configured deadline: it reports that safe SQLSTATE and configured bound without 
 operator cancellation as a proven timeout. Both remain transient publish failures, with no record
 rejection or exposed server response text.
 
+Redis refuses a command with an error reply, which stays the driver's typed `RedisError` beneath the
+crate's own context. The crate classifies it by its prefix or by a declared text of a reply whose
+prefix is `ERR`. The ingestor and emitter each use their own
+[outcome declaration](connector-contract.md#failure-and-observation). The command pool uses the
+emitter's declaration. A misconfiguration is `IngestorError::Misconfigured` while an ingestor
+resumes or reads, `EmitterWriteError::Misconfigured` for a publish or the checkout before it, and
+`EmitterOpenError::DestinationMisconfigured` on the pool's failure if Redis refuses the open.
+Emitter failures carry Redis's prefix as their `ExternalErrorCode`, which the host keeps while the
+emitter is unavailable. A size refusal is a record rejection of the `publish` operation with the
+class `destination_limit`. Other replies keep the failed operation's own context and are transient.
+`DESCRIBE` shows the reply as the driver prints it, such as `NoPerm: No permissions to access a
+channel`.
+
 Redis subscription protocol and read failures retain their driver causes beneath
 `RedisPubSubIngestorError::SubscriptionSetup` or `SubscriptionRead`. An unanswered idle probe keeps
 the shared `DeadlineElapsed` with `idle_timeout_ms` and its configured bound beneath `IdleProbe`
@@ -1161,10 +1316,10 @@ joins its reader; it owes no further read outcome after intake ends.
 A connection that runs out of the client's `connect_timeout_ms` keeps the connector contract's
 `DeadlineElapsed` as its innermost cause, naming the step that did not finish, the key and its
 bound, beneath the connector's own context: `RabbitMqConnectError::Unreachable` or `TlsHandshake`
-for a broker connection, `RedisClientError::Connect` for a new pool connection,
-`EmitterWriteError::Publish` for a pool checkout, `RedisPubSubIngestorError::NotEstablished` or
-`Subscribe` for a subscription, `EmitterOpenError::Initialize` for a Syslog sender and
-`IngestorError::Resume` for a WebSocket connection. `DESCRIBE INGESTOR` shows it as the deepest cause.
+for a broker connection, `RedisClientError::NotEstablished` for a Redis subscription and for a new
+pool connection, `EmitterWriteError::Publish` for a pool checkout, `EmitterOpenError::Initialize` for
+a Syslog sender and `IngestorError::Resume` for a WebSocket connection. `DESCRIBE INGESTOR` shows it
+as the deepest cause.
 An emitter shows the message its emitter attached last, so a Redis or Syslog emitter attaches the
 deadline's message after its other attachments, and a RabbitMQ emitter attaches its connection
 failure's whole chain. A deadline key whose value breaks the vocabulary's rule is
@@ -1201,7 +1356,9 @@ or emitter whose rendered configuration the vocabulary refuses at connection kee
 connector's `MqttClientOptionsError::Configuration`, and a TLS file it cannot read keeps the
 connector contract's `ClientConfigError` beneath `MqttClientOptionsError::TlsFile`, naming the
 file. An ingestor keeps either beneath `MqttTopicIngestorError::ClientConfig`, and an emitter beneath
-`EmitterOpenError::InvalidConfiguration`.
+`EmitterOpenError::InvalidConfiguration`. If the driver refuses the publication topic during emitter
+setup, the same open context keeps the driver's `InvalidTopic` cause. The emitter gives the host
+that refusal as its printable description for `DESCRIBE EMITTER`.
 
 An MQTT client's event loop reports a failed or lost broker connection as an
 `MqttConnectionError`, owned by the connector's connection module. The socket connector hands the
@@ -1224,20 +1381,26 @@ connection wrote nothing for a keep-alive interval fails as
 ingestor read acknowledges an oversized publish: they remain beneath `IngestorError::Read`, and the
 ingestor drops the connection. A successfully acknowledged oversized publish is an ordinary
 `IngestorBatch::Oversized` outcome, counted by the host without a diagnostic or codec rejection.
-An emitter's event
-loop records the connection error's message as the emitter's transient error, which
-`DESCRIBE EMITTER` shows, and reconnects on the emitter's retry policy. None rejects a record or
-acknowledges input. A QoS 1 or 2 publish keeps the driver's `ClientError` when the client refuses
-to take a record, and its `PublishNoticeError` when an answer leaves a record unresolved, beneath
-`EmitterWriteError::Publish`, each with the connector's description of the failure for the
-emitter's transient error. A missed `ACK TIMEOUT` is the confirmation window's
-`ConfirmationWindowError`, which the window describes the same way.
+An emitter's event loop records the connection error as transient or misconfigured according to the
+broker's typed answer. `DESCRIBE EMITTER`, the error event and the reconnect log show the full
+report chain. For a failed name lookup, that chain includes the resolver's own reason and the host
+it looked up. The ingestor reports a setup refusal beneath `IngestorError::Misconfigured`, including
+an explicit advertisement that the broker lacks shared subscriptions.
+
+A QoS 1 or 2 publish keeps the driver's `ClientError` when the client refuses to take a record and
+its `PublishNoticeError` when a broker answer leaves the record unresolved. A permission refusal
+uses `EmitterWriteError::Misconfigured` and retains its decimal reason code. Other unresolved
+publish failures use `EmitterWriteError::Publish`. A missed `ACK TIMEOUT` is the confirmation
+window's `ConfirmationWindowError`.
 
 An MQTT broker's successful `SUBACK` with a grant below the requested QoS fails readiness with
 `MqttTopicIngestorError::SubscriptionDowngraded { requested, granted }` beneath
 `IngestorError::Resume`. Both fields are typed quality-of-service levels. The general error
 policy and `DESCRIBE INGESTOR` report those levels without payload or client credentials, in
 acknowledged and `NO ACK` modes alike.
+
+When the driver rejects the request to send `SUBSCRIBE`, `MqttTopicIngestorError::Subscribe` keeps
+the driver's `ClientError` beneath it. The driver's message gives the kind of request failure.
 
 An explicitly refused `SUBACK` keeps `MqttTopicIngestorError::SubscriptionRefused` beneath the
 same resume context. Both subscription refusals require session retirement before another
@@ -1250,15 +1413,19 @@ ingestor, above the connector's `MqttTopicIngestorError::RetireInstance` and ins
 keeps typed client and connection causes, an unsubscribe refusal's reason codes, or the cleanup
 deadline's budget. An invalid client configuration keeps the vocabulary's refusal, and client
 construction keeps its driver cause. Cleanup failures at the preceding endpoint are rendered once
-into runtime error events and do not fail a drop or prevent moving to another reachable endpoint. Failure to prepare
-the replacement's changed sessions remains an installation failure. Neither path rejects a record
-or confirms payload delivery.
+into runtime error events and do not fail a drop or a domain rebuild, or prevent moving to another
+reachable endpoint. In an entity swap, failure to prepare the replacement's sessions the preceding
+input never connects remains an installation failure. A domain rebuild prepares none: an instance
+that owes its session a retirement reports a failed one as its transient error until a retry
+succeeds, and so a payment the cluster did not record, as `MqttTopicIngestorError::RecordRetirement`
+naming the instance above the cause beneath. Neither path rejects a record or confirms payload delivery.
 
 Pulsar input retirement reports `RuntimeError::RetireIngestorEntity` above the connector's
 `PulsarTopicIngestorError::RemoveSubscription`, which names the subscription and its qualified topic.
 Beneath it is the step that failed: the client's connection failure, `JoinSubscription` or
 `Unsubscribe` above the driver's `pulsar::Error`, which keeps a refusal's server error and reason,
-or `RemovalDeadline` with the connection budget it exceeded. A client whose configuration does not
+or `RemovalDeadline` with the connection budget it exceeded, also when a removal the broker refused
+has no time left to try again. A client whose configuration does not
 resolve keeps `IngestorConnectorStartError::ClientConfiguration` beneath the retirement context instead. Each
 report is rendered once into runtime error events and never fails the drop or replacement.
 Comparing a replacement's subscription retains URL parse causes beneath `PulsarTopicIngestorError::ClientConfig`,
@@ -1274,8 +1441,15 @@ shows the broker's server error and reason. `ConsumerBusy` and `ServiceNotReady`
 so at open they leave the instance to its first resume, which reports them; any other refusal fails
 the open. A join that fails without a refusal is `Subscribe` above the driver's error.
 
-A Kafka emitter keeps librdkafka's `KafkaError` beneath `EmitterWriteError::Publish` when a producer
-failure ends admission or a delivery report leaves a confirmed publish's record unresolved.
+A Kafka emitter keeps librdkafka's `KafkaError` when a producer failure ends admission or a
+delivery report leaves a confirmed publish's record unresolved. A setup refusal is
+`EmitterWriteError::Misconfigured` and other unresolved writes are `EmitterWriteError::Publish`.
+The Kafka declaration maps typed driver codes to their outcomes. Where a broker answered the
+record, `error.external_code` keeps librdkafka's name for the answer.
+The emitter uses a metadata request to check the topic before it publishes. A confirmed absence
+names the topic through `EntityVerificationError::Missing`. A refused login or topic access is
+`Refused`. An interrupted lookup is `Unavailable`. The report retains the driver's typed cause
+where available. These outcomes keep staged records available to the host's recovery policy.
 Temporary `QueueFull` applies confirmation-window backpressure in `ACK`; in `NO ACK` it is the
 producer failure that ends the attempt. A payload exceeding the entire native queue byte capacity
 is a record rejection naming the payload bytes and the capacity in either mode. An empty-window
@@ -1286,28 +1460,28 @@ drops without a delivery report keeps the report channel's cancellation the same
 the connector's description of the failure for the emitter's transient error, and a missed `ACK
 TIMEOUT` is again the confirmation window's `ConfirmationWindowError`. A delivery error about the
 record itself, an invalid or oversized message, timestamp or record, rejects that record through
-`ON MESSAGE ERROR` instead. A record whose `TIMESTAMP` falls before the Unix epoch's first
+the emitter's error arms instead. A record whose `TIMESTAMP` falls before the Unix epoch's first
 millisecond, which a Kafka record cannot carry, is a record rejection in either mode before the
 producer takes it, rendered from `KafkaCreateTimeError::BeforeFirstMillisecond` with the timestamp.
 A producer that librdkafka cannot create keeps its `KafkaError` beneath
 `EmitterOpenError::Initialize`, and an `ACK TIMEOUT` longer than librdkafka's `delivery.timeout.ms` can
 hold is `KafkaMessageTimeoutError::TooLong` beneath `EmitterOpenError::InvalidConfiguration`. A
-finish whose producer queue does not empty before its deadline keeps librdkafka's `KafkaError`
-beneath `EmitterFinishError::Unsent`, which counts the records whose delivery report has not been
-served and never the errors, statistics or other events waiting in the producer's queue; a flush
-that gives up only after every record's report was served is no failure. A flush that fails
-otherwise, or whose blocking task does not complete, keeps that cause beneath
-`EmitterFinishError::Flush`.
+finish whose deadline passes is `EmitterFinishError::Unsent`, which counts the records whose
+delivery report has not been served and never the errors, statistics or other events waiting in the
+producer's queue. The deadline is its whole cause: librdkafka keeps trying until then and reports no
+failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
-The named topic is the semantic failure shown in `DESCRIBE INGESTOR` until the operator provisions
-it. Partition watches recognize this variant as an empty topology; other inspection failures keep
-their existing reporting path. A Kafka client's attempt to set a host-owned key, such as
+`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until the operator provisions it.
+Authentication and authorization refusals from the driver also show as `misconfigured`.
+Partition watches recognize `MissingTopic` as an empty topology. A Kafka client's attempt to set
+a host-owned key, such as
 `allow.auto.create.topics` or `delivery.report.only.error`, is
 `ClientConfigSchemaError::Reserved` beneath the registry's client context, naming the domain,
-client and owned key without its configured value. The ingestor and both inspectors enforce `false`
-after pass-through configuration. A key librdkafka reads as another name for a property the
+client and owned key without its configured value. The emitter, ingestor and both inspectors
+enforce `allow.auto.create.topics=false` after pass-through configuration. A key librdkafka reads
+as another name for a property the
 client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
 `ClientConfigSchemaError::DriverAlias`, naming the key and the accepted name. A key written under
 librdkafka's `topic.` prefix is `ClientConfigSchemaError::DriverPrefix`, naming the key and the
@@ -1361,23 +1535,60 @@ description names the refused charge; the emitter starts again after its retry d
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement). A retirement has no
 caller to fail, so its supervisor reports a destruction job that panicked at `debug`.
 
+A publish whose idempotent producer librdkafka ended for good keeps the driver's failure of the record
+beneath `KafkaProducerEnded`, which names the code librdkafka ended it with, beneath
+`EmitterWriteError::Misconfigured` for `CLUSTER_AUTHORIZATION_FAILED` and `EmitterWriteError::Publish`
+for every other code. Its description is librdkafka's reason, and a code a broker answered with is the
+failure's `ExternalErrorCode`. The emitter's next resume opens another producer and logs the end it
+replaces at `warn`, also where no publish met it. A resume whose ended producer still awaits answers
+keeps `KafkaProducerEnded` beneath `KafkaProducerUnanswered`, which counts them, beneath
+`EmitterLifecycleError::Resume`, or `ResumeMisconfigured` for the same code.
+
 ClickHouse and SQS reach the node resolver through their drivers' own DNS hooks, which hand the
 driver the resolver's `DnsLookupError` as the failure of the lookup. The driver carries it as a
 cause of its connection error, and the connector finds it there by type and keeps it as the context
 beneath its existing infrastructure failure: `EmitterWriteError::Publish` for a ClickHouse insert or
-an SQS send, `EmitterOpenError::Initialize` while an SQS emitter looks up its queue, and the
-`SqsQueueIngestorError` of looking its queue up, receiving or deleting beneath the ingestor's `IngestorError`.
-An SQS ingestor looks its queue up when an instance resumes, so that failure is `IngestorError::Resume`
-above the typed lookup failure: a queue the service does not have is `SqsQueueIngestorError::MissingQueue`,
-which names it, and the ingestor host shows the deepest cause as the ingestor's transient error and
-retries it. The failure's message names the host and the lookup failure, which `DESCRIBE EMITTER`
-and `DESCRIBE INGESTOR` show. Any other failure to reach the service, such as a refused connection
-or a certificate that does not name the configured host, is described by every cause of the driver's
-connection error, which describes the connection and carries neither credentials nor a record; a
-response from the service keeps its existing description. None is a record rejection, and none
-acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
-service that has not answered it within 10 seconds of the cancellation ends the read with
+an SQS send, the contract's `EntityVerificationError::Unavailable` while an SQS ingestor or emitter
+looks up its queue, and the `SqsQueueIngestorError` of receiving or deleting beneath the ingestor's
+`IngestorError`. An SQS instance looks its queue up as the verification its host runs after a
+resume, so a failed lookup is an `EntityVerificationError`: `Missing`, which names the queue the
+service does not have, and `Refused`, for a lookup the service denies, beneath
+`IngestorError::Misconfigured` or `EmitterLifecycleError::ResumeMisconfigured`, and `Unavailable`
+beneath `IngestorError::Resume` or `EmitterLifecycleError::Resume`. The host shows a missing or
+refused queue as the instance's misconfiguration and an undecided lookup as its transient error,
+and retries both. The failure's message names the host and the lookup failure, which
+`DESCRIBE EMITTER` and `DESCRIBE INGESTOR` show. Any other failure to reach the service, such as a
+refused connection or a certificate that does not name the configured host, is described by every
+cause of the driver's connection error, which describes the connection and carries neither
+credentials nor a record. An answer from the service itself is the typed `SqsAnswer` beneath the
+step it ended, which names the request and the service's code, such as `SQS SendMessage failed: the
+queue service answered AccessDenied`, and never the service's message, which can repeat what the
+request carried. The report keeps the original SDK error as an opaque attachment, so code can
+inspect it by type while neither normal display nor debug output exposes the raw service response.
+The outcomes the SQS entities declare decide what it means: a record rejection
+fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
+`over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
+or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
+instance look its queue up again before its next request, a lookup that names the queue. The SQS
+outcome declarations recognize both the query-compatible KMS code, such as
+`KMS.AccessDeniedException`, and the JSON error type, such as `KmsAccessDenied`. The diagnostic uses
+the code the SDK read from that response. A refused encryption policy, disabled or missing key, or
+invalid configured credential makes the host retry at the maximum delay for a misconfiguration.
+The host uses the ordinary retry schedule for throttling, unlisted answers, service-side faults,
+and `KMS.InvalidStateException` (JSON `KmsInvalidState`), which can describe a temporary key state.
+None of the failures to reach the service is a record rejection, and none acknowledges input. An
+ingestor read the host cancelled still waits for its receive in flight. A service that has not
+answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.
+
+An SQS batch send keeps typed reasons for entries that failed, results that were duplicated or named
+an unknown entry, and entries with no result. A failed entry with a code is shown with its request
+identifier, as in `SQS batch entry m2 failed with ServiceUnavailable`. An unknown identifier that
+cannot be read as an entry number is described without printing the service's raw text. The
+first coded unresolved entry supplies `error.external_code` unless a later entry reports a
+misconfiguration, which takes precedence. Confirmed records and definite refusals settle once.
+If a publish has no resolved queue URL, or the SDK refuses to build an entry, the connector returns
+a typed publish failure and leaves the unsent records for the host.
 
 An SQS receive whose system attribute cannot be represented in its declared metadata type reports
 `SqsQueueIngestorError::SystemAttribute` with the typed attribute name beneath `IngestorError::Read`.
@@ -1396,8 +1607,10 @@ last, which `DESCRIBE EMITTER` shows. An SQS client whose keys its connections c
 `InvalidSqsClientKey`, which names the key, above its cause: the contract's `ClientConfigError` for
 a missing key, an unreadable file or an invalid deadline, `TlsClientConfigError::ParseCaCertificate`
 or `AddCaCertificate` for a `tls_ca_file` rustls cannot take as a trust store, and `EmptyCaFile` for
-one without a certificate. The ingestor reports it as `SqsQueueIngestorError::ClientConfig`, the
-emitter as `EmitterOpenError::InvalidConfiguration`, and `CREATE SQS CLIENT`, which reads the client
+one without a certificate. Parse and trust-store failures retain the underlying error in the report
+without displaying the file's contents. The ingestor reports it as
+`SqsQueueIngestorError::ClientConfig`, the emitter as `EmitterOpenError::InvalidConfiguration`, and
+`CREATE SQS CLIENT`, which reads the client
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
 names only the key.
 
@@ -1479,28 +1692,49 @@ A NATS ingestor whose client loses its connection to the server reports
 received, and each reconnect that fails reports `NatsSubjectIngestorError::Connect` beneath
 `IngestorError::Resume`; the ingestor host shows the deepest cause as the ingestor's transient error.
 The driver's `ConnectError` remains beneath `Connect`, so a peer that closes before its initial
-INFO message is reported as `expected INFO, got nothing`. The driver's ordered header decoder
+INFO message is reported as `expected INFO, got nothing`. A login the server refuses is
+`NatsAnswer::LoginRefused` beneath `Connect` in place of the driver's error, and a subscription it
+refuses ends the read with the server's notice as `NatsAnswer::Refused` beneath
+`NatsSubjectIngestorError::Subscribe`; both are beneath `IngestorError::Misconfigured`. The driver's ordered header decoder
 keeps invalid UTF-8, header-name, header-value and checked-offset conversion failures as typed
 causes under `io::Error`; these remain transport failures, separate from projected delivery-field
-failures. A NATS STREAM ingestor reports the
-server's answer that its stream or consumer does not exist as
-`NatsStreamIngestorError::MissingStream` or `MissingConsumer` beneath `IngestorError::Resume`,
-naming the stream and the consumer, and a consumer it cannot read as declared as `PushConsumer` or
-`AcknowledgementPolicy`; a lookup that learned nothing keeps the driver's `ConsumerInfoError`
-beneath `VerifyConsumer`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
+failures. A NATS STREAM ingestor's consumer lookup is its verification: the server's answer that its stream
+or consumer does not exist is `EntityVerificationError::Missing` naming it, a lookup the server
+refuses is `Refused` with the server's `NatsAnswer` notice beneath it, and one that learned nothing
+keeps the driver's `ConsumerInfoError` beneath `Unavailable`, each beneath
+`NatsStreamIngestorError::VerifyConsumer`; a consumer it cannot read as declared is `PushConsumer` or
+`AcknowledgementPolicy`. All but `Unavailable` are beneath `IngestorError::Misconfigured`, the rest
+beneath `IngestorError::Resume`. A pull request, an acknowledgement or an inbox subscription the
+server refuses with a notice ends the step with the `NatsAnswer` beneath
+`NatsStreamIngestorError::Refused`, beneath `IngestorError::Misconfigured`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
 holding the server's status and the description it gave, if any, beneath `IngestorError::Read`, and a lost connection is `ConnectionLost`.
 An acknowledgement or a negative acknowledgement the server does not answer keeps the client's
 `RequestError` beneath `Acknowledge` or `NegativelyAcknowledge`, and one without a connection to
-send it on is `Disconnected`. A
-NATS STREAM opening reports `EmitterOpenError::MissingExternalEntity` with the stream name if its
-lookup finds no stream; its public emitter status uses that typed error's value-free display text
-to name the missing stream. Other lookup failures keep the driver's typed cause beneath `Initialize`.
-A stream publish whose subject the named stream does not capture is a per-record `refused` rejection.
-Other NATS JetStream publish failures keep the driver's `PublishError` beneath `EmitterWriteError::Publish` when the
-client does not take a record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the
-connector's description of the failure for the emitter's transient error. A message above the
-server's `max_payload` becomes a record rejection with class `refused` and operation `publish`, and a
-missed `ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+send it on is `Disconnected`. A pull release that reaches the client's `timeout_ms` keeps
+`DeadlineElapsed` beneath `NatsStreamIngestorError::Release`, reported through
+`IngestorError::Suspend` or `IngestorError::Close`. Those lifecycle reports also preserve a lost
+connection or the driver's typed inbox-drain or flush failure. A
+NATS STREAM emitter's `verify_entity` reports `EntityVerificationError::Missing` with the stream
+name if its lookup finds no stream, `Refused` with the server's `NatsAnswer` notice beneath it if the
+server refuses the lookup, and `Unavailable` with the driver's typed cause beneath it otherwise; its
+public emitter status uses the verification's value-free display text. A publish no stream answers,
+and a `PubAck` with JetStream error code 10060, keep the driver's `PublishError` beneath
+`NatsStreamPublishError::NotTaken`, which names the stream and the subject, beneath
+`EmitterWriteError::Misconfigured`, with the code attached where the answer carried one; a publish
+the server refuses keeps its `NatsAnswer` beneath `NatsStreamPublishError::Refused`. Either makes the
+emitter look its stream up again before it publishes more. Other NATS JetStream publish failures keep
+the driver's `PublishError` beneath `EmitterWriteError::Publish` when the client does not take a
+record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the connector's
+description of the failure for the emitter's transient error. A message above the server's
+`max_payload`, or a `PubAck` with JetStream error code 10054, becomes a record rejection with class
+`destination_limit` and operation `publish`, the latter carrying its code, and a missed
+`ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+
+A NATS server's refusal is the typed `NatsAnswer`: `LoginRefused` for a refused login, which every
+NATS entity's resume keeps beneath its connection failure as a misconfiguration, and `Refused` with
+the server's notice for a refused publish or subscription, which the declared outcomes match by its
+text because the driver gives it no code. A Core NATS write the server refused fails as
+`EmitterWriteError::Misconfigured` with the notice beneath it.
 
 A ZeroMQ ingestor keeps the driver's `ZmqError` as the typed cause of its `ZeroMqPullIngestorError`. `Bind`
 and `Connect` name the configured address and sit beneath `IngestorError::Resume`, and `Receive` sits
@@ -1508,16 +1742,31 @@ beneath `IngestorError::Read`. The rendered chain therefore names both the addre
 cause, and the ingestor host shows the deepest cause as the ingestor's transient error, such as the
 operating system refusing a bind because another socket holds the address.
 
+A ZeroMQ emitter keeps the driver's `ZmqError` as a typed frame beneath its
+`ZeroMqPushEmitterError`, so a caller finds both by type. `Bind` and `Connect` name the configured
+address and sit beneath `EmitterOpenError::Initialize`, which a resume places beneath
+`EmitterLifecycleError::Resume`, and a send the driver refuses is `Send` beneath
+`EmitterWriteError::Publish`. A PUSH socket without a peer hands the message back inside the
+driver's error, which then holds the record's payload, so that failure is `NoPeer` with no driver
+error beneath it and the report holds no payload. Each of these failures attaches the rendered
+chain of its `ZeroMqPushEmitterError` as the emitter's transient error: the step, the address and
+then the driver's cause, such as the operating system refusing a bind because another socket holds
+the address. A connect or a send that runs out of `connect_timeout_ms` or `timeout_ms` keeps its
+`DeadlineElapsed` beneath the same contract contexts and shows the elapsed deadline.
+
 ### Connector Status Observation
 
-An outbound WebSocket peer's Close preserves its status code and reason as a typed resume failure
-during signaling, or a read failure after readiness. A Close without a status has its own typed
+An outbound WebSocket peer's Close preserves its status code and reason as the typed cause of a
+resume failure during signaling or a read failure after readiness, and of a misconfiguration where
+the entity declares its code one. A Close without a status has its own typed
 state, distinct from an ended stream. The signaling engine reports that distinction to its caller;
 the outbound connection flushes the queued reply within the one-second control-frame budget before
 returning the resume failure. Transport failures keep the WebSocket driver's
 error beneath `IngestorError::Read`. A locally initiated close whose handshake exceeds its one-second
-budget keeps a typed timeout beneath the suspend or close context. The broker host retains a read
-failure and its growing retry delay across successful reconnects until a batch is accepted. A
+budget keeps a typed timeout beneath the suspend or close context, and one whose transport fails
+keeps the driver's error beneath `WebsocketsConnectionIngestorFailure::CloseTransport`. The broker
+host retains a read failure and its growing retry delay across successful reconnects until a batch
+is accepted. A
 broker ingestor's acknowledgement that its transport fails to confirm, and a rejection it fails to
 take back, become the ingestor's transient status with the innermost context of the ingestor's
 report as the reason, and only a later confirmed acknowledgement clears it.
@@ -1538,8 +1787,12 @@ shows, for the task that currently runs the unit.
 A WebSockets connection's idle expiry keeps `DeadlineElapsed` with the explicit
 `idle_timeout_ms` key, or `WebsocketsConnectionIngestorFailure::IdleTimeout` with its derived effective budget,
 beneath `IngestorError::Read`. The fieldless timer expiry is retained as a typed attachment, so the
-innermost context projected into `DESCRIBE` still names the actionable key or bound. Oversized
-frames or messages retain the driver's typed capacity failure and end that connection's read.
+innermost context projected into `DESCRIBE` still names the actionable key or bound. A ping the
+transport does not take within the one-second control-frame budget, and a close handshake that does
+not finish within it, keep their expiry the same way beneath
+`WebsocketsConnectionIngestorFailure::PingTimeout` or `CloseTimeout`, which name that budget.
+Oversized frames or messages retain the driver's typed capacity failure and end that connection's
+read.
 
 Each ingestor or emitter publishes its safe transient error and optional retry together. An emitter
 retains task-owned and connector-owned failures independently in one atomic publication. A publish
@@ -1583,16 +1836,12 @@ ready. A transport failure or an executed remote failure does not become absence
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner
 reports them with relay and placement context, and the branch-local processor that resolved the
-dependency names its concrete branch. Branch-local processor and relay failures name their branch
-the same way, so another branch cannot be mistaken for the failed one. A failure names a concrete
-branch by the fingerprint of its key, as described under
-[Sensitive Data And Observability](#sensitive-data-and-observability), and unbranched work as
-`unbranched`. [Data Plane](./data-plane.md) owns branch execution and
+dependency names its branch. Branch-local processor and relay failures name their branch
+the same way, so another branch cannot be mistaken for the failed one. A failure names a branch
+by the fingerprint of its key, as described under
+[Sensitive Data And Observability](#sensitive-data-and-observability), and unparametrized work as
+`unparametrized`. [Data Plane](./data-plane.md) owns branch execution and
 [Cluster Interconnect](./interconnect.md) owns snapshot exchange.
-
-Materialized-state inspection refuses a missing scheduled payload schema or resolved branch
-metadata with the observation owner's typed error. It never substitutes an empty sensitivity
-set. Local and remote report failures retain their complete cause chain at the command boundary.
 
 The materialized installation owner refuses a lower snapshot revision with
 `RuntimeStateOperationError::MaterializedSnapshotRevision { received, current }`, a snapshot from an
@@ -1652,7 +1901,7 @@ key and the expected type with its typed inference or admission failure beneath 
 exactly `STRING` or `BYTES`; it neither casts another type nor turns a nullable expression into an
 absent transport key. Its `branch` binding retains the branch schema's sensitivity, including
 during `ALTER`. Omitting `KEY` carries no key. A per-record evaluation failure instead rejects
-that record through the emitter's message error policy, retaining the same outcome as other
+that record through the emitter's error arms, retaining the same outcome as other
 computed envelope values. `PARTITION FROM BRANCH` requires a named source branch before the
 emitter can become active. An `SQS QUEUE` emitter that
 writes `DELAY` for a FIFO queue, a `DELAY` other than whole seconds up to 900s, or a
@@ -1681,17 +1930,18 @@ reviewed context.
 Registry validation and planning refuse invalid models before graph activation. Validation names the
 owning node, the route when the rule is route-local, the operation, and relevant fields or
 references. A branch mismatch in an error route, for example, identifies the source route, error
-relay, and both branch declarations. A flush-based route without `FLUSH EACH` or `FLUSH IMMEDIATE`
+relay, and both parametrizations. A flush-based route without `FLUSH EACH` or `FLUSH IMMEDIATE`
 fails validation; the registry does not supply a cadence. The current registry reports this as an
 invalid-model failure naming the node and output in its diagnostic. An ingestor whose body names a
 client of another connector, or an endpoint of another kind, than its head's entity reads is
 refused with a typed failure naming the domain, the ingestor, its connector and entity, the client
 or endpoint, and both connectors or both endpoint kind phrases, such as `KAFKA TOPIC ingestor 'orders_in'
 in domain 'shop' requires a KAFKA client, but client 'cache' is a REDIS client`. A `PROMETHEUS CLIENT`'s `CONFIG` is held to the keys the vocabulary declares for it when the client
-is created. The refusal names the connector, the client and the domain, with the vocabulary's
-`PrometheusClientConfigError` beneath it naming the key. Where the key's value breaks its address
-or timeout rule, that rule's error is beneath the key, such as `PROMETHEUS client 'prom_main' in
-domain 'shop' cannot use its CONFIG: 'addr' is not an API root: the URL has a query string`.
+is created, as every client's is. An `addr` that is a URL but not the root of an HTTP API is then
+refused under a context that names the connector, the client and the domain, with the vocabulary's
+`PrometheusClientConfigError` beneath it naming the key and the `PrometheusApiRootError` of the rule
+it breaks beneath that, such as `PROMETHEUS client 'prom_main' in domain 'shop' cannot use its
+CONFIG: invalid PROMETHEUS client config key 'addr': the URL has a query string`.
 A `WEBSOCKETS CLIENT` uses the same validation boundary with
 `WebsocketsClientConfigError`: unknown/repeated keys, invalid endpoint, an endpoint with a fragment
 or user information, positive-duration or portable positive limit values, an unschedulable
@@ -1735,21 +1985,22 @@ An Iceberg emitter whose catalog client sets a file I/O property that its storag
 is refused with `RegistryError::EmitterClientPairing`. That context names the domain, the emitter,
 its entity kind and both clients. Beneath it, the vocabulary's `IcebergPropertyCollision` names the
 property and the storage key that supplies it, as in `ICEBERG TABLE emitter 'output' in domain
-'shop' cannot pair storage client 'storage' with catalog client 'catalog': Iceberg property
+'shop' cannot pair storage client 'storage' with catalog client 'catalog': ICEBERG property
 's3.endpoint' is set by the storage client as 'endpoint' and by the catalog client`. Neither
 client's value is printed. A TLS file that either Iceberg client cannot use stops the emitter at
 open with `EmitterOpenError::InvalidConfiguration`. Beneath it, `IcebergClientTlsError` names the
 catalog or the object-store client, and the shared `TlsClientConfigError` beneath that names the
 file and the step that failed.
-An Iceberg emitter whose catalog does not hold the declared table stops at open with
-`EmitterOpenError::MissingExternalEntity`: its kind is `namespace` when the catalog holds no
-namespace of the declared name, and `table`, named `<namespace>.<table>`, when it holds the
-namespace without the table. Beneath it, `IcebergTableOpenError::MissingNamespace` or
-`MissingTable` names what the catalog lacks, and its description is the emitter's transient error,
-such as `ICEBERG table 'orders' does not exist in namespace 'Analytics.Events'`. A catalog that fails
-the load, or fails the namespace lookup that tells the two apart, stops the open with
-`EmitterOpenError::Initialize`, with `IcebergTableOpenError::Load` or `NamespaceLookup` above the
-catalog's own typed error.
+An Iceberg emitter verifies its catalog table before it is ready. A missing namespace or table
+uses `EntityVerificationError::Missing`, carrying `namespace` or `table` and the configured
+name. For example, `DESCRIBE EMITTER` shows
+`misconfigured: table 'Analytics.Events.orders' does not exist`. Refused catalog access uses
+`EntityVerificationError::Refused` and a lookup interrupted by an outage uses
+`EntityVerificationError::Unavailable`. Both keep the catalog's typed error. The Nervix Iceberg
+REST driver exposes HTTP status and OAuth error code through a typed `RestResponseError` source.
+It lets the emitter distinguish credential failures from a temporary outage even when the
+catalog uses the same error wording. Object-store failures retain the OpenDAL cause.
+
 An emitter whose connector keeps one value per header name and whose `INVOKE` clause writes one literal
 header name twice is refused with `RegistryError::ReplacedHeaderWrite`, which names the domain, the
 emitter, the emitter's connector and entity, the header as the emitter's
@@ -1795,7 +2046,7 @@ under `PlacementDraftError` and preserves the editable draft. The server decides
 against the graph and reports a refused rule inline.
 
 Visual schema, branch, relay, and subscription editors report incomplete names, fields, types,
-modes, references, branching, capacities, instance limits, filters and sample rates before
+modes, references, parametrization, capacities, instance limits, filters and sample rates before
 submitting, while retaining the editable draft. Once a completed branch command reaches the
 registry, the registry remains the owner of branch key validation: a schema containing `BYTES`,
 even under a collection type, returns the branch, domain and field in its diagnostic. The console
@@ -1808,9 +2059,10 @@ not lower or compile is a `SubscriptionPredicateCompileError` naming the subscri
 failure beneath, and the failed command renders the whole chain.
 
 Domain activation has typed failures for a relay or codec missing its schema, a codec missing its
-wire definition, a relay missing its branch or carrying an invalid branch TTL, and an endpoint
-missing its VHOST or signaling protocol. The report identifies the owning relay, codec, or
-endpoint and the missing reference. The control plane builds activation, resources, entrypoints,
+wire definition, a relay missing its branch or carrying an invalid branch TTL, an endpoint missing
+its VHOST or signaling protocol, and a signaling protocol whose `TIMEOUT` is not a duration. The
+report identifies the owning relay, codec, endpoint or protocol, and the missing reference or the
+text it could not read with the reason. The control plane builds activation, resources, entrypoints,
 emitters, processors, message-error routes, placement and the ownership fingerprint as one typed
 revision before runtime installation. A planning failure installs nothing, so each domain keeps the
 schedule its execution runs as the predecessor for a retry; runtime installation adds domain
@@ -1827,7 +2079,9 @@ Resource planning checks the committed lookup key and codec, generator materiali
 output branch and route construction, and WASM guest-state generation before runtime binding.
 These failures name the owning node and relevant relay, codec, or field. A missing
 lookup file is rejected during candidate binding validation; malformed records remain a loader
-failure when the pinned file is decoded. Neither failure silently selects another resource version.
+failure when the pinned file is decoded. A signaling protocol whose pinned version does not describe
+its protobuf messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain and the
+descriptor failure beneath. None of these failures silently selects another resource version.
 
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, worker refusal, worker panic and inspection timeout. Worker refusal retains the bounded
@@ -1856,16 +2110,16 @@ These are configuration refusals before activation.
 
 Every inferencer runs its model at admission. A message that fails alone, because its `INPUTS`
 evaluation fails, its mapped values do not form the declared tensors, the model refuses it, its
-outputs do not match their declaration, or its outputs exceed the relay operation limit, goes
-through each route's `ON MESSAGE ERROR` policy with the original input and captured
-materialized-state snapshot. Its error is value-free: a model refusal keeps only ONNX Runtime's
-status (`the ONNX model refused this row with status ...`), and no native message text or tensor
-value is copied into the error, the log, an event or an acknowledgement reason. It does not advance
-the branch's tensors or discard other rows of the input batch. A batched call the model refuses
-fails its messages through the inferencer's general error policy with
-`InferencerError::Refused { status }` beneath `InferencerAdmissionError::Execute`, again without
-the native text. A message whose working set exceeds the relay operation limit fails through the
-general error policy with `InferencerError::WorkingSet`. A worker admission refusal that evaluated
+outputs do not match their declaration, or its outputs exceed the relay operation limit, is offered
+to each route's error arms with the original input and captured materialized-state snapshot. Its
+error is value-free: a model refusal keeps only ONNX Runtime's status (`the ONNX model refused this
+row with status ...`), and no native message text or tensor value is copied into the error, the log,
+an event or an acknowledgement reason. It does not advance the branch's tensors or discard other
+rows of the input batch. A batched call the model refuses fails its messages through the
+inferencer's general error policy with `InferencerError::Refused { status }` beneath
+`InferencerAdmissionError::Execute`, again without the native text. A message whose working set
+exceeds the relay operation limit fails through the general error policy with
+`InferencerError::WorkingSet`. A worker admission refusal that evaluated
 nothing remains an execution failure, with its typed cause; it is not a model rejection. A route
 construction error occurs after the model's successful invocation and does not undo that
 invocation; its error record carries the admitted input message as `input`. A later flush
@@ -1928,13 +2182,14 @@ after its cut's deadline therefore retains the installation refusal beneath the 
 ### Ingestors, Emitters And Generators
 
 Ingestor and reingestor planning has typed failures for an ingestor whose connector is missing or
-resolves to another kind or name, a missing codec, a route or input relay missing from the domain,
-a route whose declared branch is not the branch of its relay, reingestor inputs whose schemas
-differ, a node without inputs or routes, and a filter, route or branch construction that cannot be
-lowered. The report names the ingestor or reingestor, the route or input relay where the contract
-is route-local, and the operation. Binding the lowered programs on a node has its own typed
-failures: a relay or branch schema the node has not instantiated, a program that does not compile
-against the node's schemas, lookups, state and UDFs, and a route or input the node cannot prepare.
+resolves to another kind or name, a missing codec, a signaling protocol its client names that the
+domain does not hold, a route or input relay missing from the domain, a route whose declared branch
+is not the branch of its relay, reingestor inputs whose schemas differ, a node without inputs or
+routes, and a filter, route construction or parametrization that cannot be lowered. The report
+names the ingestor or reingestor, the route or input relay where the contract is route-local,
+and the operation. Binding the lowered programs on a node has its own typed failures: a relay or
+branch schema the node has not instantiated, a program that does not compile against the node's schemas,
+lookups, state and UDFs, and a route or input the node cannot prepare.
 The last carries the runtime planning failure beneath it, such as a relay without its registry or
 an unparseable flush or collection cadence, rather than restating it. Runtime installation adds
 domain context to either report, and an ingestor that fails to start while its domain execution is
@@ -1946,10 +2201,10 @@ Starting an ingestor on a node returns an `IngestorStartError` report. An ingest
 a domain execution or codec the node has not instantiated, and a binding failure beneath the
 binding context are start failures of their own. Every failure to compose or open the ingestor is
 `IngestorStartError::Initialize`, naming the ingestor and its domain, with the cause beneath it: a
-`IngestorConnectorStartError` for a missing node resolver, signaling protocol or endpoint, Kafka `DOMAIN`
-offsets this node does not own, or a delivery-mode duration that does not parse, or else the report
-of the client configuration, connector plan, ingestor instance or domain cadence that failed. The
-runtime keeps the whole report beneath its own context: the domain build's
+`IngestorConnectorStartError` for a missing node resolver or endpoint, Kafka `DOMAIN` offsets this
+node does not own, or a delivery-mode duration that does not parse, or else the report of the client
+configuration, signaling protocol, connector plan, ingestor instance or domain cadence that failed.
+The runtime keeps the whole report beneath its own context: the domain build's
 `RuntimeError::BuildDomainExecution`, or `RuntimeError::StartIngestors` when the session service
 starts the ingestors of a prepared revision. The ingestor's transient status shows the start
 report's chain, such as `failed to initialize ingestor 'syslog_source' in domain 'edge': invalid
@@ -1975,18 +2230,19 @@ and keeps its `ClientConfigSchemaError` report beneath `EmitterOpenError::Invali
 so an offline refusal retains the offending key and its declared constraint.
 
 The Iceberg emitter plans how its commits write the mapped columns into the table, matching them to
-the table's columns by name, once while opening and again against the table's current schema before
+the table's columns by name during verification and again against the table's current schema before
 each commit writes data files. A plan the table cannot take is an `IcebergColumnError` naming the
 column: a mapped column absent from the table (`Missing`) or of an incompatible Iceberg type
 (`TypeMismatch`, which carries both types), a required table column `VALUES` leaves out
 (`UnmappedRequired`), and a required column mapped from an expression that can produce a null
 (`NullableIntoRequired`), or whose nested values the table requires and the expression can leave
-null (`NullableNestedIntoRequired`). While opening, the error stays beneath
-`EmitterOpenError::InvalidConfiguration`, before staging records; before a commit, beneath
-`EmitterWriteError::Commit`, so the commit keeps its staged rows and their acknowledgements. Either
-way the report attaches the error's own description, which the emitter shows as its transient error
-while it retries. An Arrow schema that Iceberg cannot represent keeps the typed Iceberg conversion
-error beneath `IcebergColumnError::MappedSchema`. The plan compares names and nested types after
+null (`NullableNestedIntoRequired`). During verification the error stays beneath
+`EntityVerificationError::Incompatible`. A mismatch between the registered location and
+`LOCATION` uses the same context and names both locations. Before a commit an incompatible schema
+stays beneath `EmitterWriteError::Misconfigured`, and the commit keeps its staged rows and their
+acknowledgements. `DESCRIBE EMITTER` shows the cause as a misconfiguration. An Arrow schema
+that Iceberg cannot represent keeps the typed Iceberg conversion error beneath
+`IcebergColumnError::MappedSchema`. The plan compares names and nested types after
 narrowing UTC datetimes to microseconds. A commit also refuses a table whose properties declare
 `encryption.key-id` each time it reloads the table, before it writes a data file and again before it
 appends: `IcebergEncryptedTable` stays beneath `EmitterWriteError::Commit`, its description is the
@@ -1994,11 +2250,11 @@ emitter's transient error, and the commit keeps its staged rows and their acknow
 retry.
 
 An Iceberg emitter with `BATCH` also lays out the selected rows against the table schema before
-staging, so a projection failure there remains an `IcebergColumnError` beneath
-`EmitterWriteError::Publish`. Its Parquet size measurement retains the Parquet cause beneath that
-publish error if encoding fails. A successfully measured row whose complete Parquet file exceeds
+staging. An incompatible projection retains its `IcebergColumnError` beneath
+`EmitterWriteError::Misconfigured`. A failed Parquet size measurement retains its Parquet cause
+beneath `EmitterWriteError::Publish`. A successfully measured row whose complete Parquet file exceeds
 the declared `MAX SIZE` is instead a definitive per-row `limit` message error of the `encode`
-operation; `ON MESSAGE ERROR` routes it before the other rows are staged. A data file whose
+operation; the emitter's error arms receive it before the other rows are staged. A data file whose
 physical count or byte length violates a bound after a table schema change is a commit failure:
 the emitter does not append it and keeps the staged rows and acknowledgements for retry.
 A failed staging append keeps the typed `StagingError` of the staging file beneath
@@ -2020,7 +2276,7 @@ class, while the node stops, fails the commit: the typed `AdmissionError` stays 
 
 Starting an emitter on a node returns an `EmitterStartError` report. `EmitterStartError::Start`
 names the emitter and its domain, and the step that failed stays beneath it: an input relay the
-node has no schema or resolved branching for, a client whose configuration does not resolve, a
+node has no schema or resolved parametrization for, a client whose configuration does not resolve, a
 codec the node has not instantiated or that cannot hold a batch, a route, HTTP request fields,
 ordering group, envelope or `FROM WHERE` that does not compile, with the compile failure beneath
 it, and an invalid emitter client configuration or input collection policy. Starting a generator
@@ -2096,6 +2352,12 @@ a `CapacitySettingsError` beneath `AppError::InvalidCapacitySettings`. A
 setting that a test names for a node but that the server's command line does not read keeps clap's
 error beneath `AppError::ReadSettings`.
 
+A node whose gossip server ends while it runs stops with `AppError::GossipStopped` above a
+`GossipStopped`, whose reason is the server's own error, or that its task returned. The node logs it
+at `error` as `stopping this node` when it requests its own stop, and exits with it once the
+shutdown phases have run. A cluster identifier that is empty or longer than 128 bytes is a
+`ClusterIdError` beneath `AppError::InvalidClusterId`, and the node does not start.
+
 The startup preflight runs once the settings have converted and before the node binds a listener
 or opens a store. Each check that fails is a `PreflightError` beneath `AppError::Preflight`, and
 each variant names what it judged with the values involved: `ExecutionLimits` for execution limits
@@ -2112,8 +2374,9 @@ with it. [The Startup Preflight](./node-settings.md#the-startup-preflight) lists
 
 A node that is refused as it joins stops with `AppError::JoinRefused` above a `JoinRefusedError`.
 `Prerequisite` holds the `JoinRefusal` that names the peer and the `PrerequisiteMismatch` from this
-node's side, and `ClockSkew` names the peer whose clock was judged, the skew one probe proved and
-this node's tolerance. The refusal is logged at `error` as
+node's side, `ClockSkew` names the peer whose clock was judged, the skew one probe proved and this
+node's tolerance, and `MembershipFull` names the largest membership the cluster already has. The
+refusal is logged at `error` as
 `this node was refused at join and stops` when the node requests its own stop. Before live policy
 discovery completes, startup cleans up the subsystems it started and returns that typed refusal.
 After startup, it returns the refusal once the shutdown phases have run. The exit renders the
@@ -2183,9 +2446,16 @@ report. The route may inspect the eligible original input, its captured material
 snapshot, and an all-optional `partial_output` of construction completed before failure. An error
 handler whose own construction fails does not recursively invoke itself.
 
-Every error has one of ten classes, a fixed tree that users cannot extend. `MessageErrorClass` in
-the vocabulary is that tree, and `MessageErrorClass::group` names the half a class belongs to,
-beneath the root `ANY`:
+A failed window result counts as one error with operation `window`. The output route's own rules
+see it first. They receive no original input row because the calculation used several readings.
+A reading refused before it enters the window produces its own error. An oversized reading is
+a `limit` error and a failed aggregate argument is an `evaluation` error.
+
+Every error has one of eleven classes, a fixed tree that users cannot extend. `MessageErrorClass`
+in the vocabulary is that tree, `MessageErrorClass::group` names the half a class belongs to,
+beneath the root `ANY`, and `MessageErrorClass::refines` names the class a class beneath another
+one refines: `destination_limit` refines `limit`, so whatever selects `limit` covers it too, and
+`MessageErrorClass::is_within` answers whether one class covers another:
 
 | Group | Class | What went wrong |
 | --- | --- | --- |
@@ -2193,6 +2463,7 @@ beneath the root `ANY`:
 | | `validation` | A value did not fit |
 | | `evaluation` | An expression could not be computed |
 | | `limit` | The data is fine but larger than a declared limit |
+| | `destination_limit`, beneath `limit` | The data is fine but larger than the outside system it is written to can take |
 | | `refused` | An outside system, a model or a guest said no to this data, for good |
 | `FAILED`: the data may be fine; sending it again may work | `unavailable` | An outside system kept failing and the node gave up retrying |
 | | `throttled` | Over a rate limit |
@@ -2204,14 +2475,27 @@ What each failure gets:
 
 | Failure | Class |
 | --- | --- |
-| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `INVOKE`, `VALUES`, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| A window result's calculation fails, for example by dividing by zero | `evaluation` |
+| Nervix cannot build the output row or batch of a window result | `internal` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
+| A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
 | A required field left unset, a value a connector or an admission check refuses, an invalid HTTP request field | `validation` |
 | A destination that refuses a record, a model that refuses a row, a guest's declared message error, an emitter publish that fails for good | `refused` |
 | The rows an emitter still holds when its `GIVE UP AFTER` passes, and the staged rows it drops then | `unavailable` |
 | Emitter work cut at a stop or shutdown deadline, and an ingested payload whose domain is not running or whose branch Nervix closed before it was routed | `interrupted` |
 | A model output of the wrong shape, a guest trap or invalid output, and every failure of Nervix's own processing | `internal` |
+
+`limit` is a limit Nervix holds itself, and `destination_limit` one the outside system holds. The
+line between `destination_limit` and `validation` is what is too big. A record that as a whole is
+larger than its destination takes (its message, packet, request or document, or its number of
+attributes) is `destination_limit`. One value its destination cannot hold in the form or type the
+destination gives it is `validation`, even when the value is too long: a routing key or AMQP
+property longer than a short string, a timestamp before the earliest one a Kafka or Pulsar record
+carries, an SQS attribute name or FIFO group out of form. A refusal a connector made before
+sending names no `error.external_code`; the destination's own answer names the code it gave. Each
+connector states its size refusals in the [Emitters](./emitters.md#batch-payloads) manual.
 
 When a publish fails for a whole batch, every row of the batch takes the class of that failure: a
 publish its destination or connector fails for good is `refused`, a batch its codec cannot encode
@@ -2221,8 +2505,8 @@ passes are `unavailable`, and a broken invariant of the emitter's own bookkeepin
 reports holds no record, but it carries a class too, which the step that failed names: a decode
 rejection is `codec`, a payload over a `RATE LIMIT` burst is `limit`, a guest trap is `internal`,
 and a general error that an emitter's connector reports itself carries the class the connector
-names. When a route cannot deliver an error record to its `DLQ` relay, the event that reports the
-failed delivery carries the class and node of the error it could not deliver.
+names. When an error arm fails, the event that reports the failure carries the class and node of the
+error the arm could not handle.
 
 An emitter's retry policy produces `unavailable` once its [`GIVE UP AFTER`](./emitters.md#giving-up)
 passes: every row the given-up unit still holds fails with operation `publish`, a message that
@@ -2253,20 +2537,20 @@ its own leave the field null. No code space quotes a row's values.
 the registry's validation and the runtime's compiled error programs read.
 
 `nervix_message_errors_total` counts every message error a node handles, whatever its route's
-policy does with it: every record a route's `ON MESSAGE ERROR` receives, and every payload an
+arms do with it: every record offered to a route's error arms, and every payload an
 ingestor's codec or `RATE LIMIT` rejects. A failure that ends a node's work without a record, which
 only `ON GENERAL ERROR` reports, is not counted. Its labels are `domain`, `node_kind`, `node`,
 `class` and `operation`; no label carries a branch key or a payload value. The domain's routing snapshot resolves each node's counters when the revision is
 installed, and a counter cell is registered the first time its class and operation occur, so a node
 exposes only the series it produced; the series leave with the node.
 
-A route's `LOG` and a node's `ON GENERAL ERROR LOG` publish their error as a runtime event that
-carries the class and the producing node as typed fields beside its text. The node fans the event
-out to every peer through the interconnect's `RuntimeErrorEvent`, and every session receives it as a
-`Runtime` [server notice](./client-session-protocol.md) whose optional error holds the class and the
-node's kind and name. A runtime event that reports no classified error, such as a connector failure
-the emitter recovered from, carries none. The log line beside it records `error_class`, `node_kind`
-and `node` as fields.
+A `LOG` action, an error no arm handles and a node's `ON GENERAL ERROR LOG` publish their error as a
+runtime event that carries the class and the producing node as typed fields beside its text. The
+node fans the event out to every peer through the interconnect's `RuntimeErrorEvent`, and every
+session receives it as a `Runtime` [server notice](./client-session-protocol.md) whose optional
+error holds the class and the node's kind and name. A runtime event that reports no classified
+error, such as a connector failure the emitter recovered from, carries none. The log line beside it
+records `error_class`, `node_kind` and `node` as fields.
 
 Paced ingest admission reports a rejected event timestamp as a message error with class
 `validation` and operation `admit`. A null declared timestamp has the same classification and
@@ -2275,28 +2559,49 @@ with a description of it, such as an AMQP or Kafka timestamp after the last `DAT
 wherever the ingestor's programs or its `TIMESTAMP AT` read that field: the host refuses the
 message after `FILTER WHERE` and before event-time selection, and the message names
 `metadata.<field>` and that description, never a payload value.
-The host keeps the rejected row's source metadata and ACK attached while each output route applies
-its message-error policy. Accepted rows from the same decoded group continue through their normal
+The host keeps the rejected row's source metadata and ACK attached while each output route's arms
+handle it. Accepted rows from the same decoded group continue through their normal
 routes.
 
-Before a domain execution or replacement becomes active, the registry selects each DLQ route and
-resolves its source, partial-output and destination schemas, branch declarations and flush
-contract, then lowers its ordered SET assignments. The runtime binds that program, lookups, state
-and UDFs once for that installed revision. Missing inputs, codecs or relays fail planning;
-missing runtime relay services, invalid flush settings or a failed VM compilation fail binding
-with the owning node and DLQ relay. A failed record uses the installed plan and never reads the
-scheduled Model or compiles its handler. If unavailable, it reports the delivery failure and does
-not acknowledge the source record. Binding a buffered route prepares its bounded queue; successful
-running publication starts the worker once and the plan retains its exact delivery handle. A failed
-record sends directly through that handle. Replacement cancels the preceding handle before
-installing the new worker and drains the earlier task, preserving its pending acknowledgements.
-Changing to immediate delivery or withdrawing the route also retires its buffered worker.
+The registry validates every list of error arms before the commit of every change of its domain's
+Models, so a change of the arms, of their node, or of a relay or schema they read or send to is
+refused when it would leave an arm that cannot run. An arm no error reaches is
+`RegistryError::UnreachableErrorArm`. A `WHERE` that is no condition over the scopes of its arm, and
+a `SEND TO` whose `SET` constructs no record of its relay, are `RegistryError::InvalidErrorArm`,
+which names the node, the route (for an emitter, the input relay whose rows the arm reads), the
+arm's position, and the `WHERE` or the error relay, with the cause beneath it. A `SET` that leaves
+required fields of the relay's schema unset is refused with `UnsetErrorRecordFields`, which names
+the schema and every such field in the schema's order; the other causes are the VM's own refusals.
+A record starts empty, so a field read before its assignment may be null, and a required field that
+would take it is refused as any value that may be null is.
 
-`ON MESSAGE ERROR` belongs to the route and handles record-specific work. Ingestor and emitter
+Before a domain execution or replacement becomes active, the registry plans every list of error
+arms: it resolves the schemas each list's programs read, the destination, parametrization and flush
+contract of every `SEND TO`, and lowers each `WHERE` and each ordered `SET`. The runtime binds those
+programs, lookups, state and UDFs once for that installed revision, and finds a list by its node and
+the place of its route there. Missing inputs, codecs or relays fail planning; missing runtime relay
+services, invalid flush settings or a failed VM compilation fail binding with the owning node and
+the arm or error relay. A failed record is offered to the installed arms and never reads the
+scheduled Model or compiles a program. Binding a buffered route prepares its bounded queue;
+successful running publication starts the worker once and the plan retains its exact delivery
+handle. A failed record sends directly through that handle. Replacement cancels the preceding handle
+before installing the new worker and drains the earlier task, preserving its pending
+acknowledgements. Changing to immediate delivery or withdrawing the `SEND TO` also retires its
+buffered worker. A row that failed under the preceding revision and finds its worker retired has its
+record published at once, so a planned change neither refuses the row nor loses its record.
+
+Error arms belong to the route, or to an emitter, which has no routes, and handle record-specific
+work. A handled error's row is resolved by how its arm ends, as [Message
+Errors](./processors.md#message-errors) states: the arm's records each hold a share of the row's
+acknowledgement, and an arm that rethrows or fails refuses a share, which refuses the row. Reporting
+belongs to `LOG`, to an error no arm handles and to an arm that fails; `RETHROW` reports nothing.
+Matching, rethrowing and dropping an error gather no scope and build no program input, which happens
+once for an error when the first `WHERE` or `SEND TO` reads it. Error handling never recurses: an
+arm that fails refuses its row, and no arm is offered that failure. Ingestor and emitter
 `ON GENERAL ERROR` handles node-wide ingestor and emitter failures, and an ingestor's also reports the
 [decode rejections](#decode-rejections) of payloads that never reached a route. A WASM processor's node-wide `ON
 GLOBAL ERROR` handles guest failures outside an individual message route. Error delivery preserves
-the branch in which the operation failed; ingestor errors are unbranched. See [Runtime Node Error
+the branch in which the operation failed; ingestor errors are unparametrized. See [Runtime Node Error
 Policies](./plexus-overview.md#runtime-node-error-policies), [Message
 Errors](./processors.md#message-errors), and [Error Routes](./quickstart-error-routes.md) for the
 public behavior and syntax.
@@ -2318,22 +2623,35 @@ is returned as the batch's own failure, which the ingestor host reports beneath 
 failure.
 
 The ingestor host, or the endpoint that received the payload, turns each codec refusal into a
-`DecodeRejection`: a UUIDv7 reference, the class `codec`, the operation `decode`, the codec,
-the fields its `MissingField`, `UnexpectedField` and `ParseField` contexts name at fault, including
-those of a failed message an unfolding kept as a report of its own, the instant the ingestor took the
-payload in, the transport position the payload's ingest metadata row names, and the codec report's
-whole chain rendered once as its message. The class and the operation are the same for every decode
-rejection, so the record does not store them. The record never holds the payload, and the codec's
-contexts name the codec and the field, never a value. The ingestor's `ON GENERAL ERROR` policy then
-reports the rejection: `LOG` publishes `ingestor '<name>' general error in domain '<domain>': decode
-rejection <record>` as a runtime event whose typed error names the class `codec` and the ingestor,
-and logs the reference, class, operation and codec as fields; `IGNORE` reports nothing. Either way
-`nervix_message_errors_total` counts it under the ingestor. Unlike a node failure under `LOG`, a decode rejection is never
-negatively acknowledged, because an ingestor that presented the payload again would only be refused
-again. In an acknowledged mode the host resolves the payload's acknowledgement root at once. In
-every mode it counts the payload in `nervix_ingestor_decode_rejections_total` and publishes the
-record as the ingestor's last decode rejection, which `DESCRIBE INGESTOR` reads from the node that
-runs the ingestor through the typed fields of its describe envelope.
+`DecodeRejection`: a UUIDv7 reference, the class `codec`, the operation `decode`, what refused the
+payload (its `DecodeRefuser`, here the codec), the fields its `MissingField`, `UnexpectedField` and
+`ParseField` contexts name at fault, including those of a failed message an unfolding kept as a
+report of its own, the instant the ingestor took the payload in, the transport position the
+payload's ingest metadata row names, and the codec report's whole chain rendered once as its
+message. The class and the operation are the same for every decode rejection, so the record does not
+store them. The record never holds the payload, and the codec's contexts name the codec and the
+field, never a value. The ingestor's `ON GENERAL ERROR` policy then reports the rejection: `LOG`
+publishes `ingestor '<name>' general error in domain '<domain>': decode rejection <record>` as a
+runtime event whose typed error names the class `codec` and the ingestor, and logs the reference,
+class, operation and codec as fields; `IGNORE` reports nothing. Either way
+`nervix_message_errors_total` counts it under the ingestor. Unlike a node failure under `LOG`, a
+decode rejection is never negatively acknowledged, because an ingestor that presented the payload
+again would only be refused again. In an acknowledged mode the host resolves the payload's
+acknowledgement root at once. In every mode it counts the payload in
+`nervix_ingestor_decode_rejections_total` and publishes the record as the ingestor's last decode
+rejection, which `DESCRIBE INGESTOR` reads from the node that runs the ingestor through the typed
+fields of its describe envelope.
+
+A paced poll can read a message its connector cannot decode into a payload at all, before any
+codec sees it, such as a Prometheus sample whose value is not a number. The connector hands it to
+the host in `IngestorPoll::undecodable` as its typed cause under an `IngestorError::Decode`
+context, and the rest of the poll's messages go on through intake. The source would answer the
+same message the same way on the next poll, so the host consumes it as a decode rejection whose
+refuser is the connector, with no transport position and no field, and the connector's whole chain
+rendered once as its message, such as `connector PROMETHEUS refused the payload: PROMETHEUS
+ingestor could not decode one message it read: invalid Prometheus sample value: …`. It follows the
+same `ON GENERAL ERROR` policy, the same counters and the same last decode rejection as a codec's
+refusal. Such a message has no row, so no route's error arms can receive it.
 
 A payload an ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) can never admit, because it
 costs more than a clause's `BURST`, or whose measure fails, is consumed the same way as a
@@ -2363,7 +2681,7 @@ one, as the all-optional `partial_output`, and the materialized-state snapshot i
 admitted with, as [The Message Error Record](#the-message-error-record) promises. The error route
 is checked against the emitter's input schema and, for `partial_output`, its codec's or client
 consumer's `TO SCHEMA` schema, so it builds its record from what it was written against;
-[Error routes](./emitters.md#error-routes) describes what an emitter keeps to answer a row that
+[Error arms](./emitters.md#error-arms) describes what an emitter keeps to answer a row that
 fails after its route ran.
 
 A batch payload's rejection becomes one message error per member, each a copy of the emitter's
@@ -2376,43 +2694,68 @@ preparation that breaks its contract: one that answers for a row the write did n
 answers twice for a row, prepares rows out of source order, prepares a request that carries no row,
 or leaves a handed-over row unanswered. Either fails the attempt without a retry as the typed
 emitter error that names the violation, the preparation keeps nothing, and the emitter's unresolved
-rows then follow `ON MESSAGE ERROR` as a failed publish.
+rows are then offered to its error arms as a failed publish.
 
-The Sentry emitter prepares its envelope before the host retains the payload. Invalid event JSON,
-invalid event fields and a final serialized event above its decompressed limit become definitive
-payload rejections at that boundary. The full typed preparation report is projected into the
-external message error once; all source members share its reference while keeping their own
-execution times. No refused envelope is sent or retained for a transport retry. The Syslog emitter
-rejects a UDP datagram above its payload limit, a stream frame whose
-octet count needs more than ten digits, or an LF-bearing non-transparent TCP frame before writing.
-A row emitter — ClickHouse, Postgres, MySQL or MongoDB — and a batching OTEL emitter, which prepares
-its requests from mapped rows, measure each request they would send. If halving still leaves one
-row whose own request exceeds `MAX SIZE`, that row receives a `validation` message error of the
-`encode` operation naming the measured size and the limit, such as
-`Postgres insert of one row measures 1219 bytes, above MAX SIZE 600B`, and the other rows are sent
-in bounded requests. A row within `MAX SIZE` that its destination could never
-accept is the destination's `refused` rejection of the `publish` operation, named with the
-destination's limit: a MongoDB document above its 16 MiB document limit, which is rejected before
-the write that would carry it. A Postgres emitter cannot declare a `MAX SIZE` above the largest
-protocol message the server reads, which `CREATE` refuses, so its rows never reach that limit. A
-SQL write that fails for a reason specific to its rows is written again one row at a time, and
-each row the destination still refuses receives a `refused` `publish` error with the
-destination's reason. That includes a violated MySQL `CHECK` constraint, which the server reports
-under the generic SQLSTATE `HY000`, and a Postgres cardinality violation, which is how
-`ON CONFLICT DO UPDATE` refuses one insert that carries a key twice. A MongoDB write answers for
-each document even when it fails: a document the server refused for good receives a `refused`
-`publish` error with the server's code, a document it applied is delivered, and every other
-document stays unresolved. A write concern the deployment could not satisfy is an infrastructure
-failure the host retries, named with the server's code, such as
+The Sentry emitter prepares its envelope before the host retains the payload. Invalid event JSON and
+invalid event fields become definitive `validation` payload rejections at that boundary, and a final
+serialized event above Sentry's decompressed limit a `destination_limit` one. The full typed
+preparation report is projected into the external message error once; all source members share its
+reference while keeping their own execution times. No refused envelope is sent or retained for a
+transport retry. The Syslog emitter rejects a UDP datagram above its payload limit or a stream frame
+whose octet count needs more than ten digits as `destination_limit`, and an LF-bearing
+non-transparent TCP frame as `validation`, before writing. A row emitter — ClickHouse, Postgres,
+MySQL or MongoDB — and a batching OTEL emitter, which prepares its requests from mapped rows,
+measure each request they would send. If halving still leaves one row whose own request exceeds `MAX
+SIZE`, that row receives a `limit` message error of the `encode` operation naming the measured size
+and the limit, such as `Postgres insert of one row measures 1219 bytes, above MAX SIZE 600B`, and
+the other rows are sent in bounded requests. A record within `MAX SIZE` that is larger than its
+destination can take is a `destination_limit` rejection of the `publish` operation, named with the
+destination's limit, whether the connector found the limit before sending it, as for a MongoDB
+document above its 16 MiB document limit, or the destination answered so, with the code it gave, as
+for a broker's `MSG_SIZE_TOO_LARGE` or an HTTP `413`. A connector's own refusal of a value its
+destination cannot hold, such as a timestamp a Kafka record cannot carry, is a `validation`
+rejection of the `publish` operation. The message a rejection carries is the connector's typed cause
+rendered once, with no prefix naming the connector, since the error already names its emitter. A
+Postgres emitter cannot declare a `MAX SIZE` above the largest protocol message the server reads,
+which `CREATE` refuses, so its rows never reach that limit. A SQL write that fails for a reason
+specific to its rows is written again one row at a time, and each row the destination still refuses
+receives a `refused` `publish` error with the destination's reason. That includes a violated MySQL
+`CHECK` constraint, which the server reports under the generic SQLSTATE `HY000`, and a Postgres
+cardinality violation, which is how `ON CONFLICT DO UPDATE` refuses one insert that carries a key
+twice. A MongoDB write answers for each document even when it fails: a document the server refused
+for good receives a `refused` `publish` error with the server's code, a document it applied is
+delivered, and every other document stays unresolved. A write concern the deployment could not
+satisfy is an infrastructure failure the host retries, named with the server's code, such as
 `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and it never
-undoes the documents the server applied, so the retry carries only the rest. An OTLP receiver's
+undoes the documents the server applied, so the retry carries only the rest. MongoDB command
+codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection and makes
+the writer check it before more work is sent. The typed driver cause keeps the external code
+when MongoDB supplied one. Operator diagnostics omit the driver's free-form response text.
+An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
 — a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
-retries, whatever code tonic reports for it. An answered status other than `INVALID_ARGUMENT`,
-`RESOURCE_EXHAUSTED` or a code the OTLP specification lists as retryable is a misconfiguration
-failure, which the host retries on the emitter's retry policy like an outage while `DESCRIBE
-EMITTER` shows it on its `misconfigured:` line.
+retries, whatever code tonic reports for it. An answered status, over either OTLP transport, takes
+the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
+nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
+the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
+EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
+record with the status as its code, a `destination_limit` one for `413`. A refusal of a request of
+several records names none of them, so the emitter divides the request into one request for each
+record, and only a record the receiver refuses alone is rejected; a `413` for several records is
+instead a misconfiguration whose reason names the emitter's `BATCH MAX SIZE`.
+
+The Sentry emitter classifies an answer that did not take its envelope once, where its status still
+has its type, against the [outcomes](connector-contract.md#failure-and-observation) the event entity
+declares. A `400`, `413` or `422` rejects its event with the status as its code, a
+`destination_limit` one for `413` and a `refused` one for the others. A `401`, `403` or `404` ends
+the write as a misconfiguration and every other status as a transient failure, a status the entity
+does not name included. Both keep the status as their typed cause and as the code a given-up event
+reports, such as `Sentry envelope request returned HTTP status 401 Unauthorized` with the code `401`,
+which `DESCRIBE EMITTER` shows on its `misconfigured:` or `transient error:` line. Only a transient
+failure keeps the back-off hint its answer stated. A request that got no answer is a transient
+failure without a code. Nervix keeps the HTTP client's error for diagnosis. The displayed error
+leaves out the request URL and authentication details.
 
 The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 `TlsClientConfigError` the common rustls configuration owner returns. HTTP polling, Prometheus,
@@ -2441,14 +2784,15 @@ An HTTP endpoint's complete final `2xx` headers deliver the record. Other `3xx`/
 except `401`, `403`, `407`, `408`, `425` and `429` and a redirect the client follows, reject only
 their record with class `refused` and operation `publish`; `101` has the same outcome. The rejection message includes the numeric
 status but no evaluated destination, headers or body. The exception statuses and `5xx` keep the
-request pending as infrastructure failures; `401`, `403` and `407` name authentication or
-authorization in their typed cause. DNS, connection, TLS, timeout, malformed or oversized response
+request pending. `403` reports the permission refusal as a misconfiguration. `401` and `407`
+report transient authentication failures with their status. DNS, connection, TLS, timeout, malformed or oversized response
 headers, invalid final framing, loss before complete final headers, and a declared proxy that
 cannot be reached or refuses its tunnel are infrastructure failures as well. The connector reports
 them without a request URL or sensitive response value. The emitter
 host owns their retry schedule and keeps the prepared request and ACK lease while they are pending.
-A valid `Retry-After` on a retained status can only lengthen that schedule: it never turns a
-delivered or rejected record into a retry, and an invalid one is ignored rather than reported.
+A valid `Retry-After` on a transient status can only lengthen that schedule, and only up to the
+retry policy's `MAX`: it never turns a delivered or rejected record into a retry, and an invalid one
+is ignored rather than reported.
 
 A batch container that cannot be produced keeps its `BatchContainerError` report in the packing
 outcome until the emitter builds the message error of each member. That message error is a fixed
@@ -2477,18 +2821,20 @@ schema was not prepared or does not match, an ordering group column that is miss
 that could not be selected. A record whose own envelope fails keeps its `EnvelopeError` instead:
 the host rejects only that record, as an `evaluation` error of the `publish` operation whose message
 begins `envelope`. It names the program by its clause, such as
-`FILTER WHERE`, `FILTER-MAP` or branch construction, and the failure the step returned, such as the
+`FILTER WHERE`, `FILTER-MAP` or parametrization, and the failure the step returned, such as the
 VM's `RuntimeError` or a `RuntimeSchemaError`, stays beneath it. The node's general or internal
 error policy renders the whole chain when it reports the failure and resolves the
 acknowledgements. That report already names the node, so the planned failure does not repeat it.
 
-Branch construction keeps the outcome of each row as a typed value. A row whose branch `SET`
-recorded an error holds that `SideError`, and a row the program did not select says so; neither
-builds a report or a message until the row is reported. An ingestor route reports such a row
-through its `ON MESSAGE ERROR` policy with the `evaluation` class and the `set` operation. A
-reingestor route fails its whole batch with a `PlannedGeneralError` naming the input row, with the
-row's failure beneath it. On either kind of route, a branch field that cannot be read or is null,
-and a program that writes no branch field, fail the whole batch.
+Parametrization keeps each row's key or typed failure. A row whose assignment failed holds its
+`SideError`, and a row the program did not select records that outcome. The runtime formats the
+error when it builds the message error. Ingestor and reingestor routes offer these rows to their
+error arms with class `evaluation` and operation `parametrization`. A reingestor supplies the
+original input and branch, the finalized route output as `partial_output`, and the captured
+materialized state. The compilation site supplies the assignment position and affected fields
+when the VM names the assignment. Delivery and acknowledgements use the route's existing per-row
+outcomes. A program that fails as a whole, or whose output cannot be read as a branch key,
+reports a `PlannedGeneralError` through the batch-wide path.
 
 A failure that ends a node's work as a whole, rather than one message of it, reaches the node's
 policy as a typed `error_stack::Report`. An ingestor and an emitter apply their `ON GENERAL ERROR`
@@ -2521,14 +2867,18 @@ Each failure reports its owner's typed context above the cause it kept:
   output under its flush policy and releasing it: a domain clock that cannot be read while output
   is buffered or released, a flush deadline that cannot be started, inspected or waited for, a
   route without a flush policy, buffered output that does not concatenate, a relay without a
-  branched entrypoint on the node, and a relay that refused the forwarded output. A clock that
+  parametrized entrypoint on the node, and a relay that refused the forwarded output. A clock that
   cannot be read while output is released fails the output of every route the node holds, as one
   report.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
   cannot be inspected or concatenated, an unprepared `FROM WHERE` or `FILTER WHERE` program, an
-  execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key whose input cannot
-  be built or whose expressions fail, an input batch that does not decode into messages, and output
-  buffers that do not match the routes.
+  execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key program whose input
+  cannot be built or that fails for its whole batch, rows whose key failed that cannot be addressed,
+  a deduplicated batch or a batch of the rows a reorderer holds that cannot be built, an input
+  batch that does not decode into messages, and output buffers that do not match the routes. A key
+  part that cannot be computed for one row is no such failure: it is that row's `evaluation` error,
+  of operation `deduplicate` or `reorder`, as [Message Errors](./processors.md#message-errors)
+  states.
 - `CorrelatorError`, `WindowProcessorError` and `InferencerAdmissionError` for the steps of a
   correlator, a window processor and an inferencer, and `WasmInstanceError` and `WasmOutputError`
   for a WASM processor's instance and the output its guest emitted. The VM, Arrow, ONNX or relay
@@ -2543,13 +2893,13 @@ Each failure reports its owner's typed context above the cause it kept:
   Overflow of a finite-input intermediate sum is handled by the moment kernel's normalized mean,
   so it does not itself classify the window as failed; constant overflow-scale runs keep zero
   centered moments. [SIMD Kernels](./simd-kernels.md) owns that numerical path and its reference bounds.
-- `ProcessorBranchTaskError`, `BranchEntrypointError` and `ReingestorError` for the concrete branch
-  work of a processor, a branched entrypoint and a reingestor: the domain time of accepted input
+- `ProcessorBranchTaskError`, `BranchEntrypointError` and `ReingestorError` for the branch
+  work of a processor, a parametrized entrypoint and a reingestor: the domain time of accepted input
   that cannot be read, a branch that cannot be instantiated, a branch task that is gone or whose
   dispatch task failed, and input a processor receives before it has restored its branches.
 - `EmitterRuntimeError` for an emitter's own processing: a publish batch whose rows stopped
   agreeing, a source filter that failed for its named input relay, and a batch whose publish failed
-  but which cannot be split into the messages its message-error policy decides, which keeps the
+  but which cannot be split into the messages its error arms decide, which keeps the
   emitter's description of the publish failure.
 
 The relay interaction a node consumes its inputs through fails with a `RelayInteractionFailure`:
@@ -2702,11 +3052,14 @@ drain report with its kind, name, former owner and typed entity-gate cause, incl
 and work counts when quiescence timed out. Exhausting the remaining unit budget is reported as a
 failed drain instead of waiting for the sender's outer timeout.
 
-Schedule eligibility compares live voter identities and the placement candidates after the
-captured cordons and terminating flags are applied. A cordoned former owner's later terminating
-advertisement is an unchanged planning input. A changed live incarnation or eligible destination
-still reports `SchedulePlanningStale::Eligibility`; changed membership or cordons is rejected
-by the separate topology fence.
+Schedule eligibility compares the live voter identities of the nodes a change counts on, and, for
+the nodes it places units on or moves them from, the placement candidates after the captured cordons
+and terminating flags are applied. A cordoned former owner's later terminating advertisement is an
+unchanged planning input. A changed live incarnation or eligible destination among those nodes still
+reports `SchedulePlanningStale::Eligibility`. What changed in the committed inputs is a typed
+`DomainReadConflict`, which names the domain's configuration, resources, Models or parameters, the
+unit, the node the change uses, or the node whose run it counts on, and which the replicated apply
+and `SchedulePlanningStale::Read` both carry.
 
 Relocation validates membership and liveness, then reports a captured terminating incarnation as
 `RelocationError::DestinationTerminating`, then a committed cordon as `DestinationCordoned`.
@@ -2721,9 +3074,19 @@ reports `DomainAlterError::EntityQuiesceTimeout` and releases the held scope. In
 units remain available to continue, and a subsequent attempt can retry the stalled unit. A gate
 that expires during engagement reports `EntityGateOperationError::EngagementExpired` and releases
 its partial intake and relay holds. The preparation deadline bounds engagement, drain and capture
-independently of the activation lease. A typed reply timeout, or a transport failure that broke the request's
-stream, can retry the same engagement identity and scope within that budget; rejection and other
-request failures keep their classification.
+independently of how long the hold lasts. A drain query that finds a drained hold ended, because its
+deadline passed before the hold was taken up, reports `EntityGateOperationError::LeaseEnded`. A
+participant that does not see the coordinator leading refuses both the engagement and the drain
+query, naming the coordination identity. A typed reply timeout, or a transport failure that broke the
+request's stream, can retry the same engagement identity and scope within that budget; rejection and
+other request failures keep their classification.
+
+A planned move's schedule write that applies under another leadership than the one that took the
+move's hold is a typed conflict naming that leadership's term; for a transaction step it is
+`TransactionMutationError::StepConflict`. What a coordinator does with the hold follows the write's
+typed cause. A conflict, a refusal before the log held the write and a lapsed lease release it at
+once. Every other failure leaves the outcome of the write unknown, and the hold stays until that is
+settled.
 
 A destination whose own process incarnation advertised that it is terminating refuses a
 planned-handoff preparation with `OwnershipHandoffError::DestinationTerminating`, which names the
@@ -2743,7 +3106,7 @@ registrations on a subscription fan-out, a branch key that does not decode, a ke
 another partition than the one the payload names (`RemoteRelayDecodeError::Unit`, naming the
 addressed unit), or rows that do not assemble into a relay batch. A batch of a partitioned relay that
 names no concrete key has no partition: the producer refuses it with
-`RelayPartitionError::UnbranchedBatchOfPartitionedRelay` and fails its record acknowledgements. The Arrow body, `BranchKeyError` or relay batch failure stays beneath
+`RelayPartitionError::UnparametrizedBatchOfPartitionedRelay` and fails its record acknowledgements. The Arrow body, `BranchKeyError` or relay batch failure stays beneath
 that. An Arrow body that is not one canonical IPC stream framed within its own bytes is
 `ArrowBodyError::Framing`, naming the `IpcFramingDefect`: a message without its continuation
 marker, a stream cut inside a message, a negative length, metadata that is not an Arrow message, a
@@ -2875,11 +3238,12 @@ evaluated it. The proposer wraps the typed refusal in a new report as
 
 A leader that refuses a run, or leaves a gossip-discovered node outside the membership, records why
 as a typed admission refusal rather than a report: the node has published no prerequisite record the
-leader can read, or it cannot run beside a live voter whose run the leader accepted, which it names
-with the mismatch. The refusal is an outcome of membership reconciliation, logged once while it
-holds, and never fails the reconciliation. The leader publishes a refused run's `AdmissionVerdict`
-in gossip, and the joining node turns its own into the `JoinRefusal` it stops with, the mismatch
-reversed to read from its side.
+leader can read, it cannot run beside a live voter whose run the leader accepted, which it names
+with the mismatch, or the membership already has its largest size, which it names. The refusal is an
+outcome of membership reconciliation, logged once while it holds, and never fails the
+reconciliation. The leader publishes a refused run's `AdmissionVerdict` in gossip, and the joining
+node turns its own into the `JoinRefusedError` it stops with, the mismatch reversed to read from its
+side.
 
 The durable store's own failure is a `StorageFailure`: a write beyond its admitted byte budget, a
 record that does not encode, a failed database write, stored state of an unrecognized shape, a
@@ -2995,6 +3359,25 @@ the original refusal. An unconfirmed recovery, a lost fence or a transaction tha
 pause keeps the admitted command retryable under the same reference. A confirmed resume emits
 the lifecycle log `resumed orphaned ALTER pause`; an unchanged status emits no such log. Neither
 outcome adds a client notice or a second success result.
+
+### State Inspection
+
+A state read projects every failure to one of the fixed refusal reasons of
+[State Inspection](./state-inspection.md#refusals) where the response is constructed: the
+coordinator or owner logs the complete report at `debug` beside the reason it chose, and the
+command fails with that reason in its typed envelope, rendered in the requested format. A refusal
+names no branch field value. Materialized-state inspection refuses a missing scheduled payload
+schema or resolved branch metadata as `not_ready`; it never substitutes an empty sensitivity set.
+Local and remote report failures retain their complete cause chain in that `debug` record.
+
+Processor state inspection reports `not_ready` when installation or forget changes a branch catalog
+between its partition census and owner page, or when two holders identify no installed claimant. It
+returns no partial page or inflated counts. A census that exceeds the session byte budget is
+`reply_too_large`. A full memory class holds an inspection back until it has room, within the read
+deadline, and is never a refusal. A page that runs short of the share of a read that keeps a census
+is reported at `debug` as `not_ready` and never reaches the reader: the whole read runs again within
+a larger share. Unavailable owners and expired read deadlines retain their existing typed outcomes.
+These refusals contain no branch field values.
 
 ### Domain Clock Attachment
 
@@ -3209,8 +3592,8 @@ A consumer open is either `Opened` or a typed `EmitterOpenRefusal` for the domai
 schema, execution availability or capacity. A settlement is an ordinary typed outcome:
 `Confirmed`, `StaleReference`, `WrongConsumer`, `InvalidReason`, or `ConsumerEnded`. It is never
 inferred from a timeout or from reading a batch. A bounded application rejection reason is
-treated as non-sensitive display text and applies the emitter route's message error policy to
-each member. IPC encoding failures and an output row above the declared byte limit follow that
+treated as non-sensitive display text and is offered with each member to the emitter's error arms.
+IPC encoding failures and an output row above the declared byte limit follow that
 policy, without quoting the row. Owner or forwarder loss revokes the attempt; the delivery remains
 volatile, and a client must not interpret a lost ACK reply as successful processing.
 
@@ -3409,14 +3792,14 @@ cannot apply to this cluster, and a domain whose models do not form a valid conf
 transaction planner's report beneath it.
 
 `BranchKey` names the archive section, the lifecycle entry or descriptor, the entity and the domain
-of an archived branch key that is not a key of the branching its restored entity declares, with
+of an archived branch key that is not a key of the parametrization its restored entity declares, with
 `ArchivedBranchKeyError` beneath it: a key that is no typed branch key, with the runtime's
-`BranchKeyError` naming the field beneath that, a key that is unbranched where the entity runs in a
-branch or concrete where it runs unbranched, a key of none of the branches an ingestor's or
+`BranchKeyError` naming the field beneath that, a key that is unparametrized where the entity runs in a
+branch or concrete where it runs unparametrized, a key of none of the branches an ingestor's or
 reingestor's routes write, or a key that is not a key of the entity's one branch, with
 `BranchKeyShapeError` naming the missing, undeclared or mistyped field and `RuntimeValueTypeError`
-the declared and found types beneath it. `UndeclaredBranching` names an entity for which the
-restored schedule resolves no branching, with `RestoredBranchDeclarationError` beneath it.
+the declared and found types beneath it. `UndeclaredParametrization` names an entity for which the
+restored schedule resolves no parametrization, with `RestoredBranchDeclarationError` beneath it.
 Installation repeats both checks before it stages any state and keeps the same chain beneath the
 failed step.
 
@@ -3433,7 +3816,7 @@ watermark order and supported record headers before runtime installation. `Resto
 refuses a paced `RESUME` without its committed mapping. `RestoreRefusal::MaterializedState` names
 the domain and relay when preflight conversion fails; `MaterializedRestoreError` distinguishes
 invalid section lengths, identities, a record identity whose branch key is not a key of the
-relay's branching (`BranchKey`, naming the section and the identity), Arrow schema or row counts,
+relay's parametrization (`BranchKey`, naming the section and the identity), Arrow schema or row counts,
 metadata limits, admission, cancellation, framing and staging. A preflight admission refusal records no restore progress and
 can be presented again; it is reported as preparation refusal without judging the archive invalid.
 Native `MaterializedSnapshotError` checks framing, metadata bounds, unique keys,
@@ -3573,7 +3956,7 @@ the point where a value could otherwise enter a diagnostic:
 | Credentials that do not authenticate a call | The refusal alone, in the call's status |
 | A client batch's defect and the detail of a processing failure | Display text bounded to 1 KiB that quotes no payload value |
 | A failure another node executed | That node's operator description, as opaque text beside an already typed class and subject |
-| A concrete branch | The fingerprint of its key, as the next section describes |
+| A branch | The fingerprint of its key, as the next section describes |
 
 A structured message error is the same rule for a route: its message is non-sensitive, and the
 handler reads the failed input, its state snapshot and its partial output as typed fields under the
@@ -3581,9 +3964,9 @@ ordinary sensitivity rules, never as text in the error.
 
 ### Naming A Branch
 
-A branch schema may declare key fields `SENSITIVE`, so nothing that names a concrete branch in
+A branch schema may declare key fields `SENSITIVE`, so nothing that names a branch in
 text renders its key's field values. Errors, runtime events, negative acknowledgement reasons and
-logs name the execution a failure belongs to as `branch <fingerprint>` or `unbranched`; a log
+logs name the execution a failure belongs to as `branch <fingerprint>` or `unparametrized`; a log
 record carries the same text in its `scope` field. One type renders that text, and a branch key has
 no display form of its own, so a context that names a branch cannot print its key. The fingerprint
 is the lowercase hexadecimal digest of the branch's canonical key text, the identity `DESCRIBE WASM
@@ -3707,9 +4090,9 @@ failed commit, and the Rust client reads the deliveries a node wrote.
 `DurationTextError` describes only the reason, `humantime`'s own for malformed text or
 `it is longer than a duration can be`, so each owner keeps its diagnostic around it: the setting,
 the text it could not read, then that reason. An owner with a typed error of its own, such as the
-command line, an ingestor's start, the activation, entrypoint, runtime and emitter plans, the
-WebSockets signaling compiler, and the benchmark settings, also keeps the `DurationTextError`
-beneath it. The benchmark settings name the parameter and the value it could not use in
+command line, an ingestor's start, the activation, entrypoint, runtime and emitter plans, and the
+benchmark settings, also keeps the `DurationTextError` beneath it. The benchmark settings name the
+parameter and the value it could not use in
 `SettingsError::InvalidParameter`, with the parser's own error, a `ByteSizeError`, or a
 `ParameterValueError` beneath it: a value that is not a scalar or not a string, one beyond the
 template integer range, or a flush interval that would need a run longer than any benchmark can
@@ -4007,7 +4390,7 @@ refuse, and unit tests beside each owner.
 | Local storage and foreign hooks retain complete typed causes | `just test-typed-error-runtime` checks database opening and trace DNS causes. Paced-driver ledger and effect-store tests retain typed I/O and decoding causes; `paced_simulation.feature` checks a contextual clock failure and malformed-file causes rendered once on one and three nodes |
 | A parse or lex diagnostic locates its token in the submitted source, in any statement of a batch | `typed_error_qualification.feature`: the byte span and underlined text of a single statement, of a later statement of a batch, and of a rejected character |
 | A validation failure keeps its owning model and its specific cause | `typed_error_qualification.feature`: a VM compile failure names the model and the unknown function, a message-error branch mismatch names the node and route, and a rejected alteration names the model and the refused operation and changes nothing |
-| A message error keeps its concrete branch and omits sensitive input | `typed_error_qualification.feature`, with interleaved records of two branches, and `node_error_policies.feature` for the structured operation of a route filter |
+| A message error keeps its branch and omits sensitive input | `typed_error_qualification.feature`, with interleaved records of two branches, and `node_error_policies.feature` for the structured operation of a route filter |
 | A runtime event and a failed command render the whole chain | `runtime_report_chains.feature` for an ingestor cadence above its clock arithmetic, `lookup.feature` for a domain build above a lookup, its line and its codec, and `lookup_hash_map.feature` for one internal error of a whole batch |
 | A cause appears once in a rendered chain | `inferencer.feature`: the cause of an unreadable ONNX model appears exactly once in the failed command's message |
 | A branch is named by its fingerprint | `wasm_processor.feature`: the server error of a branch with a sensitive key carries the fingerprint and not the key value. The runtime's unit tests hold every branch-local context to the same rendering |
@@ -4185,10 +4568,23 @@ binding has reached its expiry. A stale admitted command cannot release a later 
 These conflicts change no identity, decision or grant. Service refusals retain their protocol
 problem kind; signature, trust and binding refusals retain the shared verifier's typed cause.
 
-When a leadership refusal interrupts the application of an admitted activation, the session
-classifies it from the typed consensus cause and recovers the command under its original reference.
-Definitive activation proposal failures retain the licensing operation context and record a cluster
-rejection.
+`LicensingOperationError::LeadershipLost` is the one class of an operation that ended because its
+node could not act as the leader: a proposal refused with `ConsensusError::LeadershipLost`, a wait
+to [catch up](consensus-storage-and-replication.md#a-leaders-catch-up) that ended with the
+leadership tenure or with the node's stop, a request to the licensing service whose tenure ended
+before its answer arrived, or a proposal that failed after the tenure the operation read its state
+in had ended. It carries what the node observed about leadership and decides nothing about the
+operation. The session answers `REFRESH LICENSE`, and an `ACTIVATE LICENSE`, `RELEASE LICENSE` or
+`ROTATE LICENSE CLUSTER KEY` that is still prepared, with a redirect; an admitted one stays pending
+and is recovered under its original reference. A leadership loss is never reported or counted as the
+cluster rejecting the service's answer, in an operator's command or in the leader's automatic
+refresh, release confirmation and resumed rotation, which log it at debug and are attempted again.
+
+Every operation reads the state it decides from after its leader caught up, so within that tenure no
+other leader's change can precede its proposal. A proposal that fails in the tenure is therefore
+definitive, retains the licensing operation context and, for an answer the cluster refused, records
+a cluster rejection. Once the tenure ended, the refusal may only mean that another leader changed
+what the operation had read.
 
 Licensing limits no base feature: it refuses no domain creation, restore or node join, so no
 membership verdict, domain record or Raft response carries a licensing quota refusal.
@@ -4257,11 +4653,14 @@ queue activation and retains the prior generation unchanged.
 
 Nervix emits licensing Warning notices for `transition_started`, `transition_acknowledged` and
 `transition_extended`. The typed notice is rendered for native clients and the console with the
-transition identity, changed condition, previous and target quota, affected usage and effective
-deadline. It explains that growth follows the target and that remediation means reducing usage,
-restoring the plan or contacting the organization administrator. Licensing does not remove
-existing work at the deadline. The current catalog declares no cluster quota, so no transition
-starts until a capability's own limit brings one.
+transition identity, the changed condition and its effective deadline. A quota's notice also names
+the previous and target quota and the affected usage, and explains that growth follows the target
+and that remediation means reducing usage, restoring the plan or contacting the organization
+administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
+its existing uses stay permitted until the deadline, that the capability is disabled from then on,
+and that remediation means restoring the plan or contacting the organization administrator.
+Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the
 activation's offline allowance. Only a signed acknowledgement or administrator extension can move

@@ -16,7 +16,7 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation, StorageClass};
+use nervix_execution::{Executor, MemoryClass, Reservation};
 pub(crate) use nervix_interconnect::{RuntimeState, RuntimeStateKind, StateSchema};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity,
@@ -93,7 +93,7 @@ impl fmt::Display for RuntimeStatePlacement {
         let branch_scope = if self.branch_key.is_some() {
             "branch-local"
         } else {
-            "unbranched"
+            "unparametrized"
         };
         write!(
             formatter,
@@ -523,6 +523,27 @@ impl StateAssignmentAuthority {
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
     ) -> StateAssignmentBinding {
+        self.rebind_publishing(roles, local_node, parallelism, |_| {})
+    }
+
+    /// Rebind, and run `publish` with the binding this issues before the barrier is released.
+    ///
+    /// An operation refused under the binding this replaces that then takes the barrier observes
+    /// what `publish` did, because the two run in one critical section. Every operation admitted
+    /// under the replaced binding has finished by the time `publish` runs, so what it did happens
+    /// before anything a holder of the new binding does. `publish` must not take the barrier.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the publication of the binding this \
+                                   rebind issues; local actions remain analyzed")
+    )]
+    pub(in crate::runtime) fn rebind_publishing(
+        &self,
+        roles: StateReplicationRoles,
+        local_node: Option<&ClusterNodeName>,
+        parallelism: usize,
+        publish: impl FnOnce(StateAssignmentBinding),
+    ) -> StateAssignmentBinding {
         let _barrier = self.barrier.lock();
         let superseded = self.current_binding();
         let binding = superseded.successor(roles.local_capability(local_node));
@@ -531,6 +552,7 @@ impl StateAssignmentAuthority {
         self.binding.store(binding.packed, Ordering::Release);
         self.admissions
             .wait_until_finished(superseded.generation(), parallelism);
+        publish(binding);
         binding
     }
 
@@ -849,8 +871,8 @@ pub(crate) enum StoredStateIssue {
     KeyUnitInvalid,
     #[error("runtime state key has no execution unit separator")]
     KeyUnitSeparator,
-    #[error("runtime state key continues after its unbranched scope")]
-    KeyAfterUnbranchedScope,
+    #[error("runtime state key continues after its unparametrized scope")]
+    KeyAfterUnparametrizedScope,
     #[error("runtime state key has an invalid branch key")]
     KeyBranchKey,
     #[error("runtime state key has an invalid branch scope")]
@@ -1167,9 +1189,9 @@ impl PersistedForcedRecoveryPreparation {
     }
 }
 
-/// The durable identity of one forced ownership recovery. Process incarnation and complete-schedule
-/// fingerprint fence the preparation that may be activated, but neither identifies whether this
-/// ownership transition already completed.
+/// The durable identity of one forced ownership recovery. Process incarnation and the fingerprint of
+/// the unit's target ownership fence the preparation that may be activated, but neither identifies
+/// whether this ownership transition already completed.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(in crate::runtime) struct ForcedRuntimeStateRecoveryIdentity {
     operation_id: String,
@@ -2108,20 +2130,16 @@ impl RuntimeStateStore {
         let writer = self.latest_snapshot_writer();
         let placement = placement.clone();
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    cancellation
-                        .check()
-                        .change_context(RuntimePersistenceError::Cancelled)?;
-                    let written = writer.write_owned_snapshot(&placement, snapshot)?;
-                    if written {
-                        writer.persist(PersistMode::Buffer)?;
-                    }
-                    Ok(written)
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)?;
+                let written = writer.write_owned_snapshot(&placement, snapshot)?;
+                if written {
+                    writer.persist(PersistMode::Buffer)?;
+                }
+                Ok(written)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)?
     }
@@ -2146,13 +2164,9 @@ impl RuntimeStateStore {
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| {
-                    writer.write_latest_snapshot(&placement, saved.revision(), saved.bytes())
-                },
-            )
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                writer.write_latest_snapshot(&placement, saved.revision(), saved.bytes())
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         self.synchronize().await
@@ -2181,11 +2195,9 @@ impl RuntimeStateStore {
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         self.executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| writer.replace_latest_snapshot(&placement, &snapshot),
-            )
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                writer.replace_latest_snapshot(&placement, &snapshot)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         self.synchronize().await
@@ -2292,11 +2304,9 @@ impl RuntimeStateStore {
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let installed = self
             .executor
-            .run_storage(
-                StorageClass::Filesystem,
-                reservation,
-                move |_charge, _cancellation| writer.install_replica_if_newer(&placement, snapshot),
-            )
+            .run_blocking(reservation, move |_charge, _cancellation| {
+                writer.install_replica_if_newer(&placement, snapshot)
+            })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
         if installed.is_some() {
@@ -2749,7 +2759,7 @@ fn stored_placement(key: &[u8]) -> Result<StoredPlacement, Report<RuntimePersist
                 .checked_add(1)
                 .verified("the branch flag read above is inside this key");
             if key.len() != scope_end {
-                return Err(StoredStateIssue::KeyAfterUnbranchedScope.decode_failure());
+                return Err(StoredStateIssue::KeyAfterUnparametrizedScope.decode_failure());
             }
             None
         }

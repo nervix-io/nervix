@@ -2,16 +2,15 @@ BEGIN;
 
 CREATE WEBSOCKETS ENDPOINT chaos_edge_stream ON chaos_edge PATH '/stream';
 
-CREATE RELAY chaos_edge_frames SCHEMA chaos_edge_record UNBRANCHED CAPACITY 1;
+CREATE RELAY chaos_edge_frames SCHEMA chaos_edge_record UNPARAMETRIZED CAPACITY 1;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_edge_frame_source
   FROM chaos_edge_stream MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s
   DECODE USING chaos_edge_json
   TO chaos_edge_frames
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE KAFKA TOPIC EMITTER chaos_edge_frame_emitter
@@ -22,7 +21,6 @@ CREATE KAFKA TOPIC EMITTER chaos_edge_frame_emitter
     ENCODE USING chaos_edge_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

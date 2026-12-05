@@ -151,7 +151,7 @@ impl Case {
                 State::Deduplicator(value) if value.descriptor.groups > 0 => Some(value),
                 _ => None,
             })
-            .assured("a stateful case has one branched keyspace");
+            .assured("a stateful case has one parametrized keyspace");
         let window = self.domains[0]
             .state
             .iter()
@@ -159,7 +159,7 @@ impl Case {
                 State::Window(value) if value.descriptor.groups > 0 => Some(value),
                 _ => None,
             })
-            .assured("a stateful case has one branched window");
+            .assured("a stateful case has one parametrized window");
         let domain = deduplicator.descriptor.domain.to_string();
         let incomplete = |missing| ArchiveReadError::IncompleteDomain {
             domain: domain.clone(),
@@ -286,7 +286,7 @@ fn missing_window_group_is_refused_when_sequence_ends_at_u64_max() {
             State::Window(value) if value.descriptor.groups > 0 => Some(&mut value.descriptor),
             _ => None,
         })
-        .assured("a stateful case has one branched window");
+        .assured("a stateful case has one parametrized window");
     let retained = u64::try_from(descriptor.rows.len()).assured("bounded rows fit");
     descriptor.first_sequence = Some(
         u64::MAX

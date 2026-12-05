@@ -35,20 +35,20 @@ Feature: START placement when the cluster changes under it
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge restart-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/restart';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -116,7 +116,7 @@ Feature: START placement when the cluster changes under it
       "tenant":"acme" | "transaction_id":"txn-2"
       """
 
-  Scenario: START looks again when the cluster changes after its move began, then moves the unit with its state
+  Scenario: START looks again when its destination changes after its move began, then moves the unit with its state
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And node-2 starts with node-tags = zone=eu
     And the production sticky scheduler is configured
@@ -143,20 +143,20 @@ Feature: START placement when the cluster changes under it
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge moving-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/moving';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -197,11 +197,15 @@ Feature: START placement when the cluster changes under it
     Then START placement on node "node-1" reaches its move boundary
     When these Plexus commands are executed on the active session
       """
-      CORDON NODE node-3;
+      CORDON NODE node-2;
       """
     And START placement on node "node-1" leaves its move boundary
     Then START placement on node "node-1" reaches its deferral boundary
-    When START placement on node "node-1" leaves its deferral boundary
+    When these Plexus commands are executed on the active session
+      """
+      UNCORDON NODE node-2;
+      """
+    And START placement on node "node-1" leaves its deferral boundary
     Then within "60s" the background Plexus execution reaches a successful outcome
     And within "10s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" owner "node-2"
     When http payload is posted to node "node-1" with host "moving-{{test_id}}.example.com" path "/moving"
@@ -253,20 +257,20 @@ Feature: START placement when the cluster changes under it
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge publication-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/publication';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -307,11 +311,15 @@ Feature: START placement when the cluster changes under it
     Then START placement on node "node-1" reaches its publication boundary
     When these Plexus commands are executed on the active session
       """
-      CORDON NODE node-3;
+      CORDON NODE node-2;
       """
     And START placement on node "node-1" leaves its publication boundary
     Then START placement on node "node-1" reaches its deferral boundary
-    When START placement on node "node-1" leaves its deferral boundary
+    When these Plexus commands are executed on the active session
+      """
+      UNCORDON NODE node-2;
+      """
+    And START placement on node "node-1" leaves its deferral boundary
     Then within "60s" the background Plexus execution reaches a successful outcome
     And within "10s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" owner "node-2"
     When http payload is posted to node "node-1" with host "publication-{{test_id}}.example.com" path "/publication"
@@ -359,20 +367,20 @@ Feature: START placement when the cluster changes under it
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge redirect-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/redirect';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT mars_dedup FOR dedup_txns REQUIRE NODES WHERE tag('zone') = 'mars';
       """
     Then within "10s" node "{{leader}}" eventually reports scheduled "deduplicator" "dedup_txns" with "waiting_for=mars_dedup"
@@ -434,20 +442,20 @@ Feature: START placement when the cluster changes under it
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge continued-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/continued';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT mars_dedup FOR dedup_txns REQUIRE NODES WHERE tag('zone') = 'mars';
       """
     Then within "10s" node "{{leader}}" eventually reports scheduled "deduplicator" "dedup_txns" with "waiting_for=mars_dedup"

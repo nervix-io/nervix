@@ -4,6 +4,7 @@
 //! - **Depends on.** The production registration and one embedded Ruby interpreter.
 //! - **Must not know.** Server internals or a copied host state machine.
 
+mod command_reports;
 mod inspection;
 mod notices;
 mod server;
@@ -19,6 +20,7 @@ fn ruby_boundary_preserves_kinds_values_views_and_interruptible_waits() {
     let ruby = unsafe { magnus::embed::init() };
     crate::register(&ruby).assured("the native binding registers in a fresh interpreter");
     inspection::check(&ruby).assured("inspection views preserve their metadata and native owners");
+    command_reports::check(&ruby).assured("both reports keep every fact in their Ruby views");
     notices::check(&ruby).assured("notices read their level, kind, text and reported error");
     let cases = [
         (FailureKind::InvalidArgument, "InvalidArgumentError"),

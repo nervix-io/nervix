@@ -68,7 +68,7 @@ struct SwapTargets<'a> {
 /// What publishing a swapped revision needs once every entity of it has been replaced.
 struct SwapPublication {
     processor_plans: HashMap<NodeUnitRef, StdArc<PublishedProcessorPlan>>,
-    message_error_plans: Arc<BoundMessageErrorRoutes>,
+    error_arms: Arc<BoundErrorArms>,
     materialized_routing_changed: bool,
 }
 
@@ -130,6 +130,7 @@ impl Runtime {
                 revision,
                 domains,
                 domain_clock_authorities,
+                &BTreeMap::new(),
                 &revision_plan,
             )
             .await;
@@ -153,6 +154,7 @@ impl Runtime {
         revision: u64,
         domains: &BTreeMap<DomainName, DomainState>,
         domain_clock_authorities: &BTreeMap<DomainName, DomainClockAuthority>,
+        mqtt_session_retirements: &BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
         let mut application = self.inner.schedule_application.lock().await;
@@ -162,6 +164,9 @@ impl Runtime {
 
         Box::pin(self.capture_stop_teardowns(domains)).await;
         self.sync_committed_domains(revision, domains, domain_clock_authorities);
+        // An MQTT instance this application starts reads what it owes its broker session from
+        // the same committed state.
+        self.sync_mqtt_session_retirements(mqtt_session_retirements);
         // A failed application records nothing, so the same revision is applied again rather than
         // being suppressed as one this node already holds.
         Box::pin(self.apply_cluster_schedule_locked(
@@ -491,7 +496,6 @@ impl Runtime {
             }
         };
         let mut relay_states_moved = false;
-        let schedule_fingerprint = revision.ownership_handoff_fingerprint;
         for entity in reassignments {
             nervix_primitives::task::consume_budget().await;
             let Some(desired_node) = Self::scheduled_node(revision, entity) else {
@@ -567,23 +571,12 @@ impl Runtime {
                     self.hold_ingestor_swap(domain, entity, Some(local_node_id))
                         .await;
                 }
-                // An instance that leaves this node while it still owes its MQTT session a
-                // retirement here has that session retired before it goes, while the swap can
-                // still fail and hold the move.
-                Box::pin(self.settle_released_mqtt_session_retirements(
-                    domain,
-                    &IngestorName::from(&entity.identifier),
-                    revision,
-                    Some(local_node_id),
-                ))
-                .await?;
             }
 
             self.activate_prepared_forced_ownership_recovery_state(
-                domain,
+                revision,
                 desired_node,
                 local_node_id,
-                schedule_fingerprint,
                 true,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateForcedRecoveryState {
@@ -591,10 +584,9 @@ impl Runtime {
             })
             .change_context_lazy(build)?;
             self.activate_prepared_ownership_handoff_state(
-                domain,
+                revision,
                 desired_node,
                 local_node_id,
-                schedule_fingerprint,
                 true,
             )
             .change_context_lazy(|| ExecutionBuildError::ActivateHandoffState {
@@ -680,30 +672,16 @@ impl Runtime {
             } else {
                 None
             };
-            if let Some(relay) = materialized_relay.as_ref()
-                && let Some(PlacedNodeState::MaterializedRelay(schema)) = &state
-            {
-                for unit in desired_node.units.keys() {
-                    let state_placement = self
-                        .state_placement_for_unit(
-                            domain,
-                            RuntimeStateKind::MaterializedRelay,
-                            ModelKind::Relay,
-                            relay,
-                            *unit,
-                            None,
-                        )
-                        .change_context_lazy(|| ExecutionBuildError::PlaceState {
-                            node: entity.clone(),
-                        })
-                        .change_context_lazy(build)?;
-                    self.prepare_materialized_stream_restore(&state_placement, schema)
-                        .await
-                        .change_context_lazy(|| ExecutionBuildError::PrepareMaterializedRestore {
-                            relay: relay.clone(),
-                        })
-                        .change_context_lazy(build)?;
-                }
+            if let Some(PlacedNodeState::MaterializedRelay(schema)) = &state {
+                self.prepare_relay_restores(
+                    domain,
+                    desired_node,
+                    local_node_id,
+                    schema,
+                    Some(&changed_units),
+                )
+                .await
+                .change_context_lazy(build)?;
             }
             for unit in desired_local_units.difference(&previous_local_units) {
                 let (Some(relay), Some(previous_owner)) =
@@ -804,6 +782,14 @@ impl Runtime {
                         .change_context(build()));
                 }
             }
+            // The placement binds the domain offsets of every changed unit to its desired roles,
+            // and the binding hands a unit that keeps running here the originator it issues. A
+            // restore binds them back, however many of the units the build reaches.
+            if matches!(state, Some(PlacedNodeState::KafkaDomainOffsets))
+                && !previous_local_units.is_disjoint(&desired_local_units)
+            {
+                journal.step(step).placement().record_kept_offsets_rebound();
+            }
             let placement = self
                 .build_scheduled_node_placement(
                     domain,
@@ -814,6 +800,9 @@ impl Runtime {
                     Some(&changed_units),
                 )
                 .change_context_lazy(build)?;
+            #[cfg(feature = "testing")]
+            self.hold_rebound_entity(domain, entity, local_node_id)
+                .await;
             // The placement's tasks join the execution at once, so whatever fails below leaves
             // them where a restore finds them.
             if let Some(mut execution) = self.inner.executions.get_mut(domain) {
@@ -822,15 +811,6 @@ impl Runtime {
                         .placement_tasks
                         .insert(NodeUnitRef::new(entity.clone(), unit), tasks);
                     journal.step(step).placement().record_installed(unit);
-                }
-            }
-            // A node that keeps executing here keeps its task, while its placement has just
-            // rebound the replicated state it owns to a new assignment generation. A Kafka ingestor
-            // kept this way commits through the originator that generation issued.
-            for (unit, originator) in placement.kafka_offset_states {
-                if previous_local_units.contains(&unit) && desired_local_units.contains(&unit) {
-                    self.reissue_kafka_offset_originator(domain, entity, unit, originator);
-                    journal.step(step).placement().record_reissued_kafka(unit);
                 }
             }
 
@@ -1134,7 +1114,7 @@ impl Runtime {
         .await;
         let SwapPublication {
             processor_plans,
-            message_error_plans,
+            error_arms,
             materialized_routing_changed,
         } = match replaced {
             Ok(publication) => publication,
@@ -1144,15 +1124,7 @@ impl Runtime {
         };
         // Nothing of the swap can fail any more, so the inputs it replaced give up what they kept
         // at their brokers, before the revision publishes and its ingestors start.
-        Box::pin(self.retire_swapped_ingestor_inputs(
-            domain,
-            installed.as_deref(),
-            &revision,
-            entities,
-            local_node_id,
-            &mut retiring_ingestors,
-        ))
-        .await;
+        Box::pin(self.retire_swapped_ingestor_inputs(entities, &mut retiring_ingestors)).await;
         let mut routing_published = false;
         if let Some(mut execution) = self.inner.executions.get_mut(domain) {
             if let Some(local_node_id) = local_node_id {
@@ -1177,7 +1149,7 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
-            execution.routing.message_error_plans = message_error_plans;
+            execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);
             execution.routing.publish();
@@ -1357,7 +1329,7 @@ impl Runtime {
         let processor_plans = self
             .bind_installed_processor_plans(domain, revision)
             .await?;
-        let message_error_plans = {
+        let error_arms = {
             let Some(execution) = self.inner.executions.get(domain) else {
                 return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
                     step: ExecutionStep::MessageErrorBinding,
@@ -1365,11 +1337,12 @@ impl Runtime {
                 .change_context(build()));
             };
             Arc::new(
-                BoundMessageErrorRoutes::bind(
+                BoundErrorArms::bind(
                     revision.message_errors.clone(),
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
@@ -1385,7 +1358,7 @@ impl Runtime {
         self.complete_deferred_swap_work(domain, &registrations, deferred, journal)?;
         Ok(SwapPublication {
             processor_plans,
-            message_error_plans,
+            error_arms,
             materialized_routing_changed,
         })
     }
@@ -1470,12 +1443,13 @@ impl Runtime {
         self.apply_dynamic_model_updates(domain, &revision, updates)
             .await?;
         if let Some(mut execution) = self.inner.executions.get_mut(domain) {
-            let message_error_plans = Arc::new(
-                BoundMessageErrorRoutes::bind(
+            let error_arms = Arc::new(
+                BoundErrorArms::bind(
                     revision.message_errors.clone(),
                     MessageErrorRouteBindingContext {
                         immediate_minimum: self.data_plane_settings().immediate_flush_minimum(),
                         vm_settings: self.inner.vm_settings,
+                        counters: &execution.routing.message_errors,
                         relay_services: &execution.relay_services,
                         materialized_stream_specs: &execution.materialized_stream_specs,
                         lookups: &execution.lookups,
@@ -1492,7 +1466,7 @@ impl Runtime {
                 super::relay_repartition::relay_transitions(&revision);
             self.observe_partition_epochs(domain, &revision);
             execution.revision = revision;
-            execution.routing.message_error_plans = message_error_plans;
+            execution.routing.error_arms = error_arms;
             execution.routing.processor_plans = processor_plans;
             execution.routing.activate(self, domain);
             execution.routing.publish();
@@ -1576,18 +1550,17 @@ impl Runtime {
                         kind: ModelKind::Emitter,
                         identifier: ModelName::from(emitter),
                     };
-                    let mut instance_commands = Vec::new();
+                    let mut instance_policies = Vec::new();
                     if let Some(execution) = self.inner.executions.get(domain) {
                         for (owner, task) in &execution.emitter_tasks {
                             if owner.node == entity {
-                                instance_commands.push(task.commands.clone());
+                                instance_policies.push(task.flush_policy.clone());
                             }
                         }
                     }
-                    for commands in instance_commands {
+                    for flush_policy in instance_policies {
                         nervix_primitives::task::consume_budget().await;
-                        ScheduledEmitterTask::reconfigure_via(&commands, policy.clone())
-                            .await
+                        ScheduledEmitterTask::publish_flush_policy(&flush_policy, policy.clone())
                             .change_context_lazy(|| ExecutionBuildError::ReconfigureEmitterFlush {
                                 emitter: emitter.clone(),
                             })
@@ -1595,6 +1568,49 @@ impl Runtime {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Prepares the state each of the `selected_units` of a materialized relay starts from, or of
+    /// every unit, one unit after another. A prepared unit keeps no memory it was opened in, so a
+    /// relay starts however much its units need together, as long as each fits alone.
+    ///
+    /// Only a unit this node places is prepared. A node may still store the rows of a unit that moved
+    /// away from it, and nothing here starts from them.
+    pub(super) async fn prepare_relay_restores(
+        &self,
+        domain: &DomainName,
+        node: &ExecutionNode,
+        local_node_id: &ClusterNodeName,
+        schema: &StdArc<arrow_schema::Schema>,
+        selected_units: Option<&BTreeSet<Unit>>,
+    ) -> error_stack::Result<(), ExecutionBuildError> {
+        let relay = RelayName::from(&node.identifier);
+        for unit in node.units.keys() {
+            nervix_primitives::task::consume_budget().await;
+            if selected_units.is_some_and(|selected| !selected.contains(unit))
+                || !node.unit_is_placed_on(*unit, local_node_id)
+            {
+                continue;
+            }
+            let placement = self
+                .state_placement_for_unit(
+                    domain,
+                    RuntimeStateKind::MaterializedRelay,
+                    ModelKind::Relay,
+                    &relay,
+                    *unit,
+                    None,
+                )
+                .change_context_lazy(|| ExecutionBuildError::PlaceState {
+                    node: node.identity(),
+                })?;
+            self.prepare_materialized_stream_restore(&placement, schema)
+                .await
+                .change_context_lazy(|| ExecutionBuildError::PrepareMaterializedRestore {
+                    relay: relay.clone(),
+                })?;
         }
         Ok(())
     }
@@ -1617,10 +1633,10 @@ impl Runtime {
             if selected_units.is_some_and(|selected| !selected.contains(unit)) {
                 continue;
             }
-            let executes_locally = node.unit_executes_on(*unit, local_node_id);
-            if !executes_locally && !scheduled.assigned_nodes.contains(local_node_id) {
+            if !node.unit_is_placed_on(*unit, local_node_id) {
                 continue;
             }
+            let executes_locally = node.unit_executes_on(*unit, local_node_id);
             let replica_nodes = scheduled
                 .replica_nodes()
                 .into_iter()
@@ -1725,7 +1741,7 @@ impl Runtime {
                     .cloned()
                     .collect::<Vec<_>>();
                 let required_acks = replica_nodes.len();
-                let mut assignment = self
+                let assignment = self
                     .replicated_kafka_offset_state(
                         RuntimeStatePlacement {
                             domain: domain.clone(),
@@ -1754,14 +1770,15 @@ impl Runtime {
                         .push(writer);
                 }
                 if executes_locally {
-                    let originator = assignment.originator.take().ok_or_else(|| {
-                        Report::new(ExecutionBuildError::KafkaOffsetAuthority {
+                    // A unit that runs here already took the originator from the binding itself,
+                    // and one that starts later takes the binding in force then.
+                    if assignment.originator.is_none() {
+                        return Err(Report::new(ExecutionBuildError::KafkaOffsetAuthority {
                             ingestor: IngestorName::from(&node.identifier),
-                        })
-                    })?;
-                    placement.kafka_offset_states.insert(*unit, originator);
+                        }));
+                    }
                 } else {
-                    let installer = assignment.installer.take().ok_or_else(|| {
+                    let installer = assignment.installer.ok_or_else(|| {
                         Report::new(ExecutionBuildError::KafkaOffsetInstaller {
                             ingestor: IngestorName::from(&node.identifier),
                         })

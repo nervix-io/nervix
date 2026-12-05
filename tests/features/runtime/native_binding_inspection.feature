@@ -9,22 +9,22 @@ Feature: Typed state inspection through the native host libraries
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA inspection_row ( value I64 );
-      CREATE RELAY events SCHEMA inspection_row UNBRANCHED
+      CREATE RELAY events SCHEMA inspection_row UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY plain SCHEMA inspection_row UNBRANCHED;
+      CREATE RELAY plain SCHEMA inspection_row UNPARAMETRIZED;
       CREATE SCHEMA inspected ( tenant STRING SENSITIVE, secret STRING SENSITIVE, sequence I64 );
       CREATE WIRE JSON SCHEMA inspected_wire MODE STRICT ( tenant string, secret string, sequence integer );
       CREATE WIRE JSON CODEC inspected_codec FROM WIRE SCHEMA inspected_wire TO SCHEMA inspected;
       CREATE SCHEMA inspected_key ( tenant STRING SENSITIVE );
       CREATE PARAMETRIZER by_tenant SCHEMA inspected_key TTL 5m;
-      CREATE RELAY populated SCHEMA inspected BRANCHED BY by_tenant
+      CREATE RELAY populated SCHEMA inspected PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST inspection_edge native-inspection-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT inspection_ingress ON inspection_edge PATH '/rows';
       CREATE HTTP ENDPOINT INGESTOR inspected_in FROM inspection_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING inspected_codec
-        TO populated INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO populated INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION inspection_evidence TO populated;
       START;
       """
@@ -45,10 +45,33 @@ Feature: Typed state inspection through the native host libraries
     Then within "180s" the client probe reports
       """
       INSPECTION nodes names=node-1
-      INSPECTION license rows=2
+      INSPECTION license rows=3
+      INSPECTION license summary mode STRING required public
+      INSPECTION license summary transitions_active U64 required public
+      INSPECTION license summary policy STRING required public
+      INSPECTION license summary cluster_uid STRING required public
+      INSPECTION license summary cluster_key STRING required public
+      INSPECTION license summary cluster_key_generation U64 required public
+      INSPECTION license summary licensing_time DATETIME required public
+      INSPECTION license summary processing STRING required public
+      INSPECTION license summary conditions_not_understood U64 required public
+      INSPECTION license capabilities condition STRING required public
+      INSPECTION license capabilities state STRING required public
+      INSPECTION license capabilities permitted_until DATETIME nullable public
+      INSPECTION license transitions transition_id STRING required public
+      INSPECTION license transitions condition STRING required public
+      INSPECTION license transitions started_at DATETIME required public
+      INSPECTION license transitions deadline DATETIME required public
+      INSPECTION license transitions effective_until DATETIME required public
+      INSPECTION license transitions previous_kind STRING required public
+      INSPECTION license transitions previous_value U64 nullable public
+      INSPECTION license transitions target_kind STRING required public
+      INSPECTION license transitions target_value U64 nullable public
+      INSPECTION license transitions usage_at_start U64 nullable public
+      INSPECTION license transitions acknowledged BOOL required public
       INSPECTION page rows=0
       INSPECTION refused not_materialized
-      INSPECTION branched rows=2 pages=2
+      INSPECTION parametrized rows=2 pages=2
       INSPECTION retained
       PASS
       """

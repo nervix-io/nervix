@@ -82,7 +82,7 @@ fn a_reingestor_on_another_node_consumes_the_relays_this_node_owns() {
         from: nervix_models::ProcessorInputs::single(named("incoming")),
         output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(named("outgoing")))
             .with_flush_policy(FlushPolicy::Immediate)
-            .with_branch(nervix_models::OutputBranch::Unbranched),
+            .with_parametrization(nervix_models::RouteParametrization::Unparametrized),
         mode: AckMode::Detached,
         materialized_state: Vec::new(),
         filter_where: None,
@@ -93,18 +93,16 @@ fn a_reingestor_on_another_node_consumes_the_relays_this_node_owns() {
     );
     let owner = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
     let executor = ClusterNodeName::parse("node-2").assured("the fixture node name is valid");
-    let mut nodes = plans.nodes.into_values().collect::<Vec<_>>();
-    for node in &mut nodes {
-        let placement = if node.kind() == ModelKind::Reingestor {
+    let mut scheduled = plans.scheduled;
+    for (node, placement) in scheduled.placement.nodes_mut() {
+        let runs_on = if node.kind == ModelKind::Reingestor {
             &executor
         } else {
             &owner
         };
-        node.single_unit_mut().primary_node = Some(placement.clone());
-        node.single_unit_mut().assigned_nodes = vec![placement.clone()];
+        placement.place_every_unit(Some(runs_on.clone()), vec![runs_on.clone()]);
     }
-    let schedule = DomainSchedule::new(domain.clone(), nodes, Vec::new());
-    let revision = ExecutionRevision::from_schedule(&schedule)
+    let revision = ExecutionRevision::from_scheduled(&scheduled)
         .assured("the fixture schedule resolves its complete execution plans");
 
     let owned = Runtime::remote_runtime_consumers_for_revision(&revision, &owner);

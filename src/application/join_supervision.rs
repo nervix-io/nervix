@@ -28,12 +28,13 @@ use nervix_models::{
     AdmissionVerdict, ClusterNodeIdentity, ClusterNodeName, SettingDefinition as _,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken},
+    sync::{Arc, CancellationToken, watch},
     time::sleep,
 };
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
+use super::shutdown::{ShutdownCoordinator, ShutdownRequestOutcome};
 use crate::cluster::{ClockSkew, ClockSkewTolerance, ClusterHandle};
 
 /// Why a joining node stops instead of joining the cluster.
@@ -42,6 +43,12 @@ pub enum JoinRefusedError {
     /// This node and a member of the cluster cannot run together.
     #[error("{0}")]
     Prerequisite(JoinRefusal),
+    /// The cluster already has its largest membership, so it has no place for this node.
+    #[error("the cluster already has its largest membership of {limit} members")]
+    MembershipFull {
+        /// The most members a cluster has.
+        limit: usize,
+    },
     /// The physical clock of a peer this node completed a handshake with is too far from its own.
     #[error(
         "the physical clock of node '{peer}' is beyond this node's {name} of {tolerance:?}: {skew}",
@@ -143,10 +150,10 @@ impl JoinJudge {
 
     /// What to do after seeing `view`. A newcomer's join ends once it is admitted, or once a live
     /// member it cannot run beside refuses it. Any joining node's join ends once the leader has
-    /// refused its run, naming the voter it cannot run beside, and a recovered member's once the
-    /// leader has accepted its run and a peer's clock has answered within the tolerance. Otherwise
-    /// every peer whose clock has not answered within the tolerance is probed, the one this node
-    /// joined through first.
+    /// refused its run, naming the voter it cannot run beside or the largest membership it would
+    /// exceed, and a recovered member's once the leader has accepted its run and a peer's clock has
+    /// answered within the tolerance. Otherwise every peer whose clock has not answered within the
+    /// tolerance is probed, the one this node joined through first.
     fn step(&self, view: JoinView) -> JoinStep {
         if self.standing == JoinStanding::Newcomer {
             if view.admitted {
@@ -168,6 +175,11 @@ impl JoinJudge {
                 return JoinStep::Ended(JoinOutcome::Refused(JoinRefusedError::Prerequisite(
                     refusal,
                 )));
+            }
+            Some(AdmissionVerdict::MembershipFull { limit }) => {
+                return JoinStep::Ended(JoinOutcome::Refused(JoinRefusedError::MembershipFull {
+                    limit,
+                }));
             }
             Some(AdmissionVerdict::Accepted)
                 if self.standing == JoinStanding::RecoveredMember && !self.within.is_empty() =>
@@ -239,6 +251,27 @@ pub(in crate::application) struct JoinSupervision {
 }
 
 impl JoinSupervision {
+    /// Follows this run's join, and stops the node when the join is refused. The refusal is sent to
+    /// `refusals` first, so the node's exit reports it.
+    pub(in crate::application) async fn supervise(
+        self,
+        stopping: CancellationToken,
+        coordinator: ShutdownCoordinator,
+        refusals: watch::Sender<Option<JoinRefusedError>>,
+    ) {
+        let JoinOutcome::Refused(refusal) = self.run(stopping).await else {
+            return;
+        };
+        error!(refusal = %refusal, "this node was refused at join and stops");
+        refusals.send_replace(Some(refusal));
+        match coordinator.request_stop() {
+            ShutdownRequestOutcome::Accepted(_) => {}
+            ShutdownRequestOutcome::AlreadyRequested(_) => {
+                debug!("the node was already stopping when its join was refused");
+            }
+        }
+    }
+
     /// Follows this run's join until it ends with the node in the cluster, refused, or stopping.
     /// A peer that does not answer its clock probe is probed again in the next round, a gossip
     /// interval later or sooner when the topology or the live nodes change. A change of the

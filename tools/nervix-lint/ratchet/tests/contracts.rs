@@ -291,6 +291,29 @@ fn report_fields_are_diagnosed_at_the_whole_authored_value() {
 }
 
 #[test]
+fn connector_implementations_are_refused_in_decisions() {
+    Case::new("architecture_connector").allowed();
+    Case::new("architecture_connector_allowed").allowed();
+    let case = Case::new("architecture_connector_use");
+    case.refused("nervix::connector_dependency");
+    case.refused("nervix::invalid_contract");
+    case.refused("expectation is unfulfilled");
+    case.refused("covers 2 distinct operations");
+    let snippets = case.snippets("nervix::connector_dependency");
+    for expected in [
+        "callee::Plan as Resolved",
+        "callee::plan()",
+        "pub Resolved",
+        "extern crate callee as named_connector",
+    ] {
+        assert!(
+            snippets.iter().any(|snippet| snippet.contains(expected)),
+            "missing diagnostic for {expected}: {snippets:?}",
+        );
+    }
+}
+
+#[test]
 fn foreign_items_take_the_contract_of_their_actual_owning_module() {
     let case = Case::new("architecture_foreign_use");
     case.refused("nervix::parser_dependency");

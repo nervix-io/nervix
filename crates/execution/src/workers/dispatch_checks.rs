@@ -21,7 +21,7 @@ use crate::{CpuClass, Executor, MemoryClass};
 
 #[nervix_primitives::test]
 async fn an_interrupted_worker_closes_its_waiting_jobs_and_returns_the_class() {
-    let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Control), NonZeroUsize::MIN);
+    let pool = test_pool(CpuClass::Control, NonZeroUsize::MIN);
     let executor = Executor::default();
     let mut held = HeldWorker::new(&pool);
     let charge = executor
@@ -87,7 +87,7 @@ async fn an_interrupted_worker_closes_its_waiting_jobs_and_returns_the_class() {
 
 #[nervix_primitives::test]
 async fn a_panicking_job_reports_its_own_failure_and_the_worker_drains_its_successor() {
-    let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Control), NonZeroUsize::MIN);
+    let pool = test_pool(CpuClass::Control, NonZeroUsize::MIN);
     let executor = Executor::default();
     let held = HeldWorker::new(&pool);
     let charge = executor
@@ -138,7 +138,7 @@ async fn a_panicking_job_reports_its_own_failure_and_the_worker_drains_its_succe
 /// carrying job, whose state comes home with its outcome.
 #[nervix_primitives::test]
 async fn a_panicking_carrying_job_takes_its_state_and_the_worker_drains_its_successor() {
-    let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Control), NonZeroUsize::MIN);
+    let pool = test_pool(CpuClass::Control, NonZeroUsize::MIN);
     let executor = Executor::default();
     let held = HeldWorker::new(&pool);
     let mut panicking_home: Option<Vec<u8>> = None;
@@ -210,7 +210,7 @@ async fn a_panicking_carrying_job_takes_its_state_and_the_worker_drains_its_succ
 
 #[nervix_primitives::test]
 async fn a_single_worker_drains_its_backlog_without_polling_submitters_again() {
-    let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Control), NonZeroUsize::MIN);
+    let pool = test_pool(CpuClass::Control, NonZeroUsize::MIN);
     let executor = Executor::default();
     let (release, released) = nervix_primitives::sync::oneshot::channel();
     let mut gate = Some(released);

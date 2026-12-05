@@ -16,14 +16,14 @@ Feature: Postgres connection pool keys
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge pool-lifetime-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}&application_name=nervix_lifetime_{{test_id}}',
         '<key>' = '1000'
@@ -37,7 +37,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then Postgres eventually replaces the connection of application "nervix_lifetime_{{test_id}}" at least "1s" after it started
@@ -72,14 +72,14 @@ Feature: Postgres connection pool keys
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge pool-tested-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}&application_name=nervix_tested_{{test_id}}'<tested>
       };
@@ -92,7 +92,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "pool-tested-{{test_id}}.example.com" path "/notifications"
@@ -135,14 +135,14 @@ Feature: Postgres connection pool keys
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge pool-untested-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}&application_name=nervix_untested_{{test_id}}',
         'pool_test_before_acquire' = 'false'
@@ -156,7 +156,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "pool-untested-{{test_id}}.example.com" path "/notifications"
@@ -202,14 +202,14 @@ Feature: Postgres connection pool keys
       CREATE SCHEMA notification ( user_id I64, action STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer, action string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge pool-deadline-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}',
         'pool_acquire_timeout_ms' = '1000'
@@ -223,7 +223,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER writer_two FROM notifications
         TO db TABLE 'pool_deadline_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
@@ -233,7 +233,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "pool-deadline-{{test_id}}.example.com" path "/notifications"

@@ -16,9 +16,10 @@ use super::{
     samples::{row_schema, rows_frame, subscription},
 };
 use crate::{
-    CellView, CellWriter, CellsView, EmptyBranchKey, RowBranch, RowConformanceError, RowLocation,
-    RowSchema, ServerEvent, ServerMessage, SessionLimitSettings, SessionLimits, SubscriptionRows,
-    SubscriptionRowsEncoder, WireDecodeError, WireEncodeError, row::CELL_TABLES_BYTES, wire,
+    CellView, CellWriter, CellsView, EmptyBranchKey, RowConformanceError, RowLocation,
+    RowParametrization, RowSchema, ServerEvent, ServerMessage, SessionLimitSettings, SessionLimits,
+    SubscriptionRows, SubscriptionRowsEncoder, WireDecodeError, WireEncodeError,
+    row::CELL_TABLES_BYTES, wire,
 };
 
 fn decode_rows(bytes: Bytes) -> SubscriptionRows {
@@ -43,7 +44,9 @@ fn a_batch_round_trips_every_cell_kind_at_its_bounds() {
     assert_eq!(batch.len(), 2);
     assert!(!batch.is_empty());
 
-    let key = batch.branch_key().assured("the sample batch is branched");
+    let key = batch
+        .branch_key()
+        .assured("the sample batch is parametrized");
     assert_eq!(
         cells(key),
         [CellView::String("acme"), CellView::Null, CellView::Redacted]
@@ -156,7 +159,7 @@ fn row_views_borrow_from_the_frame() {
     assert!((start..start + frame.len()).contains(&text.as_ptr().addr()));
 }
 
-fn unbranched_schema(fields: Vec<SchemaField>) -> RowSchema {
+fn unparametrized_schema(fields: Vec<SchemaField>) -> RowSchema {
     RowSchema {
         fields,
         branch: None,
@@ -174,8 +177,8 @@ fn field(raw: &str, ty: ParseAsType) -> SchemaField {
 
 type WriteCells = fn(&mut CellWriter<'_, 'static>) -> Result<(), Report<WireEncodeError>>;
 
-fn unbranched_rows(rows: &[WriteCells]) -> SubscriptionRows {
-    let mut batch = SubscriptionRowsEncoder::unbranched(subscription(), &limits())
+fn unparametrized_rows(rows: &[WriteCells]) -> SubscriptionRows {
+    let mut batch = SubscriptionRowsEncoder::unparametrized(subscription(), &limits())
         .assured("a subscription handle fits the limits");
     for row in rows {
         batch.push_row(row).assured("the test row fits the limits");
@@ -192,11 +195,11 @@ fn conformance_error(rows: &SubscriptionRows, schema: &RowSchema) -> RowConforma
 
 #[test]
 fn bytes_cells_round_trip_as_borrowed_binary_values() {
-    let rows = unbranched_rows(&[
+    let rows = unparametrized_rows(&[
         |cells| cells.push_bytes(&[0, 255]),
         |cells| cells.push_bytes(&[]),
     ]);
-    let schema = unbranched_schema(vec![field("raw", ParseAsType::Bytes)]);
+    let schema = unparametrized_schema(vec![field("raw", ParseAsType::Bytes)]);
     rows.batch()
         .conform(&schema)
         .assured("the binary cells match their schema");
@@ -214,31 +217,32 @@ fn bytes_cells_round_trip_as_borrowed_binary_values() {
 
 #[test]
 fn branch_identity_must_match_the_schema() {
-    let rows = unbranched_rows(&[|cells| {
+    let rows = unparametrized_rows(&[|cells| {
         cells.push_u8(1)?;
         Ok(())
     }]);
     assert_eq!(rows.batch().branch_key(), None);
-    let unbranched = unbranched_schema(vec![field("id", ParseAsType::U8)]);
+    let unparametrized = unparametrized_schema(vec![field("id", ParseAsType::U8)]);
     rows.batch()
-        .conform(&unbranched)
-        .assured("an unbranched batch follows an unbranched schema");
+        .conform(&unparametrized)
+        .assured("an unparametrized batch follows an unparametrized schema");
 
-    let branched = RowSchema {
+    let parametrized = RowSchema {
         branch: Some(
-            RowBranch::new(name("tenants"), vec![field("tenant", ParseAsType::String)])
+            RowParametrization::new(name("tenants"), vec![field("tenant", ParseAsType::String)])
                 .assured("a branch with a key field"),
         ),
-        ..unbranched.clone()
+        ..unparametrized.clone()
     };
     assert_eq!(
-        conformance_error(&rows, &branched),
+        conformance_error(&rows, &parametrized),
         RowConformanceError::MissingBranchKey
     );
 
-    let mut keyed =
-        SubscriptionRowsEncoder::branched(subscription(), &limits(), |key| key.push_string("acme"))
-            .assured("a one-field key fits the limits");
+    let mut keyed = SubscriptionRowsEncoder::parametrized(subscription(), &limits(), |key| {
+        key.push_string("acme")
+    })
+    .assured("a one-field key fits the limits");
     keyed
         .push_row(|cells| {
             cells.push_u8(1)?;
@@ -248,16 +252,16 @@ fn branch_identity_must_match_the_schema() {
     let keyed = decode_rows(keyed.finish().assured("the batch fits").into_bytes());
     keyed
         .batch()
-        .conform(&branched)
-        .assured("a keyed batch follows a branched schema");
+        .conform(&parametrized)
+        .assured("a keyed batch follows a parametrized schema");
     assert_eq!(
-        conformance_error(&keyed, &unbranched),
+        conformance_error(&keyed, &unparametrized),
         RowConformanceError::UnexpectedBranchKey
     );
 
     let redacted_key = RowSchema {
         branch: Some(
-            RowBranch::new(
+            RowParametrization::new(
                 name("tenants"),
                 vec![SchemaField {
                     sensitive: true,
@@ -266,7 +270,7 @@ fn branch_identity_must_match_the_schema() {
             )
             .assured("a branch with a key field"),
         ),
-        ..unbranched
+        ..unparametrized
     };
     assert_eq!(
         conformance_error(&keyed, &redacted_key),
@@ -280,11 +284,11 @@ fn branch_identity_must_match_the_schema() {
 #[test]
 fn cells_must_follow_their_fields() {
     let id: FieldName = name("id");
-    let rows = unbranched_rows(&[|cells| {
+    let rows = unparametrized_rows(&[|cells| {
         cells.push_i8(1)?;
         Ok(())
     }]);
-    let schema = unbranched_schema(vec![field("id", ParseAsType::U8)]);
+    let schema = unparametrized_schema(vec![field("id", ParseAsType::U8)]);
     assert_eq!(
         conformance_error(&rows, &schema),
         RowConformanceError::TypeMismatch {
@@ -295,7 +299,7 @@ fn cells_must_follow_their_fields() {
         }
     );
 
-    let rows = unbranched_rows(&[
+    let rows = unparametrized_rows(&[
         |cells| {
             cells.push_u8(1)?;
             Ok(())
@@ -311,7 +315,7 @@ fn cells_must_follow_their_fields() {
         }
     );
 
-    let rows = unbranched_rows(&[|cells| {
+    let rows = unparametrized_rows(&[|cells| {
         cells.push_null()?;
         Ok(())
     }]);
@@ -322,7 +326,7 @@ fn cells_must_follow_their_fields() {
             field: id.clone(),
         }
     );
-    let nullable = unbranched_schema(vec![SchemaField {
+    let nullable = unparametrized_schema(vec![SchemaField {
         optional: true,
         ..field("id", ParseAsType::U8)
     }]);
@@ -330,7 +334,7 @@ fn cells_must_follow_their_fields() {
         .conform(&nullable)
         .assured("a null follows a nullable field");
 
-    let rows = unbranched_rows(&[|cells| {
+    let rows = unparametrized_rows(&[|cells| {
         cells.push_redacted()?;
         Ok(())
     }]);
@@ -342,7 +346,7 @@ fn cells_must_follow_their_fields() {
         }
     );
 
-    let sensitive_nullable = unbranched_schema(vec![SchemaField {
+    let sensitive_nullable = unparametrized_schema(vec![SchemaField {
         optional: true,
         sensitive: true,
         ..field("id", ParseAsType::U8)
@@ -361,7 +365,7 @@ fn cells_must_follow_their_fields() {
         },
     ];
     for write in revealing {
-        let rows = unbranched_rows(&[write]);
+        let rows = unparametrized_rows(&[write]);
         assert_eq!(
             conformance_error(&rows, &sensitive_nullable),
             RowConformanceError::SensitiveFieldNotRedacted {
@@ -375,14 +379,14 @@ fn cells_must_follow_their_fields() {
 
 #[test]
 fn lists_must_follow_their_element_type_and_length() {
-    let triple = unbranched_schema(vec![field(
+    let triple = unparametrized_schema(vec![field(
         "triple",
         ParseAsType::Array {
             element: Box::new(ParseAsType::I32),
             len: NonZeroU32::new(3).assured("a non-zero length"),
         },
     )]);
-    let rows = unbranched_rows(&[|cells| {
+    let rows = unparametrized_rows(&[|cells| {
         cells.push_list(|elements| {
             elements.push_i32(1)?;
             elements.push_i32(2)?;
@@ -399,7 +403,7 @@ fn lists_must_follow_their_element_type_and_length() {
         }
     );
 
-    let rows = unbranched_rows(&[|cells| {
+    let rows = unparametrized_rows(&[|cells| {
         cells.push_list(|elements| {
             elements.push_i32(1)?;
             elements.push_null()?;
@@ -417,11 +421,11 @@ fn lists_must_follow_their_element_type_and_length() {
         }
     );
 
-    let rows = unbranched_rows(&[|cells| {
+    let rows = unparametrized_rows(&[|cells| {
         cells.push_i32(1)?;
         Ok(())
     }]);
-    let list = unbranched_schema(vec![field(
+    let list = unparametrized_schema(vec![field(
         "values",
         ParseAsType::Vec {
             element: Box::new(ParseAsType::I32),
@@ -435,7 +439,7 @@ fn lists_must_follow_their_element_type_and_length() {
 
 #[test]
 fn an_empty_batch_is_refused() {
-    let batch = SubscriptionRowsEncoder::unbranched(subscription(), &limits())
+    let batch = SubscriptionRowsEncoder::unparametrized(subscription(), &limits())
         .assured("a subscription handle fits the limits");
     let error = batch.finish().expect_err("a batch needs a row");
     assert_eq!(
@@ -597,7 +601,7 @@ fn rows_and_cells_are_held_to_the_collection_limit() {
         collection_entries: size(3),
         ..settings()
     });
-    let mut batch = SubscriptionRowsEncoder::unbranched(subscription(), &limited)
+    let mut batch = SubscriptionRowsEncoder::unparametrized(subscription(), &limited)
         .assured("a subscription handle fits the limits");
     for _ in 0..3 {
         batch
@@ -628,7 +632,7 @@ fn rows_and_cells_are_held_to_the_collection_limit() {
     );
     assert_eq!(exact.batch().len(), 3);
 
-    let mut wide = SubscriptionRowsEncoder::unbranched(subscription(), &limited)
+    let mut wide = SubscriptionRowsEncoder::unparametrized(subscription(), &limited)
         .assured("a subscription handle fits the limits");
     let error = wide
         .push_row(|cells| {
@@ -647,7 +651,7 @@ fn rows_and_cells_are_held_to_the_collection_limit() {
         }
     );
 
-    let mut many = SubscriptionRowsEncoder::unbranched(subscription(), &limits())
+    let mut many = SubscriptionRowsEncoder::unparametrized(subscription(), &limits())
         .assured("a subscription handle fits the limits");
     for _ in 0..4 {
         many.push_row(|cells| {
@@ -685,7 +689,7 @@ fn fill_and_finish(
     limits: &SessionLimits,
     mut write_row: impl FnMut(&mut CellWriter<'_, 'static>) -> Result<(), Report<WireEncodeError>>,
 ) -> Report<WireEncodeError> {
-    let mut batch = SubscriptionRowsEncoder::unbranched(subscription(), limits)
+    let mut batch = SubscriptionRowsEncoder::unparametrized(subscription(), limits)
         .assured("a subscription handle fits the limits");
     let mut pushed = 0;
     let error = loop {
@@ -753,7 +757,7 @@ fn a_batch_stops_at_the_frame_limit_and_still_finishes() {
 #[test]
 fn every_cell_kind_stays_within_its_table_bound() {
     let limits = limits();
-    let mut batch = SubscriptionRowsEncoder::unbranched(subscription(), &limits)
+    let mut batch = SubscriptionRowsEncoder::unparametrized(subscription(), &limits)
         .assured("a subscription handle fits the limits");
     let cells: [WriteCells; 17] = [
         |cells| cells.push_null(),
@@ -812,9 +816,9 @@ fn schema_reply(
     let branch = branch_fields.map(|count| {
         let branch_name = builder.create_string("tenants");
         let key_fields = builder.create_vector(&vec![field; count]);
-        wire::RowBranch::create(
+        wire::RowParametrization::create(
             &mut builder,
-            &wire::RowBranchArgs {
+            &wire::RowParametrizationArgs {
                 parametrizer: Some(branch_name),
                 fields: Some(key_fields),
             },
@@ -946,10 +950,11 @@ fn malformed_schemas_are_refused() {
     assert_eq!(
         decode_error(ServerMessage::decode(&raw_server(bytes))),
         WireDecodeError::EmptyCollection {
-            field: "RowBranch.fields",
+            field: "RowParametrization.fields",
         }
     );
-    let error = RowBranch::new(name("tenants"), Vec::new()).expect_err("a key needs fields");
+    let error =
+        RowParametrization::new(name("tenants"), Vec::new()).expect_err("a key needs fields");
     assert_eq!(error.current_context(), &EmptyBranchKey);
 
     let bytes = schema_reply(
@@ -961,14 +966,14 @@ fn malformed_schemas_are_refused() {
 
 /// A small schema whose display text is known exactly: fields out of name order, an optional, a
 /// sensitive, a datetime and a list field, on a two-field branch key.
-fn display_schema(branched: bool) -> RowSchema {
+fn display_schema(parametrized: bool) -> RowSchema {
     let field = |raw: &str, ty: ParseAsType| SchemaField {
         name: name(raw),
         ty,
         optional: false,
         sensitive: false,
     };
-    let branch = RowBranch::new(
+    let branch = RowParametrization::new(
         name("tenants"),
         vec![
             field("tenant", ParseAsType::String),
@@ -996,7 +1001,7 @@ fn display_schema(branched: bool) -> RowSchema {
                 },
             ),
         ],
-        branch: branched.then_some(branch),
+        branch: parametrized.then_some(branch),
     }
 }
 
@@ -1023,7 +1028,7 @@ fn write_display_row(
 
 #[test]
 fn rows_display_as_json_objects_in_field_name_order_after_their_branch_key() {
-    let mut batch = SubscriptionRowsEncoder::branched(subscription(), &limits(), |key| {
+    let mut batch = SubscriptionRowsEncoder::parametrized(subscription(), &limits(), |key| {
         key.push_string("acme")?;
         key.push_u16(7)
     })
@@ -1061,7 +1066,7 @@ fn rows_display_as_json_objects_in_field_name_order_after_their_branch_key() {
     let error = rows
         .batch()
         .display_lines(&display_schema(false))
-        .expect_err("a branched batch does not follow an unbranched schema");
+        .expect_err("a parametrized batch does not follow an unparametrized schema");
     assert_eq!(
         error.current_context(),
         &RowConformanceError::UnexpectedBranchKey
@@ -1069,9 +1074,9 @@ fn rows_display_as_json_objects_in_field_name_order_after_their_branch_key() {
 }
 
 #[test]
-fn unbranched_rows_display_without_a_key() {
-    let mut batch = SubscriptionRowsEncoder::unbranched(subscription(), &limits())
-        .assured("an unbranched batch starts within the limits");
+fn unparametrized_rows_display_without_a_key() {
+    let mut batch = SubscriptionRowsEncoder::unparametrized(subscription(), &limits())
+        .assured("an unparametrized batch starts within the limits");
     batch
         .push_row(|cells| write_display_row(cells, 3, -1.25, Some("")))
         .assured("the display row fits the limits");

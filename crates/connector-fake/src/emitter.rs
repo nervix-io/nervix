@@ -18,6 +18,8 @@ use nervix_primitives::{
     time::Instant,
 };
 
+use crate::ProvisionedTopic;
+
 /// The answer to one member, in the order the host handed members over.
 #[derive(Clone, Debug)]
 pub enum MemberAnswer {
@@ -31,10 +33,14 @@ pub enum MemberAnswer {
 pub enum PublishAnswer {
     ConfirmAll,
     Fail,
+    Misconfigured,
     DeliverFirstThenFail,
     RejectFirst,
     Members(Vec<MemberAnswer>),
     RetryAfter(Duration),
+    /// A row request emitter delivers every request handed over before the `at`-th, then divides
+    /// that one into one part for each row it carries, which ends the write.
+    DivideAt(usize),
 }
 
 /// A finite script refuses an unexpected extra publish; repetition is always explicit.
@@ -66,8 +72,16 @@ impl PublishScript {
     }
 
     fn answer<Id: Copy>(&mut self, members: &[(Id, Timestamp)]) -> PerRecordOutcome<Id> {
-        let mut outcome = PerRecordOutcome::with_capacity(members.len());
         let answer = self.next();
+        Self::answer_with(answer, members)
+    }
+
+    /// What `answer` says of each of `members`.
+    fn answer_with<Id: Copy>(
+        answer: PublishAnswer,
+        members: &[(Id, Timestamp)],
+    ) -> PerRecordOutcome<Id> {
+        let mut outcome = PerRecordOutcome::with_capacity(members.len());
         match answer {
             PublishAnswer::ConfirmAll => {
                 for (id, _) in members {
@@ -77,12 +91,22 @@ impl PublishScript {
             PublishAnswer::Fail => outcome.fail(Report::new(EmitterWriteError::Publish {
                 connector: "scripted",
             })),
-            PublishAnswer::RetryAfter(delay) => outcome.fail(
-                Report::new(EmitterWriteError::Publish {
+            PublishAnswer::Misconfigured => {
+                outcome.fail(Report::new(EmitterWriteError::Misconfigured {
                     connector: "scripted",
-                })
-                .attach(EmitterRetryDelay(delay)),
-            ),
+                }));
+            }
+            PublishAnswer::RetryAfter(delay) => {
+                let failure = Report::new(EmitterWriteError::Publish {
+                    connector: "scripted",
+                });
+                outcome.fail(
+                    match BackoffHint::new(delay, BackoffHintSource::RetryAfter) {
+                        Some(hint) => failure.attach(hint),
+                        None => failure,
+                    },
+                );
+            }
             PublishAnswer::DeliverFirstThenFail => {
                 let (id, _) = members
                     .first()
@@ -121,6 +145,9 @@ impl PublishScript {
                         MemberAnswer::Unanswered => {}
                     }
                 }
+            }
+            PublishAnswer::DivideAt(_) => {
+                panic!("only a row request emitter divides a request it was handed")
             }
         }
         outcome
@@ -357,6 +384,9 @@ pub struct FakeEmitter<F: EmitterFamily> {
     pub resume_results: VecDeque<EmitterLifecycleResult<EmitterResume>>,
     pub resume_started: Option<Arc<nervix_primitives::sync::Notify>>,
     pub resume_gate: Option<Arc<nervix_primitives::sync::Notify>>,
+    /// The refusal its open answers with, instead of opening.
+    pub open_refusal: Option<Report<EmitterOpenError>>,
+    topic: Option<ProvisionedTopic>,
     staging: Option<Staging>,
     /// The handle the emitter was opened with, which it keeps for as long as it lives.
     host: Option<EmitterHost>,
@@ -375,9 +405,16 @@ impl<F: EmitterFamily> FakeEmitter<F> {
             resume_results: VecDeque::new(),
             resume_started: None,
             resume_gate: None,
+            open_refusal: None,
+            topic: None,
             host: None,
             family: PhantomData,
         }
+    }
+
+    pub fn with_provisioned_topic(mut self, topic: ProvisionedTopic) -> Self {
+        self.topic = Some(topic);
+        self
     }
 
     pub fn observations(&self) -> Arc<Mutex<EmitterObservations<F::Write>>> {
@@ -439,6 +476,9 @@ impl<F: EmitterFamily> EmitterConnector for FakeEmitter<F> {
             .lifecycle
             .push(EmitterLifecycleOperation::Open);
         let mut emitter = plan;
+        if let Some(refusal) = emitter.open_refusal.take() {
+            return Err(refusal);
+        }
         emitter.host = Some(host);
         Ok(emitter)
     }
@@ -495,6 +535,11 @@ impl<F: EmitterFamily> EmitterLifecycle for FakeEmitter<F> {
                 None => Ok(EmitterResume::Ready),
             }
         })
+    }
+
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        let topic = self.topic.as_ref()?;
+        Some(Box::pin(async move { topic.verify() }))
     }
 
     #[cfg_attr(
@@ -653,6 +698,17 @@ impl RecordEmitter for FakeEmitter<Records> {
         )
     )]
     async fn publish(&mut self, records: Vec<EmitterRecord>) -> PerRecordOutcome<EmitterRecordId> {
+        if let Some(topic) = &self.topic
+            && topic.write_reports_missing()
+        {
+            let mut outcome = PerRecordOutcome::with_capacity(records.len());
+            outcome.fail(Report::new(topic.missing_entity()).change_context(
+                EmitterWriteError::Misconfigured {
+                    connector: Self::KIND.connector().keyword(),
+                },
+            ));
+            return outcome;
+        }
         let members: Vec<_> = records
             .iter()
             .map(|record| (record.id, record.occurred_at))
@@ -836,16 +892,49 @@ impl RowRequestEmitter for FakeEmitter<RowRequests> {
             bound = "one synchronous append of the caller-owned batch; guards end before any await"
         )
     )]
-    async fn publish(
-        &mut self,
-        requests: Vec<EmitterRowRequest>,
-    ) -> PerRecordOutcome<EmitterRecordId> {
-        let members: Vec<_> = requests
-            .iter()
-            .map(|request| (request.id, request.occurred_at))
-            .collect();
-        let outcome = self.script.answer(&members);
+    async fn publish(&mut self, requests: Vec<EmitterRowRequest>) -> RowRequestOutcome {
+        let outcome = match self.script.next() {
+            PublishAnswer::DivideAt(at) => Self::divide_at(&requests, at),
+            answer => {
+                let members: Vec<_> = requests
+                    .iter()
+                    .map(|request| (request.id, request.occurred_at))
+                    .collect();
+                RowRequestOutcome::from(PublishScript::answer_with(answer, &members))
+            }
+        };
         self.observations.lock().writes.push(requests);
+        outcome
+    }
+}
+
+impl FakeEmitter<RowRequests> {
+    /// Delivers every request before the `at`-th and divides that one into one part for each row
+    /// it carries, each part's bytes naming the request's and the part's place in it.
+    fn divide_at(requests: &[EmitterRowRequest], at: usize) -> RowRequestOutcome {
+        let mut outcome = RowRequestOutcome::with_capacity(requests.len());
+        for request in requests
+            .get(..at)
+            .assured("the script divides a handed-over request")
+        {
+            outcome.deliver(request.id);
+        }
+        let divided = requests
+            .get(at)
+            .assured("the script divides a handed-over request");
+        let mut parts = Vec::with_capacity(divided.members.get());
+        for part in 0..divided.members.get() {
+            let mut body = divided.body.clone();
+            body.extend_from_slice(format!(" part {part}").as_bytes());
+            parts.push(RowRequestPart {
+                members: NonZeroUsize::MIN,
+                body,
+            });
+        }
+        outcome.divide(RowRequestDivision {
+            id: divided.id,
+            parts,
+        });
         outcome
     }
 }

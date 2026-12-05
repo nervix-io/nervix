@@ -490,11 +490,12 @@ impl ListenerVhosts {
     /// presents its VHOSTs too.
     fn from_schedule(schedule: &ClusterSchedule) -> Result<Self, Report<HttpsListenerError>> {
         let mut vhosts = BTreeMap::new();
-        for (domain, domain_schedule) in &schedule.domains {
-            let plan = DomainActivationPlan::from_scheduled_nodes(domain, &domain_schedule.nodes)
+        for (domain, scheduled) in &schedule.domains {
+            let nodes = &scheduled.schedule.nodes;
+            let plan = DomainActivationPlan::from_scheduled_nodes(domain, nodes)
                 .change_context_lazy(|| HttpsListenerError::ActivationPlan {
-                domain: domain.clone(),
-            })?;
+                    domain: domain.clone(),
+                })?;
             for vhost in plan.vhosts.values() {
                 let Some(resource) = vhost.tls.as_ref() else {
                     continue;
@@ -726,7 +727,7 @@ mod tests {
     use error_stack::Report;
     use nervix_interconnect::HttpsListenerInstallation;
     use nervix_models::{
-        ClusterSchedule, CreateVhost, DomainName, DomainSchedule, Model, ResourceId, ScheduledNode,
+        ClusterSchedule, CreateVhost, DomainName, Model, NodeSchedule, ResourceId, ScheduledDomain,
         SchemaFingerprint, VhostTlsResource,
     };
     use nervix_primitives::sync::StdArc;
@@ -922,10 +923,10 @@ mod tests {
             let domain = DomainName::parse(domain).expect("the fixture domain is valid");
             let nodes = models
                 .into_iter()
-                .map(|model| ScheduledNode::new(model, SchemaFingerprint::from_digest([1; 32])));
+                .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32])));
             schedules.insert(
                 domain.clone(),
-                DomainSchedule::new(domain, nodes, Vec::new()),
+                ScheduledDomain::new(domain, nodes, Vec::new()),
             );
         }
         ClusterSchedule { domains: schedules }

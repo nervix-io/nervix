@@ -2,8 +2,8 @@
 
 Individual orders are flowing; now summarize them. A
 [window processor](processors.md#window-processor) collects records into sliding windows and
-constructs aggregate output. Declared `BRANCHED BY by_customer`, it windows each customer
-independently — building directly on [Branched Processing](./quickstart-branched-processing.md).
+constructs aggregate output. Declared `PARAMETRIZED BY by_customer`, it windows each customer
+independently — building directly on [Parametrized Processing](./quickstart-branched-processing.md).
 
 ## The Summary Model
 
@@ -22,7 +22,7 @@ CREATE SCHEMA order_window (
   avg_amount F64
 );
 
-CREATE RELAY order_windows SCHEMA order_window BRANCHED BY by_customer;
+CREATE RELAY order_windows SCHEMA order_window PARAMETRIZED BY by_customer;
 ```
 
 ## The Window Processor
@@ -35,15 +35,14 @@ CREATE WINDOW PROCESSOR customer_order_window
   FROM orders_by_customer
   WIDTH 3 MESSAGES 30s DURATION
   STEP 3 MESSAGES 30s DURATION
-  BRANCHED BY by_customer
+  PARAMETRIZED BY by_customer
   TO order_windows
     SET customer = FIRST(input.customer),
         order_count = COUNT(input.order_id),
         total_amount = SUM(input.amount),
         amounts = COLLECT_VEC(input.amount),
         max_amount = MAX(input.amount),
-        avg_amount = AVG(input.amount)
-  ON MESSAGE ERROR LOG;
+        avg_amount = AVG(input.amount);
 
 COMMIT;
 ```

@@ -23,11 +23,12 @@ use nervix_backup::{
 };
 use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
-use nervix_models::{DomainSchedule, NodeRef};
+use nervix_models::ScheduledDomain;
 
 use super::{
     CaptureSectionKey, CapturedSection,
     interconnect::{CaptureDomainStateRequest, failed, failure_context},
+    state_sections::primary_node,
 };
 use crate::{
     application::session_service::SessionServiceImpl,
@@ -39,28 +40,17 @@ impl SessionServiceImpl {
         &self,
         executor: &Executor,
         captured: Vec<CapturedMaterializedRelay>,
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
     ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
         let mut staged = Vec::new();
         for captured in captured {
             nervix_primitives::task::consume_budget().await;
             let placement = captured.placement;
-            let Some(node) = schedule.and_then(|schedule| {
-                schedule
-                    .nodes
-                    .get(&NodeRef::new(placement.kind, placement.identifier.clone()))
-            }) else {
+            let local_node = self.inner.consensus.local_node_id();
+            let Some(node) = primary_node(&placement, scheduled, local_node) else {
                 continue;
             };
-            if node
-                .units
-                .get(&placement.unit)
-                .and_then(|unit| unit.primary_node.as_ref())
-                != Some(self.inner.consensus.local_node_id())
-            {
-                continue;
-            }
             let RuntimeState::MaterializedRelay { .. } = placement.state else {
                 continue;
             };
@@ -79,7 +69,7 @@ impl SessionServiceImpl {
                 domain: request.domain.clone(),
                 entity: placement.identifier.clone(),
                 unit: placement.unit,
-                schema: node.schema_fingerprint,
+                schema: node.node.schema_fingerprint,
                 revision: generation.revision(),
                 fence: generation.fence(),
                 branch_generation: generation.branch_generation(),

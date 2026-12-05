@@ -14,19 +14,18 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use nervix_execution::{
     BulkChunkBytes, BulkCpuWorkers, BulkMemory, BulkWindowMemory, CommandsMemory,
-    ConnectorStorageWorkers, ConsensusStorageWorkers, ControlCpuWorkers, CredentialsCpuWorkers,
-    CredentialsMemory, DataCpuWorkers, ExecutionOverrides, ExtensionCpuWorkers,
-    FilesystemStorageWorkers, IntakeMemory, ManagementMemory, RelayDecodedBytes, RelayEncodedBytes,
-    RelayMemory, RelayScratchBytes, ResidentReplicationBatches, RestoreMetadataMemory,
-    StateReadCacheMemory, StateReadMemory,
+    ConnectorBlockingPermits, ControlCpuWorkers, CredentialsMemory, DataCpuWorkers,
+    DataPathPermits, ExecutionOverrides, IntakeMemory, ManagementMemory, PasswordPermits,
+    RelayDecodedBytes, RelayEncodedBytes, RelayMemory, RelayScratchBytes,
+    ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
 };
 use nervix_models::SettingDefinition;
 
 use super::settings::CommandLine;
 use crate::{
     application::{
-        RuntimeMaxBlockingThreads, RuntimeThreadOverrides, RuntimeThreadStackSize,
-        RuntimeWorkerThreads, cli_values::HumanBytes,
+        RuntimeThreadOverrides, RuntimeThreadStackSize, RuntimeWorkerThreads,
+        cli_values::HumanBytes,
     },
     runtime::{
         ClientConsumerNodeBytes, ClientEndpointCapacityError, ClientEndpointOverrides,
@@ -39,8 +38,6 @@ use crate::{
 pub struct ExecutionArgs {
     #[arg(id = RuntimeWorkerThreads::NAME, long = RuntimeWorkerThreads::NAME, env = "NERVIX_RUNTIME_WORKER_THREADS", help = "Native runtime worker threads; defaults to resolved CPU count")]
     pub runtime_worker_threads: Option<NonZeroUsize>,
-    #[arg(id = RuntimeMaxBlockingThreads::NAME, long = RuntimeMaxBlockingThreads::NAME, env = "NERVIX_RUNTIME_MAX_BLOCKING_THREADS", help = "Native blocking-thread ceiling; defaults to admitted execution workers with the existing I/O allowance")]
-    pub runtime_max_blocking_threads: Option<NonZeroUsize>,
     #[arg(id = RuntimeThreadStackSize::NAME, long = RuntimeThreadStackSize::NAME, env = "NERVIX_RUNTIME_THREAD_STACK_SIZE", help = format!("Stack capacity per native runtime worker; defaults to {}", RuntimeThreadStackSize::default_bytes()))]
     pub runtime_thread_stack_size: Option<HumanBytes>,
     #[arg(id = ClientProducerNodeBytes::NAME, long = ClientProducerNodeBytes::NAME, env = "NERVIX_CLIENT_PRODUCER_NODE_BYTES", help = "Node-wide producer byte credit; defaults to a share of node memory")]
@@ -49,20 +46,16 @@ pub struct ExecutionArgs {
     pub client_consumer_node_bytes: Option<HumanBytes>,
     #[arg(id = ControlCpuWorkers::NAME, long = ControlCpuWorkers::NAME, env = "NERVIX_EXECUTION_CONTROL_CPU_WORKERS", help = "Maximum admitted workers for the control cpu class; omitted values derive from resolved node capacity")]
     pub control_cpu_workers: Option<NonZeroUsize>,
-    #[arg(id = CredentialsCpuWorkers::NAME, long = CredentialsCpuWorkers::NAME, env = "NERVIX_EXECUTION_CREDENTIALS_CPU_WORKERS", help = "Maximum admitted workers for the credentials cpu class; omitted values derive from resolved node capacity")]
-    pub credentials_cpu_workers: Option<NonZeroUsize>,
     #[arg(id = DataCpuWorkers::NAME, long = DataCpuWorkers::NAME, env = "NERVIX_EXECUTION_DATA_CPU_WORKERS", help = "Maximum admitted workers for the data cpu class; omitted values derive from resolved node capacity")]
     pub data_cpu_workers: Option<NonZeroUsize>,
-    #[arg(id = ExtensionCpuWorkers::NAME, long = ExtensionCpuWorkers::NAME, env = "NERVIX_EXECUTION_EXTENSION_CPU_WORKERS", help = "Maximum admitted workers for the extension cpu class; omitted values derive from resolved node capacity")]
-    pub extension_cpu_workers: Option<NonZeroUsize>,
     #[arg(id = BulkCpuWorkers::NAME, long = BulkCpuWorkers::NAME, env = "NERVIX_EXECUTION_BULK_CPU_WORKERS", help = "Maximum admitted workers for the bulk cpu class; omitted values derive from resolved node capacity")]
     pub bulk_cpu_workers: Option<NonZeroUsize>,
-    #[arg(id = ConsensusStorageWorkers::NAME, long = ConsensusStorageWorkers::NAME, env = "NERVIX_EXECUTION_CONSENSUS_STORAGE_WORKERS", help = "Maximum admitted workers for the consensus storage class; omitted values derive from resolved node capacity")]
-    pub consensus_storage_workers: Option<NonZeroUsize>,
-    #[arg(id = FilesystemStorageWorkers::NAME, long = FilesystemStorageWorkers::NAME, env = "NERVIX_EXECUTION_FILESYSTEM_STORAGE_WORKERS", help = "Maximum admitted workers for the filesystem storage class; omitted values derive from resolved node capacity")]
-    pub filesystem_storage_workers: Option<NonZeroUsize>,
-    #[arg(id = ConnectorStorageWorkers::NAME, long = ConnectorStorageWorkers::NAME, env = "NERVIX_EXECUTION_CONNECTOR_STORAGE_WORKERS", help = "Maximum admitted workers for the connector storage class; omitted values derive from resolved node capacity")]
-    pub connector_storage_workers: Option<NonZeroUsize>,
+    #[arg(id = DataPathPermits::NAME, long = DataPathPermits::NAME, env = "NERVIX_EXECUTION_DATA_PATH_PERMITS", help = "Simultaneous data-path jobs that consume CPU and cannot yield, such as user-defined functions, JAQ transformations and model runs; defaults to one for each resolved CPU")]
+    pub data_path_permits: Option<NonZeroUsize>,
+    #[arg(id = PasswordPermits::NAME, long = PasswordPermits::NAME, env = "NERVIX_EXECUTION_PASSWORD_PERMITS", help = "Simultaneous password hashes and verifications; defaults to one")]
+    pub password_permits: Option<NonZeroUsize>,
+    #[arg(id = ConnectorBlockingPermits::NAME, long = ConnectorBlockingPermits::NAME, env = "NERVIX_EXECUTION_CONNECTOR_BLOCKING_PERMITS", help = "Simultaneous synchronous connector calls; defaults to half of the derived blocking-thread ceiling")]
+    pub connector_blocking_permits: Option<NonZeroUsize>,
     #[arg(id = ManagementMemory::NAME, long = ManagementMemory::NAME, env = "NERVIX_EXECUTION_MANAGEMENT_MEMORY_BYTES", help = "Reserved management capacity; omitted values derive from node memory")]
     pub management_memory_bytes: Option<HumanBytes>,
     #[arg(id = CommandsMemory::NAME, long = CommandsMemory::NAME, env = "NERVIX_EXECUTION_COMMANDS_MEMORY_BYTES", help = "Reserved commands capacity; omitted values derive from node memory")]
@@ -99,7 +92,6 @@ impl ExecutionArgs {
     pub(super) fn runtime_threads(&self) -> RuntimeThreadOverrides {
         RuntimeThreadOverrides {
             worker_threads: self.runtime_worker_threads,
-            max_blocking_threads: self.runtime_max_blocking_threads,
             thread_stack_size: self.runtime_thread_stack_size.map(|bytes| bytes.0),
         }
     }
@@ -116,13 +108,11 @@ impl ExecutionArgs {
     pub(super) fn overrides(&self) -> ExecutionOverrides {
         ExecutionOverrides {
             control_cpu_workers: self.control_cpu_workers,
-            credentials_cpu_workers: self.credentials_cpu_workers,
             data_cpu_workers: self.data_cpu_workers,
-            extension_cpu_workers: self.extension_cpu_workers,
             bulk_cpu_workers: self.bulk_cpu_workers,
-            consensus_storage_workers: self.consensus_storage_workers,
-            filesystem_storage_workers: self.filesystem_storage_workers,
-            connector_storage_workers: self.connector_storage_workers,
+            data_path_permits: self.data_path_permits,
+            password_permits: self.password_permits,
+            connector_blocking_permits: self.connector_blocking_permits,
             management_memory_bytes: self.management_memory_bytes.map(|bytes| bytes.0),
             commands_memory_bytes: self.commands_memory_bytes.map(|bytes| bytes.0),
             relay_memory_bytes: self.relay_memory_bytes.map(|bytes| bytes.0),
@@ -148,18 +138,15 @@ impl ExecutionArgs {
     ) -> Self {
         Self {
             runtime_worker_threads: runtime.worker_threads,
-            runtime_max_blocking_threads: runtime.max_blocking_threads,
             runtime_thread_stack_size: runtime.thread_stack_size.map(HumanBytes),
             client_producer_node_bytes: clients.producer_node_bytes.map(HumanBytes),
             client_consumer_node_bytes: clients.consumer_node_bytes.map(HumanBytes),
             control_cpu_workers: settings.control_cpu_workers,
-            credentials_cpu_workers: settings.credentials_cpu_workers,
             data_cpu_workers: settings.data_cpu_workers,
-            extension_cpu_workers: settings.extension_cpu_workers,
             bulk_cpu_workers: settings.bulk_cpu_workers,
-            consensus_storage_workers: settings.consensus_storage_workers,
-            filesystem_storage_workers: settings.filesystem_storage_workers,
-            connector_storage_workers: settings.connector_storage_workers,
+            data_path_permits: settings.data_path_permits,
+            password_permits: settings.password_permits,
+            connector_blocking_permits: settings.connector_blocking_permits,
             management_memory_bytes: settings.management_memory_bytes.map(HumanBytes),
             commands_memory_bytes: settings.commands_memory_bytes.map(HumanBytes),
             relay_memory_bytes: settings.relay_memory_bytes.map(HumanBytes),
@@ -180,10 +167,6 @@ impl ExecutionArgs {
 
     pub(super) fn render(&self, command_line: &mut CommandLine) {
         command_line.optional(RuntimeWorkerThreads::NAME, self.runtime_worker_threads);
-        command_line.optional(
-            RuntimeMaxBlockingThreads::NAME,
-            self.runtime_max_blocking_threads,
-        );
         command_line.optional(RuntimeThreadStackSize::NAME, self.runtime_thread_stack_size);
         command_line.optional(
             ClientProducerNodeBytes::NAME,
@@ -194,21 +177,13 @@ impl ExecutionArgs {
             self.client_consumer_node_bytes,
         );
         command_line.optional(ControlCpuWorkers::NAME, self.control_cpu_workers);
-        command_line.optional(CredentialsCpuWorkers::NAME, self.credentials_cpu_workers);
         command_line.optional(DataCpuWorkers::NAME, self.data_cpu_workers);
-        command_line.optional(ExtensionCpuWorkers::NAME, self.extension_cpu_workers);
         command_line.optional(BulkCpuWorkers::NAME, self.bulk_cpu_workers);
+        command_line.optional(DataPathPermits::NAME, self.data_path_permits);
+        command_line.optional(PasswordPermits::NAME, self.password_permits);
         command_line.optional(
-            ConsensusStorageWorkers::NAME,
-            self.consensus_storage_workers,
-        );
-        command_line.optional(
-            FilesystemStorageWorkers::NAME,
-            self.filesystem_storage_workers,
-        );
-        command_line.optional(
-            ConnectorStorageWorkers::NAME,
-            self.connector_storage_workers,
+            ConnectorBlockingPermits::NAME,
+            self.connector_blocking_permits,
         );
         command_line.optional(ManagementMemory::NAME, self.management_memory_bytes);
         command_line.optional(CommandsMemory::NAME, self.commands_memory_bytes);

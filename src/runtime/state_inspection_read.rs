@@ -171,6 +171,7 @@ impl Runtime {
     /// installed starts from the least share; its capture refuses it as not ready.
     pub(crate) fn materialized_page_share(
         &self,
+        executor: &Executor,
         domain: &DomainName,
         relay: &RelayName,
         reply: MaterializedPageReply,
@@ -184,12 +185,7 @@ impl Runtime {
         let Some(spec) = routing.materialized_stream_specs.get(relay) else {
             return 1;
         };
-        reply.initial_share(
-            self.inspection_executor(),
-            &spec.schema,
-            max_rows,
-            max_bytes,
-        )
+        reply.initial_share(executor, &spec.schema, max_rows, max_bytes)
     }
 
     /// Captures one unit's materialized records and selects a bounded page of them, taking every
@@ -235,7 +231,7 @@ impl Runtime {
         let schema = spec.schema.clone();
         let catalog = query
             .catalog_requested
-            .then(|| KeyCatalogForm::of(&spec.branching));
+            .then(|| KeyCatalogForm::of(&spec.parametrization));
         let executor = executor.clone();
         let census = UnitCensus::count(&executor, &routing, relay, query.unit).await?;
         let memory = CaptureMemory::admit(&executor, &census, &query, catalog).await?;
@@ -539,9 +535,9 @@ pub(in crate::runtime) enum KeyCatalogForm {
 }
 
 impl KeyCatalogForm {
-    /// The form the catalog of a relay parametrized as `branching` takes.
-    pub(in crate::runtime) fn of(branching: &nervix_models::ResolvedBranching) -> Self {
-        match branching.partitions() {
+    /// The form the catalog of a relay parametrized as `parametrization` takes.
+    pub(in crate::runtime) fn of(parametrization: &nervix_models::ResolvedParametrization) -> Self {
+        match parametrization.partitions() {
             Some(partitions) if partitions.is_inherited() => Self::Inherited,
             _ => Self::Direct,
         }
@@ -944,7 +940,7 @@ impl PageWalk {
     fn selects(&self, branch: Option<BranchKeyFingerprint>) -> bool {
         match self.selection {
             StateInspectionBranchSelection::All => true,
-            StateInspectionBranchSelection::Unbranched => branch.is_none(),
+            StateInspectionBranchSelection::Unparametrized => branch.is_none(),
             StateInspectionBranchSelection::Branch(wanted) => branch == Some(wanted),
         }
     }

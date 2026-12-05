@@ -245,7 +245,7 @@ impl SessionConsumers {
                 "emitter has an external emitter",
             ));
         }
-        let Some(owner) = scheduled.execution_node() else {
+        let Some(owner) = scheduled.placed().execution_node() else {
             return Err(refuse(
                 EmitterOpenRefusal::EndpointUnavailable,
                 "emitter has no execution owner",

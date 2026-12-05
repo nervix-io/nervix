@@ -41,7 +41,7 @@ Feature: RabbitMQ delivery metadata
         published_at DATETIME OPTIONAL,
         no_properties BOOL
       );
-      CREATE RELAY orders SCHEMA delivered_order UNBRANCHED;
+      CREATE RELAY orders SCHEMA delivered_order UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_addr}}'
       };
@@ -69,9 +69,8 @@ Feature: RabbitMQ delivery metadata
             AND is_null(metadata.reply_to) AND is_null(metadata.type) AND is_null(metadata.app_id)
             AND is_null(metadata.user_id) AND is_null(metadata.priority)
             AND is_null(metadata.expiration) AND is_null(metadata.timestamp)
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION orders_subscription TO orders;
       START;
@@ -126,7 +125,7 @@ Feature: RabbitMQ delivery metadata
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA delivered_notification ( user_id I64, redelivered BOOL OPTIONAL );
-      CREATE RELAY notifications SCHEMA delivered_notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA delivered_notification UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_addr}}'
       };
@@ -138,16 +137,14 @@ Feature: RabbitMQ delivery metadata
         FROM rabbit_main QUEUE 'redelivered_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL SET redelivered = metadata.redelivered UNBRANCHED
+        TO notifications INHERIT ALL SET redelivered = metadata.redelivered UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out
         TOPIC 'redelivered_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
         INHERIT ALL EXCEPT redelivered
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -186,8 +183,8 @@ Feature: RabbitMQ delivery metadata
       CREATE SCHEMA summary ( total I64, samples I64, first_published_at DATETIME OPTIONAL );
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY readings SCHEMA timed_reading UNBRANCHED;
-      CREATE RELAY summaries SCHEMA summary UNBRANCHED;
+      CREATE RELAY readings SCHEMA timed_reading UNPARAMETRIZED;
+      CREATE RELAY summaries SCHEMA summary UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_addr}}'
       };
@@ -196,15 +193,13 @@ Feature: RabbitMQ delivery metadata
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TIMESTAMP AT metadata.timestamp
-        TO readings INHERIT ALL SET published_at = metadata.timestamp UNBRANCHED
+        TO readings INHERIT ALL SET published_at = metadata.timestamp UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR totals FROM readings WIDTH 30ms DURATION STEP 30ms DURATION
-        UNBRANCHED
+        UNPARAMETRIZED
         TO summaries SET total = SUM(input.value), samples = COUNT(input.value),
-          first_published_at = FIRST(input.published_at)
-        ON MESSAGE ERROR LOG;
+          first_published_at = FIRST(input.published_at);
       CREATE SUBSCRIPTION observations TO summaries;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.01;
       """
@@ -243,8 +238,8 @@ Feature: RabbitMQ delivery metadata
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA observed_reading ( value I64, source STRING, published_at DATETIME OPTIONAL );
       CREATE SCHEMA refused_reading ( value I64, code STRING, operation STRING, message STRING );
-      CREATE RELAY readings SCHEMA observed_reading UNBRANCHED;
-      CREATE RELAY refusals SCHEMA refused_reading UNBRANCHED;
+      CREATE RELAY readings SCHEMA observed_reading UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refused_reading UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_addr}}'
       };
@@ -252,9 +247,9 @@ Feature: RabbitMQ delivery metadata
         FROM rabbit_main QUEUE 'stamped_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING reading_codec
-        TO readings INHERIT ALL SET source = 'stamped', published_at = metadata.timestamp UNBRANCHED
+        TO readings INHERIT ALL SET source = 'stamped', published_at = metadata.timestamp UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO refusals
+        ON ANY ERROR SEND TO refusals
           SET value = input.value, code = error.class, operation = error.operation,
             message = error.message
         ON GENERAL ERROR LOG;
@@ -262,9 +257,8 @@ Feature: RabbitMQ delivery metadata
         FROM rabbit_main QUEUE 'unstamped_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING reading_codec
-        TO readings INHERIT ALL SET source = 'unstamped' UNBRANCHED
+        TO readings INHERIT ALL SET source = 'unstamped' UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION reading_observations TO readings;
       CREATE SUBSCRIPTION refusal_observations TO refusals;

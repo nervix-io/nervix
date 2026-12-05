@@ -29,7 +29,7 @@ Feature: Cordon node
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
 
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
 
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -41,9 +41,8 @@ Feature: Cordon node
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
 
       DESCRIBE INGESTOR kafka_notifications;

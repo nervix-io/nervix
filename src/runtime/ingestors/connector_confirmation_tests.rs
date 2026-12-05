@@ -119,14 +119,20 @@ impl IngestorConnector for ConfirmingIngestor {
 
     type Plan = ();
 
-    async fn open(
-        _plan: &Self::Plan,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async_trait boxes the other lifecycle methods"
+    )]
+    fn open(
+        _plan: Self::Plan,
         _host: &nervix_connector::IngestorHost,
         _instance_index: u64,
-    ) -> IngestorResult<Self> {
-        Err(Report::new(IngestorError::Open {
-            connector: "confirming",
-        }))
+    ) -> impl Future<Output = IngestorResult<Self>> + Send {
+        async move {
+            Err(Report::new(IngestorError::Open {
+                connector: "confirming",
+            }))
+        }
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
@@ -279,7 +285,7 @@ impl IngestorLoopServices for ConfirmingHost {
 
     fn mark_ready(&self) {}
     fn mark_unready(&self) {}
-    fn record_transient_error(&self, _reason: String, _retry_after: Duration) {
+    fn record_transport_failure(&self, _error: &Report<IngestorError>, _retry_after: Duration) {
         self.record.lock().events.push(ConfirmationEvent::Transient);
     }
     fn clear_transient_error(&self) {
@@ -384,8 +390,10 @@ async fn a_failed_confirmation_is_a_transient_status_until_a_later_one_is_confir
     assert_eq!(
         record.lock().events,
         vec![
+            // The failure is shown as it happens, and again as the wait after it starts.
             ConfirmationEvent::Transient,
             ConfirmationEvent::Rejected(vec![1]),
+            ConfirmationEvent::Transient,
             ConfirmationEvent::Acknowledged(vec![1]),
             ConfirmationEvent::Cleared,
             ConfirmationEvent::Acknowledged(vec![2]),
@@ -409,10 +417,14 @@ async fn a_failed_rejection_is_a_transient_status_until_a_later_confirmation() {
     assert_eq!(
         record.lock().events,
         vec![
-            // The confirmation failed, and so did the rejection of the batch it settled.
+            // The confirmation failed, and so did the rejection of the batch it settled. The
+            // rejection is shown again as the wait after it starts.
             ConfirmationEvent::Transient,
             ConfirmationEvent::Transient,
-            // The loop's retry of that rejection failed before the ingestor was reestablished.
+            ConfirmationEvent::Transient,
+            // The loop's retry of that rejection failed before the ingestor was reestablished, and
+            // is shown again as its wait starts.
+            ConfirmationEvent::Transient,
             ConfirmationEvent::Transient,
             ConfirmationEvent::Rejected(vec![1]),
             ConfirmationEvent::Acknowledged(vec![1]),
@@ -499,10 +511,7 @@ async fn individual_settlement_keeps_each_drain_guard_until_its_transport_confir
         .settle(
             &mut connector,
             &mut host,
-            BatchSettlement {
-                position_class: PositionClass::BrokerRedelivered,
-                retry_after: Duration::from_millis(1),
-            },
+            super::tests::settlement_of(PositionClass::BrokerRedelivered),
         )
         .await;
     assert!(matches!(result, BatchDisposition::Accepted));

@@ -23,8 +23,8 @@
 
 use error_stack::ResultExt as _;
 use nervix_models::{
-    HeaderValues, HttpApplicationHeaders, HttpBodyMode, HttpHeaderName, HttpHeaderValue,
-    HttpMethod, HttpOrigin, HttpRequestFieldError, HttpTarget,
+    EmitterEntityModel, HeaderValues, HttpApplicationHeaders, HttpBodyMode, HttpHeaderName,
+    HttpHeaderValue, HttpMethod, HttpOrigin, HttpRequestEmitter, HttpRequestFieldError, HttpTarget,
 };
 use nervix_vm::SideError as VmSideError;
 
@@ -70,13 +70,25 @@ const FIRST_HEADER_POSITION: usize = 2;
 /// cannot be read or reported, which fails the whole batch rather than one record.
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum HttpRequestFieldsError {
-    #[error("HTTP emitter '{emitter}' request fields cannot record where they fail")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields cannot record where they fail",
+        kind = HttpRequestEmitter::KIND
+    )]
     Sites { emitter: EmitterName },
-    #[error("HTTP emitter '{emitter}' request fields cannot bind the materialized state they read")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields cannot bind the materialized state they read",
+        kind = HttpRequestEmitter::KIND
+    )]
     MaterializedState { emitter: EmitterName },
-    #[error("HTTP emitter '{emitter}' request fields cannot bind the lookups they call")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields cannot bind the lookups they call",
+        kind = HttpRequestEmitter::KIND
+    )]
     Lookups { emitter: EmitterName },
-    #[error("HTTP emitter '{emitter}' request fields do not compile")]
+    #[error(
+        "{kind} emitter '{emitter}' request fields do not compile",
+        kind = HttpRequestEmitter::KIND
+    )]
     Compile { emitter: EmitterName },
     #[error("the request program did not evaluate STRING method and path columns")]
     FieldColumns,
@@ -277,9 +289,9 @@ impl HttpRequestInput {
 }
 
 /// The rows of one batch whose request fields are all valid, the request of each, and what the
-/// error route of each row reads once its request fails after admission: its original source
-/// record, the materialized state its batch was admitted with and, with a codec, its attempted
-/// codec record, which the emitter keeps only when its message-error policy reads them.
+/// error arms read of each row once its request fails after admission: its original source record,
+/// the materialized state its batch was admitted with and, with a codec, its attempted codec
+/// record, which the emitter keeps only when its error arms read them.
 pub(in crate::runtime) struct AcceptedHttpRequests {
     pub(in crate::runtime) batch: RelayRecordBatch,
     pub(in crate::runtime) requests: AdmittedHttpRequests,
@@ -466,7 +478,7 @@ impl CompiledHttpRequestFields {
                 request,
                 &local_namespaces,
                 context.available_materialized_streams,
-                context.current_branching,
+                context.current_parametrization,
             )
             .change_context(HttpRequestFieldsError::MaterializedState {
                 emitter: emitter.clone(),
@@ -946,6 +958,39 @@ mod tests {
     use super::*;
     use crate::runtime::test_fixtures::{construction, expression, named, test_schema};
 
+    #[test]
+    fn connector_diagnostics_name_the_http_request_emitter() {
+        for (error, expected) in [
+            (
+                HttpRequestFieldsError::Sites {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields cannot record where they fail",
+            ),
+            (
+                HttpRequestFieldsError::MaterializedState {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields cannot bind the materialized state \
+                 they read",
+            ),
+            (
+                HttpRequestFieldsError::Lookups {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields cannot bind the lookups they call",
+            ),
+            (
+                HttpRequestFieldsError::Compile {
+                    emitter: named("output"),
+                },
+                "HTTP REQUEST emitter 'output' request fields do not compile",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
     struct Row<'a> {
         id: &'a str,
         method: &'a str,
@@ -1068,7 +1113,7 @@ mod tests {
         let source = source_schema();
         let materialized = HashMap::default();
         let lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let output = output.map(|output| RuntimeVmSchema {
             schema: output.arrow_schema(),
             sensitivity: output.vm_sensitivity(),
@@ -1088,7 +1133,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized,
                 available_lookups: &lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )
@@ -1100,7 +1145,7 @@ mod tests {
         let source = source_schema();
         let materialized = HashMap::default();
         let lookups = HashMap::default();
-        let branching = ResolvedBranching::unbranched();
+        let parametrization = ResolvedParametrization::unparametrized();
         let plan = connector(
             "input.divisor",
             "'/events'",
@@ -1121,7 +1166,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &materialized,
                 available_lookups: &lookups,
-                current_branching: &branching,
+                current_parametrization: &parametrization,
                 udfs: None,
             },
         )

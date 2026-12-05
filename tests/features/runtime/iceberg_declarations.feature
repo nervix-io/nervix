@@ -5,7 +5,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -22,8 +22,7 @@ Feature: Iceberg declarations
       CREATE ICEBERG TABLE EMITTER output FROM events
       TO storage TABLE 'Events' NAMESPACE '{{domain}}' LOCATION '<location>' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -39,20 +38,19 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE <connector> CLIENT storage CONFIG { <storage> };
       CREATE ICEBERG_REST CLIENT catalog CONFIG {
         'uri' = 'http://127.0.0.1:8181',
         <catalog>
       };
       """
-    When these Plexus commands fail with "Iceberg property '<property>' is set by the storage client as '<storage_key>' and by the catalog client"
+    When these Plexus commands fail with "ICEBERG property '<property>' is set by the storage client as '<storage_key>' and by the catalog client"
       """
       CREATE ICEBERG TABLE EMITTER output FROM events
       TO storage TABLE 'Events' NAMESPACE '{{domain}}' LOCATION '<location>' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then the last command error contains
       """
@@ -76,7 +74,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -94,8 +92,7 @@ Feature: Iceberg declarations
       TO storage TABLE 'Events' NAMESPACE 'Analytics.Events'
       LOCATION 's3://warehouse/events' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER output;
       """
     Then the last command output contains
@@ -114,7 +111,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -131,8 +128,7 @@ Feature: Iceberg declarations
       CREATE ICEBERG TABLE EMITTER output FROM events
       TO storage TABLE 'Events' NAMESPACE '{{domain}}' LOCATION 's3://warehouse/events' CATALOG catalog
       COMMIT EACH 1s MAX SIZE <limit> MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -187,7 +183,7 @@ Feature: Iceberg declarations
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-namespace-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -197,9 +193,8 @@ Feature: Iceberg declarations
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
       CONFIG {
@@ -215,7 +210,6 @@ Feature: Iceberg declarations
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'namespace_{{test_id}}' NAMESPACE 'Analytics_{{test_id}}.Events' LOCATION 's3://nervix-iceberg/tables/namespace_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -284,7 +278,7 @@ Feature: Iceberg declarations
       CREATE WIRE JSON CODEC notification_codec
       FROM WIRE SCHEMA notification_wire
       TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-alteration-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_ingress
       ON edge
@@ -294,9 +288,8 @@ Feature: Iceberg declarations
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
       TO notifications
       INHERIT ALL
-      UNBRANCHED
+      UNPARAMETRIZED
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main
       CONFIG {
@@ -313,7 +306,6 @@ Feature: Iceberg declarations
       };
       CREATE ICEBERG TABLE EMITTER iceberg_notifications FROM notifications TO s3_main TABLE 'moved_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/moved_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'user_id' = input.user_id, 'action' = input.action }
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON MESSAGE ERROR LOG
       ON GENERAL ERROR LOG;
       START;
       """
@@ -362,7 +354,7 @@ Feature: Iceberg declarations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (id I64);
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE S3 CLIENT storage CONFIG {
         'endpoint' = 'http://127.0.0.1:9000',
         'region' = 'us-east-1',
@@ -380,8 +372,7 @@ Feature: Iceberg declarations
       TO storage TABLE 'Events' NAMESPACE 'Analytics.Events'
       LOCATION 's3://warehouse/events' CATALOG catalog
       COMMIT EACH 1s MAX SIZE 1MiB MODE <mode> RETRY POLICY BACKOFF 100ms MAX 1s
-      VALUES { 'id' = input.id } <clause> FLUSH IMMEDIATE
-      ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id } <clause> FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -404,7 +395,7 @@ Feature: Iceberg declarations
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64);
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE AZURE_BLOB CLIENT azure_main CONFIG {
         'account_name' = 'fixture',
         'account_key' = 'ZmFrZS1hY2NvdW50LWtleQ=='
@@ -419,13 +410,12 @@ Feature: Iceberg declarations
         CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { 'user_id' = input.user_id }
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
-    Then within "5s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      failed to load ICEBERG table 'events' in namespace 'Analytics.Events'
+      transient error: could not verify table 'Analytics.Events.events'
       """
     And the last command output contains
       """

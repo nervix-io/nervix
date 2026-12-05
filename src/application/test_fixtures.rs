@@ -11,7 +11,7 @@
 
 pub(in crate::application) mod duplex_frame_checks;
 
-use std::{path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use ahash::RandomState;
 use clap::Parser;
@@ -23,19 +23,22 @@ use nervix_consensus::ConsensusTestProbe;
 use nervix_consensus::{
     Consensus, ConsensusSettings, Proposer, RaftRetentionSettings, RaftTimings,
 };
-use nervix_interconnect::{TlsConfigBundle, Transport, TransportClock};
+use nervix_execution::Executor;
+use nervix_interconnect::{
+    ReceivedEnvelope, TlsConfigBundle, Transport, TransportClock, TransportOptions,
+};
 use nervix_models::{
-    AckMode, BranchSelection, ClusterNodeName, CommandExecutionReference, CreateDeduplicator,
-    CreateEmitter, CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig,
-    DomainName, DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity,
-    IngestorEntity, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind,
-    ModelName, NodeEndpoint, NodeRef, NodeServiceUrl, PlacementGroupSchedule, ProcessorInputs,
-    ProcessorOutputs, ScheduledNode, SchemaFingerprint, SyslogCollectorEmitter, SyslogEmitter,
+    AckMode, ClusterNodeName, CommandExecutionReference, CreateDeduplicator, CreateEmitter,
+    CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig, DomainName,
+    DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity, IngestorEntity,
+    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeEndpoint,
+    NodeParametrization, NodeRef, NodeSchedule, NodeServiceUrl, PlacementGroup, ProcessorInputs,
+    ProcessorOutputs, SchemaFingerprint, SyslogCollectorEmitter, SyslogEmitter,
     TransactionLifecycle, TransactionPosition, WasmProcessorLimits,
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, CancellationToken, StdArc},
+    sync::{Arc, CancellationToken, StdArc, mpsc},
     unmodeled::sync::atomic::{AtomicU64, Ordering},
 };
 use nonzero_ext::nonzero;
@@ -47,6 +50,7 @@ use rcgen::{
 #[cfg(feature = "shuttle")]
 use super::shutdown::{
     ShutdownCoordinator, ShutdownMoveOutcome, ShutdownPhaseOutcome, ShutdownRequest,
+    TerminalTeardownStep,
 };
 use super::{
     Args,
@@ -99,9 +103,14 @@ impl SessionServiceImpl {
             .licensing
             .refresh(&self.inner.consensus.observer());
         let admission = RequestAdmission::default();
-        self.process_command(request, subscriptions, &admission)
-            .await
-            .verified("no test cancels the admission it created above")
+        self.process_command(
+            request,
+            subscriptions,
+            &admission,
+            &mut super::command_result::discard_wasm_state_record,
+        )
+        .await
+        .verified("no test cancels the admission it created above")
     }
 
     /// Serves `request` as one command of the session `subscriptions` holds.
@@ -200,6 +209,31 @@ impl TestCertificateAuthority {
         cluster_id: &str,
         node_id: &ClusterNodeName,
     ) -> Transport {
+        let addr = "127.0.0.1:0"
+            .parse()
+            .expect("ephemeral interconnect address must parse");
+        let (transport, _incoming) = self
+            .interconnect_at(
+                cluster_id,
+                node_id,
+                addr,
+                TransportOptions::default(),
+                Executor::default(),
+            )
+            .await;
+        transport
+    }
+
+    /// A loopback interconnect as [`Self::interconnect`] binds one, listening on `addr` under
+    /// `options` and charging `executor`, with what it receives for its application.
+    pub(crate) async fn interconnect_at(
+        &self,
+        cluster_id: &str,
+        node_id: &ClusterNodeName,
+        addr: SocketAddr,
+        options: TransportOptions,
+        executor: Executor,
+    ) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
         let files = self.issue(cluster_id, node_id);
         let tls = TlsConfigBundle::from_pem_files(
             &files.ca,
@@ -208,16 +242,13 @@ impl TestCertificateAuthority {
             TransportClock::system(),
         )
         .expect("test TLS bundle should load");
-        let addr = "127.0.0.1:0"
-            .parse()
-            .expect("ephemeral interconnect address must parse");
         let dns = nervix_dns::DnsResolver::load(
             nervix_dns::DnsConfiguration::system(),
             nervix_dns::DnsSettings::default(),
         )
         .await
         .expect("the host's resolver configuration should load");
-        let (transport, _rx) = Transport::bind(
+        Transport::bind(
             addr,
             nervix_interconnect::TransportIdentity {
                 cluster_id: cluster_id.to_string(),
@@ -226,13 +257,12 @@ impl TestCertificateAuthority {
                 join_terms: super::NodeSettings::default().join_terms(),
             },
             tls,
-            Default::default(),
-            nervix_execution::Executor::default(),
+            options,
+            executor,
             nervix_interconnect::PeerResolver::new(dns),
         )
         .await
-        .expect("test transport should bind");
-        transport
+        .expect("test transport should bind")
     }
 }
 
@@ -513,7 +543,8 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             ))),
             batch: None,
             flush_policy: nervix_models::FlushPolicy::Immediate,
-            error_policies: nervix_models::ErrorPolicies::handled_by_log(),
+            error_arms: nervix_models::ErrorArms::NONE,
+            general_error_policy: nervix_models::GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -523,7 +554,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -535,7 +566,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             output_routes: ProcessorOutputs::new(Vec::new()),
             deduplicate_on: Vec::new(),
             max_time: "1m".to_string(),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
@@ -545,7 +576,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource: named("guest_bundle"),
             resource_version: 1,
             file: "processors/guest.wasm".to_string(),
@@ -582,8 +613,8 @@ pub(in crate::application) fn node_named(raw: &str) -> ClusterNodeName {
 pub(in crate::application) fn scheduled_node(
     identifier_raw: &str,
     kind: ModelKind,
-) -> ScheduledNode {
-    ScheduledNode::new(
+) -> NodeSchedule {
+    NodeSchedule::new(
         model_of_kind(identifier_raw, kind),
         SchemaFingerprint::from_digest([1; 32]),
     )
@@ -597,9 +628,9 @@ pub(in crate::application) fn scheduled_node_on(
     identifier_raw: &str,
     kind: ModelKind,
     node: &str,
-) -> ScheduledNode {
+) -> NodeSchedule {
     let node = ClusterNodeName::parse(node).expect("valid name");
-    ScheduledNode::new(
+    NodeSchedule::new(
         model_of_kind(identifier_raw, kind),
         SchemaFingerprint::from_digest([1; 32]),
     )
@@ -610,16 +641,12 @@ pub(in crate::application) fn placement_member(identifier_raw: &str, kind: Model
     NodeRef::new(kind, named::<ModelName>(identifier_raw))
 }
 
-pub(in crate::application) fn placement_group(
-    members: Vec<NodeRef>,
-    primary_node: &ClusterNodeName,
-) -> PlacementGroupSchedule {
-    PlacementGroupSchedule {
+pub(in crate::application) fn placement_group(members: Vec<NodeRef>) -> PlacementGroup {
+    PlacementGroup {
         members: members
             .into_iter()
             .map(|node| nervix_models::NodeUnitRef::new(node, nervix_models::Unit::SINGLE))
             .collect(),
-        primary_node: Some(primary_node.clone()),
     }
 }
 
@@ -760,6 +787,7 @@ pub(in crate::application) async fn build_test_service_inner(
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
+        largest_membership: crate::cluster::LARGEST_MEMBERSHIP,
     };
     #[cfg(feature = "testing")]
     let consensus = match probe {
@@ -1005,6 +1033,18 @@ pub(in crate::application) async fn shut_down_in_phase_order(
     shutdown.begin_save(ShutdownPhaseOutcome::Completed);
     shutdown.begin_moves(ShutdownPhaseOutcome::Completed);
     shutdown.begin_terminal_teardown(ShutdownMoveOutcome::NowhereToMove);
+    for step in [
+        TerminalTeardownStep::ServiceTasks,
+        TerminalTeardownStep::Installations,
+        TerminalTeardownStep::Runtime,
+        TerminalTeardownStep::FailureDetection,
+        TerminalTeardownStep::Consensus,
+        TerminalTeardownStep::Membership,
+        TerminalTeardownStep::Interconnect,
+        TerminalTeardownStep::Storage,
+    ] {
+        shutdown.enter_teardown_step(step);
+    }
     shutdown.finish(ShutdownPhaseOutcome::Completed);
     request
 }

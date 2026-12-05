@@ -2,15 +2,34 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The channel an emitter publishes through, the check of its queue or exchange that
-//!   opens it, where each message goes and under which routing key, AMQP headers on the messages it
-//!   writes, mandatory publishing and the messages the broker returns, publisher confirms, the
-//!   channel round trip that completes a `NO ACK` write and the client `timeout_ms` that bounds it,
-//!   and the broker's refusal of a message above its `max_message_size`.
-//! - **Depends on.** The connector contract, vocabulary values, the node resolver, `error-stack`,
-//!   Tokio and `lapin`.
+//! - **Owns.** The channel an emitter publishes through, which its queue or exchange has to be
+//!   verified for first, where each message goes and under which routing key, AMQP headers on the
+//!   messages it writes, mandatory publishing and the messages the broker returns, the publisher
+//!   confirms it reads as a group through the contract's window and settles, the channel round trip
+//!   that completes a `NO ACK` write and the client `timeout_ms` that bounds it, the broker's refusal
+//!   of a message above its `max_message_size`, and what the broker's other answers mean for the
+//!   emitter's setup.
+//! - **Depends on.** The connector contract with its shared confirmation window, vocabulary values
+//!   and the outcomes they declare, the crate's connection, answer and channel-closure owners, the
+//!   node resolver, `error-stack`, `lapin`, and the primitives boundary's timers.
 //! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
 //!   connector implementation.
+//!
+//! # A destination before its first publish
+//!
+//! Resuming opens the connection and its channel and publishes nothing. The host verifies the
+//! destination next: the `unverified` module looks the queue or the exchange up on that channel with
+//! a passive declaration, and only a destination the broker found makes the channel the one the
+//! emitter publishes through. A connection the emitter replaces is verified again the same way.
+//!
+//! # An answer about the setup
+//!
+//! The `answer` module reads what the broker closed a channel or a connection with against the
+//! outcomes the RabbitMQ vocabulary declares. A login, a lookup or a publish it answers with a
+//! declared misconfiguration fails the resume, the verification or the write as one, and the host
+//! tries again after its longest wait, because only the operator repairs the setup. The broker takes
+//! nothing of a publish it refuses that way, so the write's messages stay unresolved for the next
+//! attempt. Every other close is an outage.
 //!
 //! # A message the broker refuses
 //!
@@ -59,45 +78,51 @@
 )]
 
 mod confirmation_window;
+mod unverified;
 
-use std::{cmp::Ordering, collections::VecDeque, time::Duration};
+use std::{cmp::Ordering, collections::VecDeque};
 
-use confirmation_window::RabbitMqConfirmationWindow;
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use lapin::{
-    Confirmation, ErrorKind, ExchangeKind, PublisherConfirm,
+    Confirmation, PublisherConfirm,
     message::BasicReturnMessage,
-    options::{
-        BasicPublishOptions, BasicQosOptions, ConfirmSelectOptions, ExchangeDeclareOptions,
-        QueueDeclareOptions,
-    },
-    protocol::{AMQPErrorKind, AMQPSoftError},
+    options::{BasicPublishOptions, BasicQosOptions, ConfirmSelectOptions},
     types::{AMQPValue, FieldTable, MAX_SHORT_STRING_LENGTH, ShortString, ShortStringError},
 };
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    AckConfirmation, BrokerPublishingMode, ClientConfigError, ConfiguredDeadline, DeadlineElapsed,
-    EmitterFinish, EmitterFinishResult, EmitterOpenError, EmitterRecord, EmitterRecordId,
-    EmitterStartResult, EmitterWriteError, EmitterWriteResult, PerRecordOutcome,
+    AckConfirmation, BrokerPublishingMode, ClientConfigError, ConfiguredDeadline,
+    ConfirmationReply, ConfirmationWindow, ConfirmationWindowError, DeadlineElapsed, EmitterFinish,
+    EmitterFinishResult, EmitterLifecycleError, EmitterLifecycleResult, EmitterOpenError,
+    EmitterRecord, EmitterRecordId, EmitterResume, EmitterStartResult, EmitterWriteError,
+    EmitterWriteResult, EntityVerification, MissingExternalEntity, PerRecordOutcome,
     RejectedEmitterMember,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, ExternalErrorCode, RabbitMqExchangeName, RabbitMqQueueName,
+    ClientConfigEntry, ConnectorOutcome, EmitterEntityKind, ExternalErrorCode,
+    RABBITMQ_REPLY_CODES, RabbitMqExchangeName, RabbitMqQueueName,
 };
-use nervix_primitives::time::{Instant, timeout};
+use nervix_primitives::time::timeout;
 use thiserror::Error;
+use unverified::{UnverifiedChannel, VerifiedChannel};
 
 use crate::{
+    RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
+    answer::BrokerAnswer,
     channel_closure::{ChannelClosure, ChannelClosures},
-    connection::{OpeningStepFailure, RabbitMqBroker, RabbitMqConnectError},
+    connection::{RabbitMqBroker, RabbitMqConnectError},
 };
 
 mod properties;
 #[cfg(test)]
 mod properties_tests;
-
-pub(crate) const RABBITMQ: &str = "rabbitmq";
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod unconfirmed_tests;
 
 /// An AMQP reply code as `error.external_code` holds it: its decimal value, such as `312` for
 /// `NO_ROUTE`.
@@ -108,10 +133,8 @@ fn reply_code(code: u16) -> Option<ExternalErrorCode> {
 /// The reply code the broker closed a channel with, as `error.external_code` holds it, where the
 /// broker closed it rather than the connection failing.
 fn closure_code(reason: &lapin::Error) -> Option<ExternalErrorCode> {
-    let ErrorKind::ProtocolError(error) = reason.kind() else {
-        return None;
-    };
-    reply_code(error.get_id())
+    let answer = BrokerAnswer::of(reason)?;
+    answer.external_code()
 }
 
 /// Where a RabbitMQ emitter's messages go.
@@ -133,6 +156,37 @@ impl RabbitMqDestination {
         }
     }
 
+    /// The entity this destination is, as its emitter declares it.
+    fn kind(&self) -> EmitterEntityKind {
+        match self {
+            Self::Queue(_) => RabbitMqQueueEmitter::KIND,
+            Self::Exchange(_) => RabbitMqExchangeEmitter::KIND,
+        }
+    }
+
+    /// The entity the operator provisions for the emitter, as a lookup the broker answers names it:
+    /// by its entity's phrase, such as `RABBITMQ QUEUE`, and its name.
+    fn entity(&self) -> MissingExternalEntity {
+        let name = match self {
+            Self::Queue(queue) => queue.as_str(),
+            Self::Exchange(exchange) => exchange.as_str(),
+        };
+        MissingExternalEntity {
+            kind: self.kind().phrase(),
+            name: name.to_string(),
+        }
+    }
+
+    /// The entity a publish the broker answers as `NOT_FOUND` says it no longer has: the exchange the
+    /// publish names. The default exchange a queue emitter publishes to always exists, and it drops
+    /// or returns a message for a queue it no longer has.
+    fn entity_missing_on_publish(&self) -> Option<MissingExternalEntity> {
+        match self {
+            Self::Queue(_) => None,
+            Self::Exchange(_) => Some(self.entity()),
+        }
+    }
+
     /// `record` as the message its destination publishes: under its queue's name for the default
     /// exchange, or under the routing key the host evaluated for it for an exchange.
     fn message(&self, record: EmitterRecord) -> Result<RabbitMqMessage, Unaddressed> {
@@ -142,13 +196,7 @@ impl RabbitMqDestination {
                 Some(key) => key,
                 None => {
                     return Err(Unaddressed::Missing(
-                        Report::new(EmitterWriteError::Misconfigured {
-                            connector: RABBITMQ,
-                        })
-                        .attach_printable(
-                            "a RabbitMQ exchange emitter received a record without the routing \
-                             key its ROUTING KEY computes",
-                        ),
+                        RabbitMqWriteError::MissingRoutingKey.report(),
                     ));
                 }
             },
@@ -163,22 +211,15 @@ impl RabbitMqDestination {
                 }),
                 // The connector refused the record itself and never wrote it, so no broker
                 // answered it with a code.
-                Err(error) => Err(Unaddressed::Rejected(record.rejected(
-                    format!(
-                        "{} rejected record: {error:#}",
-                        nervix_models::ConnectorKind::RabbitMq
-                            .to_string()
-                            .to_ascii_lowercase()
-                    ),
-                    None,
-                ))),
+                Err(error) => Err(Unaddressed::Rejected(
+                    record.unrepresentable(format!("{error:#}")),
+                )),
             },
             Err(source) => {
                 let error = RabbitMqRecordError::RoutingKeyTooLong { key_bytes, source };
-                Err(Unaddressed::Rejected(record.rejected(
-                    format!("rabbitmq rejected record: {error}"),
-                    None,
-                )))
+                Err(Unaddressed::Rejected(
+                    record.unrepresentable(format!("{error:#}")),
+                ))
             }
         }
     }
@@ -198,7 +239,17 @@ pub(crate) struct RabbitMqPublisher {
     destination: RabbitMqDestination,
     mode: BrokerPublishingMode,
     round_trip: Option<ConfiguredDeadline>,
-    transport: Option<RabbitMqChannel>,
+    transport: PublisherTransport,
+}
+
+/// How far a publisher's transport is.
+enum PublisherTransport {
+    /// No connection: the publisher has not connected yet, or let its last connection go.
+    Closed,
+    /// The channel is open, and the host has yet to verify the destination.
+    Unverified(UnverifiedChannel),
+    /// The channel the publisher publishes through, whose destination the broker found.
+    Verified(RabbitMqChannel),
 }
 
 impl RabbitMqPublisher {
@@ -217,48 +268,103 @@ impl RabbitMqPublisher {
             destination: config.destination,
             mode: config.mode,
             round_trip,
-            transport: None,
+            transport: PublisherTransport::Closed,
         })
     }
 
     /// An uncertain write must not share pending returns or confirmations with its retry.
     pub(crate) fn suspend(&mut self) {
-        self.transport = None;
+        self.transport = PublisherTransport::Closed;
     }
 
+    /// Whether the publisher has no channel it can publish through. A channel whose destination was
+    /// never verified is replaced, because its connection's budget kept running meanwhile.
     pub(crate) fn needs_resume(&self) -> bool {
-        self.transport.as_ref().is_none_or(|transport| {
-            !transport.connection.status().connected() || !transport.channel.status().connected()
-        })
+        match &self.transport {
+            PublisherTransport::Verified(channel) => !channel.connected(),
+            PublisherTransport::Closed | PublisherTransport::Unverified(_) => true,
+        }
     }
 
-    pub(crate) async fn resume(
-        &mut self,
-    ) -> nervix_connector::EmitterLifecycleResult<nervix_connector::EmitterResume> {
-        let resuming = nervix_connector::EmitterLifecycleError::Resume {
-            connector: RABBITMQ,
-        };
-        if self.transport.as_ref().is_some_and(|transport| {
-            transport.connection.status().connected() && transport.channel.status().connected()
-        }) {
-            return Ok(nervix_connector::EmitterResume::Ready);
+    /// Connects and opens the publishing channel, every step within the client's
+    /// `connect_timeout_ms`. Nothing is published through it until the host verified its
+    /// destination.
+    pub(crate) async fn resume(&mut self) -> EmitterLifecycleResult<EmitterResume> {
+        if !self.needs_resume() {
+            return Ok(EmitterResume::Ready);
         }
-        let transport = RabbitMqChannel::connect(
-            &self.broker,
-            self.destination.clone(),
-            self.mode,
-            self.round_trip,
-        )
-        .await
-        .change_context(resuming)?;
-        self.transport = Some(transport);
-        Ok(nervix_connector::EmitterResume::Ready)
+        self.transport = PublisherTransport::Closed;
+        match UnverifiedChannel::open(&self.broker, self.mode).await {
+            Ok(unverified) => {
+                self.transport = PublisherTransport::Unverified(unverified);
+                Ok(EmitterResume::Ready)
+            }
+            Err(failure) => Err(Self::resume_failure(failure)),
+        }
+    }
+
+    /// The lookup of the destination through the channel [`Self::resume`] opened, within what remains
+    /// of its budget. A destination the broker does not confirm lets the connection go, and a
+    /// publisher that holds no unverified channel has nothing to look up.
+    pub(crate) fn verify_destination(&mut self) -> Option<EntityVerification<'_>> {
+        let held = std::mem::replace(&mut self.transport, PublisherTransport::Closed);
+        let unverified = match held {
+            PublisherTransport::Unverified(unverified) => unverified,
+            held => {
+                self.transport = held;
+                return None;
+            }
+        };
+        Some(Box::pin(async move {
+            let VerifiedChannel {
+                connection,
+                closures,
+                channel,
+            } = unverified.verify(&self.destination).await?;
+            self.transport = PublisherTransport::Verified(RabbitMqChannel {
+                connection,
+                closures,
+                channel,
+                destination: self.destination.clone(),
+                mode: self.mode,
+                round_trip: self.round_trip,
+            });
+            Ok(())
+        }))
+    }
+
+    /// A connection or channel that could not be opened as the failure to resume: a misconfiguration
+    /// when the broker's answer says the setup is at fault, as a refused login does, and otherwise an
+    /// outage. A reply code the broker answered with is the emitter's external code.
+    fn resume_failure(failure: Report<EmitterOpenError>) -> Report<EmitterLifecycleError> {
+        let mut outcome = failure.current_context().outcome();
+        let mut code = None;
+        if let Some(answer) = BrokerAnswer::beneath(&failure) {
+            outcome = answer.outcome(RABBITMQ_REPLY_CODES.outcomes);
+            code = answer.external_code();
+        }
+        let connector = crate::CONNECTOR.keyword();
+        let resuming = match outcome {
+            ConnectorOutcome::Misconfiguration => {
+                EmitterLifecycleError::ResumeMisconfigured { connector }
+            }
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                EmitterLifecycleError::Resume { connector }
+            }
+        };
+        let report = failure.change_context(resuming);
+        match code {
+            Some(code) => report.attach(code),
+            None => report,
+        }
     }
 
     pub(crate) fn finish(&self) -> EmitterFinishResult {
         match &self.transport {
-            Some(transport) => transport.finish(),
-            None => Ok(EmitterFinish::NothingHeld),
+            PublisherTransport::Verified(channel) => channel.finish(),
+            PublisherTransport::Closed | PublisherTransport::Unverified(_) => {
+                Ok(EmitterFinish::NothingHeld)
+            }
         }
     }
 
@@ -266,14 +372,16 @@ impl RabbitMqPublisher {
         &mut self,
         records: Vec<EmitterRecord>,
     ) -> PerRecordOutcome<EmitterRecordId> {
-        let Some(transport) = &mut self.transport else {
-            let mut outcome = PerRecordOutcome::with_capacity(records.len());
-            outcome.fail(Report::new(EmitterWriteError::NotInitialized {
-                connector: RABBITMQ,
-            }));
-            return outcome;
-        };
-        transport.publish(records).await
+        match &mut self.transport {
+            PublisherTransport::Verified(channel) => channel.publish(records).await,
+            PublisherTransport::Closed | PublisherTransport::Unverified(_) => {
+                let mut outcome = PerRecordOutcome::with_capacity(records.len());
+                outcome.fail(Report::new(EmitterWriteError::NotInitialized {
+                    connector: crate::CONNECTOR.keyword(),
+                }));
+                outcome
+            }
+        }
     }
 }
 
@@ -296,6 +404,16 @@ pub(crate) struct RabbitMqChannel {
 /// Why one record cannot reach its destination.
 #[derive(Debug, Error)]
 enum RabbitMqRecordError {
+    /// The broker returned the message unrouted under `MANDATORY`, naming why with its reply code
+    /// and text.
+    #[error(
+        "{connector} returned the message unrouted with reply code {reply_code}: {reply_text}",
+        connector = crate::CONNECTOR
+    )]
+    Returned {
+        reply_code: u16,
+        reply_text: ShortString,
+    },
     /// The broker refused the message's body as larger than its `max_message_size`.
     #[error(
         "message body of {body_bytes} bytes exceeds the broker's max_message_size of {limit} bytes"
@@ -311,6 +429,96 @@ enum RabbitMqRecordError {
         #[source]
         source: ShortStringError,
     },
+}
+
+/// Why a RabbitMQ write failed for a reason of the emitter's own, which no single record and no close
+/// of the broker explains.
+#[derive(Debug, Error)]
+enum RabbitMqWriteError {
+    /// The host handed an exchange emitter a record without the routing key its `ROUTING KEY`
+    /// computes, which no write of the emitter can then be trusted with.
+    #[error(
+        "a {kind} emitter received a record without the routing key its ROUTING KEY computes",
+        kind = RabbitMqExchangeEmitter::KIND
+    )]
+    MissingRoutingKey,
+    /// The broker returned a message that no message of the write carries, so the record it stands
+    /// for cannot be named.
+    #[error(
+        "{connector} returned a message the write did not publish, with reply code {reply_code}: \
+         {reply_text}",
+        connector = crate::CONNECTOR
+    )]
+    UnattributedReturn {
+        reply_code: u16,
+        reply_text: ShortString,
+    },
+    /// The broker answered a publisher confirm with a nack.
+    #[error("{connector} publisher confirm returned nack", connector = crate::CONNECTOR)]
+    Nack,
+    /// The channel answered a confirmed publish as one it never asked the broker to confirm.
+    #[error("{connector} publisher confirms were not enabled", connector = crate::CONNECTOR)]
+    NotRequested,
+    /// The confirmation window ended before it could attribute every return of its mandatory
+    /// messages, so a positive answer cannot settle one of them.
+    #[error(
+        "{connector} confirmation window ended before mandatory returns could be fully attributed",
+        connector = crate::CONNECTOR
+    )]
+    IncompleteAttribution,
+    /// The broker refused a message for its size and closed the channel before it confirmed a
+    /// message written ahead of that one, which it may have queued.
+    #[error(
+        "{connector} closed the channel before confirming a message written ahead of the one it \
+         refused",
+        connector = crate::CONNECTOR
+    )]
+    UnconfirmedAheadOfRefusal,
+}
+
+impl RabbitMqWriteError {
+    /// This condition as the failure of the write it ends, with its text leading the report. A
+    /// record without the routing key its `ROUTING KEY` computes is a misconfigured write, and every
+    /// other condition a failed publish. A return no message carries keeps the broker's reply code,
+    /// so a write the emitter gives up on names it as `error.external_code`.
+    fn report(self) -> Report<EmitterWriteError> {
+        let connector = crate::CONNECTOR.keyword();
+        let failed = match self {
+            Self::MissingRoutingKey => EmitterWriteError::Misconfigured { connector },
+            Self::UnattributedReturn { .. }
+            | Self::Nack
+            | Self::NotRequested
+            | Self::IncompleteAttribution
+            | Self::UnconfirmedAheadOfRefusal => EmitterWriteError::Publish { connector },
+        };
+        let code = match &self {
+            Self::UnattributedReturn {
+                reply_code: returned_with,
+                ..
+            } => reply_code(*returned_with),
+            Self::MissingRoutingKey
+            | Self::Nack
+            | Self::NotRequested
+            | Self::IncompleteAttribution
+            | Self::UnconfirmedAheadOfRefusal => None,
+        };
+        let message = self.to_string();
+        let mut failure = Report::new(self).change_context(failed);
+        if let Some(code) = code {
+            failure = failure.attach(code);
+        }
+        failure.attach_printable(message)
+    }
+
+    /// The failure of a write the broker `returned` a message to that none of the write's messages
+    /// carries.
+    fn unattributed(returned: &BasicReturnMessage) -> Report<EmitterWriteError> {
+        Self::UnattributedReturn {
+            reply_code: returned.reply_code,
+            reply_text: returned.reply_text.clone(),
+        }
+        .report()
+    }
 }
 
 /// One record ready for the channel, with the routing key its destination routes it by.
@@ -344,10 +552,7 @@ enum Unaddressed {
 
 /// A message a confirmed write had on its channel when the channel was lost, with the broker's
 /// answer for it when the broker answered first.
-struct AnsweredMessage {
-    message: RabbitMqMessage,
-    answer: Option<Confirmation>,
-}
+type AnsweredMessage = ConfirmationReply<RabbitMqMessage, Option<Confirmation>>;
 
 /// Why a `NO ACK` write stopped before the broker answered its round trip.
 enum UnconfirmedStop {
@@ -373,113 +578,9 @@ enum ConfirmedStop {
 }
 
 impl RabbitMqChannel {
-    /// Connects, opens the channel the emitter publishes through and checks that its queue or its
-    /// exchange exists, every step within the client's `connect_timeout_ms`.
-    async fn connect(
-        broker: &RabbitMqBroker,
-        destination: RabbitMqDestination,
-        mode: BrokerPublishingMode,
-        round_trip: Option<ConfiguredDeadline>,
-    ) -> EmitterStartResult<Self> {
-        let opening = broker.connect().await.map_err(Self::connect_error)?;
-        let closures = ChannelClosures::listen(opening.connection());
-        let channel = opening
-            .within_budget(
-                "opening the RabbitMQ publishing channel",
-                Self::open_channel(opening.connection(), mode),
-            )
-            .await
-            .map_err(|failure| {
-                failure.beneath(EmitterOpenError::Initialize {
-                    connector: RABBITMQ,
-                })
-            })?;
-        match &destination {
-            RabbitMqDestination::Queue(queue) => {
-                opening
-                    .within_budget(
-                        "checking the RabbitMQ queue",
-                        channel.queue_declare(
-                            queue.as_str().into(),
-                            QueueDeclareOptions {
-                                passive: true,
-                                ..Default::default()
-                            },
-                            FieldTable::default(),
-                        ),
-                    )
-                    .await
-                    .map_err(|failure| {
-                        failure.beneath(EmitterOpenError::Initialize {
-                            connector: RABBITMQ,
-                        })
-                    })?;
-            }
-            RabbitMqDestination::Exchange(exchange) => {
-                // A passive declaration only looks the exchange up, so the broker reads no type.
-                opening
-                    .within_budget(
-                        "checking the RabbitMQ exchange",
-                        channel.exchange_declare(
-                            exchange.as_str().into(),
-                            ExchangeKind::Direct,
-                            ExchangeDeclareOptions {
-                                passive: true,
-                                ..Default::default()
-                            },
-                            FieldTable::default(),
-                        ),
-                    )
-                    .await
-                    .map_err(|failure| Self::exchange_check_error(exchange, failure))?;
-            }
-        }
-        Ok(Self {
-            connection: opening.opened(),
-            closures,
-            channel,
-            destination,
-            mode,
-            round_trip,
-        })
-    }
-
-    /// The failed check of `exchange` as a start failure: the missing entity the contract names when
-    /// the broker answers that it has no such exchange, keeping its answer as the typed cause, and
-    /// otherwise the emitter's initialization. The host retries both. The missing exchange's own
-    /// message leads the report.
-    fn exchange_check_error(
-        exchange: &RabbitMqExchangeName,
-        failure: OpeningStepFailure,
-    ) -> Report<EmitterOpenError> {
-        let error = match failure {
-            OpeningStepFailure::Failed(error) if Self::is_not_found(&error) => error,
-            failure => {
-                return failure.beneath(EmitterOpenError::Initialize {
-                    connector: RABBITMQ,
-                });
-            }
-        };
-        let missing = EmitterOpenError::MissingExternalEntity {
-            connector: RABBITMQ,
-            kind: "RabbitMQ exchange",
-            name: exchange.as_str().to_string(),
-        };
-        let message = missing.to_string();
-        Report::new(error)
-            .change_context(missing)
-            .attach_printable(message)
-    }
-
-    /// Whether the broker answered `error` because it has no entity of the name it was asked for.
-    fn is_not_found(error: &lapin::Error) -> bool {
-        let ErrorKind::ProtocolError(reply) = error.kind() else {
-            return false;
-        };
-        let AMQPErrorKind::Soft(AMQPSoftError::NOTFOUND) = reply.kind() else {
-            return false;
-        };
-        true
+    /// Whether the broker still holds both the connection and the channel open.
+    fn connected(&self) -> bool {
+        self.connection.status().connected() && self.channel.status().connected()
     }
 
     /// A new channel on `connection`, in confirm mode for `MODE ACK`.
@@ -498,11 +599,13 @@ impl RabbitMqChannel {
 
     /// Replaces the channel the broker closed with a new one on the same connection.
     async fn replace_channel(&mut self) -> EmitterWriteResult<()> {
-        let channel = Self::open_channel(&self.connection, self.mode)
-            .await
-            .map_err(Self::publish_error)?;
-        self.channel = channel;
-        Ok(())
+        match Self::open_channel(&self.connection, self.mode).await {
+            Ok(channel) => {
+                self.channel = channel;
+                Ok(())
+            }
+            Err(error) => Err(Self::closed_channel_error(&self.destination, error)),
+        }
     }
 
     pub(crate) fn properties(headers: &[(String, String)]) -> lapin::BasicProperties {
@@ -572,7 +675,7 @@ impl RabbitMqChannel {
                             returned,
                             outcome,
                         ),
-                        Err(error) => Err(Self::closed_channel_error(error)),
+                        Err(error) => Err(Self::closed_channel_error(&self.destination, error)),
                     };
                     if let Err(error) = settled {
                         outcome.fail(error);
@@ -594,12 +697,12 @@ impl RabbitMqChannel {
             let returned = match self.returned_messages().await {
                 Ok(returned) => returned,
                 Err(error) => {
-                    outcome.fail(Self::closed_channel_error(error));
+                    outcome.fail(Self::closed_channel_error(&self.destination, error));
                     return;
                 }
             };
             if let Err(error) = Self::settle_unconfirmed_loss(
-                self.destination.exchange(),
+                &self.destination,
                 closure,
                 written,
                 returned,
@@ -660,7 +763,7 @@ impl RabbitMqChannel {
         match timeout(deadline.bound(), answered).await {
             Ok(answer) => answer.map_err(UnconfirmedStop::ChannelLost),
             Err(_) => Err(UnconfirmedStop::RoundTripElapsed(
-                deadline.elapsed("the round trip that ends a RabbitMQ NO ACK write"),
+                deadline.elapsed("the round trip that ends a NO ACK write"),
             )),
         }
     }
@@ -673,7 +776,7 @@ impl RabbitMqChannel {
     /// front of `unsent` to be written on a new channel. Any other loss leaves `written` unresolved
     /// for the host's retry, because the round trip that would have delivered them never completed.
     fn settle_unconfirmed_loss(
-        exchange: &str,
+        destination: &RabbitMqDestination,
         closure: ChannelClosure,
         written: Vec<RabbitMqMessage>,
         returned: Vec<BasicReturnMessage>,
@@ -682,7 +785,9 @@ impl RabbitMqChannel {
     ) -> EmitterWriteResult<()> {
         let (limit, reason) = match closure {
             ChannelClosure::MessageTooLarge { limit, reason } => (limit, reason),
-            ChannelClosure::Unattributed(reason) => return Err(Self::closed_channel_error(reason)),
+            ChannelClosure::Unattributed(reason) => {
+                return Err(Self::closed_channel_error(destination, reason));
+            }
         };
         let code = closure_code(&reason);
         // The scan walks this write's messages on the lost channel, in the order they were written.
@@ -690,7 +795,7 @@ impl RabbitMqChannel {
             .iter()
             .position(|message| message.record.payload.len() > limit)
         else {
-            return Err(Self::closed_channel_error(reason));
+            return Err(Self::closed_channel_error(destination, reason));
         };
         // The broker took every message before the refused one and discarded every message after it,
         // and the outcome settles them in the order they were written.
@@ -699,7 +804,7 @@ impl RabbitMqChannel {
         let refused_message = discarded
             .next()
             .verified("`refused` is the position of a message of `written`");
-        Self::settle_taken(exchange, taken, returned, outcome)?;
+        Self::settle_taken(destination.exchange(), taken, returned, outcome)?;
         outcome.reject(Self::refused_for_size(&refused_message.record, limit, code));
         for message in discarded.rev() {
             unsent.push_front(message);
@@ -734,14 +839,7 @@ impl RabbitMqChannel {
             }
         }
         if let Some(stray) = returns.next() {
-            let failure = Self::publish_error(format!(
-                "rabbitmq returned a message this write did not publish, with reply code {}: {}",
-                stray.reply_code, stray.reply_text
-            ));
-            return Err(match reply_code(stray.reply_code) {
-                Some(code) => failure.attach(code),
-                None => failure,
-            });
+            return Err(RabbitMqWriteError::unattributed(&stray));
         }
         for (message, answer) in taken.into_iter().zip(answers) {
             match answer {
@@ -782,7 +880,7 @@ impl RabbitMqChannel {
                 .next(&self.connection, &self.channel, observed)
                 .await;
             if let Err(error) = Self::settle_confirmed_loss(
-                self.destination.exchange(),
+                &self.destination,
                 closure,
                 answered,
                 &mut unsent,
@@ -804,29 +902,32 @@ impl RabbitMqChannel {
         settings: AckConfirmation,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
     ) -> Result<(), ConfirmedStop> {
-        let mut window = RabbitMqConfirmationWindow::new(settings);
+        let mut window = ConfirmationWindow::grouped(settings);
         while let Some(message) = unsent.pop_front() {
             nervix_primitives::task::consume_budget().await;
             let confirmation = match self.publish_message(&message).await {
                 Ok(confirmation) => confirmation,
                 Err(observed) => {
                     unsent.push_front(message);
-                    return Err(window.channel_lost(observed));
+                    return Err(ConfirmedStop::ChannelLost {
+                        observed,
+                        answered: window.take_given_group(),
+                    });
                 }
             };
-            let Some(deadline) = Instant::now().checked_add(settings.timeout) else {
-                return Err(ConfirmedStop::Failed(Self::publish_error(
-                    "rabbitmq ACK TIMEOUT exceeds the monotonic clock range",
+            if let Err(error) = window.track(message, confirmation) {
+                return Err(ConfirmedStop::Failed(Self::confirmation_window_error(
+                    error,
                 )));
-            };
-            window.push(message, deadline, confirmation);
+            }
             if window.is_full() {
-                window.settle(self.destination.exchange(), outcome).await?;
-                window = RabbitMqConfirmationWindow::new(settings);
+                Self::settle_confirmation_group(&mut window, self.destination.exchange(), outcome)
+                    .await?;
             }
         }
         if !window.is_empty() {
-            window.settle(self.destination.exchange(), outcome).await?;
+            Self::settle_confirmation_group(&mut window, self.destination.exchange(), outcome)
+                .await?;
         }
         Ok(())
     }
@@ -835,45 +936,49 @@ impl RabbitMqChannel {
     /// the channel's discarded suffix to be written again. A mandatory answer without complete
     /// attribution remains unresolved; a known return is a definitive rejection.
     fn settle_confirmed_loss(
-        exchange: &str,
+        destination: &RabbitMqDestination,
         closure: ChannelClosure,
         answered: Vec<AnsweredMessage>,
         unsent: &mut VecDeque<RabbitMqMessage>,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
     ) -> EmitterWriteResult<()> {
-        let settlement = Self::settle_answered(exchange, &answered, outcome);
+        let settlement = Self::settle_answered(destination.exchange(), &answered, outcome);
         let (limit, reason) = match closure {
             ChannelClosure::MessageTooLarge { limit, reason } => (limit, reason),
             ChannelClosure::Unattributed(reason) => {
                 settlement?;
-                return Err(Self::closed_channel_error(reason));
+                return Err(Self::closed_channel_error(destination, reason));
             }
         };
         let code = closure_code(&reason);
         // This is the current bounded window in publication order, not a shared lookup.
         let Some(refused) = answered
             .iter()
-            .position(|entry| entry.answer.is_none() && entry.message.record.payload.len() > limit)
+            .position(|entry| entry.answer.is_none() && entry.record.record.payload.len() > limit)
         else {
             settlement?;
-            return Err(Self::closed_channel_error(reason));
+            return Err(Self::closed_channel_error(destination, reason));
         };
         let mut failure = match settlement {
             Ok(attribution) => attribution.require_decided().err(),
             Err(error) => Some(error),
         };
         let mut discarded = Vec::new();
-        for (index, AnsweredMessage { message, answer }) in answered.into_iter().enumerate() {
+        for (
+            index,
+            AnsweredMessage {
+                record: message,
+                answer,
+            },
+        ) in answered.into_iter().enumerate()
+        {
             if answer.is_some() {
                 continue;
             }
             match index.cmp(&refused) {
                 Ordering::Less => {
                     failure.get_or_insert_with(|| {
-                        Self::publish_error(
-                            "rabbitmq closed the channel before confirming a message written \
-                             ahead of the one it refused",
-                        )
+                        RabbitMqWriteError::UnconfirmedAheadOfRefusal.report()
                     });
                 }
                 Ordering::Equal => {
@@ -902,33 +1007,70 @@ impl RabbitMqChannel {
             body_bytes: record.payload.len(),
             limit,
         };
-        record.rejected(format!("rabbitmq rejected record: {error}"), code)
+        record.over_destination_limit(format!("{error:#}"), code)
     }
 
     /// The failure of a write whose channel the broker closed, or whose connection failed, for a
-    /// reason no single message explains. It keeps the reply code the broker closed the channel
-    /// with, so a write the emitter gives up on names it as `error.external_code`.
-    fn closed_channel_error(reason: lapin::Error) -> Report<EmitterWriteError> {
-        let code = closure_code(&reason);
-        let failure = Self::publish_error(reason);
+    /// reason no single message explains: a misconfiguration when the broker's answer says the setup
+    /// is at fault, as a refused publish does, and otherwise an infrastructure failure. It keeps the
+    /// answer as its typed cause, naming an exchange the broker no longer has above it, and the reply
+    /// code, so a write the emitter gives up on names it as `error.external_code`. A failure no broker
+    /// answered keeps the driver's error, typed, as the attachment that leads the report.
+    fn closed_channel_error(
+        destination: &RabbitMqDestination,
+        reason: lapin::Error,
+    ) -> Report<EmitterWriteError> {
+        let connector = crate::CONNECTOR.keyword();
+        let Some(answer) = BrokerAnswer::of(&reason) else {
+            return Report::new(EmitterWriteError::Publish { connector }).attach_printable(reason);
+        };
+        let failed = match answer.outcome(RABBITMQ_REPLY_CODES.outcomes) {
+            ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured { connector },
+            // A close that rejects a message without saying which one leaves the write unresolved.
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                EmitterWriteError::Publish { connector }
+            }
+        };
+        let mut missing = None;
+        if answer.is_not_found() {
+            missing = destination.entity_missing_on_publish();
+        }
+        let code = answer.external_code();
+        let message = answer.to_string();
+        let report = Report::new(answer);
+        let failure = match missing {
+            Some(missing) => report.change_context(missing).change_context(failed),
+            None => report.change_context(failed),
+        };
+        let failure = failure.attach_printable(message);
         match code {
             Some(code) => failure.attach(code),
             None => failure,
         }
     }
 
+    /// Why the record whose message the broker `returned` unrouted is rejected, naming the broker's
+    /// reply code and text and never the record.
     fn returned_message_reason(returned: &BasicReturnMessage) -> String {
-        format!(
-            "rabbitmq returned the message unrouted with reply code {}: {}",
-            returned.reply_code, returned.reply_text
-        )
+        let error = RabbitMqRecordError::Returned {
+            reply_code: returned.reply_code,
+            reply_text: returned.reply_text.clone(),
+        };
+        format!("{error:#}")
     }
 
-    fn confirm_timeout_error(timeout: Duration) -> Report<EmitterWriteError> {
-        Self::publish_error(format!(
-            "rabbitmq publisher confirm exceeded ACK TIMEOUT {}",
-            humantime::format_duration(timeout)
-        ))
+    /// A confirmation window that stopped waiting for the broker as the write's failure. The
+    /// window's failure stays its typed cause, and its text leads the report, as the window writes it
+    /// for every brokered emitter.
+    fn confirmation_window_error(
+        error: Report<ConfirmationWindowError>,
+    ) -> Report<EmitterWriteError> {
+        let message = error.current_context().to_string();
+        error
+            .change_context(EmitterWriteError::Publish {
+                connector: crate::CONNECTOR.keyword(),
+            })
+            .attach_printable(message)
     }
 
     /// A round trip that ran out of the client's `timeout_ms` as the write's failure, which the
@@ -937,7 +1079,7 @@ impl RabbitMqChannel {
         let message = elapsed.to_string();
         Report::new(elapsed)
             .change_context(EmitterWriteError::Publish {
-                connector: RABBITMQ,
+                connector: crate::CONNECTOR.keyword(),
             })
             .attach_printable(message)
     }
@@ -948,7 +1090,7 @@ impl RabbitMqChannel {
         let message = format!("{report:#}");
         report
             .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: RABBITMQ,
+                connector: crate::CONNECTOR.keyword(),
             })
             .attach_printable(message)
     }
@@ -958,29 +1100,14 @@ impl RabbitMqChannel {
     /// as the typed cause, and its chain, down to a `connect_timeout_ms` it ran out of, leads the
     /// report.
     fn connect_error(report: Report<RabbitMqConnectError>) -> Report<EmitterOpenError> {
+        let connector = crate::CONNECTOR.keyword();
         let context = if report.current_context().is_configuration() {
-            EmitterOpenError::InvalidConfiguration {
-                connector: RABBITMQ,
-            }
+            EmitterOpenError::InvalidConfiguration { connector }
         } else {
-            EmitterOpenError::Initialize {
-                connector: RABBITMQ,
-            }
+            EmitterOpenError::Initialize { connector }
         };
         let message = format!("{report:#}");
         report.change_context(context).attach_printable(message)
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "formats the typed external RabbitMQ driver failure; no \
-                                   internal runtime ownership is inferred")
-    )]
-    fn publish_error(error: impl std::fmt::Display) -> Report<EmitterWriteError> {
-        Report::new(EmitterWriteError::Publish {
-            connector: RABBITMQ,
-        })
-        .attach_printable(error.to_string())
     }
 }
 
@@ -1029,22 +1156,30 @@ impl RabbitMqChannel {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::{num::NonZeroUsize, time::Duration};
+
+    use error_stack::{AttachmentKind, FrameKind};
     use lapin::{
-        ChannelState,
+        ChannelState, ErrorKind,
         message::Delivery,
-        protocol::{AMQPError, AMQPHardError},
+        protocol::{AMQPError, AMQPErrorKind, AMQPHardError, AMQPSoftError},
     };
     use meticulous::ResultExt as _;
-    use nervix_connector::RecordEnvelope;
+    use nervix_connector::{AckConfirmation, EntityVerificationError, RecordEnvelope};
     use nervix_dns::DnsLookupFailure;
-    use nervix_models::{DeadlineKey, Timestamp};
+    use nervix_models::{DeadlineKey, MessageErrorOperation, RejectedErrorClass, Timestamp};
 
     use super::*;
+    use crate::{
+        RABBITMQ,
+        connection::OpeningStepFailure,
+        stand_in_broker::{LiteralAddressResolver, Script, StandInBroker, Step},
+    };
 
     /// The `max_message_size` every refusal below names.
     const LIMIT: usize = 1000;
 
-    fn record(index: usize, body_bytes: usize) -> EmitterRecord {
+    pub(super) fn record(index: usize, body_bytes: usize) -> EmitterRecord {
         EmitterRecord::new(
             EmitterRecordId::new(index),
             None,
@@ -1101,7 +1236,7 @@ mod tests {
 
     fn answered(index: usize, body_bytes: usize, answer: Option<Confirmation>) -> AnsweredMessage {
         AnsweredMessage {
-            message: message(index, body_bytes),
+            record: message(index, body_bytes),
             answer,
         }
     }
@@ -1143,7 +1278,7 @@ mod tests {
     }
 
     pub(super) fn no_route() -> String {
-        "rabbitmq returned the message unrouted with reply code 312: NO_ROUTE".to_string()
+        "RABBITMQ returned the message unrouted with reply code 312: NO_ROUTE".to_string()
     }
 
     #[test]
@@ -1154,11 +1289,11 @@ mod tests {
         let returned = returned("events", &unrouted);
         let answered = vec![
             AnsweredMessage {
-                message: routed,
+                record: routed,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
             AnsweredMessage {
-                message: unrouted,
+                record: unrouted,
                 answer: Some(Confirmation::Ack(None)),
             },
         ];
@@ -1177,11 +1312,11 @@ mod tests {
         let returned = returned("events", &unrouted);
         let answered = vec![
             AnsweredMessage {
-                message: unrouted,
+                record: unrouted,
                 answer: Some(Confirmation::Ack(None)),
             },
             AnsweredMessage {
-                message: routed,
+                record: routed,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
         ];
@@ -1198,11 +1333,11 @@ mod tests {
         let returned = returned("events", &second);
         let answered = vec![
             AnsweredMessage {
-                message: first,
+                record: first,
                 answer: Some(Confirmation::Ack(None)),
             },
             AnsweredMessage {
-                message: second,
+                record: second,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
         ];
@@ -1223,11 +1358,11 @@ mod tests {
         let returned = returned("events", &second);
         let answered = vec![
             AnsweredMessage {
-                message: first,
+                record: first,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
             AnsweredMessage {
-                message: second,
+                record: second,
                 answer: Some(Confirmation::Ack(None)),
             },
         ];
@@ -1239,9 +1374,22 @@ mod tests {
 
     fn too_large(body_bytes: usize) -> String {
         format!(
-            "rabbitmq rejected record: message body of {body_bytes} bytes exceeds the broker's \
-             max_message_size of {LIMIT} bytes"
+            "message body of {body_bytes} bytes exceeds the broker's max_message_size of {LIMIT} \
+             bytes"
         )
+    }
+
+    #[test]
+    fn a_body_above_max_message_size_is_over_the_destination_limit_with_the_reply_code() {
+        let record = message(0, 2000).record;
+
+        let rejected =
+            RabbitMqChannel::refused_for_size(&record, LIMIT, ExternalErrorCode::new("406"));
+
+        assert_eq!(rejected.error.class, RejectedErrorClass::DestinationLimit);
+        assert_eq!(rejected.error.operation, MessageErrorOperation::Publish);
+        assert_eq!(rejected.error.external_code, ExternalErrorCode::new("406"));
+        assert_eq!(rejected.error.message, too_large(2000));
     }
 
     #[test]
@@ -1256,7 +1404,7 @@ mod tests {
         let mut outcome = PerRecordOutcome::empty();
 
         RabbitMqChannel::settle_unconfirmed_loss(
-            "",
+            &queue(),
             size_refusal(),
             written,
             Vec::new(),
@@ -1282,7 +1430,7 @@ mod tests {
             let mut outcome = PerRecordOutcome::empty();
 
             let settled_loss = RabbitMqChannel::settle_unconfirmed_loss(
-                "",
+                &queue(),
                 closure,
                 written,
                 Vec::new(),
@@ -1306,7 +1454,7 @@ mod tests {
         let answered = vec![
             answered(0, 10, Some(Confirmation::Ack(None))),
             AnsweredMessage {
-                message: rejected,
+                record: rejected,
                 answer: Some(Confirmation::Ack(Some(returned))),
             },
             answered(2, 2000, None),
@@ -1316,7 +1464,7 @@ mod tests {
         let mut outcome = PerRecordOutcome::empty();
 
         RabbitMqChannel::settle_confirmed_loss(
-            "",
+            &queue(),
             size_refusal(),
             answered,
             &mut unsent,
@@ -1332,7 +1480,7 @@ mod tests {
                 vec![
                     (
                         1,
-                        "rabbitmq returned the message unrouted with reply code 311: \
+                        "RABBITMQ returned the message unrouted with reply code 311: \
                          CONTENT_TOO_LARGE"
                             .to_string()
                     ),
@@ -1359,7 +1507,7 @@ mod tests {
             let mut outcome = PerRecordOutcome::empty();
 
             let settled_loss = RabbitMqChannel::settle_confirmed_loss(
-                "",
+                &queue(),
                 size_refusal(),
                 answered,
                 &mut unsent,
@@ -1378,7 +1526,7 @@ mod tests {
         first.record.envelope.mandatory = true;
         let answered = vec![
             AnsweredMessage {
-                message: first,
+                record: first,
                 answer: Some(Confirmation::Ack(None)),
             },
             answered(1, 2000, None),
@@ -1387,7 +1535,7 @@ mod tests {
         let mut unsent = VecDeque::from([message(3, 10)]);
         let mut outcome = PerRecordOutcome::empty();
         let result = RabbitMqChannel::settle_confirmed_loss(
-            "",
+            &queue(),
             size_refusal(),
             answered,
             &mut unsent,
@@ -1416,7 +1564,7 @@ mod tests {
             let mut outcome = PerRecordOutcome::empty();
 
             let settled_loss = RabbitMqChannel::settle_confirmed_loss(
-                "",
+                &queue(),
                 closure,
                 answered,
                 &mut unsent,
@@ -1490,11 +1638,11 @@ mod tests {
             "events",
             &[
                 AnsweredMessage {
-                    message: first,
+                    record: first,
                     answer: Some(Confirmation::Ack(Some(returned))),
                 },
                 AnsweredMessage {
-                    message: second,
+                    record: second,
                     answer: Some(Confirmation::Ack(None)),
                 },
             ],
@@ -1549,7 +1697,7 @@ mod tests {
         )));
 
         RabbitMqChannel::settle_unconfirmed_loss(
-            "",
+            &queue(),
             refusal,
             written,
             returns,
@@ -1586,7 +1734,7 @@ mod tests {
         let mut outcome = PerRecordOutcome::empty();
 
         RabbitMqChannel::settle_unconfirmed_loss(
-            "",
+            &queue(),
             size_refusal(),
             written,
             returns,
@@ -1609,7 +1757,13 @@ mod tests {
         })
     }
 
-    fn exchange() -> RabbitMqDestination {
+    pub(super) fn queue() -> RabbitMqDestination {
+        RabbitMqDestination::Queue(
+            RabbitMqQueueName::parse(QUEUE).assured("notifications is a queue name"),
+        )
+    }
+
+    pub(super) fn exchange() -> RabbitMqDestination {
         RabbitMqDestination::Exchange(
             RabbitMqExchangeName::parse("events").assured("events is an exchange name"),
         )
@@ -1617,9 +1771,7 @@ mod tests {
 
     #[test]
     fn a_queue_routes_by_its_name_and_an_exchange_by_each_record_key() {
-        let queue = RabbitMqDestination::Queue(
-            RabbitMqQueueName::parse(QUEUE).assured("notifications is a queue name"),
-        );
+        let queue = queue();
         let Ok(queued) = queue.message(keyed_record(Some("ignored".to_string()))) else {
             panic!("a queue routes every record by its name");
         };
@@ -1645,10 +1797,12 @@ mod tests {
                 panic!("a 256-byte key does not fit an AMQP short string");
             };
             assert_eq!(rejected.id.index(), 0);
+            assert_eq!(rejected.error.class, RejectedErrorClass::Validation);
+            assert_eq!(rejected.error.operation, MessageErrorOperation::Publish);
             assert_eq!(
                 rejected.error.message,
-                "rabbitmq rejected record: routing key of 256 bytes is longer than the 255 bytes \
-                 an AMQP short string carries"
+                "routing key of 256 bytes is longer than the 255 bytes an AMQP short string \
+                 carries"
             );
         }
     }
@@ -1670,58 +1824,376 @@ mod tests {
         lapin::Error::from(ErrorKind::ProtocolError(AMQPError::new(kind, text.into())))
     }
 
-    /// The broker answers a passive declaration of an exchange it does not have with `NOT_FOUND`,
-    /// which is the contract's missing entity; every other failure of the check is the emitter's
-    /// initialization, which the host retries all the same.
-    #[test]
-    fn a_missing_exchange_is_the_missing_entity_and_any_other_check_failure_initializes() {
-        let name = RabbitMqExchangeName::parse("events").assured("events is an exchange name");
-        let missing = RabbitMqChannel::exchange_check_error(
-            &name,
-            OpeningStepFailure::Failed(protocol_error(
-                AMQPErrorKind::Soft(AMQPSoftError::NOTFOUND),
-                "NOT_FOUND - no exchange 'events' in vhost '/'",
-            )),
-        );
-        assert!(matches!(
-            missing.current_context(),
-            EmitterOpenError::MissingExternalEntity {
-                connector: RABBITMQ,
-                kind: "RabbitMQ exchange",
-                name,
-            } if name == "events"
-        ));
-        let leading = missing
-            .frames()
-            .find_map(|frame| frame.downcast_ref::<String>());
-        assert_eq!(
-            leading.map(String::as_str),
-            Some("RabbitMQ exchange 'events' does not exist")
-        );
-        assert!(missing.downcast_ref::<lapin::Error>().is_some());
+    /// One destination of each entity, with how a lookup names what the operator provisions.
+    fn destinations() -> [(RabbitMqDestination, MissingExternalEntity); 2] {
+        [
+            (
+                queue(),
+                MissingExternalEntity {
+                    kind: "RABBITMQ QUEUE",
+                    name: QUEUE.to_string(),
+                },
+            ),
+            (
+                exchange(),
+                MissingExternalEntity {
+                    kind: "RABBITMQ EXCHANGE",
+                    name: "events".to_string(),
+                },
+            ),
+        ]
+    }
 
-        let connect_timeout = nervix_connector::ConfiguredDeadline::connect(&[])
-            .expect("a client without the key takes the default");
-        for failure in [
-            OpeningStepFailure::Failed(protocol_error(
-                AMQPErrorKind::Soft(AMQPSoftError::ACCESSREFUSED),
-                "ACCESS_REFUSED - access to exchange 'events' refused",
-            )),
-            OpeningStepFailure::Failed(protocol_error(
-                AMQPErrorKind::Hard(AMQPHardError::CONNECTIONFORCED),
-                "CONNECTION_FORCED - broker forced connection closure",
-            )),
-            OpeningStepFailure::Failed(lost_channel()),
-            OpeningStepFailure::Elapsed(connect_timeout.elapsed("checking the RabbitMQ exchange")),
-        ] {
-            let initialize = RabbitMqChannel::exchange_check_error(&name, failure);
-            assert!(matches!(
-                initialize.current_context(),
-                EmitterOpenError::Initialize {
-                    connector: RABBITMQ
-                }
-            ));
+    /// A publisher to `destination` on the stand-in `broker`, which has not connected yet.
+    fn publisher_on(
+        broker: &StandInBroker,
+        resolver: &LiteralAddressResolver,
+        destination: RabbitMqDestination,
+    ) -> RabbitMqPublisher {
+        RabbitMqPublisher::open(
+            RabbitMqPublisherConfig {
+                config: broker.client(),
+                destination,
+                mode: BrokerPublishingMode::Ack(AckConfirmation {
+                    max_in_flight: NonZeroUsize::MIN,
+                    timeout: Duration::from_secs(30),
+                }),
+            },
+            resolver.dns.clone(),
+        )
+        .assured("the stand-in's client entries are valid")
+    }
+
+    /// The external code a report carries for the host.
+    pub(super) fn attached_code<C>(report: &Report<C>) -> Option<&ExternalErrorCode> {
+        report
+            .frames()
+            .find_map(|frame| frame.downcast_ref::<ExternalErrorCode>())
+    }
+
+    /// What an emitter shows of `report` as its error: the report's first printable attachment, as
+    /// the host reads it.
+    pub(super) fn emitter_description<C>(report: &Report<C>) -> Option<String> {
+        report.frames().find_map(|frame| match frame.kind() {
+            FrameKind::Attachment(AttachmentKind::Printable(attachment)) => {
+                Some(attachment.to_string())
+            }
+            FrameKind::Context(_) | FrameKind::Attachment(_) => None,
+        })
+    }
+
+    /// The broker's answer to the passive declaration says whether the destination is missing,
+    /// refused or undecided, and an emitter that got no confirmation publishes nothing and lets its
+    /// connection go.
+    #[nervix_primitives::test]
+    async fn a_destination_the_broker_does_not_confirm_is_named_and_nothing_is_published_to_it() {
+        let resolver = LiteralAddressResolver::load().await;
+        for (destination, entity) in destinations() {
+            let MissingExternalEntity { kind, name } = entity.clone();
+            for (code, text, expected) in [
+                (
+                    404,
+                    "NOT_FOUND - no such destination in vhost '/'",
+                    EntityVerificationError::Missing(entity.clone()),
+                ),
+                (
+                    403,
+                    "ACCESS_REFUSED - configure access refused for user 'guest'",
+                    EntityVerificationError::Refused {
+                        kind,
+                        name: name.clone(),
+                    },
+                ),
+                (
+                    405,
+                    "RESOURCE_LOCKED - cannot obtain exclusive access to the locked destination",
+                    EntityVerificationError::Unavailable {
+                        kind,
+                        name: name.clone(),
+                    },
+                ),
+            ] {
+                let script = Script::lookup(Step::Refuse { code, text });
+                let broker = StandInBroker::start(vec![script]).await;
+                let mut publisher = publisher_on(&broker, &resolver, destination.clone());
+                assert!(publisher.needs_resume());
+                assert!(publisher.verify_destination().is_none());
+                let resumed = publisher.resume().await;
+                assert!(matches!(resumed, Ok(EmitterResume::Ready)), "{resumed:?}");
+                assert!(
+                    publisher.needs_resume(),
+                    "a destination nobody verified is not published to"
+                );
+
+                let verification = publisher
+                    .verify_destination()
+                    .assured("a resumed publisher has its destination to look up");
+                let Err(refused) = verification.await else {
+                    panic!("{code} does not confirm {kind} '{name}'");
+                };
+
+                assert_eq!(refused.current_context(), &expected);
+                let answer = BrokerAnswer::beneath(&refused)
+                    .assured("the broker's answer stays the typed cause");
+                assert_eq!((answer.code(), answer.text()), (code, text));
+                assert_eq!(
+                    attached_code(&refused),
+                    ExternalErrorCode::new(code.to_string()).as_ref()
+                );
+                assert!(publisher.needs_resume());
+                assert!(publisher.verify_destination().is_none());
+                let written = publisher.publish(vec![record(0, 10)]).await.into_parts();
+                let failure = written
+                    .infrastructure_error
+                    .assured("a publisher without a verified channel publishes nothing");
+                assert!(matches!(
+                    failure.current_context(),
+                    EmitterWriteError::NotInitialized {
+                        connector: RABBITMQ
+                    }
+                ));
+                assert!(matches!(publisher.finish(), Ok(EmitterFinish::NothingHeld)));
+                broker.every_connection_ended().await;
+            }
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_verified_destination_keeps_its_channel_and_is_looked_up_once() {
+        let resolver = LiteralAddressResolver::load().await;
+        for (destination, _entity) in destinations() {
+            let broker = StandInBroker::start(vec![Script::ACCEPTING]).await;
+            let mut publisher = publisher_on(&broker, &resolver, destination);
+            let resumed = publisher.resume().await;
+            assert!(matches!(resumed, Ok(EmitterResume::Ready)), "{resumed:?}");
+            let verification = publisher
+                .verify_destination()
+                .assured("a resumed publisher has its destination to look up");
+            let verified = verification.await;
+            assert!(verified.is_ok(), "{verified:?}");
+
+            assert!(!publisher.needs_resume());
+            assert!(publisher.verify_destination().is_none());
+            let resumed = publisher.resume().await;
+            assert!(matches!(resumed, Ok(EmitterResume::Ready)), "{resumed:?}");
+            assert!(matches!(publisher.finish(), Ok(EmitterFinish::NothingHeld)));
+
+            publisher.suspend();
+            assert!(publisher.needs_resume());
+            broker.every_connection_ended().await;
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_lookup_its_host_stops_waiting_for_ends_its_connection() {
+        let resolver = LiteralAddressResolver::load().await;
+        for (destination, _entity) in destinations() {
+            let broker = StandInBroker::start(vec![Script::lookup(Step::Ignore)]).await;
+            let mut publisher = publisher_on(&broker, &resolver, destination);
+            let resumed = publisher.resume().await;
+            assert!(matches!(resumed, Ok(EmitterResume::Ready)), "{resumed:?}");
+            let verification = publisher
+                .verify_destination()
+                .assured("a resumed publisher has its destination to look up");
+            nervix_primitives::select! {
+                _ = verification => panic!("a lookup the broker never answers cannot end"),
+                () = broker.left_unanswered() => {}
+            }
+            assert!(publisher.needs_resume());
+            broker.every_connection_ended().await;
+        }
+    }
+
+    /// A lookup that decided nothing keeps what interrupted it as its typed cause and carries no
+    /// code, because no broker answered it.
+    #[test]
+    fn a_lookup_no_broker_answered_leaves_its_destination_undecided() {
+        let connect_timeout =
+            ConfiguredDeadline::connect(&[]).assured("a client without the key takes the default");
+        for (_destination, entity) in destinations() {
+            let expected = EntityVerificationError::Unavailable {
+                kind: entity.kind,
+                name: entity.name.clone(),
+            };
+            let lost = UnverifiedChannel::lookup_failure(
+                entity.clone(),
+                OpeningStepFailure::Failed(lost_channel()),
+            );
+            assert_eq!(lost.current_context(), &expected);
+            assert!(lost.downcast_ref::<lapin::Error>().is_some());
+            assert!(attached_code(&lost).is_none());
+
+            let elapsed = connect_timeout.elapsed("checking the destination");
+            let overdue =
+                UnverifiedChannel::lookup_failure(entity, OpeningStepFailure::Elapsed(elapsed));
+            assert_eq!(overdue.current_context(), &expected);
+            assert_eq!(
+                overdue.downcast_ref::<DeadlineElapsed>().copied(),
+                Some(elapsed)
+            );
+            assert!(attached_code(&overdue).is_none());
+        }
+    }
+
+    /// What the broker answers a login or a channel with decides whether the emitter waits for the
+    /// operator or tries again on its schedule.
+    #[nervix_primitives::test]
+    async fn a_resume_the_broker_refuses_is_classified_by_its_declared_outcome() {
+        let resolver = LiteralAddressResolver::load().await;
+        for (script, code, outcome) in [
+            (
+                Script::login(Step::Refuse {
+                    code: 403,
+                    text: "ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN",
+                }),
+                "403",
+                ConnectorOutcome::Misconfiguration,
+            ),
+            (
+                Script::login(Step::Refuse {
+                    code: 530,
+                    text: "NOT_ALLOWED - vhost orders not found",
+                }),
+                "530",
+                ConnectorOutcome::Transient,
+            ),
+            (
+                Script::channel(Step::Refuse {
+                    code: 504,
+                    text: "CHANNEL_ERROR - the channel could not be opened",
+                }),
+                "504",
+                ConnectorOutcome::Transient,
+            ),
+        ] {
+            let broker = StandInBroker::start(vec![script]).await;
+            let mut publisher = publisher_on(&broker, &resolver, queue());
+            let Err(refused) = publisher.resume().await else {
+                panic!("a broker that answers {code} opens no channel");
+            };
+            assert_eq!(
+                refused.current_context().outcome(),
+                outcome,
+                "{code}: {refused:?}"
+            );
+            assert_eq!(
+                attached_code(&refused).map(ExternalErrorCode::as_str),
+                Some(code)
+            );
+            assert!(publisher.needs_resume());
+            assert!(publisher.verify_destination().is_none());
+            broker.every_connection_ended().await;
+        }
+    }
+
+    /// A resume no broker answered takes its outcome from the opening failure itself, and carries no
+    /// code.
+    #[test]
+    fn a_resume_no_broker_answered_follows_its_opening_failure() {
+        for (opening, outcome) in [
+            (
+                EmitterOpenError::InvalidConfiguration {
+                    connector: RABBITMQ,
+                },
+                ConnectorOutcome::Misconfiguration,
+            ),
+            (
+                EmitterOpenError::Initialize {
+                    connector: RABBITMQ,
+                },
+                ConnectorOutcome::Transient,
+            ),
+        ] {
+            let resuming = RabbitMqPublisher::resume_failure(Report::new(opening));
+            assert_eq!(resuming.current_context().outcome(), outcome);
+            assert!(attached_code(&resuming).is_none());
+        }
+    }
+
+    /// A channel the broker closed while the emitter wrote: its reply code says whether the setup is
+    /// at fault, and a 404 names the exchange the publish was for. A queue emitter publishes to the
+    /// default exchange, which a broker always has.
+    #[test]
+    fn a_channel_closed_beneath_a_write_is_classified_by_its_declared_outcome() {
+        for (destination, kind, code, outcome, missing) in [
+            (
+                exchange(),
+                AMQPErrorKind::Soft(AMQPSoftError::NOTFOUND),
+                "404",
+                ConnectorOutcome::Misconfiguration,
+                Some("RABBITMQ EXCHANGE 'events' does not exist"),
+            ),
+            (
+                queue(),
+                AMQPErrorKind::Soft(AMQPSoftError::NOTFOUND),
+                "404",
+                ConnectorOutcome::Misconfiguration,
+                None,
+            ),
+            (
+                exchange(),
+                AMQPErrorKind::Soft(AMQPSoftError::ACCESSREFUSED),
+                "403",
+                ConnectorOutcome::Misconfiguration,
+                None,
+            ),
+            (
+                queue(),
+                AMQPErrorKind::Soft(AMQPSoftError::PRECONDITIONFAILED),
+                "406",
+                ConnectorOutcome::Transient,
+                None,
+            ),
+            (
+                queue(),
+                AMQPErrorKind::Hard(AMQPHardError::CONNECTIONFORCED),
+                "320",
+                ConnectorOutcome::Transient,
+                None,
+            ),
+        ] {
+            let closed = RabbitMqChannel::closed_channel_error(
+                &destination,
+                protocol_error(kind, "the broker's reply text"),
+            );
+            assert_eq!(closed.current_context().outcome(), outcome, "{code}");
+            assert_eq!(
+                attached_code(&closed).map(ExternalErrorCode::as_str),
+                Some(code)
+            );
+            let named = closed
+                .downcast_ref::<MissingExternalEntity>()
+                .map(ToString::to_string);
+            assert_eq!(named.as_deref(), missing, "{code}");
+            let answered = format!("RABBITMQ answered {code}: the broker's reply text");
+            assert_eq!(
+                closed
+                    .downcast_ref::<BrokerAnswer>()
+                    .map(ToString::to_string),
+                Some(answered.clone())
+            );
+            let leading = closed
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<String>());
+            assert_eq!(leading, Some(&answered));
+        }
+
+        // A failure no broker answered keeps the driver's error, typed, and leads the report with it.
+        let lost = RabbitMqChannel::closed_channel_error(&exchange(), lost_channel());
+        assert_eq!(
+            lost.current_context(),
+            &EmitterWriteError::Publish {
+                connector: RABBITMQ
+            }
+        );
+        assert_eq!(
+            lost.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+        assert!(attached_code(&lost).is_none());
+        assert!(BrokerAnswer::beneath(&lost).is_none());
+        assert_eq!(lost.downcast_ref::<lapin::Error>(), Some(&lost_channel()));
+        assert_eq!(emitter_description(&lost), Some(lost_channel().to_string()));
     }
 
     #[test]
@@ -1751,14 +2223,14 @@ mod tests {
             .find_map(|frame| frame.downcast_ref::<String>());
         assert_eq!(
             leading.map(String::as_str),
-            Some("resolving RabbitMQ host 'rabbitmq.nervix.test' failed: the name does not exist")
+            Some("resolving RABBITMQ host 'rabbitmq.nervix.test' failed: the name does not exist")
         );
         assert!(unresolved.downcast_ref::<RabbitMqConnectError>().is_some());
 
         let connect_timeout = nervix_connector::ConfiguredDeadline::connect(&[])
             .expect("a client without the key takes the default");
         let stalled = RabbitMqChannel::connect_error(
-            Report::new(connect_timeout.elapsed("the TLS handshake with the RabbitMQ broker"))
+            Report::new(connect_timeout.elapsed("the TLS handshake with the broker"))
                 .change_context(RabbitMqConnectError::TlsHandshake {
                     host: "rabbitmq.nervix.test".to_string(),
                 }),
@@ -1769,13 +2241,13 @@ mod tests {
         assert_eq!(
             leading.map(String::as_str),
             Some(
-                "the TLS handshake with RabbitMQ host 'rabbitmq.nervix.test' failed: the TLS \
-                 handshake with the RabbitMQ broker did not finish within connect_timeout_ms 30s"
+                "the TLS handshake with RABBITMQ host 'rabbitmq.nervix.test' failed: the TLS \
+                 handshake with the broker did not finish within connect_timeout_ms 30s"
             )
         );
     }
 
-    fn timeout_ms(value: &str) -> Vec<ClientConfigEntry> {
+    pub(super) fn timeout_ms(value: &str) -> Vec<ClientConfigEntry> {
         vec![ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: value.to_string(),
@@ -1813,10 +2285,7 @@ mod tests {
             .find_map(|frame| frame.downcast_ref::<String>());
         assert_eq!(
             leading.map(String::as_str),
-            Some(
-                "the round trip that ends a RabbitMQ NO ACK write did not finish within \
-                 timeout_ms 50ms"
-            )
+            Some("the round trip that ends a NO ACK write did not finish within timeout_ms 50ms")
         );
 
         for deadline in [Some(deadline), None] {

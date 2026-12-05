@@ -35,6 +35,8 @@ mod materialized_sections;
 mod native_metadata_sections;
 pub(in crate::application) mod restore_storage;
 pub(in crate::application) mod retained;
+#[cfg(all(test, feature = "testing"))]
+mod staging_tests;
 mod state_sections;
 mod stored_materialized_sections;
 
@@ -58,8 +60,9 @@ use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_models::{
     ArchiveDigest, Backup, BackupArchiveSummary, BackupCapture, BackupCut, BackupDomainSummary,
     BackupQuiesceCounters, BackupResources, BackupScope, ClusterNodeName,
-    CommandExecutionReference, CoordinationIdentity, DomainName, DomainSchedule, DomainStatus,
-    IngestorName, ModelKind, NodeRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName, Timestamp,
+    CommandExecutionReference, CoordinationIdentity, DomainName, DomainStatus, IngestorName,
+    ModelKind, NodeRef, PLEXUS_LANGUAGE_VERSION, ResourceId, ResourceName, ScheduledDomain,
+    Timestamp,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -806,20 +809,21 @@ impl SessionServiceImpl {
     async fn read_backup_quiesce_counters(
         &self,
         domain: &DomainName,
-        schedule: Option<&nervix_models::DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
     ) -> error_stack::Result<BackupQuiesceCounters, BackupError> {
         let mut totals = BackupQuiesceCounters::default();
-        let Some(schedule) = schedule else {
+        let Some(scheduled) = scheduled else {
             return Ok(totals);
         };
-        for (reference, node) in &schedule.nodes {
-            if reference.kind != ModelKind::Ingestor {
+        for placed in scheduled.nodes() {
+            if placed.node.kind() != ModelKind::Ingestor {
                 continue;
             }
-            let name = IngestorName::from(&reference.identifier);
-            for unit in node.units.keys() {
+            let name = IngestorName::from(&placed.node.identifier);
+            let ingestor = placed.cloned();
+            for unit in ingestor.placement.units.keys() {
                 let (summary, _) = self
-                    .ingestor_summary(domain, &name, node, *unit)
+                    .ingestor_summary(domain, &name, &ingestor, *unit)
                     .await
                     .map_err(|error| {
                         error.change_context(BackupError::CaptureDomain {
@@ -867,9 +871,9 @@ impl SessionServiceImpl {
     async fn refuse_unreached_quiesced_cut(
         &self,
         domain: &DomainName,
-        schedule: Option<&DomainSchedule>,
+        scheduled: Option<&ScheduledDomain>,
     ) -> error_stack::Result<(), BackupError> {
-        let reach = CutReach::of(schedule);
+        let reach = CutReach::of(scheduled);
         if let Some(entity) = reach.unplaced_state() {
             return Err(Report::new(BackupError::state_unplaced(domain, entity)));
         }
@@ -1312,6 +1316,7 @@ impl SessionServiceImpl {
             .await
             .change_context_lazy(|| resource_unavailable_error(id))?;
         let mut digester = SectionDigester::new();
+        connector.flush().await?;
         loop {
             nervix_primitives::task::consume_budget().await;
             let chunk = reader
@@ -1344,6 +1349,7 @@ impl SessionServiceImpl {
             .await
             .change_context(BackupError::Staging)?;
         let mut digest = SectionDigester::new();
+        connector.flush().await?;
         while let Some(chunk) = reader
             .next_chunk(
                 self.inner
@@ -1630,7 +1636,9 @@ impl StagingEmitter {
         Ok(())
     }
 
-    /// Writes a chunk the caller already holds under a charge, after what is buffered.
+    /// Writes a chunk the caller already holds under a charge, after what is buffered. A caller
+    /// flushes what is buffered before it holds its first chunk, so this never waits for room for
+    /// buffered bytes while the chunk holds part of the class.
     async fn write_charged(&mut self, chunk: ChargedBytes) -> error_stack::Result<(), BackupError> {
         self.flush().await?;
         self.writer
@@ -1639,6 +1647,7 @@ impl StagingEmitter {
             .change_context(BackupError::Staging)
     }
 
+    /// Writes what is buffered, which waits for its room in the bulk class.
     async fn flush(&mut self) -> error_stack::Result<(), BackupError> {
         if self.buffer.is_empty() {
             return Ok(());

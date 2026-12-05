@@ -1,6 +1,6 @@
 //! Layer: test harness.
-//! Owns: how a destination answers a planned move's activation request when it restarted before it
-//! installed the committed revision.
+//! Owns: how a destination activates a planned move it prepared when more than the move's commit
+//! happened before it installed the committed revision, its own restart included.
 //! May depend on: runtime state replication fixtures in the parent test module.
 //! Must not know: edge protocols or production scheduling decisions.
 
@@ -132,4 +132,74 @@ async fn an_activation_request_leaves_a_restarted_destinations_running_domain_in
             .contains_key(&moved),
         "the activated move leaves no preparation behind"
     );
+}
+
+/// Another change of the domain's Models can commit behind a planned move before the destination
+/// installs either. The destination then installs both at once, and the move's preparation is as
+/// good as it was: nothing that became of another node decides what the moved unit holds. A node
+/// defined otherwise is another target, so the preparation of its unit's move is not installed.
+/// Neither is it when another operation committed the same target, which brought its own state.
+#[nervix_primitives::test]
+async fn a_committed_move_activates_beside_a_later_definition_of_another_node() {
+    let fixture = EmptyRelayHandoffFixture::new("committed-before-another-change");
+    let other = NodeSchedule::new(
+        nervix_models::Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: named("another_event"),
+            fields: Vec::new(),
+        }),
+        SchemaFingerprint::from_digest([1; 32]),
+    )
+    .node;
+    let mut beside = fixture.target_schedule.clone();
+    beside.schedule.nodes.insert(other.identity(), other);
+    let mut redefined = fixture.target_schedule.clone();
+    let nervix_models::Model::Relay(relay) = redefined
+        .schedule
+        .nodes
+        .get_mut(&fixture.entity)
+        .expect("the fixture moves this relay")
+        .config
+        .as_mut()
+    else {
+        unreachable!("the moved node is a relay");
+    };
+    relay.buffer = nonzero!(8usize);
+    let mut another = fixture.target_schedule.clone();
+    another
+        .placement
+        .of_mut(&fixture.entity)
+        .expect("the fixture moves this relay")
+        .single_unit_mut()
+        .ownership_transition
+        .as_mut()
+        .expect("the fixture's target records its move")
+        .id = "another-operation".to_owned();
+
+    for (committed, activates) in [(beside, true), (redefined, false), (another, false)] {
+        let runtime = Runtime::new();
+        let destination_incarnation = attach_loopback_cluster(&runtime, &fixture.destination).await;
+        fixture
+            .rebuild_destination(&runtime, fixture.base_schedule.clone())
+            .await;
+        fixture
+            .prepare(
+                &runtime,
+                CoordinationIdentity::new(named("coordinator-a"), 11, 1),
+                ClusterNodeIncarnation::new(31),
+                destination_incarnation,
+            )
+            .await;
+
+        fixture.rebuild_destination(&runtime, committed).await;
+
+        let moved = DomainNodeUnitRef::single(fixture.entity.in_domain(&fixture.domain));
+        assert_eq!(
+            runtime
+                .inner
+                .activated_runtime_state_handoffs
+                .contains_key(&moved),
+            activates
+        );
+    }
 }

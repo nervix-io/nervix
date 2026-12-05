@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RECORD = Path("target/coverage-merge/record.json")
 
 
-def branching(name: str, complexity: int) -> str:
+def parametrization(name: str, complexity: int) -> str:
     decisions = "".join(
         f"    if value == {index} {{\n        return {index};\n    }}\n"
         for index in range(complexity - 1)
@@ -85,7 +85,7 @@ def written(root: Path) -> dict[str, object]:
 
 
 # A function that scores 31 + 31² = 992 uncovered, and one that scores 1 covered.
-COMPLEX = branching("complex", 31)
+COMPLEX = parametrization("complex", 31)
 SIMPLE = "fn simple() -> u32 {\n    1\n}\n"
 ONLY_TESTS = "#[test]\nfn passes() {\n    assert_eq!(1, 1);\n}\n"
 
@@ -99,7 +99,7 @@ class CompleteAnalysisTests(unittest.TestCase):
             revision = write_repository(root, {
                 "src/lib.rs": COMPLEX,
                 "src/simple.rs": SIMPLE,
-                "src/unmeasured.rs": branching("unmeasured", 40),
+                "src/unmeasured.rs": parametrization("unmeasured", 40),
                 "tests/only_tests.rs": ONLY_TESTS,
                 "scripts/tool.py": "print(1)\n",
             })
@@ -135,7 +135,7 @@ class CompleteAnalysisTests(unittest.TestCase):
     def test_a_file_without_a_record_never_takes_the_coverage_of_a_file_of_the_same_name(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            write_repository(root, {"src/lib.rs": COMPLEX, "crates/other/src/lib.rs": branching("other", 31)})
+            write_repository(root, {"src/lib.rs": COMPLEX, "crates/other/src/lib.rs": parametrization("other", 31)})
             # The analyzer binds a relative `src/lib.rs` to every file whose path ends with it, so
             # the other crate's file would have been scored as fully covered.
             write_report(root, {"src/lib.rs": covering(COMPLEX, 1)})
@@ -203,8 +203,8 @@ class CompleteAnalysisTests(unittest.TestCase):
     def test_a_score_above_30_never_fails_the_check(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            write_repository(root, {"src/lib.rs": branching("worst", 60)})
-            write_report(root, {"src/lib.rs": covering(branching("worst", 60), 0)})
+            write_repository(root, {"src/lib.rs": parametrization("worst", 60)})
+            write_report(root, {"src/lib.rs": covering(parametrization("worst", 60), 0)})
 
             status, _, _ = check(root)
             report = written(root)

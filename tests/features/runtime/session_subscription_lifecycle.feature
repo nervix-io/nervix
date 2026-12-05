@@ -9,7 +9,7 @@ Feature: Session subscription lifecycle
       CREATE SCHEMA secret_event ( id I64, secret STRING SENSITIVE );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer, secret string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge redefined-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -17,9 +17,8 @@ Feature: Session subscription lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         SET id = message.id, secret = message.secret
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -77,7 +76,7 @@ Feature: Session subscription lifecycle
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( id I64 );
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       START;
       """
     When these Plexus commands are executed on node "node-1"
@@ -122,7 +121,7 @@ Feature: Session subscription lifecycle
       CREATE SCHEMA event ( id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge restarted-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -130,9 +129,8 @@ Feature: Session subscription lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -184,7 +182,7 @@ Feature: Session subscription lifecycle
       CREATE SCHEMA event ( id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge interest-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -192,9 +190,8 @@ Feature: Session subscription lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -300,9 +297,9 @@ Feature: Session subscription lifecycle
       CREATE SCHEMA filler ( text STRING );
       CREATE WIRE JSON SCHEMA seed_wire MODE STRICT ( text string );
       CREATE WIRE JSON CODEC seed_codec FROM WIRE SCHEMA seed_wire TO SCHEMA seed;
-      CREATE RELAY seeds SCHEMA seed UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY floods SCHEMA filler UNBRANCHED;
-      CREATE RELAY probes SCHEMA filler UNBRANCHED;
+      CREATE RELAY seeds SCHEMA seed UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY floods SCHEMA filler UNPARAMETRIZED;
+      CREATE RELAY probes SCHEMA filler UNPARAMETRIZED;
       CREATE VHOST edge saturated-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT seed_endpoint ON edge PATH '/seeds';
       CREATE HTTP ENDPOINT INGESTOR seed_ingestor
@@ -311,26 +308,23 @@ Feature: Session subscription lifecycle
         TIMESTAMP NOW
         TO seeds
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE GENERATOR flood_generator
         USING MATERIALIZED STATE seeds
         EACH 10ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO floods
           SET text = repeat(relay_state.seeds.text, 4096)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR probe_generator
         USING MATERIALIZED STATE seeds
         EACH 10ms
-        UNBRANCHED
+        UNPARAMETRIZED
         TO probes
           SET text = repeat(relay_state.seeds.text, 4096)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       CREATE UNPACED DOMAIN neighbor_{{test_id}};
       """
@@ -341,7 +335,7 @@ Feature: Session subscription lifecycle
       CREATE SCHEMA event ( id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge neighbor-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -349,9 +343,8 @@ Feature: Session subscription lifecycle
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       CREATE SUBSCRIPTION neighbor_events TO events;

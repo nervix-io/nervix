@@ -12,10 +12,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT eu_only FOR scorer REQUIRE NODES WHERE tag('zone') = 'eu';
       START;
       SHOW CREATE PLACEMENT eu_only;
@@ -83,10 +83,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT eu_only FOR scorer REQUIRE NODES WHERE tag('zone') = 'eu';
       START;
       """
@@ -108,10 +108,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT eu_everywhere DOMAIN WIDE REQUIRE NODES WHERE tag('zone') = 'eu';
       START;
       """
@@ -127,13 +127,13 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_middle SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-      CREATE JUNCTION archiver FROM rule_middle UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_middle SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_middle INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION archiver FROM rule_middle UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT prefer_fast FOR scorer PREFER NODES WHERE tag('pool') = 'fast';
       CREATE PLACEMENT fast_only DOMAIN WIDE REQUIRE NODES WHERE tag('pool') = 'fast' RANK 2;
       CREATE PLACEMENT archiver_anywhere FOR archiver ANY NODE RANK 1;
@@ -189,10 +189,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT numeric_zone FOR scorer PREFER NODES WHERE (tag('zone') AS I64) = 1;
       START;
       """
@@ -221,10 +221,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT named_node FOR scorer REQUIRE NODES WHERE node.name = 'node-1' RANK 1;
       """
     And these Plexus commands fail with "placements 'anywhere' and 'named_node' conflict on runtime node junction 'scorer'"
@@ -256,10 +256,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "10s" node "node-1" eventually reports scheduled "junction" "scorer" owner "node-1"
@@ -270,8 +270,8 @@ Feature: Node rules
     And these Plexus commands fail with "no cluster node satisfies placement 'moon_only' for junction 'lunar'"
       """
       BEGIN;
-      CREATE JUNCTION lunar FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE JUNCTION lunar FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT moon_only FOR lunar REQUIRE NODES WHERE tag('zone') = 'moon';
       COMMIT;
       """
@@ -309,18 +309,18 @@ Feature: Node rules
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge rules-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/rules';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
-      CREATE JUNCTION scorer FROM inbound BRANCHED BY by_tenant
-        TO scored INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION scorer FROM inbound PARAMETRIZED BY by_tenant
+        TO scored INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT eu_only FOR scorer REQUIRE NODES WHERE tag('zone') = 'eu';
       START;
       CREATE SUBSCRIPTION scored_seen TO scored;
@@ -422,20 +422,20 @@ Feature: Node rules
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY inbound SCHEMA transaction BRANCHED BY by_tenant;
-      CREATE RELAY deduped SCHEMA transaction BRANCHED BY by_tenant;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge stopped-rules-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/stopped-rules';
       CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
-        TO inbound INHERIT ALL BRANCHED BY by_tenant
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
-        BRANCHED BY by_tenant
-        TO deduped INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -493,10 +493,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT mars_only FOR scorer REQUIRE NODES WHERE tag('zone') = 'mars';
       SHOW PLACEMENTS;
       """
@@ -547,10 +547,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       """
     Given client "operator" is connected to the leader node
     When client "operator" fails to execute these Plexus commands
@@ -594,10 +594,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT eu_only FOR scorer REQUIRE NODES WHERE tag('zone') = 'eu';
       START;
       """
@@ -620,10 +620,10 @@ Feature: Node rules
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rule_event ( id I64 );
-      CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-      CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-      CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-        TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+      CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+      CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+      CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+        TO rule_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT eu_only FOR scorer PREFER NODES WHERE tag('zone') = 'eu' AND NOT node.cuda.available RANK 4;
       CREATE PLACEMENT eu_required DOMAIN WIDE REQUIRE NODES WHERE tag('zone') IN ('eu', 'uk');
       """

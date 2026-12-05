@@ -38,9 +38,9 @@ CREATE WIRE JSON CODEC order_tiered_codec
   FROM WIRE SCHEMA order_tiered_wire
   TO SCHEMA order_tiered;
 
-CREATE RELAY high_value_orders SCHEMA order_tiered UNBRANCHED;
+CREATE RELAY high_value_orders SCHEMA order_tiered UNPARAMETRIZED;
 
-CREATE RELAY routine_orders SCHEMA order_record UNBRANCHED;
+CREATE RELAY routine_orders SCHEMA order_record UNPARAMETRIZED;
 ```
 
 ## Route With A Junction
@@ -53,7 +53,7 @@ own flush policy. See [Junction](processors.md#junction) and
 ```plexus
 CREATE JUNCTION route_orders
   FROM orders
-  UNBRANCHED
+  UNPARAMETRIZED
   TO high_value_orders
     INHERIT ALL
     SET tier = CASE
@@ -62,12 +62,10 @@ CREATE JUNCTION route_orders
         END
     WHERE output.amount >= 1000
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   TO routine_orders
     INHERIT ALL
     WHERE output.amount < 1000
-    FLUSH EACH 1s MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
 - `SET` initializes the one field `INHERIT ALL` cannot supply. Assignments run in order, and
@@ -88,7 +86,6 @@ CREATE REDIS PUBSUB EMITTER redis_high_value
     ENCODE USING order_tiered_codec
   INHERIT ALL
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;
@@ -113,5 +110,5 @@ Produce three orders with different amounts:
 `o-1002` appears only on `orders_out`. `o-1003` also appears on `high_value_out` with
 `"tier":"high"`, and `o-1004` with `"tier":"vip"`.
 
-Next: [Branched Processing](./quickstart-branched-processing.md) partitions this stream per
+Next: [Parametrized Processing](./quickstart-branched-processing.md) partitions this stream per
 customer.

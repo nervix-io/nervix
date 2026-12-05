@@ -379,8 +379,9 @@ impl LayoutNode {
         let mut bytes = match self.shape {
             NodeShape::Fixed(width) => allocated(self.elements.checked_mul(width)?)?,
             NodeShape::Bits => allocated(self.elements.div_ceil(8))?,
-            NodeShape::Bytes => allocated(self.offsets_bytes()?)?
-                .checked_add(allocated(self.value_bytes)?)?,
+            NodeShape::Bytes => {
+                allocated(self.offsets_bytes()?)?.checked_add(allocated(self.value_bytes)?)?
+            }
             NodeShape::List => allocated(self.offsets_bytes()?)?,
             NodeShape::FixedList(_) => 0,
         };
@@ -397,7 +398,9 @@ impl LayoutNode {
         let mut bytes = match self.shape {
             NodeShape::Fixed(width) => padded(self.elements.checked_mul(width)?)?,
             NodeShape::Bits => padded(self.elements.div_ceil(8))?,
-            NodeShape::Bytes => padded(self.offsets_bytes()?)?.checked_add(padded(self.value_bytes)?)?,
+            NodeShape::Bytes => {
+                padded(self.offsets_bytes()?)?.checked_add(padded(self.value_bytes)?)?
+            }
             NodeShape::List => padded(self.offsets_bytes()?)?,
             NodeShape::FixedList(_) => 0,
         };
@@ -603,8 +606,14 @@ impl RowsLayout {
                 data_type: array.data_type().clone(),
             })
         };
-        let count: u64 = end.checked_sub(start).ok_or_else(out_of_bounds)?.arch_into();
-        entry.elements = entry.elements.checked_add(count).ok_or_else(out_of_bounds)?;
+        let count: u64 = end
+            .checked_sub(start)
+            .ok_or_else(out_of_bounds)?
+            .arch_into();
+        entry.elements = entry
+            .elements
+            .checked_add(count)
+            .ok_or_else(out_of_bounds)?;
         match entry.shape {
             NodeShape::Fixed(_) | NodeShape::Bits => Ok(()),
             NodeShape::Bytes => {
@@ -678,14 +687,14 @@ impl RowsLayout {
     pub(crate) fn gather_working(&self) -> Option<u64> {
         let rows = usize::try_from(self.rows).ok()?;
         let selections = rows.checked_mul(std::mem::size_of::<(usize, usize)>())?;
-        let sources = grown_vector_peak(
-            rows.checked_mul(std::mem::size_of::<&RuntimeRecordBatch>())?,
-        )?;
+        let sources =
+            grown_vector_peak(rows.checked_mul(std::mem::size_of::<&RuntimeRecordBatch>())?)?;
         let lookup = hash_table_peak(hash_set_bytes::<(usize, usize)>(rows)?)?;
         let data = std::mem::size_of::<arrow_data::ArrayData>();
         let data_buffers = arrow_body::ARRAY_DATA_BUFFERS
             .checked_mul(std::mem::size_of::<arrow_buffer::Buffer>())?;
-        let closure = std::mem::size_of::<Box<dyn Fn()>>().checked_add(GATHER_EXTEND_CAPTURE_BYTES)?;
+        let closure =
+            std::mem::size_of::<Box<dyn Fn()>>().checked_add(GATHER_EXTEND_CAPTURE_BYTES)?;
         let per_source_node = data
             .checked_add(data_buffers)?
             .checked_add(std::mem::size_of::<&arrow_data::ArrayData>())?
@@ -708,10 +717,15 @@ impl RowsLayout {
         let array: u64 = arrow_body::decoded_array_bytes()?.arch_into();
         let mut arrays = 0_u64;
         for node in &self.nodes {
-            let handles = node.buffers().checked_mul(arrow_body::SHARED_BUFFER_BYTES)?;
+            let handles = node
+                .buffers()
+                .checked_mul(arrow_body::SHARED_BUFFER_BYTES)?;
             arrays = arrays.checked_add(array)?.checked_add(handles)?;
         }
-        let columns = self.columns.len().checked_mul(std::mem::size_of::<ArrayRef>())?;
+        let columns = self
+            .columns
+            .len()
+            .checked_mul(std::mem::size_of::<ArrayRef>())?;
         let working = selections
             .checked_add(sources)?
             .checked_add(column_working)?
@@ -767,7 +781,9 @@ impl RowsLayout {
                 .buffers()
                 .checked_sub(u64::from(node.may_be_null))
                 .ok_or_else(too_large)?;
-            let mut node_slack = own.checked_mul(ARROW_BUFFER_ALIGNMENT).ok_or_else(too_large)?;
+            let mut node_slack = own
+                .checked_mul(ARROW_BUFFER_ALIGNMENT)
+                .ok_or_else(too_large)?;
             if let NodeShape::Bytes | NodeShape::List = node.shape {
                 let offset: u64 = std::mem::size_of::<i32>().arch_into();
                 node_slack = node_slack.checked_add(offset).ok_or_else(too_large)?;
@@ -841,9 +857,7 @@ impl RuntimeValue {
                 archived: REMOTE_DATETIME_TEXT_CAPACITY,
                 resolvers: 0,
             }),
-            Self::Array(elements) | Self::Vec(elements) => {
-                RemoteFootprint::of_elements(elements)
-            }
+            Self::Array(elements) | Self::Vec(elements) => RemoteFootprint::of_elements(elements),
             Self::U8(_)
             | Self::I8(_)
             | Self::U16(_)

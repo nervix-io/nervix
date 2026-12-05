@@ -72,13 +72,13 @@ impl SessionServiceImpl {
             return None;
         }
         let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
-        let schedule = inputs.schedule()?.clone();
+        let scheduled = inputs.scheduled()?;
         let (records, candidates) = self.capture_node_rule_inputs(&inputs).await;
         let activity = match inputs.state() {
             Some(state) => crate::registry::ScheduleActivity::of(&state.status),
             None => crate::registry::ScheduleActivity::Stopped,
         };
-        Some(graph.judge_node_rules(domain, &schedule, &records, &candidates, activity))
+        Some(graph.judge_node_rules(domain, scheduled, &records, &candidates, activity))
     }
 
     /// Describes the node rule `describe` names: its form and labels, then what it declares,
@@ -274,7 +274,7 @@ fn show_node_rule_lines(judgement: &NodeRuleJudgement) -> Vec<String> {
 fn describe_node_rule_lines(
     judgement: &NodeRuleJudgement,
     rule: &crate::registry::NodeRulePlan,
-    schedule: Option<&nervix_models::DomainSchedule>,
+    scheduled: Option<&nervix_models::ScheduledDomain>,
 ) -> Vec<String> {
     let mut lines = vec![
         format!("scope: {}", node_rule_scope(rule)),
@@ -323,10 +323,10 @@ fn describe_node_rule_lines(
                 rule_list(&member.overridden_by)
             ));
         }
-        let Some(scheduled) = schedule.and_then(|schedule| schedule.nodes.get(&member.node)) else {
+        let Some(scheduled) = scheduled else {
             continue;
         };
-        for (unit, assignment) in &scheduled.units {
+        for (unit, assignment) in &scheduled.placement.of(&member.node).units {
             let unit = NodeUnitRef::new(member.node.clone(), *unit);
             let owner = assignment.execution_node();
             let satisfaction = unit_satisfaction(judgement, rule, member, &unit, owner);

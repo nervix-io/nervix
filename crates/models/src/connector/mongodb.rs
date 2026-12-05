@@ -28,9 +28,10 @@ use super::{
     external_name::{ExternalNameError, require_length},
 };
 use crate::{
-    ClientName, ConnectorKind, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
-    EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings, LocatorDeclaration,
+    ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
+    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
+    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, LocatorDeclaration,
     LocatorName, OptionChoice, OptionDeclaration, OptionForm, OptionPresence,
 };
 
@@ -151,7 +152,8 @@ const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Driver("30 s"),
         },
         DeclaredWait {
-            wait: "the handshake, a pool wait, the collection lookup and a write",
+            wait: "the handshake, a pool wait, verification at open or after a missing namespace \
+                   answer, and a write",
             bound: WaitBound::Unbounded,
         },
     ],
@@ -165,6 +167,49 @@ const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
          change this, and RETRY POLICY retries what the driver leaves unresolved.",
     ],
 };
+
+/// MongoDB's NamespaceNotFound command code.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "MongoDB assigns NamespaceNotFound code 26")
+)]
+pub const MONGODB_NAMESPACE_NOT_FOUND_CODE: u32 = 26;
+
+/// MongoDB's BSONObjectTooLarge document code.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "MongoDB assigns BSONObjectTooLarge code 10334")
+)]
+pub const MONGODB_BSON_OBJECT_TOO_LARGE_CODE: u32 = 10334;
+
+/// The MongoDB codes that settle a document or identify a setup the operator needs to repair.
+/// Other answers and failures without a server answer use the ordinary retry schedule.
+pub const MONGODB_ERROR_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "MongoDB error code",
+    form: "a decimal number",
+    example: "11000",
+    outcomes: &[
+        mongo_code(13, ConnectorOutcome::Misconfiguration),
+        mongo_code(18, ConnectorOutcome::Misconfiguration),
+        mongo_code(
+            MONGODB_NAMESPACE_NOT_FOUND_CODE,
+            ConnectorOutcome::Misconfiguration,
+        ),
+        mongo_code(121, ConnectorOutcome::RecordRejection),
+        mongo_code(
+            MONGODB_BSON_OBJECT_TOO_LARGE_CODE,
+            ConnectorOutcome::RecordRejection,
+        ),
+        mongo_code(11000, ConnectorOutcome::RecordRejection),
+    ],
+};
+
+const fn mongo_code(code: u32, outcome: ConnectorOutcome) -> ExternalOutcomeDeclaration {
+    ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Number(code),
+        outcome,
+    }
+}
 
 impl EmitterDeclaration for MongoDbCollectionEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
@@ -199,11 +244,7 @@ impl EmitterDeclaration for MongoDbCollectionEmitter {
         }],
         envelope: &[],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "MongoDB error code",
-            form: "a decimal number",
-            example: "11000",
-        }),
+        external_code: Some(MONGODB_ERROR_CODES),
         bounds: MONGODB_BOUNDS,
     };
 }
@@ -239,10 +280,14 @@ impl EmitterEntityBody for MongoDbCollectionEmitter {
     )
 )]
 pub enum MongoDbConflictError {
-    #[error("MongoDB ON CONFLICT target column '{column}' is not mapped in VALUES")]
+    #[error(
+        "{connector} ON CONFLICT target column '{column}' is not mapped in VALUES",
+        connector = ConnectorKind::MongoDb
+    )]
     UnmappedTarget { column: String },
     #[error(
-        "MongoDB ON CONFLICT DO UPDATE requires at least one non-conflict VALUES field to update"
+        "{connector} ON CONFLICT DO UPDATE requires at least one non-conflict VALUES field to update",
+        connector = ConnectorKind::MongoDb
     )]
     NothingToUpdate,
 }

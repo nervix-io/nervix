@@ -15,8 +15,8 @@ use nervix_models::{
 use super::{DomainStart, DomainStartClock, DomainStartRefusal};
 use crate::{
     CommandExecution, CommandExecutionAdmissionPolicy, CommandExecutionEffect, CommittedLeaderIdOf,
-    ConsensusCommand, ConsensusConflict, ConsensusResponse, DomainPlanningInputs, LogIdOf,
-    StateMachineData, TypeConfig, apply_consensus_command,
+    ConsensusCommand, ConsensusConflict, ConsensusResponse, DomainReads, LogIdOf, StateMachineData,
+    TypeConfig, apply_consensus_command,
 };
 
 fn domain() -> DomainName {
@@ -108,21 +108,22 @@ fn unpaced_start() -> DomainStart {
     }
 }
 
-fn inputs(state: &StateMachineData) -> DomainPlanningInputs {
-    state.domain_planning_inputs(&domain())
+/// What an unpaced start of the test domain depends on.
+fn reads(state: &StateMachineData) -> DomainReads {
+    state.domain_planning_inputs(&domain()).start_reads(None)
 }
 
 fn propose(
     state: &mut StateMachineData,
     index: u64,
-    inputs: DomainPlanningInputs,
+    reads: DomainReads,
     start: DomainStart,
 ) -> ConsensusResponse {
     apply_consensus_command(
         state,
         &ConsensusCommand::StartDomain {
             reference: reference(index),
-            inputs: Box::new(inputs),
+            reads: Box::new(reads),
             start: Box::new(start),
         },
     )
@@ -140,13 +141,13 @@ fn refusal(response: ConsensusResponse) -> DomainStartRefusal {
 fn a_start_command_starts_its_stopped_domain_once_and_records_the_revision() {
     let mut state = state_with(stopped_domain(DomainPace::Unpaced));
     admit(&mut state, 1, start_effect());
-    let captured = inputs(&state);
+    let captured = reads(&state);
 
     let applied = apply_consensus_command(
         &mut state,
         &ConsensusCommand::StartDomain {
             reference: reference(1),
-            inputs: Box::new(captured.clone()),
+            reads: Box::new(captured.clone()),
             start: Box::new(unpaced_start()),
         },
     );
@@ -174,7 +175,7 @@ fn a_start_command_starts_its_stopped_domain_once_and_records_the_revision() {
         &mut state,
         &ConsensusCommand::StartDomain {
             reference: reference(1),
-            inputs: Box::new(captured),
+            reads: Box::new(captured),
             start: Box::new(unpaced_start()),
         },
     );
@@ -204,7 +205,9 @@ fn a_paced_start_commits_its_mapping_and_clock_authority() {
         ClusterNodeName::parse("node-2").assured("the test node name is a valid literal"),
         ClusterNodeIncarnation::new(9),
     );
-    let captured = inputs(&state);
+    let captured = state
+        .domain_planning_inputs(&domain())
+        .start_reads(Some(authority.node_id()));
 
     let response = propose(
         &mut state,
@@ -237,7 +240,7 @@ fn a_paced_start_commits_its_mapping_and_clock_authority() {
 #[test]
 fn a_start_refuses_what_is_no_start_command_of_its_domain() {
     let mut state = state_with(stopped_domain(DomainPace::Unpaced));
-    let captured = inputs(&state);
+    let captured = reads(&state);
     assert!(matches!(
         refusal(propose(&mut state, 1, captured.clone(), unpaced_start())),
         DomainStartRefusal::NotAStart { .. }
@@ -249,6 +252,7 @@ fn a_start_refuses_what_is_no_start_command_of_its_domain() {
         CommandExecutionEffect::StopDomain {
             source: "STOP".to_owned(),
             stop: nervix_models::StopDomain::default(),
+            withdrawn: None,
             start_version: 3,
         },
     );
@@ -267,10 +271,10 @@ fn a_start_refuses_what_is_no_start_command_of_its_domain() {
 }
 
 #[test]
-fn a_start_refuses_planning_inputs_that_changed_since_it_placed() {
+fn a_start_refuses_a_domain_that_changed_since_it_placed() {
     let mut state = state_with(stopped_domain(DomainPace::Unpaced));
     admit(&mut state, 1, start_effect());
-    let captured = inputs(&state);
+    let captured = reads(&state);
     state
         .domains
         .get_mut(&domain())
@@ -282,9 +286,9 @@ fn a_start_refuses_planning_inputs_that_changed_since_it_placed() {
     assert!(
         matches!(
             response,
-            ConsensusResponse::Conflict(ConsensusConflict::DomainPlanningInputs { .. })
+            ConsensusResponse::Conflict(ConsensusConflict::DomainReads { .. })
         ),
-        "a changed domain record is a typed planning-input conflict: {response:?}"
+        "a changed domain record is a typed conflict of what the start read: {response:?}"
     );
     let execution = state
         .command_executions
@@ -300,7 +304,7 @@ fn a_start_refuses_a_domain_that_is_not_stopped_or_a_start_of_another_pace() {
         ..stopped_domain(DomainPace::Unpaced)
     });
     admit(&mut state, 1, start_effect());
-    let captured = inputs(&state);
+    let captured = reads(&state);
     assert!(matches!(
         refusal(propose(&mut state, 1, captured, unpaced_start())),
         DomainStartRefusal::NotStopped { .. }
@@ -308,7 +312,7 @@ fn a_start_refuses_a_domain_that_is_not_stopped_or_a_start_of_another_pace() {
 
     let mut state = state_with(stopped_domain(paced()));
     admit(&mut state, 1, start_effect());
-    let captured = inputs(&state);
+    let captured = reads(&state);
     assert!(matches!(
         refusal(propose(&mut state, 1, captured, unpaced_start())),
         DomainStartRefusal::PaceMismatch { .. }
@@ -319,7 +323,7 @@ fn a_start_refuses_a_domain_that_is_not_stopped_or_a_start_of_another_pace() {
 fn a_start_refuses_a_domain_another_execution_holds() {
     let mut state = state_with(stopped_domain(DomainPace::Unpaced));
     admit(&mut state, 1, start_effect());
-    let captured = inputs(&state);
+    let captured = reads(&state);
     // The domain no longer holds the command's lease, as after its fence was recovered.
     assert!(
         state.domain_mutations.contains_key(&domain()),

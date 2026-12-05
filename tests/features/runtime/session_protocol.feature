@@ -353,21 +353,21 @@ Feature: Session protocol
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA pause_event (key I64);
-      CREATE RELAY pause_input SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY pause_input SCHEMA pause_event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "lapsed_leader"
     Given the leader refuses the next model publication in domain "{{domain}}" and the pause release after it with "a lapsed leader lease"
     When this Plexus command request with execution reference "lapsed-applying-{{test_id}}" begins executing in the background on the leader node
       """
-      CREATE RELAY lapsed_publication SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY lapsed_publication SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the background command request reports an unknown outcome because the leader could not confirm its lease
     And the refusal of the model publication in domain "{{domain}}" and of its pause release was delivered
     And node "{{lapsed_leader}}" eventually reports leader "{{lapsed_leader}}"
     When this Plexus command request with execution reference "lapsed-applying-{{test_id}}" is executed on the leader node
       """
-      CREATE RELAY lapsed_publication SCHEMA pause_event UNBRANCHED;
+      CREATE RELAY lapsed_publication SCHEMA pause_event UNPARAMETRIZED;
       """
     Then the last command request succeeded
 
@@ -384,7 +384,7 @@ Feature: Session protocol
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA recovered_record ( value STRING );
-      CREATE RELAY recovered SCHEMA recovered_record UNBRANCHED;
+      CREATE RELAY recovered SCHEMA recovered_record UNPARAMETRIZED;
       CREATE SUBSCRIPTION recovered_subscription TO recovered;
       """
     Then the leadership move under the durably admitted command completed
@@ -410,7 +410,7 @@ Feature: Session protocol
     And the leader node is configured with these Plexus statements
       """
       CREATE SCHEMA configured_record ( value STRING );
-      CREATE RELAY configured SCHEMA configured_record UNBRANCHED;
+      CREATE RELAY configured SCHEMA configured_record UNPARAMETRIZED;
       CREATE SUBSCRIPTION configured_subscription TO configured;
       """
     When this Plexus command request is executed on the leader node
@@ -437,7 +437,7 @@ Feature: Session protocol
       CREATE WIRE JSON CODEC held_event_codec
         FROM WIRE SCHEMA held_event_wire
         TO SCHEMA held_event;
-      CREATE RELAY held_events SCHEMA held_event UNBRANCHED;
+      CREATE RELAY held_events SCHEMA held_event UNPARAMETRIZED;
       CREATE VHOST held_edge http-{{test_id}}-held.example.com;
       CREATE HTTP ENDPOINT held_ingress ON held_edge PATH '/held';
       CREATE HTTP ENDPOINT INGESTOR held_ingestor
@@ -445,9 +445,8 @@ Feature: Session protocol
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING held_event_codec
         TO held_events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION held_subscription TO held_events;
       """

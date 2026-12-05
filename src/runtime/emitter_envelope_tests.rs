@@ -23,7 +23,7 @@ use crate::{emitter_execution_plan::EnvelopeValue, runtime_schema::test_runtime_
 struct CompileFixture {
     streams: HashMap<RelayName, RuntimeMaterializedRelaySpec>,
     lookups: HashMap<LookupName, Arc<LookupRuntime>>,
-    branching: ResolvedBranching,
+    parametrization: ResolvedParametrization,
 }
 
 impl CompileFixture {
@@ -31,7 +31,7 @@ impl CompileFixture {
         Self {
             streams: HashMap::default(),
             lookups: HashMap::default(),
-            branching: ResolvedBranching::unbranched(),
+            parametrization: ResolvedParametrization::unparametrized(),
         }
     }
 
@@ -40,7 +40,7 @@ impl CompileFixture {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &self.streams,
             available_lookups: &self.lookups,
-            current_branching: &self.branching,
+            current_parametrization: &self.parametrization,
             udfs: None,
         }
     }
@@ -776,7 +776,7 @@ async fn partition_only_envelopes_select_each_source_count_without_a_value_progr
     let sources = BTreeMap::from([
         (
             named("first"),
-            ResolvedBranching::branched(
+            ResolvedParametrization::parametrized(
                 named("first_branch"),
                 schema.clone(),
                 nervix_models::ResolvedParametrizerPartitions::Direct(
@@ -786,7 +786,7 @@ async fn partition_only_envelopes_select_each_source_count_without_a_value_progr
         ),
         (
             named("second"),
-            ResolvedBranching::branched(
+            ResolvedParametrization::parametrized(
                 named("second_branch"),
                 schema,
                 nervix_models::ResolvedParametrizerPartitions::ONE,
@@ -840,7 +840,7 @@ async fn partition_only_envelopes_select_each_source_count_without_a_value_progr
         assert!(matches!(envelopes, RowEnvelopes::Fixed(_)));
     }
     let mut changed = plan.clone();
-    if let ResolvedBranching::Branched { partitions, .. } =
+    if let ResolvedParametrization::Parametrized { partitions, .. } =
         changed.sources.get_mut("first").expect("source exists")
     {
         *partitions = nervix_models::ResolvedParametrizerPartitions::ONE;
@@ -856,7 +856,7 @@ async fn partition_only_envelopes_select_each_source_count_without_a_value_progr
 fn shared_emitter_carriers_keep_their_native_fixed_footprints() {
     // Measured on the unchanged ordinary native base, with the same compiler and target.
     assert!(std::mem::size_of::<nervix_connector::EmitterRecord>() <= 312);
-    assert!(std::mem::size_of::<crate::runtime::emitter_batch_packing::BatchEnvelope>() <= 88);
+    assert!(std::mem::size_of::<crate::runtime::emitter_envelope::BatchEnvelope>() <= 88);
     assert_eq!(std::mem::size_of::<RecordEnvelope>(), 168);
     assert!(std::mem::size_of::<RowEnvelopes>() <= 24);
     assert!(std::mem::size_of::<CompiledEnvelope>() <= 144);

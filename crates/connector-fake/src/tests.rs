@@ -29,7 +29,7 @@ async fn opening_consumes_only_the_selected_instance() {
         ),
     ]));
     let host = FakeIngestorHost::default().host();
-    let mut opened = FakeIngestor::open(&plan, &host, 0)
+    let mut opened = FakeIngestor::open(plan.clone(), &host, 0)
         .await
         .assured("instance zero is configured");
     opened
@@ -37,10 +37,10 @@ async fn opening_consumes_only_the_selected_instance() {
         .await
         .assured("the configured instance closes");
     assert!(
-        FakeIngestor::open(&plan, &host, 0).await.is_err(),
+        FakeIngestor::open(plan.clone(), &host, 0).await.is_err(),
         "an instance opens once"
     );
-    let error = match FakeIngestor::open(&plan, &host, 1).await {
+    let error = match FakeIngestor::open(plan, &host, 1).await {
         Err(error) => error,
         Ok(_) => panic!("instance one's refusal must survive opening instance zero"),
     };
@@ -130,13 +130,11 @@ async fn scripts_distinguish_rejection_unanswered_members_and_retry_hints() {
         .into_parts()
         .infrastructure_error
         .assured("the script requests a retry");
-    assert_eq!(
-        retry
-            .downcast_ref::<EmitterRetryDelay>()
-            .assured("the typed delay survives the boundary")
-            .0,
-        Duration::from_secs(3)
-    );
+    let hint = retry
+        .downcast_ref::<BackoffHint>()
+        .assured("the typed hint survives the boundary");
+    assert_eq!(hint.delay(), Duration::from_secs(3));
+    assert_eq!(hint.source(), BackoffHintSource::RetryAfter);
 }
 
 #[nervix_primitives::test]

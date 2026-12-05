@@ -30,8 +30,8 @@ Feature: Batching across broker and message emitters
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge brokers-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -39,9 +39,8 @@ Feature: Batching across broker and message emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER unbatched FROM events
@@ -49,7 +48,6 @@ Feature: Batching across broker and message emitters
           ENCODE USING event_codec
         INHERIT ALL
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <connector_body>
@@ -57,7 +55,7 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 80B
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -140,15 +138,15 @@ Feature: Batching across broker and message emitters
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY events SCHEMA event BRANCHED BY by_tenant;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge keyed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
-          INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+          INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER keyed FROM events
@@ -158,7 +156,6 @@ Feature: Batching across broker and message emitters
         INVOKE write_header('source', output.source)
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       START;
       """
@@ -215,8 +212,8 @@ Feature: Batching across broker and message emitters
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge answered-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -224,9 +221,8 @@ Feature: Batching across broker and message emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SQS CLIENT emitter CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -242,7 +238,7 @@ Feature: Batching across broker and message emitters
         INVOKE write_header('tenant', output.tenant)
         BATCH MAX MESSAGES 2 MAX SIZE 1KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -270,8 +266,8 @@ Feature: Batching across broker and message emitters
       | [{"seq":5,"tenant":"beta"},{"seq":6,"tenant":"beta"}] |     | tenant=beta |       |
     And within "10s" the relay subscription receives payloads containing all fragments that share one "error_reference"
       """
-      "seq":3 | "error_code":"refused" | "operation":"publish" | attribute 'tenant' has an empty value
-      "seq":4 | "error_code":"refused" | "operation":"publish" | attribute 'tenant' has an empty value
+      "seq":3 | "error_code":"validation" | "operation":"publish" | attribute 'tenant' has an empty value
+      "seq":4 | "error_code":"validation" | "operation":"publish" | attribute 'tenant' has an empty value
       """
     And the relay subscription does not receive a payload within "1s"
 
@@ -306,8 +302,8 @@ Feature: Batching across broker and message emitters
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge limited-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -315,9 +311,8 @@ Feature: Batching across broker and message emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       <client>
       CREATE <emitter_kind> EMITTER limited FROM events
@@ -327,7 +322,7 @@ Feature: Batching across broker and message emitters
         SET note = repeat(input.note, 200000)
         BATCH MAX MESSAGES 3 MAX SIZE 2MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -354,9 +349,9 @@ Feature: Batching across broker and message emitters
       """
     Then within "30s" the relay subscription receives payloads containing all fragments that share one "error_reference"
       """
-      "seq":1 | "error_code":"refused" | "operation":"publish" | <limit_message> | <code>
-      "seq":2 | "error_code":"refused" | "operation":"publish" | <limit_message> | <code>
-      "seq":3 | "error_code":"refused" | "operation":"publish" | <limit_message> | <code>
+      "seq":1 | "error_code":"destination_limit" | "operation":"publish" | <limit_message> | <code>
+      "seq":2 | "error_code":"destination_limit" | "operation":"publish" | <limit_message> | <code>
+      "seq":3 | "error_code":"destination_limit" | "operation":"publish" | <limit_message> | <code>
       """
     And within "30s" the observed broker receives exactly these payloads
       """
@@ -403,8 +398,8 @@ Feature: Batching across broker and message emitters
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge policed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -412,9 +407,8 @@ Feature: Batching across broker and message emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE PULSAR CLIENT emitter CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER policed FROM events
@@ -425,7 +419,7 @@ Feature: Batching across broker and message emitters
         SET note = repeat(input.note, 200)
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_reference = error.reference,
               error_code = error.class,
@@ -446,9 +440,9 @@ Feature: Batching across broker and message emitters
       """
     Then within "30s" the relay subscription receives payloads containing all fragments that share one "error_reference"
       """
-      "seq":1 | "error_code":"refused" | "operation":"publish" | Exceed maximum message size
-      "seq":2 | "error_code":"refused" | "operation":"publish" | Exceed maximum message size
-      "seq":3 | "error_code":"refused" | "operation":"publish" | Exceed maximum message size
+      "seq":1 | "error_code":"destination_limit" | "operation":"publish" | Exceed maximum message size
+      "seq":2 | "error_code":"destination_limit" | "operation":"publish" | Exceed maximum message size
+      "seq":3 | "error_code":"destination_limit" | "operation":"publish" | Exceed maximum message size
       """
     And within "30s" the observed broker receives exactly these payloads
       """
@@ -485,8 +479,8 @@ Feature: Batching across broker and message emitters
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
-      CREATE RELAY rejected_events SCHEMA rejected_event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE VHOST edge attributed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
@@ -494,9 +488,8 @@ Feature: Batching across broker and message emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
         INHERIT ALL
-        UNBRANCHED
+        UNPARAMETRIZED
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE SQS CLIENT emitter CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -513,7 +506,7 @@ Feature: Batching across broker and message emitters
         INVOKE write_header('source', 'web')
         BATCH MAX MESSAGES 3 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejected_events
+        ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
@@ -531,7 +524,7 @@ Feature: Batching across broker and message emitters
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "seq":1 | "error_code":"refused" | "operation":"publish" | SQS message is 1048591 bytes
+      "seq":1 | "error_code":"destination_limit" | "operation":"publish" | SQS message is 1048591 bytes
       """
     And within "30s" the observed broker receives exactly these messages
       | payload               | key | headers    | group |

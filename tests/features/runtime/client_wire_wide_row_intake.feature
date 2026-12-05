@@ -16,14 +16,14 @@ Feature: Establishing a wide subscription row through a slow input handoff
       CREATE SCHEMA wide_record (sequence I64, note STRING);
       CREATE WIRE JSON SCHEMA wide_record_json MODE STRICT (sequence integer, note string);
       CREATE WIRE JSON CODEC wide_record_codec FROM WIRE SCHEMA wide_record_json TO SCHEMA wide_record;
-      CREATE RELAY wide_records SCHEMA wide_record UNBRANCHED;
+      CREATE RELAY wide_records SCHEMA wide_record UNPARAMETRIZED;
       CREATE VHOST edge wide-rows-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wide_ingress ON edge PATH '/records';
       CREATE HTTP ENDPOINT INGESTOR wide_ingestor
         FROM wide_ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wide_record_codec
-        TO wide_records SET sequence = message.sequence, note = message.note UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO wide_records SET sequence = message.sequence, note = message.note UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY wide_records ONTO NODE node-3 IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;

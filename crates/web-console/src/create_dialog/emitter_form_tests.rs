@@ -72,7 +72,7 @@ fn every_declared_emitter_renders_its_entity_options_body_modes_and_policies() {
                 "create-emitter-state",
                 "create-emitter-construction",
                 "create-emitter-flush",
-                "create-emitter-message-error",
+                "create-error-arm-add",
                 "create-emitter-general-error",
                 "create-emitter-retry-backoff",
                 "create-emitter-retry-max",

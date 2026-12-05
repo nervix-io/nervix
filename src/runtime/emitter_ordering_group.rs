@@ -22,9 +22,6 @@ use error_stack::ResultExt as _;
 
 use super::{filter_map::ExecutedFilterMap, vm_compile::EmitterFilterMapScope, *};
 
-/// The column a compiled ordering-group expression writes each row's group into.
-const ORDERING_GROUP_FIELD: &str = "ordering_group";
-
 /// How the host evaluates the ordering group of an emitter whose plan declares one.
 #[derive(Debug, Clone)]
 pub(super) enum CompiledOrderingGroup {
@@ -61,9 +58,9 @@ impl CompiledOrderingGroup {
         } = declared;
         if !sources.is_empty() {
             let mut programs = BTreeMap::new();
-            for (relay, branching) in sources {
+            for (relay, parametrization) in sources {
                 let context = RuntimeVmCompileContext {
-                    current_branching: branching,
+                    current_parametrization: parametrization,
                     ..context
                 };
                 let program = Self::compile_program(
@@ -90,7 +87,7 @@ impl CompiledOrderingGroup {
         branch_binding: Option<VmCompileBinding>,
     ) -> RuntimeVmCompileResult<CompiledProgramWithMaterializedInterest> {
         let output_schema = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            ORDERING_GROUP_FIELD,
+            EmitterOrderingGroupPlan::FIELD,
             ArrowDataType::Utf8,
             false,
         )]));
@@ -266,7 +263,7 @@ impl EvaluatedOrderingGroups {
     ) -> PlannedGeneralResult<Self> {
         let row_count = batch.batch.batch().num_rows();
         let evaluated = executed.batch;
-        let Ok(column_index) = evaluated.schema().index_of(ORDERING_GROUP_FIELD) else {
+        let Ok(column_index) = evaluated.schema().index_of(EmitterOrderingGroupPlan::FIELD) else {
             return Err(Report::new(PlannedGeneralError::OrderingGroupColumn));
         };
         let column = evaluated.column(column_index).to_array_ref();
@@ -458,14 +455,14 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
         .expect("the ordering group expression must compile")
     }
 
-    fn unbranched_batch(
+    fn unparametrized_batch(
         input_schema: Arc<CompiledSchema>,
         rows: Vec<Vec<(&str, RuntimeValue)>>,
     ) -> RelayRecordBatch {
@@ -531,7 +528,7 @@ mod tests {
         ] {
             sources.insert(
                 named(source),
-                ResolvedBranching::branched(
+                ResolvedParametrization::parametrized(
                     named(source),
                     nervix_models::CreateSchema {
                         labels: Default::default(),
@@ -561,7 +558,7 @@ mod tests {
                 settings: nervix_vm::VmSettings::default(),
                 available_materialized_streams: &HashMap::default(),
                 available_lookups: &HashMap::default(),
-                current_branching: &ResolvedBranching::unbranched(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
                 udfs: None,
             },
         )
@@ -621,7 +618,7 @@ mod tests {
             ("region", ParseAsType::String),
         ]);
         let group = compile_expression("concat(input.tenant, '-', input.region)", &input_schema);
-        let batch = unbranched_batch(
+        let batch = unparametrized_batch(
             input_schema,
             [("acme", "us"), ("globex", "eu"), ("acme", "ap")]
                 .into_iter()
@@ -650,7 +647,7 @@ mod tests {
         let input_schema =
             test_schema(&[("left", ParseAsType::I64), ("divisor", ParseAsType::I64)]);
         let group = compile_expression("(input.left / input.divisor) AS STRING", &input_schema);
-        let batch = unbranched_batch(
+        let batch = unparametrized_batch(
             input_schema,
             [(7, 2), (7, 0), (9, 3)]
                 .into_iter()
@@ -702,7 +699,7 @@ mod tests {
     #[test]
     fn rows_the_program_gave_no_value_have_no_group() {
         let input_schema = test_schema(&[("tenant", ParseAsType::String)]);
-        let batch = unbranched_batch(
+        let batch = unparametrized_batch(
             input_schema,
             ["acme", "globex", "initech"]
                 .into_iter()
@@ -710,7 +707,7 @@ mod tests {
                 .collect(),
         );
         let nullable_group =
-            arrow_schema::Field::new(ORDERING_GROUP_FIELD, ArrowDataType::Utf8, true);
+            arrow_schema::Field::new(EmitterOrderingGroupPlan::FIELD, ArrowDataType::Utf8, true);
 
         let groups = EvaluatedOrderingGroups::from_executed(
             &batch,
@@ -740,7 +737,11 @@ mod tests {
                 "produced no ordering group column",
             ),
             (
-                arrow_schema::Field::new(ORDERING_GROUP_FIELD, ArrowDataType::Int64, false),
+                arrow_schema::Field::new(
+                    EmitterOrderingGroupPlan::FIELD,
+                    ArrowDataType::Int64,
+                    false,
+                ),
                 VmTypedArray::Int64(arrow_array::Int64Array::from(vec![1_i64; 3])),
                 nervix_vm::RowSelection::All(3),
                 PlannedGeneralError::OrderingGroupType {

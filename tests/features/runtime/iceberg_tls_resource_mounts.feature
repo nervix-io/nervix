@@ -24,14 +24,14 @@ Feature: Iceberg TLS resource mounts
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-tls-catalog-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notification_input
         FROM notification_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
         'region' = 'us-east-1',
@@ -54,7 +54,7 @@ Feature: Iceberg TLS resource mounts
         CATALOG catalog_tls COMMIT EACH 100ms MAX SIZE 1MiB
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 5s
         VALUES { 'user_id' = input.user_id }
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_output" on the leader node contains
@@ -100,14 +100,14 @@ Feature: Iceberg TLS resource mounts
       CREATE SCHEMA notification (user_id I64);
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge iceberg-tls-objects-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT notification_endpoint ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR notification_input
         FROM notification_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE S3 CLIENT s3_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
@@ -135,7 +135,7 @@ Feature: Iceberg TLS resource mounts
         CATALOG catalog_tls COMMIT EACH 100ms MAX SIZE 1MiB
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 5s
         VALUES { 'user_id' = input.user_id }
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_output" on the leader node contains

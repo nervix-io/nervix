@@ -32,11 +32,11 @@ CREATE SCHEMA chaos_stop_branch_key (
 
 CREATE PARAMETRIZER chaos_stop_branch SCHEMA chaos_stop_branch_key TTL 1h;
 
-CREATE RELAY chaos_stop_incoming SCHEMA chaos_stop_record BRANCHED BY chaos_stop_branch CAPACITY 64;
-CREATE RELAY chaos_stop_held SCHEMA chaos_stop_record BRANCHED BY chaos_stop_branch CAPACITY 64;
-CREATE RELAY chaos_stop_collected SCHEMA chaos_stop_record BRANCHED BY chaos_stop_branch CAPACITY 64;
-CREATE RELAY chaos_stop_outgoing SCHEMA chaos_stop_record BRANCHED BY chaos_stop_branch CAPACITY 64;
-CREATE RELAY chaos_stop_parked SCHEMA chaos_stop_record BRANCHED BY chaos_stop_branch CAPACITY 64;
+CREATE RELAY chaos_stop_incoming SCHEMA chaos_stop_record PARAMETRIZED BY chaos_stop_branch CAPACITY 64;
+CREATE RELAY chaos_stop_held SCHEMA chaos_stop_record PARAMETRIZED BY chaos_stop_branch CAPACITY 64;
+CREATE RELAY chaos_stop_collected SCHEMA chaos_stop_record PARAMETRIZED BY chaos_stop_branch CAPACITY 64;
+CREATE RELAY chaos_stop_outgoing SCHEMA chaos_stop_record PARAMETRIZED BY chaos_stop_branch CAPACITY 64;
+CREATE RELAY chaos_stop_parked SCHEMA chaos_stop_record PARAMETRIZED BY chaos_stop_branch CAPACITY 64;
 
 CREATE KAFKA CLIENT chaos_stop_source
   CONFIG {
@@ -55,21 +55,18 @@ CREATE KAFKA TOPIC INGESTOR chaos_stop_acked
   TO chaos_stop_incoming
     INHERIT ALL
     WHERE lane != 'ingestor' AND lane != 'collector'
-    BRANCHED BY chaos_stop_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_stop_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   TO chaos_stop_held
     INHERIT ALL
     WHERE lane = 'ingestor'
-    BRANCHED BY chaos_stop_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_stop_branch SET branch_name = message.branch_name
     FLUSH EACH 3m MAX BATCH SIZE 4MiB
-    ON MESSAGE ERROR LOG
   TO chaos_stop_collected
     INHERIT ALL
     WHERE lane = 'collector'
-    BRANCHED BY chaos_stop_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_stop_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE KAFKA TOPIC INGESTOR chaos_stop_unacked
@@ -78,46 +75,40 @@ CREATE KAFKA TOPIC INGESTOR chaos_stop_unacked
   TO chaos_stop_incoming
     INHERIT ALL
     WHERE lane != 'ingestor' AND lane != 'collector'
-    BRANCHED BY chaos_stop_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_stop_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   TO chaos_stop_held
     INHERIT ALL
     WHERE lane = 'ingestor'
-    BRANCHED BY chaos_stop_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_stop_branch SET branch_name = message.branch_name
     FLUSH EACH 3m MAX BATCH SIZE 4MiB
-    ON MESSAGE ERROR LOG
   TO chaos_stop_collected
     INHERIT ALL
     WHERE lane = 'collector'
-    BRANCHED BY chaos_stop_branch SET branch_name = message.branch_name
+    PARAMETRIZED BY chaos_stop_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE JUNCTION chaos_stop_collector
   FROM chaos_stop_collected COLLECT FOR 3m
   ATTACHED
-  BRANCHED BY chaos_stop_branch
+  PARAMETRIZED BY chaos_stop_branch
   TO chaos_stop_outgoing
     INHERIT ALL
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE JUNCTION chaos_stop_forward
   FROM chaos_stop_incoming, chaos_stop_held
   ATTACHED
-  BRANCHED BY chaos_stop_branch
+  PARAMETRIZED BY chaos_stop_branch
   TO chaos_stop_outgoing
     INHERIT ALL
     WHERE lane != 'junction'
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   TO chaos_stop_parked
     INHERIT ALL
     WHERE lane = 'junction'
-    FLUSH EACH 3m MAX BATCH SIZE 4MiB
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 3m MAX BATCH SIZE 4MiB;
 
 CREATE KAFKA TOPIC EMITTER chaos_stop_publisher
   FROM chaos_stop_outgoing WHERE input.lane != 'emitter', chaos_stop_parked
@@ -127,7 +118,6 @@ CREATE KAFKA TOPIC EMITTER chaos_stop_publisher
     ENCODE USING chaos_stop_json
   INHERIT ALL
   FLUSH IMMEDIATE
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE KAFKA TOPIC EMITTER chaos_stop_holder
@@ -138,7 +128,6 @@ CREATE KAFKA TOPIC EMITTER chaos_stop_holder
     ENCODE USING chaos_stop_json
   INHERIT ALL
   FLUSH EACH 3m MAX BATCH SIZE 4MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

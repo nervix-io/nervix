@@ -3,7 +3,7 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Engine configuration, instance lifetime, linear-memory and table limits, the guest
-//!   contract's one memory, one table and the WebAssembly features a guest may use, epoch
+//!   contract's one memory, one table, WebAssembly features and fixed engine behavior, epoch
 //!   deadlines, the host half of the C ABI, the guest snapshot and state description calls, and
 //!   the classification of every failed guest operation, including a guest's verdict on the saved
 //!   state it was asked to restore.
@@ -21,6 +21,7 @@
     )
 )]
 
+mod engine_contract;
 mod guest_proposals;
 mod settings;
 use std::{
@@ -165,7 +166,7 @@ impl WasmProcessorError {
     }
 }
 
-/// One operation the host runs on a guest branch instance, in the order an instance meets them.
+/// One operation the host runs on a guest branch, in the order an instance meets them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
 pub enum WasmGuestOperation {
     /// Creating the branch store and its linear memory, instantiating the module, and resolving
@@ -379,7 +380,7 @@ impl WasmGuestCallError {
     }
 }
 
-/// A guest operation on one branch instance failed.
+/// A guest operation on one branch failed.
 ///
 /// A guest's verdict on the saved state it was asked to restore is its own variant, because it is
 /// the only failure that says the saved bytes are unusable. Everything else, including a trap or an
@@ -688,11 +689,12 @@ impl WasmRuntime {
         wasmtime_config.wasm_features(WasmFeatures::all(), false);
         wasmtime_config.wasm_features(GUEST_WASM_FEATURES, true);
         wasmtime_config.relaxed_simd_deterministic(RELAXED_SIMD_DETERMINISTIC);
+        engine_contract::configure(&mut wasmtime_config);
         wasmtime_config.consume_fuel(true);
         wasmtime_config.epoch_interruption(true);
         // Modules already compile independently on the node's bulk workers. Letting each
         // Cranelift invocation fan out across the global CPU pool can starve Raft and Tokio
-        // executor threads when several nodes or branch instances initialize together.
+        // executor threads when several nodes or branches initialize together.
         wasmtime_config.parallel_compilation(config.engine.parallel_compilation());
         // Every guest call runs on a stack of its own, which must hold the guest's stack and the
         // host functions the guest calls beside it.
@@ -1926,7 +1928,7 @@ impl BranchStore {
         self.next_timeout_handle = self
             .next_timeout_handle
             .checked_add(1)
-            .assured("a guest cannot request 2^64 timeouts within one branch instance");
+            .assured("a guest cannot request 2^64 timeouts within one branch");
         self.timeout_requests.push(WasmTimeoutRequest {
             handle,
             requested_at: self.now(),
@@ -1944,15 +1946,15 @@ pub struct CompiledWasmProcessor {
 }
 
 impl CompiledWasmProcessor {
-    /// Instantiates, initializes, and, when `restored_state` holds saved state, restores one branch
-    /// instance. The failure names which of those operations failed.
+    /// Instantiates and initializes the guest for a branch. When `restored_state` holds saved state,
+    /// it restores the guest too. A failure names the operation that failed.
     pub async fn instantiate_branch(
         &self,
         limits: WasmProcessorLimits,
         init: WasmBranchInit,
         context: WasmExecutionContext,
         restored_state: Option<&[u8]>,
-    ) -> StackResult<WasmBranchInstance, WasmGuestError> {
+    ) -> StackResult<BranchWasmGuest, WasmGuestError> {
         self.instantiate_branch_with_emitter(limits, init, context, restored_state, None)
             .await
     }
@@ -1964,7 +1966,7 @@ impl CompiledWasmProcessor {
         context: WasmExecutionContext,
         restored_state: Option<&[u8]>,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
-    ) -> StackResult<WasmBranchInstance, WasmGuestError> {
+    ) -> StackResult<BranchWasmGuest, WasmGuestError> {
         let instantiation = INVOCATION_NOW
             .scope(
                 context.now(),
@@ -1991,7 +1993,7 @@ impl CompiledWasmProcessor {
         &self,
         limits: WasmProcessorLimits,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
-    ) -> StackResult<WasmBranchInstance, WasmGuestCallError> {
+    ) -> StackResult<BranchWasmGuest, WasmGuestCallError> {
         let mut store = Store::new(&self.engine, BranchStore::new(limits, emitted_batch_sender));
         store.limiter(|state| &mut state.resource_limiter);
         store.set_fuel(limits.max_fuel.get()).map_err(|source| {
@@ -2007,11 +2009,11 @@ impl CompiledWasmProcessor {
             .instantiate_async(&mut store)
             .await
             .map_err(|source| WasmGuestCallError::instantiation(limits, source))?;
-        WasmBranchInstance::load_exports(store, instance, self.max_guest_buffer_bytes, limits)
+        BranchWasmGuest::load_exports(store, instance, self.max_guest_buffer_bytes, limits)
     }
 }
 
-pub struct WasmBranchInstance {
+pub struct BranchWasmGuest {
     store: Store<BranchStore>,
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
@@ -2038,13 +2040,13 @@ struct WasmGlobalErrorExports {
     clear: TypedFunc<(), i32>,
 }
 
-impl std::fmt::Debug for WasmBranchInstance {
+impl std::fmt::Debug for BranchWasmGuest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WasmBranchInstance").finish_non_exhaustive()
+        f.debug_struct("BranchWasmGuest").finish_non_exhaustive()
     }
 }
 
-impl WasmBranchInstance {
+impl BranchWasmGuest {
     fn load_exports(
         mut store: Store<BranchStore>,
         instance: Instance,
@@ -3579,7 +3581,7 @@ mod tests {
                 restored_state,
             )
             .await
-            .expect_err("the branch instance must not come up")
+            .expect_err("the branch must not come up")
     }
 
     fn call_failure(
@@ -3652,7 +3654,7 @@ mod tests {
                 None,
             )
             .await
-            .expect("the branch instance must come up");
+            .expect("the branch must come up");
         branch
             .describe_state_in_context(WasmExecutionContext::new(Timestamp::from_unix_nanos(0)))
             .await
@@ -4015,7 +4017,7 @@ mod tests {
         )
     }
 
-    async fn state_reset_branch(wasm: String) -> WasmBranchInstance {
+    async fn state_reset_branch(wasm: String) -> BranchWasmGuest {
         let runtime = runtime();
         let compiled = runtime
             .compile_processor(&Executor::default(), wasm.as_bytes())
@@ -4536,6 +4538,35 @@ mod tests {
             .compile_processor(&Executor::default(), read_guest(path))
             .await
             .expect("guest module must compile");
+        let mut processor_exports = Vec::new();
+        for export in compiled.instance_pre.module().exports() {
+            if export.name().starts_with("nervix_") {
+                processor_exports.push(export.name());
+            }
+        }
+        processor_exports.sort_unstable();
+        assert_eq!(
+            processor_exports,
+            [
+                "nervix_alloc",
+                "nervix_buffer_ptr",
+                "nervix_clear_global_error",
+                "nervix_current_domain_time_nanos",
+                "nervix_describe_state",
+                "nervix_dump_state",
+                "nervix_flush",
+                "nervix_global_error_len",
+                "nervix_global_error_ptr",
+                "nervix_init",
+                "nervix_load_state",
+                "nervix_on_timeout",
+                "nervix_process_batch",
+                "nervix_read_emit",
+                "nervix_reset_state",
+            ],
+            "{} must export the Nervix guest functions",
+            path.display()
+        );
         let mut branch = compiled
             .instantiate_branch(
                 limits(),
@@ -5400,7 +5431,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn branch_instances_reuse_compiled_module_with_isolated_stores() {
+    async fn branches_reuse_compiled_module_with_isolated_stores() {
         let runtime = runtime();
         let compiled = runtime
             .compile_processor(&Executor::default(), TEST_WASM)

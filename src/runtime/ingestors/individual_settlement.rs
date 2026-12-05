@@ -123,8 +123,7 @@ where
     where
         C: BrokerIngestorConnector<Position = P>,
     {
-        let mut retry = false;
-        let mut retained: Option<Vec<P>> = None;
+        let mut retry: Option<BatchRetry<P>> = None;
         while let Some(delivery) = self.waits.next().await {
             nervix_primitives::task::consume_budget().await;
             let position = self
@@ -133,7 +132,10 @@ where
                 .assured("every completed wait names its index in this batch")
                 .take()
                 .assured("one wait completes once for each batch position");
-            if let Some(positions) = retained.as_mut() {
+            if let Some(positions) = retry
+                .as_mut()
+                .and_then(|retry| retry.pending_rejection.as_mut())
+            {
                 positions.push(position);
                 match delivery.outcome {
                     DeliveryOutcome::Graph {
@@ -214,17 +216,21 @@ where
             };
             match disposition {
                 BatchDisposition::Accepted => {}
-                BatchDisposition::Retry => retry = true,
                 // The transport cannot settle the remaining positions. Keep their graph waits
                 // owned until they complete before opening a consumer that replays their work.
-                BatchDisposition::RetryRejection(positions) => retained = Some(positions),
+                BatchDisposition::Retry(mut next) => {
+                    if let Some(previous) = retry.take()
+                        && let Some(failure) = previous.failure
+                    {
+                        next.keep_failure(failure);
+                    }
+                    retry = Some(next);
+                }
                 BatchDisposition::Shutdown => return BatchDisposition::Shutdown,
             }
         }
-        if let Some(positions) = retained {
-            BatchDisposition::RetryRejection(positions)
-        } else if retry {
-            BatchDisposition::Retry
+        if let Some(retry) = retry {
+            BatchDisposition::Retry(retry)
         } else {
             BatchDisposition::Accepted
         }

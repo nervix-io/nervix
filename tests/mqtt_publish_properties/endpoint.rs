@@ -1,5 +1,5 @@
 //! Layer: test harness, outside product execution.
-//! - **Owns.** A per-scenario MQTT forwarder, its advertised packet bound and captured publishes.
+//! - **Owns.** A per-scenario MQTT forwarder, its advertised capabilities and captured publishes.
 //! - **Depends on.** The shared packet reader, real broker, MQTT wire codec and bounded primitives.
 //! - **Must not know.** Nervix emission, record errors, retained payloads or runtime scheduling.
 
@@ -27,6 +27,12 @@ pub(super) struct CapturedPublish {
     pub(super) forwarded: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BrokerAdvertisement {
+    PacketMaximum(u32),
+    SharedSubscriptionsUnavailable,
+}
+
 pub(crate) struct Endpoint {
     port: u16,
     captured: mpsc::Receiver<CapturedPublish>,
@@ -37,7 +43,7 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     pub(super) async fn start(
         broker: SocketAddr,
-        maximum: Option<u32>,
+        advertisement: Option<BrokerAdvertisement>,
         drop_first: bool,
     ) -> io::Result<Self> {
         let socket = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
@@ -55,7 +61,7 @@ impl Endpoint {
                 nervix_primitives::task::spawn(Self::forward(
                     client,
                     broker,
-                    maximum,
+                    advertisement,
                     first.clone(),
                     captured.clone(),
                     connections.clone(),
@@ -84,7 +90,7 @@ impl Endpoint {
     async fn forward(
         client: TcpStream,
         broker: SocketAddr,
-        maximum: Option<u32>,
+        advertisement: Option<BrokerAdvertisement>,
         first: Arc<AtomicBool>,
         captured: mpsc::Sender<CapturedPublish>,
         stopped: CancellationToken,
@@ -101,7 +107,7 @@ impl Endpoint {
         nervix_primitives::select! {
             _ = stopped.cancelled() => {}
             _ = Self::client_packets(&mut client_read, &mut broker_write, &first, &captured) => {}
-            _ = Self::broker_packets(&mut broker_read, &mut client_write, maximum) => {}
+            _ = Self::broker_packets(&mut broker_read, &mut client_write, advertisement) => {}
         }
     }
 
@@ -136,24 +142,31 @@ impl Endpoint {
     async fn broker_packets(
         broker: &mut (impl AsyncRead + Unpin),
         client: &mut (impl AsyncWrite + Unpin),
-        maximum: Option<u32>,
+        advertisement: Option<BrokerAdvertisement>,
     ) -> io::Result<()> {
         while let Some(packet) = MqttPacket::read(broker).await? {
             nervix_primitives::task::consume_budget().await;
             let mut bytes = BytesMut::from(packet.bytes.as_slice());
-            if let (Some(maximum), Packet::ConnAck(mut connack)) = (
-                maximum,
+            if let (Some(advertisement), Packet::ConnAck(mut connack)) = (
+                advertisement,
                 Packet::read(&mut bytes, None).assured("the real broker writes valid packets"),
             ) {
-                connack
+                let properties = connack
                     .properties
                     .as_mut()
-                    .assured("the MQTT 5 test broker declares its properties")
-                    .max_packet_size = Some(maximum);
+                    .assured("the MQTT 5 test broker declares its properties");
+                match advertisement {
+                    BrokerAdvertisement::PacketMaximum(maximum) => {
+                        properties.max_packet_size = Some(maximum);
+                    }
+                    BrokerAdvertisement::SharedSubscriptionsUnavailable => {
+                        properties.shared_subscription_available = Some(0);
+                    }
+                }
                 bytes.clear();
                 connack
                     .write(&mut bytes)
-                    .assured("the smaller packet bound is valid");
+                    .assured("the overridden connection properties are valid");
                 client.write_all(&bytes).await?;
             } else {
                 client.write_all(&packet.bytes).await?;

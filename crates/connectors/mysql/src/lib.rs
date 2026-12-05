@@ -1,9 +1,12 @@
-//! MySqlTableEmitter connector entities.
+//! MySQL table emitter and its pooled client.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The public table connector implementation surface.
-//! - **Depends on.** The connector contract, vocabulary values and its own driver stack.
-//! - **Must not know.** Graph routing, registry state, placement or other connector engines.
+//! - **Owns.** Network-free MySQL client validation, driver-pool configuration and minimum
+//!   maintenance work, and the table emitter's SQL, parameter binding and per-record outcomes.
+//! - **Depends on.** Connector plans and host services, vocabulary values, Arrow arrays and
+//!   the MySQL driver stack.
+//! - **Must not know.** Graph routing, registry state, placement, the host's pool registry or
+//!   other connector engines.
 
 #![cfg_attr(
     nervix_lint,
@@ -15,6 +18,10 @@
 #![cfg_attr(
     nervix_lint,
     nervix::input(plans, reason = "the host supplies a validated connector plan")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::connector(implementation, reason = "owns a concrete connector and its driver")
 )]
 
 pub mod table;

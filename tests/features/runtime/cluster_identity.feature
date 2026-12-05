@@ -54,7 +54,7 @@ Feature: Permanent cluster identity
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA identity_row (id U32);
-      CREATE RELAY identity_rows SCHEMA identity_row UNBRANCHED;
+      CREATE RELAY identity_rows SCHEMA identity_row UNPARAMETRIZED;
       DESCRIBE CLUSTER;
       """
     Then the public cluster identity is saved as "origin"

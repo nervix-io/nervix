@@ -21,9 +21,10 @@ use super::{
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientName, ConnectorKind, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
-    EmitterReferenceKind, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
+    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
+    EmitterReference, EmitterReferenceKind, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    ExternalResponseCode, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
 };
 
 #[cfg(test)]
@@ -100,6 +101,47 @@ const SENTRY_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &["An event above 1,000,000 bytes is rejected."],
 };
 
+/// What the HTTP status Sentry answers an envelope with means for the event the envelope carries.
+///
+/// Sentry refuses an event for good with one of three statuses, and with three others the project
+/// the client's `dsn` names or its key, which only an operator repairs. A status named nowhere here,
+/// every `5xx` included, is transient.
+pub const SENTRY_EVENT_STATUS_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "HTTP status code",
+    form: "three decimal digits",
+    example: "400",
+    outcomes: &[
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(400),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(413),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(422),
+            outcome: ConnectorOutcome::RecordRejection,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(401),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(403),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(404),
+            outcome: ConnectorOutcome::Misconfiguration,
+        },
+        ExternalOutcomeDeclaration {
+            answer: ExternalResponseCode::Number(429),
+            outcome: ConnectorOutcome::Transient,
+        },
+    ],
+};
+
 impl EmitterDeclaration for SentryEventEmitter {
     /// A Sentry envelope carries at most one `event` item, so a batch is one event, and only the
     /// codec's batch transformation can say where in that event the members go.
@@ -126,11 +168,7 @@ impl EmitterDeclaration for SentryEventEmitter {
         }],
         envelope: &[],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "HTTP status code",
-            form: "three decimal digits",
-            example: "400",
-        }),
+        external_code: Some(SENTRY_EVENT_STATUS_CODES),
         bounds: SENTRY_BOUNDS,
     };
 }

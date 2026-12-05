@@ -320,6 +320,7 @@ impl OutcomeChildren {
 struct SettlementChildren {
     succeeded: IntCounter,
     failed: IntCounter,
+    misconfigured: IntCounter,
     duration: Histogram,
 }
 
@@ -344,6 +345,10 @@ impl SettlementChildren {
                 &labels,
                 &[IngestorSettlementOutcome::Failed.as_ref()],
             )),
+            misconfigured: settlements.with_label_values(&AcknowledgementFamilies::extended(
+                &labels,
+                &[IngestorSettlementOutcome::Misconfigured.as_ref()],
+            )),
             duration: durations.with_label_values(&labels),
         }
     }
@@ -352,6 +357,7 @@ impl SettlementChildren {
         match outcome {
             IngestorSettlementOutcome::Succeeded => &self.succeeded,
             IngestorSettlementOutcome::Failed => &self.failed,
+            IngestorSettlementOutcome::Misconfigured => &self.misconfigured,
         }
     }
 }
@@ -362,6 +368,7 @@ struct ResumeChildren {
     ready: IntCounter,
     waiting: IntCounter,
     failed: IntCounter,
+    misconfigured: IntCounter,
 }
 
 impl ResumeChildren {
@@ -386,6 +393,11 @@ impl ResumeChildren {
                 identity,
                 &[IngestorResumeOutcome::Failed.as_ref()],
             ),
+            misconfigured: AcknowledgementFamilies::child(
+                family,
+                identity,
+                &[IngestorResumeOutcome::Misconfigured.as_ref()],
+            ),
         }
     }
 
@@ -394,6 +406,7 @@ impl ResumeChildren {
             IngestorResumeOutcome::Ready => &self.ready,
             IngestorResumeOutcome::Waiting => &self.waiting,
             IngestorResumeOutcome::Failed => &self.failed,
+            IngestorResumeOutcome::Misconfigured => &self.misconfigured,
         }
     }
 }
@@ -703,8 +716,14 @@ mod tests {
         );
         assert!(outcomes.values().all(|value| *value == 0.0));
         let settlements = fixture.samples(TRANSPORT_ACKNOWLEDGEMENTS, Unit::SINGLE);
-        assert_eq!(settlements.len(), 4);
+        assert_eq!(settlements.len(), 6);
         assert!(settlements.contains_key(&key(&["operation=reject", "outcome=failed"])));
+        for operation in ["operation=acknowledge", "operation=reject"] {
+            assert_eq!(
+                settlements[&key(&[operation, "outcome=misconfigured"])],
+                0.0
+            );
+        }
         assert!(settlements.values().all(|value| *value == 0.0));
         let durations = fixture.samples(TRANSPORT_DURATION, Unit::SINGLE);
         assert_eq!(
@@ -714,7 +733,9 @@ mod tests {
                 (key(&["operation=reject"]), 0.0),
             ])
         );
-        assert_eq!(fixture.samples(RESUMES, Unit::SINGLE).len(), 3);
+        let resumes = fixture.samples(RESUMES, Unit::SINGLE);
+        assert_eq!(resumes.len(), 4);
+        assert_eq!(resumes[&key(&["outcome=misconfigured"])], 0.0);
         assert_eq!(
             fixture
                 .samples(SUSPENDS, Unit::SINGLE)
@@ -858,11 +879,19 @@ mod tests {
             IngestorSettlementOutcome::Succeeded,
             Duration::from_millis(125),
         );
+        metrics.resume(IngestorResumeOutcome::Misconfigured);
         let _binding = metrics.bind_failure_source(|| true);
         let mut lines = Vec::new();
         metrics.describe_lines("ingestor=\"input\"", &mut lines);
 
-        assert_eq!(lines.len(), 18);
+        assert_eq!(lines.len(), 21);
+        assert!(
+            lines.contains(
+                &"nervix_ingestor_resumes_total{ingestor=\"input\",outcome=\"misconfigured\"} \
+                  total=1"
+                    .to_owned()
+            )
+        );
         assert!(
             lines.contains(
                 &"nervix_ingestor_ack_outcomes_total{ingestor=\"input\",outcome=\"timed_out\"} \

@@ -70,7 +70,7 @@ async fn runtime_report_chain_checkpoint_notification_log() {
         logs.next("ignored invalid runtime state checkpoint notification")
             .fields["error"],
         "runtime state placement for branch_lru state of deduplicator 'dedup_orders' in domain \
-         'default' carries an invalid branch key: a concrete branch key names at least one field"
+         'default' carries an invalid branch key: a branch key names at least one field"
     );
 }
 
@@ -107,9 +107,18 @@ fn publish_current_assignment(runtime: &Runtime, placement: &RuntimeStatePlaceme
     );
 }
 
-#[nervix_primitives::test]
+#[nervix_primitives::test(start_paused = true)]
 async fn branch_lifecycle_confirmation_keeps_its_replica_minimum_and_generation() {
-    let runtime = Runtime::new();
+    let mut settings = RuntimeSettings::default();
+    settings.data_plane =
+        nervix_models::DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
+            replication_poll: Some(Duration::from_secs(5)),
+            ..Default::default()
+        })
+        .assured("the replication poll override is valid");
+    let runtime =
+        Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
+            .assured("the transient runtime starts");
     let local = named::<ClusterNodeName>("node-1");
     let first_replica = named::<ClusterNodeName>("node-2");
     let second_replica = named::<ClusterNodeName>("node-3");
@@ -148,16 +157,20 @@ async fn branch_lifecycle_confirmation_keeps_its_replica_minimum_and_generation(
     acknowledge(&runtime, &first_replica, &placement);
     acknowledge(&runtime, &second_replica, &placement);
     confirmation
-        .await
+        .as_mut()
+        .now_or_never()
+        .expect("replica reports wake confirmation before its placement recheck")
         .expect("the selected lifecycle confirms after both replicas acknowledge it");
 
     let mut confirmation =
         Box::pin(runtime.confirm_branch_lru_checkpoint(&placement, REVISION + 1));
     assert!(confirmation.as_mut().now_or_never().is_none());
     publish(schema(), BTreeSet::from([first_replica.clone()]));
-    lifecycle.replication().record(&first_replica, REVISION + 1);
+    nervix_primitives::time::advance(Duration::from_millis(100)).await;
     let shrunk = confirmation
-        .await
+        .as_mut()
+        .now_or_never()
+        .expect("the placement recheck runs even without a report and with a slower idle poll")
         .expect_err("reassignment cannot reduce a pending checkpoint's replica minimum");
     assert!(matches!(
         shrunk.current_context(),
@@ -616,7 +629,7 @@ async fn committed_offset_after_replica_delay(delay: Duration) {
         async move {
             runtime
                 .commit_domain_kafka_offset(
-                    &originator,
+                    &UnitOffsetOriginator::new(originator),
                     DomainOffsetPosition {
                         topic: "orders".to_string(),
                         partition: 0,

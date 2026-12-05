@@ -1216,12 +1216,22 @@ public final class Probe {
         }
         try (var outcome = session.handle.command("DESCRIBE LICENSE;", null); var license = outcome.stateInspection()) {
             require(license.domain() == null && license.entityName() == null, "cluster licensing scope");
-            require(license.entityKind().equals("LICENSE") && license.counts().rows() == 2 && license.counts().branches() == 0, "typed licensing observation");
-            report("INSPECTION license rows=2");
+            require(license.entityKind().equals("LICENSE") && license.counts().rows() == 3 && license.counts().branches() == 0, "typed licensing observation");
+            report("INSPECTION license rows=3");
+            for (var licenseUnit : license.units()) {
+                try (licenseUnit) {
+                    for (var licenseSection : licenseUnit.sections()) {
+                        try (licenseSection; var licenseSchema = licenseSection.schema()) {
+                            String prefix = "INSPECTION license " + licenseSection.name();
+                            for (var field : fields(licenseSchema, Nervix.Part.ROWS)) report(field.line(prefix));
+                        }
+                    }
+                }
+            }
         }
         Nervix.Inspection inspection;
         try (var outcome = session.handle.command(
-                "SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;", null)) {
+                "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", null)) {
             inspection = outcome.stateInspection();
         }
         require(inspection.domain().equals(System.getenv("NERVIX_PROBE_DOMAIN")), "inspection domain");
@@ -1272,7 +1282,7 @@ public final class Probe {
             }
         }
         first.close(); unit.close(); section.close(); frame.close();
-        report("INSPECTION branched rows=2 pages=2");
+        report("INSPECTION parametrized rows=2 pages=2");
         session.close();
         System.gc();
         require(!inspection.json().isEmpty(), "retained inspection");

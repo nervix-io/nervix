@@ -53,11 +53,13 @@ async fn remote_relay_frame_cost() {
                     channel_incarnation: [92; 16],
                     sequence,
                 },
-                kind: RelayPayloadKind::Routed,
+                route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new(
+                    [1; 16], 0,
+                )),
                 domain: DomainName::parse("capacity").assured("the fixture domain is valid"),
                 relay: RelayName::parse("records").assured("the fixture relay is valid"),
                 unit: nervix_models::Unit::SINGLE,
-                key: nervix_models::RemoteBranchKey::Unbranched,
+                key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: executor
                     .try_charge_owned(MemoryClass::Relay, bytes.clone())
                     .assured("one Arrow frame fits the relay budget"),
@@ -150,11 +152,11 @@ async fn peer_departure_reclaims_an_admitted_relays_capacity() {
             channel_incarnation: [91; 16],
             sequence: 0,
         },
-        kind: RelayPayloadKind::Routed,
+        route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
         domain: DomainName::parse("capacity").assured("the fixture domain is valid"),
         relay: RelayName::parse("records").assured("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unbranched,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])
             .assured("one byte fits the fixture's relay budget"),
@@ -211,11 +213,11 @@ fn turnover_payload(
         ack_timing: timing,
         decoded_bytes: 0,
         delivery,
-        kind: RelayPayloadKind::Routed,
+        route: crate::RelayPayloadRoute::Routed(crate::RelayMessagePosition::new([1; 16], 0)),
         domain: DomainName::parse("turnover").assured("the fixture domain is valid"),
         relay: RelayName::parse("records").assured("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
-        key: nervix_models::RemoteBranchKey::Unbranched,
+        key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(MemoryClass::Relay, vec![1])
             .assured("one byte fits the fixture's relay budget"),

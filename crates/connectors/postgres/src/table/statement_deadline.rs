@@ -212,16 +212,18 @@ mod tests {
 
         let deadline = PostgresStatementDeadline::read(&entries("1500"))
             .assured("the server can enforce the bound");
-        for report in [
-            PostgresWriteError::report_metadata(CanceledStatement.into(), deadline),
-            PostgresWriteError::report_execute(CanceledStatement.into(), deadline),
-        ] {
-            assert!(!report.current_context().is_record_error());
-            let rendered = format!("{:?}", PostgresWriteError::into_report(report));
-            assert!(rendered.contains("SQLSTATE 57014"));
-            assert!(rendered.contains("timeout_ms 1.5s configured"));
-            assert!(!rendered.contains("sensitive value"));
-        }
+        let table = nervix_models::PostgresTableName::parse("events").assured("a valid table name");
+        let report = PostgresWriteError::report_execute(CanceledStatement.into(), deadline);
+        assert!(!report.current_context().is_record_error());
+        let published = PostgresWriteError::into_report(report, &table);
+        assert!(matches!(
+            published.current_context(),
+            nervix_connector::EmitterWriteError::Publish { .. }
+        ));
+        let rendered = format!("{published:?}");
+        assert!(rendered.contains("SQLSTATE 57014"));
+        assert!(rendered.contains("timeout_ms 1.5s configured"));
+        assert!(!rendered.contains("sensitive value"));
         let report = PostgresWriteError::report_execute(CanceledStatement.into(), None);
         assert!(!report.current_context().is_record_error());
         assert!(matches!(

@@ -74,6 +74,7 @@ mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
 mod ingestor_fault;
+pub(crate) use ingestor_fault::IngestorResumeFault;
 mod interest_visibility;
 mod licensing;
 mod listener_accept;
@@ -84,11 +85,13 @@ mod live_view_gap_tests;
 mod materialized_fetch_hold;
 mod materialized_reads;
 mod materialized_row_boundaries;
+mod membership_limit;
 mod model_publication;
 mod node_record_announcement;
 mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
+mod ownership_handoff_release;
 mod pause;
 mod processor_branch_restore;
 mod processor_flush;
@@ -123,6 +126,7 @@ mod subscription_response;
 #[cfg(test)]
 mod syslog_tests;
 mod transaction_cleanup;
+mod wasm_reset_preparation;
 mod wasm_reset_publication;
 mod wasm_state_page_reply;
 
@@ -139,7 +143,7 @@ pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
 use entity_drain::ForcedEntityDrainTimeout;
 pub(crate) use entity_drain::ObservedEntityDrain;
-use entity_swap::{EntitySwapFaultKey, EntitySwapReplacementPause};
+use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
 use handoff_gate_link::HandoffGateLink;
 use interest_visibility::InterestVisibilityRefusal;
@@ -150,13 +154,14 @@ use materialized_reads::DelayedMaterializedReads;
 use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
+pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
 use resource_upload_start::ResourceUploadStartRefusal;
-use restarted_voter::{StartupObservationEnd, StartupVoterGossip};
+use restarted_voter::{RelayedVoterGossip, RestartedVoterJudgement};
 use restore_publication::RestorePublicationFailure;
 pub use restore_staging::RestoreStagingKind;
 use restore_staging::{RestoreStagingFailure, RestoreStagingTarget};
@@ -165,7 +170,7 @@ use session_backpressure::ArmedSessionBackpressure;
 pub use standalone_transaction::StandaloneTransactionBoundary;
 pub use start_placement::StartPlacementBoundary;
 use wasm_reset_publication::{WasmResetPublicationAuthorityLoss, WasmResetPublicationFailure};
-pub use wasm_state_page_reply::WasmStatePageOverflow;
+pub use wasm_state_page_reply::WasmStatePageFault;
 
 /// How many scenario requests one node's task queues: a WASM state reset or an application
 /// progress query. The scenario awaits each request's answer, so one queued request keeps the
@@ -242,11 +247,11 @@ struct FaultInjectionState {
     /// One bounded command-reply script per scenario domain, absent from ordinary builds.
     command_reply_scripts: DashMap<DomainName, CommandReplyScript, RandomState>,
     emitter_faults: DashMap<String, EmitterFaultMode, RandomState>,
+    fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
-    /// The ingestors a scenario holds failed, each with how often its task rechecks whether it may
-    /// run again.
-    failed_ingestors: DashMap<String, Duration, RandomState>,
+    /// The failures a scenario holds at the ingestor's intake or resume boundary.
+    failed_ingestors: DashMap<String, ingestor_fault::IngestorFault, RandomState>,
     unavailable_emitter_clients: DashMap<String, (), RandomState>,
     /// One-shot, emitter-scoped emitter stalls: the next write of the emitter keeps the emitter's answers
     /// for this many of its records, and the answers for the rest are lost.
@@ -299,10 +304,10 @@ struct FaultInjectionState {
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
-    /// One-swap pauses armed for one node and domain, held while a swap replaces the named
-    /// processor.
-    entity_swap_replacement_pauses:
-        DashMap<EntitySwapFaultKey, EntitySwapReplacementPause, RandomState>,
+    /// One-swap pauses armed for one node and domain, held while a swap replaces the named entity.
+    entity_swap_replacement_pauses: EntitySwapPauses,
+    /// One-swap pauses armed for one node and domain, held once a swap rebound the named entity.
+    entity_rebind_pauses: EntitySwapPauses,
     transaction_binding_drops: DashMap<ClusterNodeName, (), RandomState>,
     /// One-shot waits, keyed by a stopping node, that the leader spends before it releases the
     /// cordon that node's own graceful shutdown drain set.
@@ -323,7 +328,7 @@ struct FaultInjectionState {
         DashMap<DomainNodeRef, DelayedMaterializedReads, RandomState>,
     /// WASM processors, keyed by processor, whose owner page replies a scenario made too large for
     /// their request class, with which of their replies overflow.
-    wasm_state_page_overflows: DashMap<DomainNodeRef, WasmStatePageOverflow, RandomState>,
+    wasm_state_page_faults: DashMap<DomainNodeRef, WasmStatePageFault, RandomState>,
     /// Holds, keyed by node, of that node's next materialized snapshot fetch on its first received
     /// chunk until the node's restore checkpoint maintenance asks for bulk memory.
     materialized_snapshot_fetch_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
@@ -364,13 +369,16 @@ struct FaultInjectionState {
     executions: DashMap<ClusterNodeName, NodeExecution, RandomState>,
     failed_health_responders: DashMap<ClusterNodeName, (), RandomState>,
     failed_health_links: DashMap<HealthResponsePauseKey, (), RandomState>,
-    /// A blocked peer drops gossip requests until the scenario restores its links.
+    /// A blocked peer answers and sends no gossip request until the scenario restores its links.
     blocked_gossip_nodes: DashMap<ClusterNodeName, Duration, RandomState>,
+    /// Published whenever a gossip link may have become open, which an exchange held by a blocked
+    /// one waits for.
+    gossip_links: watch::Sender<()>,
     /// Restart regressions retain one relayed heartbeat until the first scheduling pass finishes.
-    startup_voter_gossip: DashMap<ClusterNodeName, StartupVoterGossip, RandomState>,
-    /// Whether a restart fixture waits for the restarted cluster's leader to end its startup voter
-    /// observation, and whether one has.
-    startup_observation_end: watch::Sender<StartupObservationEnd>,
+    relayed_voter_gossip: DashMap<ClusterNodeName, RelayedVoterGossip, RandomState>,
+    /// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter,
+    /// and whether one has.
+    restarted_voter_judgement: watch::Sender<RestartedVoterJudgement>,
     /// Application health handlers clone a pause so it remains alive after its map guard drops.
     health_response_pauses: DashMap<HealthResponsePauseKey, Arc<TestPause>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
@@ -434,8 +442,11 @@ struct FaultInjectionState {
     ownership_handoff_prepare_response_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// What each observed node's ownership-handoff preparation reconciliations did.
     ownership_handoff_reconciliations: ownership_handoff_commit::ObservedReconciliationsByNode,
+    ownership_handoff_release: watch::Sender<Option<ownership_handoff_release::ObservedRelease>>,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
+    /// The largest membership a scenario lowered.
+    lowered_membership: membership_limit::LoweredMembership,
     forced_recovery_pauses:
         DashMap<DomainName, Arc<forced_recovery::ForcedRecoveryPause>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
@@ -461,7 +472,7 @@ struct FaultInjectionState {
     state_replica_installation_failing: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
-    syslog_ingestor_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
+    listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
     /// A scenario can fail one stream accept on a selected bound address, and observe that the
     /// source consumed the fault before checking its established connections. The armed request
     /// remains available until acknowledged; another request cannot overwrite it before then.
@@ -489,7 +500,7 @@ pub(crate) struct WasmStateResetRequest {
 }
 
 pub(crate) enum WasmStateResetRequestTarget {
-    Unbranched,
+    Unparametrized,
     Branch(Vec<RemoteRuntimeField>),
     AllBranches,
 }
@@ -604,7 +615,7 @@ impl Default for FaultInjection {
         let (syslog_listener_faults, _) = watch::channel(None);
         let (listener_accept_failures, _) = watch::channel(ListenerAcceptFailures::default());
         let (session_backpressure, _) = watch::channel(None);
-        let (startup_observation_end, _) = watch::channel(StartupObservationEnd::Unarmed);
+        let (restarted_voter_judgement, _) = watch::channel(RestartedVoterJudgement::Unarmed);
         let (published_live_targets, _) = watch::channel(live_targets::PublishedLiveTargets::new());
         Self {
             inner: Arc::new(FaultInjectionState {
@@ -612,6 +623,7 @@ impl Default for FaultInjection {
                 orphaned_domain_pauses: orphaned_domain_pause::OrphanedDomainPauses::default(),
                 command_reply_scripts: DashMap::default(),
                 emitter_faults: DashMap::default(),
+                fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
                 failed_ingestors: DashMap::default(),
                 unavailable_emitter_clients: DashMap::default(),
@@ -634,13 +646,14 @@ impl Default for FaultInjection {
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
-                entity_swap_replacement_pauses: DashMap::default(),
+                entity_swap_replacement_pauses: EntitySwapPauses::default(),
+                entity_rebind_pauses: EntitySwapPauses::default(),
                 transaction_binding_drops: DashMap::default(),
                 delayed_shutdown_cordon_releases: DashMap::default(),
                 delayed_ingestor_confirmations: DashMap::default(),
                 delayed_stopped_state_writes: DashMap::default(),
                 delayed_materialized_dependency_reads: DashMap::default(),
-                wasm_state_page_overflows: DashMap::default(),
+                wasm_state_page_faults: DashMap::default(),
                 materialized_snapshot_fetch_holds: DashMap::default(),
                 failed_resource_installations: DashMap::default(),
                 refused_resource_publications: DashMap::default(),
@@ -658,8 +671,9 @@ impl Default for FaultInjection {
                 failed_health_responders: DashMap::default(),
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
-                startup_voter_gossip: DashMap::default(),
-                startup_observation_end,
+                gossip_links: watch::channel(()).0,
+                relayed_voter_gossip: DashMap::default(),
+                restarted_voter_judgement,
                 health_response_pauses: DashMap::default(),
                 command_pauses: DashMap::default(),
                 backup_cut_gates: DashMap::default(),
@@ -682,7 +696,9 @@ impl Default for FaultInjection {
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
                 ownership_handoff_reconciliations: Default::default(),
+                ownership_handoff_release: watch::channel(None).0,
                 held_node_record_announcements: Default::default(),
+                lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
@@ -694,7 +710,7 @@ impl Default for FaultInjection {
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 state_replica_installation_failing: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
-                syslog_ingestor_bind_ips: DashMap::default(),
+                listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,
                 listener_accept_failures,
                 session_backpressure,
@@ -730,9 +746,13 @@ impl FaultInjection {
     }
 
     /// Hold the restore of `domain` after its models are applied and its branch lifecycles are
-    /// staged, before it converts its first archived deduplicator keyspace or window.
-    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName) {
-        self.arm_command_pause(CommandPausePoint::RestoreBranchStateConversion(domain));
+    /// staged, before it converts an archived deduplicator keyspace or window: the one after the
+    /// first `converted`, which it converts and installs.
+    pub fn pause_restore_branch_state_conversion(&self, domain: DomainName, converted: usize) {
+        self.inner.command_pauses.insert(
+            CommandPausePoint::RestoreBranchStateConversion(domain),
+            Arc::new(TestPause::after(converted)),
+        );
     }
 
     pub async fn wait_for_restore_branch_state_conversion_pause(&self, domain: &DomainName) {
@@ -919,7 +939,7 @@ impl FaultInjection {
         .await
     }
 
-    pub async fn reset_unbranched_wasm_processor(
+    pub async fn reset_unparametrized_wasm_processor(
         &self,
         node: &ClusterNodeName,
         domain: DomainName,
@@ -931,7 +951,7 @@ impl FaultInjection {
             domain,
             processor,
             reference,
-            WasmStateResetRequestTarget::Unbranched,
+            WasmStateResetRequestTarget::Unparametrized,
         )
         .await
     }
@@ -1759,7 +1779,7 @@ impl FaultInjection {
         pause.release();
     }
 
-    /// Holds a concrete branch before creating its buffer and arming its flush deadline.
+    /// Holds a branch before creating its buffer and arming its flush deadline.
     pub fn pause_ingestor_branch_buffer(
         &self,
         ingestor: DomainNodeRef,
@@ -2070,8 +2090,8 @@ impl FaultInjection {
             .store(false, Ordering::Release);
     }
 
-    pub fn set_syslog_ingestor_bind_ip(&self, node_id: ClusterNodeName, host: IpAddr) {
-        self.inner.syslog_ingestor_bind_ips.insert(node_id, host);
+    pub fn set_listener_bind_ip(&self, node_id: ClusterNodeName, host: IpAddr) {
+        self.inner.listener_bind_ips.insert(node_id, host);
     }
 
     pub fn fail_next_syslog_stream_accept(&self, bind_addr: String) -> watch::Receiver<bool> {
@@ -2697,14 +2717,14 @@ impl FaultInjection {
             .remove(&key);
     }
 
-    pub(crate) fn syslog_ingestor_bind_addr(
+    pub(crate) fn listener_bind_addr(
         &self,
         node_id: &ClusterNodeName,
         mut configured: SocketAddr,
     ) -> SocketAddr {
         let Some(host) = self
             .inner
-            .syslog_ingestor_bind_ips
+            .listener_bind_ips
             .get(node_id)
             .map(|host| *host.value())
         else {
@@ -2797,7 +2817,7 @@ impl FaultInjection {
         else {
             return;
         };
-        if pause.claimed.swap(true, Ordering::AcqRel) {
+        if pause.lets_by() || pause.claimed.swap(true, Ordering::AcqRel) {
             return;
         }
         pause.reach();

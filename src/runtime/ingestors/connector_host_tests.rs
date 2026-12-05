@@ -20,7 +20,7 @@ use nervix_connector::{
 use nervix_execution::MemoryClass;
 
 use super::{
-    extension_tests::{UnfoldingDomain, WAITING_INTAKE},
+    data_path_tests::{UnfoldingDomain, WAITING_INTAKE},
     *,
 };
 use crate::runtime::{
@@ -39,7 +39,7 @@ fn published(fixture: &UnfoldingDomain) -> (Option<String>, Option<String>) {
                 ModelKind::Ingestor,
                 fixture.ingestor.clone(),
             )));
-    let error = |failure: &Arc<TaskFailure<RuntimeReconnectStatus>>| failure.error.clone();
+    let error = |failure: &Arc<TaskFailure<IngestorRetryStatus>>| failure.error.clone();
     match status.connection.failures().as_deref() {
         None => (None, None),
         Some(TaskFailures::Task(task)) => (Some(error(task)), None),
@@ -47,6 +47,10 @@ fn published(fixture: &UnfoldingDomain) -> (Option<String>, Option<String>) {
         Some(TaskFailures::Both { task, connector }) => (Some(error(task)), Some(error(connector))),
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("read failed")]
+struct ConnectorReadFailed;
 
 /// A connector that reports its own connection publishes beside the loop that drives it: each
 /// withdraws only what it published, so a read that succeeds never hides a connection its
@@ -60,7 +64,10 @@ async fn a_connector_publishes_its_status_beside_its_loops_and_each_withdraws_on
     let handle = host.connector_host();
 
     handle.record_transient_error("session lost".to_string(), Duration::from_secs(3));
-    host.record_transient_error("read failed".to_string(), Duration::from_secs(1));
+    host.record_transport_failure(
+        &Report::new(ConnectorReadFailed).change_context(IngestorError::Read { connector: "test" }),
+        Duration::from_secs(1),
+    );
     assert_eq!(
         published(&fixture),
         (
@@ -76,7 +83,10 @@ async fn a_connector_publishes_its_status_beside_its_loops_and_each_withdraws_on
         "the loop's success withdrew only the loop's failure"
     );
 
-    host.record_transient_error("read failed".to_string(), Duration::from_secs(1));
+    host.record_transport_failure(
+        &Report::new(ConnectorReadFailed).change_context(IngestorError::Read { connector: "test" }),
+        Duration::from_secs(1),
+    );
     handle.clear_transient_error();
     assert_eq!(
         published(&fixture),
@@ -242,6 +252,7 @@ async fn a_connector_takes_what_its_composer_prepared_for_its_entity_through_its
     let prepared = fixture.connector_host(IngestorEntityServices {
         domain_offsets: Some(DomainOffsets::new(ScriptedOffsets)),
         signaling_protocol: Some(Box::new(Arc::new(CompiledProtocol("signals")))),
+        session_retirement: None,
     });
     let offsets = prepared
         .handle()

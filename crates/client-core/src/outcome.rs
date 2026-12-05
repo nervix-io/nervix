@@ -18,9 +18,9 @@ use nervix_client_wire::{
     UploadFailure, UploadReply,
 };
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, ResourceDescription, ResourceUploadIdentity,
-    RestoreReport, TransactionInspection, TransactionOperationAdmission,
-    TransactionPreviewIdentity, TransactionStatus,
+    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
+    ResourceUploadIdentity, RestoreReport, StopReport, TransactionInspection,
+    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
 };
 use url::Url;
 
@@ -64,6 +64,12 @@ pub struct CommandOutcome {
     /// What a `RESTORE` that verified its archive applied, the step it failed at if one failed, or
     /// for a dry run what it would apply.
     pub restore: Option<Box<RestoreReport>>,
+    /// What the nodes discarded for the entities a `DROP`, or the `COMMIT` of a transaction that
+    /// dropped entities, dropped. Present for a drop of any entity that runs on nodes, whatever was
+    /// discarded for it.
+    pub drop_report: Option<Box<DropReport>>,
+    /// How the stop a `STOP` requested ended and what its teardown cut.
+    pub stop_report: Option<Box<StopReport>>,
 }
 
 /// What became of a resource upload.
@@ -119,6 +125,8 @@ impl CommandOutcome {
             resource_upload: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         }
     }
 
@@ -258,6 +266,8 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             resource_upload: None,
             backup: outcome.backup,
             restore: outcome.restore,
+            drop_report: outcome.drop_report,
+            stop_report: outcome.stop_report,
         }
     }
 }

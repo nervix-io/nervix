@@ -85,7 +85,7 @@ one-node example is a direct-connection control. Every runtime repeats the typed
 an unpartitioned branch and with four partitions: the existing `acme` and `beta` keys select
 partitions three and one. Both declarations use the same complete report
 oracle, so partition ownership changes neither the public branch identity nor any typed value.
-The report compares row lines independently of their order across concrete branches while keeping
+The report compares row lines independently of their order across branches while keeping
 the operation, schema and closure lines ordered.
 
 The independent Go, Node.js and Bun probes first create an otherwise unused schema, a leader-only
@@ -101,7 +101,7 @@ runtime and held to one expected report:
 - An error: a malformed statement fails with one diagnostic at the exact source span.
 - The schema a subscription announces: every field's name, type, nullability and sensitivity, the
   declared branch and its key fields.
-- Typed rows from two interleaved concrete branches: every integer width at both extremes, 64-bit
+- Typed rows from two interleaved branches: every integer width at both extremes, 64-bit
   values on both sides of the JavaScript safe-integer boundary, an absent and a present-zero optional
   value, multi-byte text with an embedded NUL, bytes that are not UTF-8, empty text and bytes,
   `-0.0`, the smallest subnormal and the largest finite floats by their bits, the extreme DATETIME
@@ -295,23 +295,56 @@ Typed inspection parity for Python, Ruby and JVM runs in
 `tests/features/runtime/native_binding_inspection.feature`: one and three nodes per host, empty
 and refused reads, two sensitive branches through `LIMIT 1`/`AFTER`, complete counts, unit/origin
 metadata, schemas and read-only frames retained after the originating session and outcomes end.
-The same host probes read `DESCRIBE LICENSE` as a cluster-license page with three typed rows and
+The same host probes read `DESCRIBE LICENSE` as a cluster-license page with two typed rows and
 no branches. Its domain and model name are absent, its entity kind is `LICENSE`, and its
-`summary`, `quotas` and `transitions` sections use the same Row sections. The conformance clusters
-commit no licensing transition, so the three rows are the summary row and the two quota rows. The
-Python probe also checks that its one unit lists exactly those three sections in that order, and
-that `transitions` carries no frames and omits no rows. Go, Node.js and Bun decode the typed entity
+`summary`, `capabilities` and `transitions` sections use the same Row sections. The conformance
+clusters run under the free policy and commit no licensing transition, so the two rows are the
+summary row and the row of the catalog's one capability. Each probe reports the three sections'
+columns in order, one typed and nullable or required column per fact, and the scenario states them
+once for every host: an empty `transitions` section keeps its schema, with each quota as a kind and
+a nullable bound and the acknowledgement as a boolean. The Python probe also checks that its one
+unit lists exactly those three sections in that order, and that `transitions` carries no frames
+and omits no rows. Go, Node.js and Bun decode the typed entity
 union in the shared corpus, including a cluster-license `NotReady` refusal.
 It is part of `just test-client-conformance` and has the focused
 `just test-native-binding-inspection` runner. The host suites register
 `test_inspection_metadata_and_verified_frames_survive_their_parents` (pytest/minitest) and
 `inspectionMetadataAndVerifiedFramesSurviveTheirParents` (JUnit); the corresponding host guides
-include their `inspection` anchors. Native owner tests additionally check u64 boundaries, all
-refusal variants, exact complete JSON/frame bytes and independent schema and slice lifetimes.
+include their `inspection` anchors. Those tests read license facts by column name and type, as an
+application does: a string, an unsigned integer, a datetime and a boolean. The C contract's
+`test_inspection_retains_typed_state_after_its_outcome_is_released`, which C++ runs too, reads
+`licensing_time` as a datetime and `acknowledged` as a boolean. Native owner tests additionally
+check u64 boundaries, all refusal variants, exact complete JSON/frame bytes and independent schema
+and slice lifetimes.
 The shared host property `client-host-inspection-views` is registered for 64 cases with 32-byte
 inputs; it does not add a wire format or synchronization owner.
 `client-python-inspection-enums` separately registers the new bidirectional enum conversions
 for 32 cases with 8-byte inputs; deterministic vocabulary checks name every canonical code.
+
+## Drop and stop reports
+
+Every host suite's cluster tier drops a window processor that holds two rows and reads
+`WINDOW_ROWS` with the count two from the typed drop report, drops a relay that held nothing, and
+reads no report from a command that dropped nothing. It then stops a domain of its own with two rows
+resting in a window and reads the completed ending, every node's cuts and the two pending window
+acknowledgements from the typed stop report, and enforces a second stop, whose report names the
+enforcing command's own execution reference. The tests are
+`test_a_drop_report_says_what_the_dropped_entity_discarded` and
+`test_a_stop_report_says_how_the_stop_ended_and_what_it_cut` (pytest and minitest),
+`aDropReportSaysWhatTheDroppedEntityDiscarded` and `aStopReportSaysHowTheStopEndedAndWhatItCut`
+(JUnit), and `test_drop_report_says_what_the_dropped_entity_discarded` and
+`test_stop_report_says_how_the_stop_ended_and_what_it_cut` (C and C++); the host guides include their
+`drop_report` and `stop_report` anchors, and each boundary tier checks the four enumerations.
+
+Go, Node.js and Bun read both reports in the shared corpus: a drop of every discarded kind with an
+entity that held nothing and two nodes that did not report, and a stop that completed, one an
+operator enforced and one the licensing stop enforced, each with a node that cut every kind, one that
+cut nothing and one that did not report.
+
+`client-host-command-reports` rebuilds both complete reports from the shared host views for 256 cases
+with 512-byte inputs, `client-python-command-reports` and `client-jvm-command-reports` read them back
+through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every kind, reason and
+ending.
 
 ## Batch buffers
 
@@ -331,10 +364,11 @@ of them. `just test-client-wire` checks that the checked-in bytes are exactly wh
 and that decoding them prints exactly the report; `just update-client-wire-corpus` regenerates both
 for review. The corpus covers what the live relay does not: fixed and variable lists, nested lists,
 a NaN with a payload, infinity, a nullable and a sensitive branch key field, command outcomes with
-diagnostics, a leader redirect with and without a known leader, an unknown outcome, a rejection, a
+diagnostics, a drop report and stop reports of every ending, a leader redirect with and without a
+known leader, an unknown outcome, a rejection, a
 subscription refused with its typed refusal and diagnostic, a subscription ending, and client
 requests with a present-zero and an absent optional position, a preview fingerprint, a subscribe
-that restores a subscription under the branched schema it expects, and the largest request identity.
+that restores a subscription under the parametrized schema it expects, and the largest request identity.
 It also covers the domain clock attachment: the attach and detach requests, a paced clock attached
 at the largest generation with the extreme signed timestamps and a time rate read by its bits, clock
 frames in the stopped, uninstalled and unpaced states, every refusal of an attach with its typed

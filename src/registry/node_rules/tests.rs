@@ -14,8 +14,8 @@ use std::{
 
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, CommittedNodeRecord, DomainName, DomainSchedule, ModelKind, ModelName,
-    NodePolicy, NodeRef, NodeRuleScope, NodeUnitRef, Unit,
+    ClusterNodeName, CommittedNodeRecord, DomainName, ModelKind, ModelName, NodePolicy, NodeRef,
+    NodeRuleScope, NodeUnitRef, ScheduledDomain, Unit,
 };
 
 use super::*;
@@ -23,20 +23,20 @@ use crate::registry::{
     graph::ActiveGraph,
     scheduler::{committed_record, uniform_capabilities},
     storage::Registry,
-    test_fixtures::{example_graph_models, named, scheduled_node, temp_db_path},
+    test_fixtures::{example_graph_models, named, node_placement, temp_db_path},
 };
 
 /// Two junctions in a line, `scorer` then `archiver`, joined through `rule_middle`.
 const GRAPH: &str = "
 CREATE UNPACED DOMAIN rules;
 CREATE SCHEMA rule_event ( id I64 );
-CREATE RELAY rule_input SCHEMA rule_event UNBRANCHED;
-CREATE RELAY rule_middle SCHEMA rule_event UNBRANCHED;
-CREATE RELAY rule_output SCHEMA rule_event UNBRANCHED;
-CREATE JUNCTION scorer FROM rule_input UNBRANCHED
-  TO rule_middle INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
-CREATE JUNCTION archiver FROM rule_middle UNBRANCHED
-  TO rule_output INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+CREATE RELAY rule_input SCHEMA rule_event UNPARAMETRIZED;
+CREATE RELAY rule_middle SCHEMA rule_event UNPARAMETRIZED;
+CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
+CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
+  TO rule_middle INHERIT ALL FLUSH IMMEDIATE;
+CREATE JUNCTION archiver FROM rule_middle UNPARAMETRIZED
+  TO rule_output INHERIT ALL FLUSH IMMEDIATE;
 ";
 
 /// A registry holding [`GRAPH`] and `rules`, removed when dropped.
@@ -115,8 +115,8 @@ fn records(tags: [&[&str]; 3]) -> BTreeMap<ClusterNodeName, CommittedNodeRecord>
         .collect()
 }
 
-fn owner(schedule: &DomainSchedule, name: &str) -> ClusterNodeName {
-    scheduled_node(schedule, ModelKind::Junction, name)
+fn owner(schedule: &ScheduledDomain, name: &str) -> ClusterNodeName {
+    node_placement(schedule, ModelKind::Junction, name)
         .primary_node()
         .cloned()
         .verified("the fixture places every junction")
@@ -126,9 +126,9 @@ fn schedule(
     graph: &ActiveGraph,
     domain: &DomainName,
     replicas: usize,
-    existing: Option<&DomainSchedule>,
+    existing: Option<&ScheduledDomain>,
     records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
-) -> DomainSchedule {
+) -> ScheduledDomain {
     graph
         .schedule_for_domain(domain, &nodes(), replicas, existing, records)
         .assured("the fixture topology schedules")
@@ -137,7 +137,7 @@ fn schedule(
 fn judge(
     graph: &ActiveGraph,
     domain: &DomainName,
-    schedule: &DomainSchedule,
+    schedule: &ScheduledDomain,
     records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
 ) -> NodeRuleJudgement {
     judge_as(
@@ -152,7 +152,7 @@ fn judge(
 fn judge_as(
     graph: &ActiveGraph,
     domain: &DomainName,
-    schedule: &DomainSchedule,
+    schedule: &ScheduledDomain,
     records: &BTreeMap<ClusterNodeName, CommittedNodeRecord>,
     activity: ScheduleActivity,
 ) -> NodeRuleJudgement {
@@ -370,17 +370,16 @@ fn a_requirement_restricts_every_assignment_slot_and_ranks_ahead_of_load() {
     let graph = fixture.graph();
     let records = records([&["zone=eu"], &["zone=uk"], &["zone=us"]]);
     let placed = schedule(&graph, &fixture.domain, 2, None, &records);
-    for scheduled in placed.nodes.values() {
-        for unit in scheduled.units.values() {
-            assert!(
-                unit.assigned_nodes
-                    .iter()
-                    .all(|assigned| *assigned != node("node-3")),
-                "{} {:?}",
-                scheduled.identity().identifier,
-                unit.assigned_nodes
-            );
-        }
+    for (unit, scheduled) in placed.placement.units() {
+        assert!(
+            scheduled
+                .assigned_nodes
+                .iter()
+                .all(|assigned| *assigned != node("node-3")),
+            "{} {:?}",
+            unit.node.identifier,
+            scheduled.assigned_nodes
+        );
     }
     assert_eq!(
         owner(&placed, "scorer"),
@@ -410,13 +409,22 @@ fn a_unit_no_node_admits_keeps_its_last_assignment_and_waits() {
         Some(&UnitRuleState::Violates(vec![named("eu_only")]))
     );
     assert_eq!(judgement.count().violating, 1);
-    let standing = judgement.breaches();
+    let standing = judgement.standing();
     assert!(
         judgement.new_breach(&fixture.domain, &standing).is_none(),
         "a breach the cluster left behind does not refuse the next change"
     );
+    assert!(
+        judgement.units_constrained_otherwise(&standing).is_empty(),
+        "rules that stay constrain no unit otherwise"
+    );
+    assert_eq!(
+        judgement.units_constrained_otherwise(&StandingNodeRules::default()),
+        BTreeSet::from([single("scorer")]),
+        "a rule no earlier judgement held holds its unit where it was judged"
+    );
     let fresh = judgement
-        .new_breach(&fixture.domain, &NodeRuleBreaches::default())
+        .new_breach(&fixture.domain, &StandingNodeRules::default())
         .verified("a breach no earlier judgement held is new");
     assert!(
         fresh.to_string().contains(

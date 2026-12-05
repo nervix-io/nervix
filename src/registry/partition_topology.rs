@@ -168,10 +168,10 @@ pub(crate) fn source_specs(
         };
         let mut branches = BTreeSet::new();
         for route in ingestor.output_routes.outputs() {
-            let Some(branching) = &route.branch else {
+            let Some(parametrization) = &route.parametrization else {
                 continue;
             };
-            let Some(branch) = branching.constructed_parametrizer() else {
+            let Some(branch) = parametrization.constructed_parametrizer() else {
                 continue;
             };
             if let Some(Model::Parametrizer(declaration)) =
@@ -273,9 +273,9 @@ pub(in crate::registry) fn validate_producers(
         }
         for route in routes.outputs() {
             let Some(parametrizer) = route
-                .branch
+                .parametrization
                 .as_ref()
-                .and_then(|branching| branching.constructed_parametrizer())
+                .and_then(|parametrization| parametrization.constructed_parametrizer())
             else {
                 continue;
             };
@@ -497,25 +497,24 @@ pub(in crate::registry) fn deals_pulsar_partition_topics(
         if topic.instances == nervix_models::IngestorInstances::PerTransportPartition)
 }
 
-/// Source epochs fence an exact observation and reader layout. The layout is already present in
-/// ScheduledNode, so only the counter is recorded with the source; no assignment table repeats it.
+/// Source epochs fence an exact observation and reader layout. The layout is already present in the
+/// reader's units, so only the counter is recorded with the source; no assignment table repeats it.
 pub(in crate::registry) fn continue_source_epochs(
-    desired: &mut nervix_models::DomainSchedule,
-    existing: Option<&nervix_models::DomainSchedule>,
+    desired: &mut nervix_models::ScheduledDomain,
+    existing: Option<&nervix_models::ScheduledDomain>,
 ) {
-    for (name, observation) in &mut desired.partition_topology.sources {
-        let Some(previous) =
-            existing.and_then(|schedule| schedule.partition_topology.sources.get(name))
-        else {
+    for (name, observation) in &mut desired.schedule.partition_topology.sources {
+        let Some(existing) = existing else {
+            observation.epoch = 0;
+            continue;
+        };
+        let Some(previous) = existing.schedule.partition_topology.sources.get(name) else {
             observation.epoch = 0;
             continue;
         };
         let identity = NodeRef::new(ModelKind::Ingestor, name);
-        let before = match existing {
-            Some(schedule) => schedule.nodes.get(&identity).map(|node| node.units.len()),
-            None => None,
-        };
-        let after = desired.nodes.get(&identity).map(|node| node.units.len());
+        let before = existing.placement.of(&identity).units.len();
+        let after = desired.placement.of(&identity).units.len();
         observation.epoch = if observation.configuration == previous.configuration
             && observation.partitions == previous.partitions
             && before == after
@@ -780,18 +779,9 @@ mod tests {
                 None,
             )
             .assured("the topology resolves before placement");
-        let relay = &schedule.nodes[&NodeRef::new(
-            ModelKind::Relay,
-            named::<nervix_models::ModelName>("events"),
-        )];
-        let intake = &schedule.nodes[&NodeRef::new(
-            ModelKind::Ingestor,
-            named::<nervix_models::ModelName>("input"),
-        )];
-        let output = &schedule.nodes[&NodeRef::new(
-            ModelKind::Emitter,
-            named::<nervix_models::ModelName>("output"),
-        )];
+        let relay = node_placement(&schedule, ModelKind::Relay, "events");
+        let intake = node_placement(&schedule, ModelKind::Ingestor, "input");
+        let output = node_placement(&schedule, ModelKind::Emitter, "output");
         assert_eq!(
             (relay.units.len(), intake.units.len(), output.units.len()),
             (4, 4, 4)
@@ -812,7 +802,7 @@ mod tests {
         let grown = decide(
             &models,
             &specs,
-            &schedule.partition_topology,
+            &schedule.schedule.partition_topology,
             &observations(&specs, &[Some(16)]),
         )
         .topology;
@@ -832,22 +822,23 @@ mod tests {
             )
             .assured("growth keeps the group count");
         let parametrizer = parametrizer_name_for_relay("events");
-        assert_eq!(next.partition_epochs[&parametrizer].number.get(), 2);
+        let models = &next.schedule;
+        assert_eq!(models.partition_epochs[&parametrizer].number.get(), 2);
         assert_eq!(
-            next.partition_epochs[&parametrizer]
+            models.partition_epochs[&parametrizer]
                 .partitions
                 .count()
                 .get(),
             4
         );
         assert_eq!(
-            next.partition_topology.parametrizers[&parametrizer]
+            models.partition_topology.parametrizers[&parametrizer]
                 .source_count()
                 .get(),
             16
         );
         assert_eq!(
-            next.partition_topology.sources[&named::<IngestorName>("input")].epoch,
+            models.partition_topology.sources[&named::<IngestorName>("input")].epoch,
             1
         );
         assert!(!matches!(

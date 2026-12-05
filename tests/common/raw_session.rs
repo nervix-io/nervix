@@ -33,14 +33,15 @@ use meticulous::OptionExt as _;
 use nervix_client_wire::{
     AttachDisposition, AttachDomainClockRequest, AttachOutcome, AttachTransactionRequest,
     BackupArchiveStart, BackupDownloadFailed, BackupDownloadMessage, BackupDownloadRequest,
-    CancelRequest, ClientMessage, ClientRequest, CommandDisposition, CommandOutcome,
-    CommandRequest, DetachDomainClockRequest, Diagnostic, DomainClockAttachmentEnded,
-    DomainClockDetachDisposition, DomainClockObserved, DomainClockTicked, LeaderRedirect,
-    NodeEndpoints, NoticeLevel, OutcomeOrigin, Reply, ReplyBody, RequestId, RestoreChunk,
-    RestoreReply, RestoreStart, RowSchema, ServerEvent, ServerFrame, ServerMessage,
-    SessionEndReason, SessionLimits, SubscribeDisposition, SubscribeRequest, SubscriptionEnded,
-    SubscriptionHandle, SubscriptionType, TransferAssembly, UnsubscribeDisposition,
-    UnsubscribeRequest, UploadChunk, UploadReply, UploadStart, VerifiedFrame,
+    BufferedWasmStateRead, CancelRequest, ClientMessage, ClientRequest, CommandDisposition,
+    CommandOutcome, CommandRequest, DetachDomainClockRequest, Diagnostic,
+    DomainClockAttachmentEnded, DomainClockDetachDisposition, DomainClockObserved,
+    DomainClockTicked, LeaderRedirect, NodeEndpoints, NoticeLevel, OutcomeOrigin, Reply, ReplyBody,
+    RequestId, RestoreChunk, RestoreReply, RestoreStart, RowSchema, ServerEvent, ServerFrame,
+    ServerMessage, SessionEndReason, SessionLimits, SubscribeDisposition, SubscribeRequest,
+    SubscriptionEnded, SubscriptionHandle, SubscriptionType, TransferAssembly,
+    UnsubscribeDisposition, UnsubscribeRequest, UploadChunk, UploadReply, UploadStart,
+    VerifiedFrame,
     grpc::{
         ClientBackupDownloadCodec, ClientExchangeCodec, ClientRestoreCodec, ClientUploadCodec,
         DOWNLOAD_BACKUP_PATH, EXCHANGE_PATH, FrameDecoder, RESTORE_BACKUP_PATH,
@@ -178,6 +179,7 @@ pub(crate) struct TestSession {
     outstanding: BTreeSet<RequestId>,
     replies: BTreeMap<RequestId, ReplyBody>,
     transfers: BTreeMap<RequestId, TransferAssembly>,
+    wasm_reads: BTreeMap<RequestId, BufferedWasmStateRead>,
     subscriptions: HashMap<SubscriptionHandle, OpenSubscription>,
     /// Generations a reply deleted or an event ended. No frame about one of them may follow.
     closed_subscriptions: HashSet<SubscriptionHandle>,
@@ -311,6 +313,7 @@ pub(crate) async fn open_session_on_channel(
         outstanding: BTreeSet::new(),
         replies: BTreeMap::new(),
         transfers: BTreeMap::new(),
+        wasm_reads: BTreeMap::new(),
         subscriptions: HashMap::new(),
         closed_subscriptions: HashSet::new(),
         frames_outside_lifetime: Vec::new(),
@@ -631,6 +634,8 @@ fn subscription_outcome(
         resource: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     }
 }
 
@@ -962,7 +967,7 @@ impl TestSession {
         };
         let message = ServerMessage::decode(&frame).map_err(io::Error::other)?;
         match message {
-            ServerMessage::Reply(reply) => self.file_reply(reply),
+            ServerMessage::Reply(reply) => self.file_reply(reply)?,
             ServerMessage::TransferPart(part) => {
                 let request_id = part.request_id();
                 let limits = self.limits;
@@ -977,7 +982,7 @@ impl TestSession {
                         .remove(&request_id)
                         .expect("the assembly was just appended to");
                     let reply = assembly.finish().map_err(io::Error::other)?;
-                    self.file_reply(reply);
+                    self.file_reply(reply)?;
                 }
             }
             // A raw session asks for no progress reports, so one answers nothing it files.
@@ -987,8 +992,25 @@ impl TestSession {
         Ok(true)
     }
 
-    fn file_reply(&mut self, reply: Reply) {
-        let Reply { request_id, body } = reply;
+    fn file_reply(&mut self, reply: Reply) -> io::Result<()> {
+        let Reply {
+            request_id,
+            mut body,
+        } = reply;
+        if let ReplyBody::WasmStateRecord(record) = body {
+            return self
+                .wasm_reads
+                .entry(request_id)
+                .or_default()
+                .push(*record, &self.limits)
+                .map_err(io::Error::other);
+        }
+        self.transfers.remove(&request_id);
+        if let Some(read) = self.wasm_reads.remove(&request_id)
+            && let ReplyBody::Command(outcome) = &mut body
+        {
+            read.finish(outcome).map_err(io::Error::other)?;
+        }
         match &body {
             ReplyBody::Subscribe(outcome) => {
                 if let SubscribeDisposition::Opened(opened) = &outcome.disposition {
@@ -1021,6 +1043,7 @@ impl TestSession {
             _ => {}
         }
         self.replies.insert(request_id, body);
+        Ok(())
     }
 
     fn file_event(&mut self, event: ServerEvent) -> io::Result<()> {

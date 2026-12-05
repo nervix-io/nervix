@@ -26,9 +26,9 @@ Feature: Inferencer admission
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored_now SCHEMA scored BRANCHED BY by_tenant;
-      CREATE RELAY scored_later SCHEMA later_scored BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored_now SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored_later SCHEMA later_scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-one-run-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
@@ -36,25 +36,22 @@ Feature: Inferencer admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER one_run_score FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[BATCH, 2] = input.features, "mask" <tensor_type>[BATCH, 2] = input.features }
         OUTPUT SCHEMA { "scores" <tensor_type>[BATCH, 2] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored_now
           SET scores = scores
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         TO scored_later
           SET later_scores = scores
-          FLUSH EACH 1h MAX BATCH SIZE 24B
-          ON MESSAGE ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 24B;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -133,16 +130,16 @@ Feature: Inferencer admission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
-      CREATE RELAY rejected SCHEMA rejected BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected SCHEMA rejected PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-row-refusal-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER checked FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS {
@@ -150,9 +147,9 @@ Feature: Inferencer admission
           'state_in' <tensor_type>[2] = [0 AS F32, 0 AS F32]
         }
         OUTPUT SCHEMA { 'score' <tensor_type>[1], 'state_out' <tensor_type>[2] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO rejected
+          ON ANY ERROR SEND TO rejected
             SET failed_id = input.id, message = error.message;
       """
     When these Plexus commands are executed on the leader node
@@ -205,23 +202,23 @@ Feature: Inferencer admission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY ratios SCHEMA ratios BRANCHED BY by_tenant;
-      CREATE RELAY rejected SCHEMA rejected BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY ratios SCHEMA ratios PARAMETRIZED BY by_tenant;
+      CREATE RELAY rejected SCHEMA rejected PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-route-failure-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
-        TO features INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE INFERENCER ratio_score FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO rejected SET failed_id = input.id;
+          ON ANY ERROR SEND TO rejected SET failed_id = input.id;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -274,8 +271,8 @@ Feature: Inferencer admission
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY features SCHEMA features BRANCHED BY by_tenant;
-      CREATE RELAY scored SCHEMA scored BRANCHED BY by_tenant;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-collected-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
@@ -283,10 +280,9 @@ Feature: Inferencer admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features
         INHERIT ALL
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE INFERENCER collected_score FROM features
         COLLECT FOR 1h MAX BATCH SIZE 72B
@@ -294,11 +290,10 @@ Feature: Inferencer admission
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
         INPUTS { "features" <tensor_type>[BATCH, 2] = input.features, "mask" <tensor_type>[BATCH, 2] = input.mask }
         OUTPUT SCHEMA { "scores" <tensor_type>[BATCH, 2] }
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO scored
           SET scores = scores
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     And these Plexus commands are executed on the leader node
       """

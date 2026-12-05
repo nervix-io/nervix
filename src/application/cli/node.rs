@@ -308,6 +308,8 @@ impl TryFrom<NodeArgs> for NodeIdentity {
         };
         let tags = NodeTags::from_assignments(args.node_tags.iter().map(String::as_str))
             .change_context(AppError::InvalidNodeTags)?;
+        nervix_interconnect::validate_cluster_id(&args.cluster_id)
+            .change_context(AppError::InvalidClusterId)?;
         Ok(Self::builder()
             .addr(addr)
             .grpc_transport(grpc_transport)
@@ -342,6 +344,8 @@ impl TryFrom<NodeArgs> for NodeIdentity {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
+
     use super::*;
 
     fn session() -> (SocketAddr, NodeEndpoint) {
@@ -439,5 +443,51 @@ mod tests {
             .current_context(),
             AppError::DeriveInterconnectAddress
         ));
+    }
+
+    /// The command-line form of a node, as a server's start reads it.
+    #[derive(clap::Parser)]
+    struct TestCommandLine {
+        #[command(flatten)]
+        node: NodeArgs,
+    }
+
+    fn node_identity_of(cluster_id: &str) -> Result<NodeIdentity, Report<AppError>> {
+        let command_line = TestCommandLine::try_parse_from([
+            "nervix",
+            "--node-id=node-1",
+            "--interconnect-tls-ca=ca.pem",
+            "--interconnect-tls-cert=cert.pem",
+            "--interconnect-tls-key=key.pem",
+            &format!("--cluster-id={cluster_id}"),
+        ])
+        .expect("the command line parses");
+        NodeIdentity::try_from(command_line.node)
+    }
+
+    #[test]
+    fn a_cluster_identifier_of_up_to_128_bytes_is_accepted() {
+        for cluster_id in ["default", "c", &"x".repeat(128)] {
+            let identity = node_identity_of(cluster_id).expect("the identifier is accepted");
+            assert_eq!(identity.cluster_id, cluster_id);
+        }
+    }
+
+    #[test]
+    fn a_cluster_identifier_that_is_empty_or_longer_is_refused_before_anything_starts() {
+        for (cluster_id, reason) in [
+            (String::new(), "cluster identifier must not be empty"),
+            (
+                "x".repeat(129),
+                "cluster identifier is 129 bytes, above the 128 bytes it may have",
+            ),
+        ] {
+            let error = node_identity_of(&cluster_id).expect_err("the identifier is refused");
+            assert!(matches!(
+                error.current_context(),
+                AppError::InvalidClusterId
+            ));
+            assert!(format!("{error:?}").contains(reason));
+        }
     }
 }

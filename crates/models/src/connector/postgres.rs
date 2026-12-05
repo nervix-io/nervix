@@ -34,10 +34,11 @@ use super::{
     entity_union::connector_emitters,
 };
 use crate::{
-    ByteSizeUnit, ClientConfigSchemaError, ClientName, ConnectorKind, EmitterBatchLegality,
-    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
-    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
-    EmitterValueMappings, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
+    ByteSizeUnit, ClientConfigSchemaError, ClientName, ConnectorKind, ConnectorOutcome,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    EmitterValueMapping, EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    ExternalResponseCode, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, ParseAsType, PayloadSizeLimit,
 };
 
@@ -350,6 +351,86 @@ const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
+/// One answer of the SQLSTATE table and what it means for the rows of an insert.
+const fn sqlstate(
+    answer: ExternalResponseCode<'static>,
+    outcome: ConnectorOutcome,
+) -> ExternalOutcomeDeclaration {
+    ExternalOutcomeDeclaration { answer, outcome }
+}
+
+/// What each answer PostgreSQL gives a Postgres table emitter means, by its SQLSTATE, which an
+/// error route also reads as `error.external_code`.
+///
+/// A SQLSTATE is five characters, and its first two name its class. A row the table will never
+/// take is refused for its rows: a cardinality violation (class `21`), such as an
+/// `ON CONFLICT DO UPDATE` insert that carries one conflict key twice, a data exception (`22`) or an
+/// integrity constraint violation (`23`). A setup the operator has to repair is a misconfiguration:
+/// a refused login (class `28`), a database (`3D000`), schema (`3F000`), table (`42P01`) or column
+/// (`42703`) that does not exist, and a missing privilege (`42501`). A lost or refused connection
+/// (`08`), a rolled-back transaction such as a serialization failure or a deadlock (`40`), a server
+/// short of resources (`53`) and an operator's or a deadline's intervention (`57`) are transient,
+/// and so is any answer this table does not name and any failure the server did not answer.
+pub const POSTGRES_SQLSTATE_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "SQLSTATE",
+    form: "five characters, as PostgreSQL documents them",
+    example: "23505",
+    outcomes: &[
+        sqlstate(
+            ExternalResponseCode::Code("3D000"),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        sqlstate(
+            ExternalResponseCode::Code("3F000"),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        sqlstate(
+            ExternalResponseCode::Code("42501"),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        sqlstate(
+            ExternalResponseCode::Code("42P01"),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        sqlstate(
+            ExternalResponseCode::Code("42703"),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("21"),
+            ConnectorOutcome::RecordRejection,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("22"),
+            ConnectorOutcome::RecordRejection,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("23"),
+            ConnectorOutcome::RecordRejection,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("28"),
+            ConnectorOutcome::Misconfiguration,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("08"),
+            ConnectorOutcome::Transient,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("40"),
+            ConnectorOutcome::Transient,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("53"),
+            ConnectorOutcome::Transient,
+        ),
+        sqlstate(
+            ExternalResponseCode::Class("57"),
+            ConnectorOutcome::Transient,
+        ),
+    ],
+};
+
 impl EmitterDeclaration for PostgresTableEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
@@ -386,11 +467,7 @@ impl EmitterDeclaration for PostgresTableEmitter {
         }],
         envelope: &[],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "SQLSTATE",
-            form: "five characters, as PostgreSQL documents them",
-            example: "23505",
-        }),
+        external_code: Some(POSTGRES_SQLSTATE_CODES),
         bounds: POSTGRES_BOUNDS,
     };
 }

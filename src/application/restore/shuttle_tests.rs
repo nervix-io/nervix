@@ -27,14 +27,14 @@ use nervix_models::{
     UserName,
 };
 use nervix_primitives::{
-    sync::{StdArc, atomic::Ordering, blocking::Mutex},
+    sync::{Arc, StdArc, atomic::Ordering, blocking::Mutex},
     thread,
 };
 use shuttle::future::block_on;
 
 use super::{
     archives::{
-        RestoreArchives, RestoreStreamPart, StagingOutcome, stage_restore_archive,
+        RestoreArchives, RestoreStreamPart, RetainedArchive, StagingOutcome, stage_restore_archive,
         test_staging::{MemoryStaging, Quota, StagedMemory},
     },
     runner::{RestoreRunEnd, RestoreSteps, StepFailure, run_restore_steps},
@@ -129,7 +129,7 @@ struct NodeSteps {
 }
 
 impl RestoreSteps for NodeSteps {
-    async fn apply(&self, step: &RestoreStep) -> Result<(), StepFailure> {
+    async fn apply(&mut self, step: &RestoreStep) -> Result<(), StepFailure> {
         // A proposal reaches the log only after the node prepared the step's effect.
         thread::yield_now();
         self.ledger.lock().apply(self.node, step)
@@ -148,11 +148,11 @@ async fn execute(ledger: &StdArc<Mutex<Ledger>>, node: usize) -> Option<&'static
         ledger.executions += 1;
         ledger.recorded.clone()
     };
-    let effects = NodeSteps {
+    let mut effects = NodeSteps {
         ledger: ledger.clone(),
         node,
     };
-    let run = run_restore_steps(&steps(), &recorded, &effects).await;
+    let run = run_restore_steps(&steps(), &recorded, &mut effects).await;
     match run.end {
         RestoreRunEnd::Completed => {
             let mut ledger = ledger.lock();
@@ -160,6 +160,9 @@ async fn execute(ledger: &StdArc<Mutex<Ledger>>, node: usize) -> Option<&'static
             Some(*outcome)
         }
         RestoreRunEnd::LeadershipLost(_) => None,
+        RestoreRunEnd::MissingRoom { room } => {
+            panic!("no step of the model converts state, yet one needs {room} bytes")
+        }
         RestoreRunEnd::Failed { step, reason } => {
             panic!("no step of the model fails, yet {step} did: {reason}")
         }
@@ -230,11 +233,11 @@ fn a_resumed_restore_never_repeats_a_recorded_effect() {
         thread::spawn(move || {
             let recorded = ledger.lock().recorded.clone();
             election.join().assured(MODEL_THREAD_JOINS);
-            let effects = NodeSteps {
+            let mut effects = NodeSteps {
                 ledger: ledger.clone(),
                 node: 1,
             };
-            let run = block_on(run_restore_steps(&steps(), &recorded, &effects));
+            let run = block_on(run_restore_steps(&steps(), &recorded, &mut effects));
             assert!(
                 matches!(run.end, RestoreRunEnd::Completed),
                 "the new leader completes the restore"
@@ -282,7 +285,7 @@ async fn abandoned_upload(quota: StdArc<Quota>) {
 }
 
 /// A retry that stages the whole archive, retains it, and reads it while its restore applies.
-async fn retried_upload(quota: StdArc<Quota>, archives: RestoreArchives<StagedMemory>) {
+async fn retried_upload(quota: StdArc<Quota>, archives: RestoreArchives<StagedMemory, ()>) {
     let staging = MemoryStaging::new(quota.clone());
     let chunks =
         CHUNKS.map(|chunk| Ok::<_, ()>(RestoreStreamPart::Chunk(Bytes::from_static(chunk))));
@@ -290,17 +293,21 @@ async fn retried_upload(quota: StdArc<Quota>, archives: RestoreArchives<StagedMe
     let StagingOutcome::Staged(staged) = outcome else {
         panic!("the retry sends the whole declared archive");
     };
+    let verified = RetainedArchive {
+        file: Arc::new(staged),
+        contents: Some(()),
+    };
     archives
-        .retain(reference(), owner(), declared(), retained_until(), staged)
+        .retain(reference(), owner(), declared(), retained_until(), verified)
         .assured("no other user retains an archive under the model reference");
     // The sweep may have released the retention already; a restore that got the archive first
     // keeps it for as long as it reads.
-    let Some(reading) = archives.get(&reference(), &owner(), &declared()) else {
+    let Some(reading) = archives.take(&reference(), &owner(), &declared()) else {
         return;
     };
     thread::yield_now();
     assert!(
-        !quota.released(reading.hold.id),
+        !quota.released(reading.file.hold.id),
         "an archive a restore reads keeps its quota"
     );
 }
@@ -309,7 +316,7 @@ async fn retried_upload(quota: StdArc<Quota>, archives: RestoreArchives<StagedMe
 /// task, while a retry stages the whole archive and reads it, and retention is swept.
 fn an_abandoned_upload_releases_its_quota_exactly_once() {
     let quota = StdArc::new(Quota::default());
-    let archives = RestoreArchives::<StagedMemory>::default();
+    let archives = RestoreArchives::<StagedMemory, ()>::default();
     let abandoned = nervix_primitives::task::spawn(abandoned_upload(quota.clone()));
     let disconnect = thread::spawn(move || {
         abandoned.abort();

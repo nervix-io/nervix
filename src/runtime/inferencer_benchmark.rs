@@ -23,13 +23,13 @@ use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf};
 use ahash::HashMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, Assignment, AssignmentTarget, BranchSelection, ClusterNodeName, CreateInferencer,
-    CreateSchema, DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint,
-    DomainState, DomainStatus, FieldName, FlushPolicy, InferencerModelFingerprint,
+    AckMode, Assignment, AssignmentTarget, ClusterNodeName, CreateInferencer, CreateSchema,
+    DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
+    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerModelFingerprint,
     InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
-    InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory,
-    MessageErrorPolicy, Model, ModelKind, ModelName, ParseAsType, ProcessorInputs, ProcessorOutput,
+    InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory, Model,
+    ModelKind, ModelName, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
     ProcessorOutputs, RelayName, ResourceId, ResourceName, RouteConstruction, SchemaField,
     SchemaFingerprint, Timestamp, Unit,
 };
@@ -42,7 +42,7 @@ use super::{
     RelayRuntimeFanIn, RetainedStateOpening, Runtime, planning,
 };
 use crate::{
-    registry::{PlannedModel, branched_node_specs_from_models},
+    registry::{PlannedModel, parametrized_node_specs_from_models},
     runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, compile_schema},
 };
@@ -60,7 +60,7 @@ pub(in crate::runtime) struct InferencerFixtureModel {
     pub(in crate::runtime) routes: Vec<(&'static str, FlushPolicy)>,
 }
 
-/// One unbranched inferencer branch, its input relay schema, and a receiver downstream of each
+/// One unparametrized inferencer branch, its input relay schema, and a receiver downstream of each
 /// route's relay.
 pub(in crate::runtime) struct InferencerBranchFixture {
     pub(in crate::runtime) runtime: Runtime,
@@ -258,8 +258,8 @@ impl InferencerBranchFixture {
                     ..RouteConstruction::default()
                 },
                 flush_policy: Some(flush.clone()),
-                message_error_policy: MessageErrorPolicy::Log,
-                branch: None,
+                error_arms: ErrorArms::NONE,
+                parametrization: None,
             });
         }
         runtime.inner.domain_routings.insert(
@@ -277,7 +277,7 @@ impl InferencerBranchFixture {
             name: name("score"),
             from: ProcessorInputs::single(input.clone()),
             output_routes: ProcessorOutputs { routes },
-            branched_by: BranchSelection::unbranched(),
+            parametrized_by: NodeParametrization::unparametrized(),
             resource,
             resource_version: 1,
             file: format!("models/{}", model.file),
@@ -328,7 +328,7 @@ impl InferencerBranchFixture {
                 },
             );
         }
-        let specs = branched_node_specs_from_models(std::iter::once(PlannedModel {
+        let specs = parametrized_node_specs_from_models(std::iter::once(PlannedModel {
             kind: ModelKind::Inferencer,
             identifier: processor.clone(),
             model: inferencer,

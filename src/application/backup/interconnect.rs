@@ -26,7 +26,7 @@ use nervix_interconnect::{
     StatePlacementEnvelope, StreamHandlerError, StreamingResponse, Transport,
 };
 use nervix_models::{
-    DomainName, DomainSchedule, DomainStatus, ModelKind, NodeUnitRef, RestoreStateAuthority,
+    DomainName, DomainStatus, ModelKind, NodeUnitRef, RestoreStateAuthority, ScheduledDomain,
 };
 use nervix_primitives::{
     sync::{Arc, Mutex as AsyncMutex, watch},
@@ -45,18 +45,6 @@ use crate::{
         RestoredRuntimeState, StagedArtifact, StagedSnapshotWriter,
     },
 };
-
-/// The restore metadata share a capture starts from. A capture that needs more is cut again within
-/// a share at least twice as large.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "a capture's restore metadata share starts at one MiB and doubles to what its \
-                  cut needs"
-    )
-)]
-const CAPTURE_METADATA_SHARE: u64 = 1024 * 1024;
 
 /// The cut's progress, which every attempt of the capture records its phases in.
 pub(super) type SharedProgress<'p> = nervix_primitives::sync::blocking::Mutex<&'p mut CutProgress>;
@@ -77,7 +65,7 @@ struct CaptureAttempt<'a, 'p> {
     request: &'a CaptureDomainStateRequest,
     status: &'a DomainStatus,
     primaries: &'a ahash::HashSet<NodeUnitRef>,
-    schedule: Option<&'a DomainSchedule>,
+    scheduled: Option<&'a ScheduledDomain>,
     progress: &'a SharedProgress<'p>,
 }
 
@@ -367,22 +355,18 @@ impl SessionServiceImpl {
         // charged through the capture's shares.
         let reservation = executor.charge_nothing(MemoryClass::Bulk);
         let read = executor
-            .run_storage(
-                nervix_execution::StorageClass::Filesystem,
-                reservation,
-                move |_charge, cancellation| {
-                    runtime.capture_backup_state(
-                        &cut_executor,
-                        crate::runtime::BackupCut {
-                            domain: &domain_owned,
-                            quiesced,
-                            status: &status,
-                            primaries: &primaries,
-                        },
-                        cancellation,
-                    )
-                },
-            )
+            .run_blocking(reservation, move |_charge, cancellation| {
+                runtime.capture_backup_state(
+                    &cut_executor,
+                    crate::runtime::BackupCut {
+                        domain: &domain_owned,
+                        quiesced,
+                        status: &status,
+                        primaries: &primaries,
+                    },
+                    cancellation,
+                )
+            })
             .await
             .change_context_lazy(|| failure_context(domain, "state capture execution failed"))?;
         read.change_context_lazy(|| {
@@ -472,8 +456,10 @@ impl SessionServiceImpl {
             // Only a placement's scheduled primary archives it, so a replica's copy is never read: its
             // admission or storage refusal could only fail the cut.
             let mut primaries = ahash::HashSet::default();
-            if let Some(schedule) = capture.schedule.domain(&request.domain) {
-                primaries.extend(schedule.primary_units_on(self.inner.consensus.local_node_id()));
+            let scheduled = capture.schedule.domain(&request.domain);
+            if let Some(scheduled) = scheduled {
+                let local_node = self.inner.consensus.local_node_id();
+                primaries.extend(scheduled.placement.primary_units_on(local_node));
             }
             // The cut keeps what it captured while it stages it, and staging takes more of the same
             // classes, so the cut and its staging are one attempt within shares of restore metadata
@@ -487,7 +473,14 @@ impl SessionServiceImpl {
                 &mut progress,
             )
             .await?;
-            let schedule = capture.schedule.domain(&request.domain);
+            let metadata_share = self
+                .inner
+                .runtime
+                .backup_capture_metadata_bytes(&request.domain, &primaries)
+                .await
+                .change_context_lazy(|| {
+                    failure_context(&request.domain, "state capture sizing failed")
+                })?;
             let bulk_share = self
                 .inner
                 .runtime
@@ -498,7 +491,7 @@ impl SessionServiceImpl {
                     request: &request,
                     status: &status,
                     primaries: &primaries,
-                    schedule,
+                    scheduled,
                     progress: &shared,
                 };
                 let executor = self.inner.runtime.executor();
@@ -506,7 +499,7 @@ impl SessionServiceImpl {
                 executor
                     .within_allowance(
                         MemoryClass::RestoreMetadata,
-                        CAPTURE_METADATA_SHARE,
+                        metadata_share,
                         |metadata| async move {
                             metadata
                                 .within_allowance(MemoryClass::Bulk, bulk_share, |bulk| async move {
@@ -561,7 +554,7 @@ impl SessionServiceImpl {
             request,
             status,
             primaries,
-            schedule,
+            scheduled,
             progress,
         } = attempt;
         let state = self
@@ -578,28 +571,33 @@ impl SessionServiceImpl {
             .await?;
         progress.lock().enter(CutPhase::Staging);
         let mut staged = self
-            .stage_guest_state_sections(executor, state.guest_saves, schedule, request)
+            .stage_guest_state_sections(executor, state.guest_saves, scheduled, request)
             .await?;
         staged.extend(
-            self.stage_native_metadata_sections(executor, state.native_metadata, schedule, request)
-                .await?,
+            self.stage_native_metadata_sections(
+                executor,
+                state.native_metadata,
+                scheduled,
+                request,
+            )
+            .await?,
         );
         match state.materialized {
             CapturedMaterializedState::Current(captured) => {
                 staged.extend(
-                    self.stage_materialized_sections(executor, captured, schedule, request)
+                    self.stage_materialized_sections(executor, captured, scheduled, request)
                         .await?,
                 );
             }
             CapturedMaterializedState::Stored(captured) => {
                 staged.extend(
-                    self.stage_stored_materialized_sections(executor, captured, schedule, request)
+                    self.stage_stored_materialized_sections(executor, captured, scheduled, request)
                         .await?,
                 );
             }
         }
         staged.extend(
-            self.stage_branch_state_sections(executor, state.branch_states, schedule, request)
+            self.stage_branch_state_sections(executor, state.branch_states, scheduled, request)
                 .await?,
         );
         Ok(staged)

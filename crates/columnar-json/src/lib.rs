@@ -2,8 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Prequoted keys, typed column writers, JSON escaping and recursive list encoding.
-//! - **Depends on.** Arrow, the byte classifier and format libraries.
+//! - **Owns.** Prequoted keys, typed column writers, JSON escaping and recursive list encoding, a
+//!   duration column in the form its field names.
+//! - **Depends on.** Arrow, the byte classifier, format libraries and the duration conversions of
+//!   `nervix-duration-interchange`.
 //! - **Must not know.** Codecs, connector plans, emitters, graph state or Nervix models.
 
 #![cfg_attr(
@@ -17,15 +19,16 @@
 use std::io;
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
+    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::DataType;
 use base64_simd::AsOut as _;
 use chrono::DateTime;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_duration_interchange::{Form as DurationForm, Written};
 use nervix_simd_kernels::JsonEscapeClassification;
 use thiserror::Error;
 
@@ -71,6 +74,9 @@ pub struct JsonColumnSpec {
     nulls: FieldNulls,
     float32_encoding: Float32Encoding,
     bytes_encoding: BytesEncoding,
+    /// The form a duration column, and the duration elements of its lists, is written in; a
+    /// duration column without one cannot be written.
+    duration_form: Option<DurationForm>,
 }
 
 impl JsonColumnSpec {
@@ -83,6 +89,7 @@ impl JsonColumnSpec {
             nulls,
             float32_encoding: Float32Encoding::Native,
             bytes_encoding: BytesEncoding::Base64,
+            duration_form: None,
         }
     }
 
@@ -94,6 +101,13 @@ impl JsonColumnSpec {
     /// How this field's binary values, and the binary elements of its lists, are written.
     pub fn with_bytes_encoding(mut self, encoding: BytesEncoding) -> Self {
         self.bytes_encoding = encoding;
+        self
+    }
+
+    /// The form this field's duration values, and the duration elements of its lists, are
+    /// written in: ISO 8601 text as a JSON string, or a number of a unit.
+    pub fn with_duration_form(mut self, form: DurationForm) -> Self {
+        self.duration_form = Some(form);
         self
     }
 }
@@ -109,7 +123,8 @@ pub enum JsonColumnError {
     StringOffsets { column: String },
 }
 
-/// A selected row cannot be written as a JSON object.
+/// A selected row cannot be written as a JSON object. A value that refuses it is named by its field
+/// and by the row, wherever in the row's lists the value lies.
 #[derive(Debug, Error)]
 pub enum JsonWriteError {
     #[error("JSON row {row} is outside a batch of {rows} rows")]
@@ -134,6 +149,9 @@ pub enum JsonWriteError {
         #[source]
         source: io::Error,
     },
+    /// The field's form cannot write the duration; the conversion's refusal lies beneath.
+    #[error("JSON field '{field}' cannot be written as a DURATION at row {row}")]
+    Duration { field: String, row: usize },
 }
 
 macro_rules! write_json_bytes {
@@ -175,6 +193,10 @@ enum JsonColumn<'a> {
         encoding: BytesEncoding,
     },
     Datetime(&'a TimestampNanosecondArray),
+    Duration {
+        values: &'a DurationNanosecondArray,
+        form: DurationForm,
+    },
     List {
         offsets: &'a ListArray,
         elements: Box<JsonColumn<'a>>,
@@ -187,6 +209,7 @@ enum JsonColumn<'a> {
 
 #[derive(Debug, Error)]
 enum ColumnBuildError {
+    /// An Arrow type the writer has no JSON form for, a duration whose field names none included.
     #[error("unsupported Arrow type {0}")]
     Unsupported(DataType),
     #[error("invalid Arrow string offsets")]
@@ -208,7 +231,8 @@ impl<'a> JsonColumns<'a> {
         let mut fields = Vec::with_capacity(specs.len());
         for (spec, array) in specs.iter().zip(batch.columns()) {
             let column = {
-                let mapping_input = JsonColumn::new(array.as_ref(), spec.bytes_encoding);
+                let mapping_input =
+                    JsonColumn::new(array.as_ref(), spec.bytes_encoding, spec.duration_form);
                 match mapping_input {
                     Ok(mapped_value) => Ok(mapped_value),
                     Err(report) => Err({
@@ -274,13 +298,9 @@ impl<'a> JsonColumns<'a> {
             if is_null {
                 write_json_bytes!(output.write_all(b"null"));
             } else {
-                field.column.write_value(
-                    row,
-                    &field.spec.name,
-                    self.nested_nulls,
-                    field.spec.float32_encoding,
-                    output,
-                )?;
+                field
+                    .column
+                    .write_value(row, row, field.spec, self.nested_nulls, output)?;
             }
         }
         write_json_bytes!(output.write_all(b"}"));
@@ -292,6 +312,7 @@ impl<'a> JsonColumn<'a> {
     fn new(
         array: &'a dyn Array,
         bytes_encoding: BytesEncoding,
+        duration_form: Option<DurationForm>,
     ) -> error_stack::Result<Self, ColumnBuildError> {
         macro_rules! downcast {
             ($ty:ty, $variant:ident) => {
@@ -312,6 +333,11 @@ impl<'a> JsonColumn<'a> {
         downcast!(Float32Array, F32);
         downcast!(Float64Array, F64);
         downcast!(TimestampNanosecondArray, Datetime);
+        if let Some(values) = array.as_any().downcast_ref::<DurationNanosecondArray>()
+            && let Some(form) = duration_form
+        {
+            return Ok(Self::Duration { values, form });
+        }
         if let Some(values) = array.as_any().downcast_ref::<BinaryArray>() {
             return Ok(Self::Bytes {
                 values,
@@ -325,14 +351,14 @@ impl<'a> JsonColumn<'a> {
             return Ok(Self::String { values, escapes });
         }
         if let Some(offsets) = array.as_any().downcast_ref::<ListArray>() {
-            let elements = Self::new(offsets.values().as_ref(), bytes_encoding)?;
+            let elements = Self::new(offsets.values().as_ref(), bytes_encoding, duration_form)?;
             return Ok(Self::List {
                 offsets,
                 elements: Box::new(elements),
             });
         }
         if let Some(offsets) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            let elements = Self::new(offsets.values().as_ref(), bytes_encoding)?;
+            let elements = Self::new(offsets.values().as_ref(), bytes_encoding, duration_form)?;
             return Ok(Self::FixedList {
                 offsets,
                 elements: Box::new(elements),
@@ -359,25 +385,28 @@ impl<'a> JsonColumn<'a> {
             Self::String { values, .. } => values.is_null(row),
             Self::Bytes { values, .. } => values.is_null(row),
             Self::Datetime(values) => values.is_null(row),
+            Self::Duration { values, .. } => values.is_null(row),
             Self::List { offsets, .. } => offsets.is_null(row),
             Self::FixedList { offsets, .. } => offsets.is_null(row),
         }
     }
 
+    /// Writes the value at `position` in this column: the row's own, or an element of one of its
+    /// lists. A failure names `row`, the row being written, wherever in it the value lies.
     fn write_value<W: io::Write>(
         &self,
+        position: usize,
         row: usize,
-        field: &str,
+        spec: &JsonColumnSpec,
         nested_nulls: NestedNulls,
-        float32_encoding: Float32Encoding,
         output: &mut W,
     ) -> error_stack::Result<(), JsonWriteError> {
-        if self.is_null(row) {
+        if self.is_null(position) {
             match nested_nulls {
                 NestedNulls::Write => write_json_bytes!(output.write_all(b"null")),
                 NestedNulls::Reject => {
                     return Err(Report::new(JsonWriteError::RequiredNull {
-                        field: field.to_string(),
+                        field: spec.name.clone(),
                         row,
                     }));
                 }
@@ -388,12 +417,14 @@ impl<'a> JsonColumn<'a> {
         macro_rules! write_integer {
             ($values:expr) => {{
                 let mut buffer = itoa::Buffer::new();
-                write_json_bytes!(output.write_all(buffer.format($values.value(row)).as_bytes()));
+                write_json_bytes!(
+                    output.write_all(buffer.format($values.value(position)).as_bytes())
+                );
             }};
         }
         macro_rules! write_float {
             ($values:expr) => {{
-                let value = $values.value(row);
+                let value = $values.value(position);
                 if value.is_finite() {
                     let mut buffer = ryu::Buffer::new();
                     write_json_bytes!(output.write_all(buffer.format(value).as_bytes()));
@@ -404,7 +435,7 @@ impl<'a> JsonColumn<'a> {
         }
         match self {
             Self::Bool(values) => {
-                write_json_bytes!(output.write_all(if values.value(row) {
+                write_json_bytes!(output.write_all(if values.value(position) {
                     b"true"
                 } else {
                     b"false"
@@ -419,11 +450,11 @@ impl<'a> JsonColumn<'a> {
             Self::U64(values) => write_integer!(values),
             Self::I64(values) => write_integer!(values),
             Self::F32(values) => {
-                let value = values.value(row);
+                let value = values.value(position);
                 if !value.is_finite() {
                     write_json_bytes!(output.write_all(b"null"));
                 } else {
-                    match float32_encoding {
+                    match spec.float32_encoding {
                         Float32Encoding::Native => {
                             let mut buffer = ryu::Buffer::new();
                             write_json_bytes!(output.write_all(buffer.format(value).as_bytes()));
@@ -442,8 +473,8 @@ impl<'a> JsonColumn<'a> {
             }
             Self::F64(values) => write_float!(values),
             Self::String { values, escapes } => {
-                let value = values.value(row);
-                if escapes.row_needs_escape(row) {
+                let value = values.value(position);
+                if escapes.row_needs_escape(position) {
                     serde_json::to_writer(&mut *output, value).map_err(|error| {
                         Report::new(JsonWriteError::StringEscape {
                             source: io::Error::from(error),
@@ -458,46 +489,63 @@ impl<'a> JsonColumn<'a> {
             Self::Bytes { values, encoding } => {
                 write_json_bytes!(output.write_all(b"\""));
                 match encoding {
-                    BytesEncoding::Base64 => Self::write_base64(values.value(row), output)?,
-                    BytesEncoding::Octets => Self::write_octets(values.value(row), output)?,
+                    BytesEncoding::Base64 => Self::write_base64(values.value(position), output)?,
+                    BytesEncoding::Octets => Self::write_octets(values.value(position), output)?,
                 }
                 write_json_bytes!(output.write_all(b"\""));
             }
             Self::Datetime(values) => {
-                let value = DateTime::from_timestamp_nanos(values.value(row)).fixed_offset();
+                let value = DateTime::from_timestamp_nanos(values.value(position)).fixed_offset();
                 write_json_bytes!(write!(output, "\"{}\"", value.format("%+")));
+            }
+            Self::Duration { values, form } => {
+                let written = form.write(values.value(position)).map_err(|refusal| {
+                    refusal.change_context(JsonWriteError::Duration {
+                        field: spec.name.clone(),
+                        row,
+                    })
+                })?;
+                Self::write_duration(written, output)?;
             }
             Self::List { offsets, elements } => {
                 let bounds = offsets.value_offsets();
-                let start = usize::try_from(bounds[row])
+                let start = usize::try_from(bounds[position])
                     .assured("Arrow list offsets are nonnegative element positions");
-                let end = usize::try_from(bounds[row + 1])
+                let end = usize::try_from(bounds[position + 1])
                     .assured("Arrow list offsets are nonnegative element positions");
-                Self::write_list(
-                    elements,
-                    start..end,
-                    field,
-                    nested_nulls,
-                    float32_encoding,
-                    output,
-                )?;
+                Self::write_list(elements, start..end, row, spec, nested_nulls, output)?;
             }
             Self::FixedList { offsets, elements } => {
-                let start = usize::try_from(offsets.value_offset(row))
+                let start = usize::try_from(offsets.value_offset(position))
                     .assured("Arrow fixed-size list offsets are nonnegative element positions");
                 let length = usize::try_from(offsets.value_length())
                     .assured("Arrow fixed-size list length is nonnegative");
                 let end = start
                     .checked_add(length)
                     .assured("Arrow fixed-size list offsets address existing values");
-                Self::write_list(
-                    elements,
-                    start..end,
-                    field,
-                    nested_nulls,
-                    float32_encoding,
-                    output,
-                )?;
+                Self::write_list(elements, start..end, row, spec, nested_nulls, output)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a duration in the form its field's rule gave it: ISO 8601 text, or a whole or a
+    /// float count of a unit.
+    fn write_duration<W: io::Write>(
+        written: Written,
+        output: &mut W,
+    ) -> error_stack::Result<(), JsonWriteError> {
+        match written {
+            // ISO 8601 duration text holds only digits, designators, a sign and a point, none of
+            // which a JSON string escapes.
+            Written::Text(text) => write_json_bytes!(write!(output, "\"{text}\"")),
+            Written::Whole(whole) => {
+                let mut buffer = itoa::Buffer::new();
+                write_json_bytes!(output.write_all(buffer.format(whole).as_bytes()));
+            }
+            Written::Float(float) => {
+                let mut buffer = ryu::Buffer::new();
+                write_json_bytes!(output.write_all(buffer.format(float).as_bytes()));
             }
         }
         Ok(())
@@ -505,18 +553,18 @@ impl<'a> JsonColumn<'a> {
 
     fn write_list<W: io::Write>(
         elements: &Self,
-        rows: std::ops::Range<usize>,
-        field: &str,
+        positions: std::ops::Range<usize>,
+        row: usize,
+        spec: &JsonColumnSpec,
         nested_nulls: NestedNulls,
-        float32_encoding: Float32Encoding,
         output: &mut W,
     ) -> error_stack::Result<(), JsonWriteError> {
         write_json_bytes!(output.write_all(b"["));
-        for (index, row) in rows.enumerate() {
+        for (index, position) in positions.enumerate() {
             if index != 0 {
                 write_json_bytes!(output.write_all(b","));
             }
-            elements.write_value(row, field, nested_nulls, float32_encoding, output)?;
+            elements.write_value(position, row, spec, nested_nulls, output)?;
         }
         write_json_bytes!(output.write_all(b"]"));
         Ok(())
@@ -921,6 +969,131 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn a_duration_column_is_written_in_the_form_its_field_names() {
+        use nervix_duration_interchange::{Rounding, Unit, UnitCount, WriteRefusal};
+
+        let seconds = UnitCount {
+            unit: Unit::Seconds,
+            rounding: None,
+        };
+        let one_and_a_half = 1_500_000_000;
+        let durations = batch(vec![(
+            "wait",
+            StdArc::new(DurationNanosecondArray::from(vec![one_and_a_half])),
+        )]);
+        let spec =
+            |form| [JsonColumnSpec::new("wait", FieldNulls::Reject).with_duration_form(form)];
+        for (form, expected) in [
+            (DurationForm::Text, r#"{"wait":"PT1.5S"}"#),
+            (DurationForm::Float(seconds), r#"{"wait":1.5}"#),
+            (DurationForm::Fitting(seconds), r#"{"wait":1.5}"#),
+            (
+                DurationForm::Whole(UnitCount {
+                    rounding: Some(Rounding::Floor),
+                    ..seconds
+                }),
+                r#"{"wait":1}"#,
+            ),
+            (
+                DurationForm::Fitting(UnitCount {
+                    unit: Unit::Milliseconds,
+                    rounding: None,
+                }),
+                r#"{"wait":1500}"#,
+            ),
+        ] {
+            let written = encode(&durations, &spec(form), 0, NestedNulls::Reject);
+            assert_eq!(String::from_utf8_lossy(&written), expected, "{form:?}");
+        }
+
+        let whole_specs = spec(DurationForm::Whole(seconds));
+        let columns = JsonColumns::new(&durations, &whole_specs, NestedNulls::Reject)
+            .assured("a duration column with a form is supported");
+        let refused = columns
+            .write_row(0, &mut Vec::new())
+            .err()
+            .assured("1.5 seconds is not a whole number of seconds");
+        assert!(matches!(
+            refused.current_context(),
+            JsonWriteError::Duration { field, row: 0 } if field == "wait"
+        ));
+        assert_eq!(
+            refused.downcast_ref::<WriteRefusal>(),
+            Some(&WriteRefusal::NotWhole {
+                unit: Unit::Seconds
+            })
+        );
+
+        let without_form = [JsonColumnSpec::new("wait", FieldNulls::Reject)];
+        let unsupported = JsonColumns::new(&durations, &without_form, NestedNulls::Reject)
+            .err()
+            .assured("a duration column without a form has no JSON spelling");
+        assert!(matches!(
+            unsupported.current_context(),
+            JsonColumnError::Unsupported { .. }
+        ));
+    }
+
+    /// Three rows of two durations, the last of them `[2s, refused]`, as a list, as a fixed-size
+    /// list and as a list of lists.
+    fn rows_of_two_durations(refused: Option<i64>) -> [ArrayRef; 3] {
+        use arrow_array::types::DurationNanosecondType;
+
+        let two_seconds = Some(2_000_000_000);
+        let rows = vec![
+            Some(vec![two_seconds, two_seconds]),
+            Some(vec![two_seconds, two_seconds]),
+            Some(vec![two_seconds, refused]),
+        ];
+        let lists = ListArray::from_iter_primitive::<DurationNanosecondType, _, _>(rows.clone());
+        let fixed =
+            FixedSizeListArray::from_iter_primitive::<DurationNanosecondType, _, _>(rows, 2);
+        let nested = ListArray::try_new(
+            StdArc::new(Field::new("item", lists.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::from_lengths([1, 1, 1]),
+            StdArc::new(lists.clone()),
+            None,
+        )
+        .assured("each row holds one of the three lists");
+        [StdArc::new(lists), StdArc::new(fixed), StdArc::new(nested)]
+    }
+
+    #[test]
+    fn a_refused_list_element_names_its_field_and_the_row_being_written() {
+        use nervix_duration_interchange::{Unit, UnitCount};
+
+        let seconds = DurationForm::Whole(UnitCount {
+            unit: Unit::Seconds,
+            rounding: None,
+        });
+        let specs = [JsonColumnSpec::new("waits", FieldNulls::Reject).with_duration_form(seconds)];
+        for (refused, expected) in [
+            (Some(1_500_000_000), "cannot be written as a DURATION"),
+            (None, "contains null"),
+        ] {
+            for column in rows_of_two_durations(refused) {
+                // Cutting rows away in front of the last one changes its row and nothing it holds.
+                for cut in 0..3 {
+                    let row = 2 - cut;
+                    let batch = batch(vec![("waits", column.slice(cut, 3 - cut))]);
+                    let columns = JsonColumns::new(&batch, &specs, NestedNulls::Reject)
+                        .assured("lists of durations with a form are supported");
+                    let failure = columns
+                        .write_row(row, &mut Vec::new())
+                        .err()
+                        .assured("the last row holds the refused element");
+                    assert_eq!(
+                        failure.current_context().to_string(),
+                        format!("JSON field 'waits' {expected} at row {row}"),
+                        "{:?}",
+                        column.data_type()
+                    );
+                }
+            }
         }
     }
 

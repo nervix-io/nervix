@@ -8,7 +8,7 @@ Feature: An explicit COMMIT reports its durable transaction outcome
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA explicit_commit_event (key I64);
-      CREATE RELAY explicit_commit_input SCHEMA explicit_commit_event UNBRANCHED;
+      CREATE RELAY explicit_commit_input SCHEMA explicit_commit_event UNPARAMETRIZED;
       START;
       """
     Then the current leader node is saved as placeholder "leader"

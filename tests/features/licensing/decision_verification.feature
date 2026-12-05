@@ -25,10 +25,10 @@ Feature: Verification of licensing decisions
     When the held licensing response is released
     Then the background command request succeeds
     And the committed license decision is saved as placeholder "held_decision"
-    Given the next licensing response has "earlier_revision" tampering
-    When an explicit license refresh is refused by decision verification
+    And the held refresh is the only refresh before the explicit replay
+    When an explicit license refresh with "earlier_revision" tampering is refused by decision verification
     Then the committed license decision matches placeholder "held_decision"
-    And only the held refresh and the explicit replay reached the licensing service
+    And only the held refresh and the explicit replay attempts reached the licensing service
     And the licensing request outcome "rejected_by_cluster" was reported
 
     Examples:
@@ -94,8 +94,9 @@ Feature: Verification of licensing decisions
       REFRESH LICENSE;
       """
     Then the committed license decision is saved as placeholder "newest_decision"
-    Given the next licensing response has "earlier_revision" tampering
-    When an explicit license refresh is refused by decision verification
+    And the current leader node is saved as placeholder "verification_leader"
+    Given on three nodes, node "{{verification_leader}}" has a lease lapse before its armed "refreshed license decision" refusal
+    When an explicit license refresh with "earlier_revision" tampering is refused by decision verification
     Then the committed license decision matches placeholder "newest_decision"
     And the licensing request outcome "rejected_by_cluster" was reported
 
@@ -116,8 +117,7 @@ Feature: Verification of licensing decisions
     # and the cluster then rightly moves to the service's next decision (see the next outline).
     Then the licensing service holds exactly one authenticated notification stream
     And the committed license decision is saved as placeholder "accepted_license"
-    Given the next licensing response has "<tamper>" tampering
-    When an explicit license refresh is refused by decision verification
+    When an explicit license refresh with "<tamper>" tampering is refused by decision verification
     Then the committed license decision matches placeholder "accepted_license"
     And the licensing request outcome "rejected_by_cluster" was reported
 
@@ -154,8 +154,7 @@ Feature: Verification of licensing decisions
       """
     Then the licensing service holds exactly one authenticated notification stream
     And the committed license decision is saved as placeholder "accepted_license"
-    Given the next licensing response has "<tamper>" tampering
-    When an explicit license refresh is refused by decision verification
+    When an explicit license refresh with "<tamper>" tampering is refused by decision verification
     And the licensing notification stream is "normal"
     Then the committed license decision is newer than placeholder "accepted_license"
     And the committed license decision is the licensing service's current decision
@@ -174,8 +173,7 @@ Feature: Verification of licensing decisions
     And a <cluster_size> node nervix cluster is started
     When a persistent license is activated through the running quorum
     Then the committed license decision is saved as placeholder "accepted_license"
-    Given the next licensing response has "revoked_key" tampering
-    When an explicit license refresh is refused by decision verification
+    When an explicit license refresh with "revoked_key" tampering is refused by decision verification
     Then the committed license decision matches placeholder "accepted_license" with a revoked signing key
     And the licensing request outcome "rejected_by_cluster" was reported
 
@@ -210,8 +208,7 @@ Feature: Verification of licensing decisions
       ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
       """
     Then the licensing service holds exactly one authenticated notification stream
-    Given the next licensing response has "<tamper>" tampering
-    When an explicit license refresh is refused by decision verification
+    When an explicit license refresh with "<tamper>" tampering is refused by decision verification
     Then the last command output contains
       """
       licensing decision was rejected: <reason>

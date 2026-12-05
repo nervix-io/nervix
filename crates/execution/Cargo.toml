@@ -32,5 +32,5 @@ ubyte = { workspace = true }
 
 [dev-dependencies]
 nervix-model-harness = { workspace = true }
-# The cancellation models run their participants as threads of the selected model.
-nervix-primitives = { workspace = true, features = ["native"] }
+# The cancellation models select their threads. The standalone clock check pauses its timer.
+nervix-primitives = { workspace = true, features = ["native", "test-util"] }

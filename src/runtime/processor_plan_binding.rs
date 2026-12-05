@@ -60,7 +60,7 @@ impl Runtime {
                 local_node_id,
                 relay_schemas: &routing.relay_schemas,
                 relay_services: &routing.relay_services,
-                relay_branchings: &routing.relay_branchings,
+                relay_parametrizations: &routing.relay_parametrizations,
                 materialized_stream_specs: &routing.materialized_stream_specs,
                 lookups: &routing.lookups,
                 udfs: Some(&routing.udfs),
@@ -77,7 +77,7 @@ impl Runtime {
     pub(in crate::runtime) async fn bind_installed_processor_plan(
         &self,
         domain: &DomainName,
-        spec: &Arc<BranchedProcessorNodeSpec>,
+        spec: &Arc<ParametrizedProcessorNodeSpec>,
         revision: &ExecutionRevision,
         unit: Unit,
     ) -> error_stack::Result<StdArc<PublishedProcessorPlan>, RuntimeError> {
@@ -101,7 +101,7 @@ impl Runtime {
                 local_node_id,
                 relay_schemas: &routing.relay_schemas,
                 relay_services: &routing.relay_services,
-                relay_branchings: &routing.relay_branchings,
+                relay_parametrizations: &routing.relay_parametrizations,
                 materialized_stream_specs: &routing.materialized_stream_specs,
                 lookups: &routing.lookups,
                 udfs: Some(&routing.udfs),

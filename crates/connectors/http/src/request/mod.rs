@@ -3,8 +3,9 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** HTTP client configuration interpretation, polling and the redirects a poll follows,
-//!   response bodies, response-header semantics, and ingestor-boundary arrival observation for the
-//!   ingestor; sending prepared requests and answering for each of them for the emitter.
+//!   response bodies, response-header semantics, the back-off hint a poll answer asking to slow
+//!   down states, and ingestor-boundary arrival observation for the ingestor; sending prepared
+//!   requests and answering for each of them for the emitter.
 //! - **Depends on.** The connector contract, HTTP client settings, the client transport both
 //!   entities share, the node DNS resolver's operation budget, vocabulary configuration and request
 //!   fields, and `reqwest`.
@@ -42,14 +43,15 @@ pub use emitter::{HttpRequestEmitter, HttpRequestEmitterConfig};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientConfigResult, HttpClientConfig, IngestorConnector, IngestorError, IngestorHost,
-    IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
+    BackoffHint, ClientConfigResult, HttpClientConfig, IngestorConnector, IngestorError,
+    IngestorHost, IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
     RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
     client_config_value, physical_time::actual_utc_now,
 };
 use nervix_dns::{LookupShare, OperationBudget};
 use nervix_models::{
-    ClientConfigEntry, HttpRequestHeader, HttpRequestHeaderValue, PayloadSizeLimit, Timestamp,
+    ClientConfigEntry, ConnectorKind, HttpRequestHeader, HttpRequestHeaderValue, PayloadSizeLimit,
+    Timestamp,
 };
 use reqwest::{
     Client as HttpClient, Method, StatusCode,
@@ -106,7 +108,6 @@ pub enum HttpRequestIngestorError {
     ResponseTooLarge { limit: PayloadSizeLimit },
 }
 
-#[async_trait]
 impl IngestorConnector for HttpRequestIngestor {
     const KIND: nervix_models::IngestorEntityKind =
         nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Request);
@@ -114,7 +115,7 @@ impl IngestorConnector for HttpRequestIngestor {
     type Plan = HttpRequestIngestorPlan;
 
     async fn open(
-        plan: &Self::Plan,
+        plan: Self::Plan,
         host: &IngestorHost,
         _instance_index: u64,
     ) -> IngestorResult<Self> {
@@ -129,14 +130,19 @@ impl IngestorConnector for HttpRequestIngestor {
             .change_context(IngestorError::Open { connector: HTTP })?;
         let headers = Self::request_headers(&plan.headers, &plan.config, plan.header_limits)
             .change_context(IngestorError::Open { connector: HTTP })?;
-        let transport = ClientTransport::declared(&plan.config, "HTTP")
+        let transport = ClientTransport::declared(&plan.config)
             .change_context(IngestorError::Open { connector: HTTP })?;
         let dns = host
             .dns()
             .change_context(IngestorError::Open { connector: HTTP })?;
-        let client = HttpClientConfig::new(&plan.config, "HTTP", &dns, &host.tls_policy())
-            .build()
-            .change_context(IngestorError::Open { connector: HTTP })?;
+        let client = HttpClientConfig::new(
+            &plan.config,
+            ConnectorKind::Http.keyword(),
+            &dns,
+            &host.tls_policy(),
+        )
+        .build()
+        .change_context(IngestorError::Open { connector: HTTP })?;
         Ok(Self {
             client,
             endpoint,
@@ -163,16 +169,23 @@ impl PacedIngestorConnector for HttpRequestIngestor {
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(IngestorPoll {
                 messages: Vec::new(),
-                failures: Vec::new(),
+                undecodable: Vec::new(),
                 dropped_header_values: 0,
                 observed_at: actual_utc_now(),
             });
         }
-        if !response.status().is_success() {
-            return Err(Report::new(HttpRequestIngestorError::ResponseStatus {
-                status: response.status(),
-            })
-            .change_context(IngestorError::Read { connector: HTTP }));
+        let status = response.status();
+        if !status.is_success() {
+            let failure = Report::new(HttpRequestIngestorError::ResponseStatus { status })
+                .change_context(IngestorError::Read { connector: HTTP });
+            // An endpoint asking to slow down states how long in its Retry-After; the host
+            // decides when the next poll runs.
+            return Err(
+                match BackoffHint::slow_down(status, response.headers(), actual_utc_now()) {
+                    Some(hint) => failure.attach(hint),
+                    None => failure,
+                },
+            );
         }
 
         let (headers, dropped_header_values) = Self::retained_response_headers(response.headers());
@@ -187,7 +200,7 @@ impl PacedIngestorConnector for HttpRequestIngestor {
                 headers,
                 metadata,
             }],
-            failures: Vec::new(),
+            undecodable: Vec::new(),
             dropped_header_values,
             observed_at: actual_utc_now(),
         })
@@ -241,7 +254,7 @@ impl HttpRequestIngestor {
             let text = match &header.value {
                 HttpRequestHeaderValue::Literal(value) => Cow::Borrowed(value.as_str()),
                 HttpRequestHeaderValue::ClientSecret(key) => Cow::Owned(
-                    client_config_value(config, key, "HTTP")
+                    client_config_value(config, key, ConnectorKind::Http)
                         .change_context(HttpRequestIngestorError::InvalidHeader)?,
                 ),
             };
@@ -275,7 +288,7 @@ impl HttpRequestIngestor {
     }
 
     fn endpoint_from_config(config: &[ClientConfigEntry]) -> ClientConfigResult<String> {
-        client_config_value(config, "endpoint", "HTTP")
+        client_config_value(config, "endpoint", ConnectorKind::Http)
     }
 
     fn endpoint_url(endpoint: &str) -> Result<Url, Report<HttpRequestIngestorError>> {
@@ -624,7 +637,7 @@ mod tests {
         let host = nervix_connector_fake::FakeIngestorHost::default()
             .with_dns(dns)
             .host();
-        HttpRequestIngestor::open(&plan, &host, 0)
+        HttpRequestIngestor::open(plan, &host, 0)
             .await
             .expect("a valid polling plan opens")
     }
@@ -633,7 +646,7 @@ mod tests {
     async fn an_ingestor_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
         let plan = polling_plan("http://127.0.0.1:9/events".to_string(), "false");
         let opened = HttpRequestIngestor::open(
-            &plan,
+            plan,
             &nervix_connector_fake::FakeIngestorHost::default().host(),
             0,
         )

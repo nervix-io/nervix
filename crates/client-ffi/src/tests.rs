@@ -14,9 +14,10 @@ use nervix_client_core::{
     SubscriptionHandle, SubscriptionInterruption, SubscriptionOpened, SubscriptionRestorationCause,
     SubscriptionRestorationFailure, SubscriptionRowsEvent, UnknownOutcomeCause,
     wire::{
-        CellWriter, RequestRejection, RowBranch, RowsSkippedCause, ServerEvent, ServerMessage,
-        SessionLimits, SubscriptionDeliveryLost, SubscriptionEndReason, SubscriptionEnded,
-        SubscriptionRowsEncoder, SubscriptionRowsSkipped, SubscriptionType, WireEncodeError,
+        CellWriter, RequestRejection, RowParametrization, RowsSkippedCause, ServerEvent,
+        ServerMessage, SessionLimits, SubscriptionDeliveryLost, SubscriptionEndReason,
+        SubscriptionEnded, SubscriptionRowsEncoder, SubscriptionRowsSkipped, SubscriptionType,
+        WireEncodeError,
     },
 };
 use nervix_models::{DurationValue, ParseAsType, SchemaField, Timestamp};
@@ -40,6 +41,7 @@ use crate::{
 
 mod batches;
 mod clock_events;
+mod command_reports;
 mod connect_options;
 mod domain_clock;
 mod endpoints;
@@ -95,7 +97,7 @@ fn field(raw: &str, ty: ParseAsType) -> SchemaField {
     }
 }
 
-/// A branched schema with one field of every fixed-width and variable-length type, a nullable
+/// A parametrized schema with one field of every fixed-width and variable-length type, a nullable
 /// field, a sensitive field and a list field.
 fn schema() -> RowSchema {
     RowSchema {
@@ -130,7 +132,7 @@ fn schema() -> RowSchema {
             field("wait", ParseAsType::Duration),
         ],
         branch: Some(
-            RowBranch::new(name("tenants"), vec![field("tenant", ParseAsType::String)])
+            RowParametrization::new(name("tenants"), vec![field("tenant", ParseAsType::String)])
                 .assured("the branch has a key field"),
         ),
     }
@@ -197,7 +199,7 @@ fn rows_event(schema: RowSchema) -> SubscriptionEvent {
 fn rows_event_count(schema: RowSchema, count: usize) -> SubscriptionEvent {
     let limits = SessionLimits::DEFAULT;
     let mut batch =
-        SubscriptionRowsEncoder::branched(handle(), &limits, |key| key.push_string("acme"))
+        SubscriptionRowsEncoder::parametrized(handle(), &limits, |key| key.push_string("acme"))
             .assured("the key fits the limits");
     for index in 0..count {
         let extreme = index.is_multiple_of(2);
@@ -472,7 +474,7 @@ fn a_redacted_fixed_width_cell_is_written_as_zero_bytes() {
     schema.fields[0].sensitive = true;
     let limits = SessionLimits::DEFAULT;
     let mut batch =
-        SubscriptionRowsEncoder::branched(handle(), &limits, |key| key.push_string("acme"))
+        SubscriptionRowsEncoder::parametrized(handle(), &limits, |key| key.push_string("acme"))
             .assured("the key fits the limits");
     batch
         .push_row(|cells| {
@@ -1000,6 +1002,8 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         resource_upload: None,
         backup: None,
         restore: None,
+        drop_report: None,
+        stop_report: None,
     }
 }
 

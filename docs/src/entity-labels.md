@@ -121,9 +121,10 @@ creation text preserves every key and exact value.
 
 Labels are control-plane metadata. A label-only commit leaves execution and state fingerprints,
 tasks, branch state, allowances, resource bindings, connections, buffered work and acknowledgement
-outcomes intact. It requires no pause, force flush, rebuild, reconnection or relocation. It keeps
-every unit on the node the current schedule placed it on, even while that node is down or
-cordoned, so it needs no ownership handoff and commits while a unit's owner is unavailable.
+outcomes intact. It requires no pause, force flush, rebuild, reconnection or relocation. It writes
+no record of where a unit runs, so every unit stays on the node it was placed on, even while that
+node is down or cordoned: the edit needs no ownership handoff, commits while a unit's owner is
+unavailable, and is refused by no change of a unit or of a node.
 Placement changes only through configuration changes, relocation, drain and failover. A mixed
 transaction still applies the normal safety contract for its actual configuration changes.
 Client endpoint contracts and resolved branch-key schemas use configuration only. Later

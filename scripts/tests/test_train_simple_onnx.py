@@ -27,6 +27,7 @@ OUTPUT_OPTIONS = (
     "running-sum-output",
     "checked-running-sum-output",
     "wide-running-sum-output",
+    "slow-score-output",
 )
 
 

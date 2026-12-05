@@ -5,7 +5,7 @@
 //! - **Depends on.** The production emitter task and shared runtime fixtures.
 //! - **Must not know.** External connector drivers or independently reconstructed task policy.
 
-use nervix_connector::{EmitterFinishResult, EmitterLifecycle};
+use nervix_connector::{EmitterFinishResult, EmitterLifecycle, EmitterRecordAcknowledgements};
 
 use super::*;
 use crate::runtime::{
@@ -22,7 +22,8 @@ fn task_state(context: &EmitterConnectorContext) -> EmitterTaskState {
     });
     EmitterTaskState::new(
         EmitterConnectorState::Unavailable {
-            retry_open: false,
+            external_code: None,
+            retry_open: None,
             reason: "test emitter is unavailable".to_string(),
         },
         buffer,
@@ -67,7 +68,8 @@ fn batch_context<'a>(
         node,
         output_metrics,
         interactions: &context.interactions,
-        error_policies: &context.error_policies,
+        error_arms_read_rows: false,
+        general_error_policy: &context.general_error_policy,
         source_filters,
         filter_map: None,
         ordering_group: None,
@@ -136,6 +138,54 @@ fn an_emitter_names_the_client_it_could_not_lease_unless_a_cause_describes_itsel
     assert_eq!(
         emitter_error_message(&unrelated),
         "failed to initialize emitter connector"
+    );
+}
+
+/// An emitter names the entity its destination is, with what refused or interrupted its lookup, ahead
+/// of any other description of the same failure.
+#[test]
+fn an_emitter_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
+    use nervix_connector::{EntityVerificationError, HostServiceError, MissingExternalEntity};
+
+    let resuming = |verification: EntityVerificationError| {
+        Report::new(HostServiceError::DnsNotInstalled)
+            .change_context(verification)
+            .attach_printable("the connector's own description")
+            .change_context(nervix_connector::EmitterLifecycleError::Resume { connector: "kafka" })
+            .change_context(EmitterRuntimeError::ResumeConnector)
+    };
+    let missing = || MissingExternalEntity {
+        kind: "topic",
+        name: "orders".to_string(),
+    };
+    let MissingExternalEntity { kind, name } = missing();
+    for (verification, described) in [
+        (
+            EntityVerificationError::Missing(missing()),
+            "topic 'orders' does not exist",
+        ),
+        (
+            EntityVerificationError::Refused {
+                kind,
+                name: name.clone(),
+            },
+            "access to topic 'orders' was refused: the node DNS resolver is not installed",
+        ),
+        (
+            EntityVerificationError::Unavailable { kind, name },
+            "could not verify topic 'orders': the node DNS resolver is not installed",
+        ),
+    ] {
+        assert_eq!(emitter_error_message(&resuming(verification)), described);
+    }
+
+    let write = Report::new(missing())
+        .change_context(nervix_connector::EmitterWriteError::Misconfigured { connector: "kafka" })
+        .attach_printable("the connector's own description")
+        .change_context(EmitterRuntimeError::ResumeConnector);
+    assert_eq!(
+        emitter_error_message(&write),
+        "topic 'orders' does not exist"
     );
 }
 
@@ -732,7 +782,7 @@ async fn connector_status_progress_keeps_publish_and_commit_failures() {
         let host = context.emitter_host();
         let reason = "the broker did not answer within ACK TIMEOUT 10s";
         let backoff = Duration::from_secs(1);
-        context.record_retry(reason, backoff, kind, None);
+        context.record_retry(reason, backoff, kind, None, None);
 
         host.clear_transient_error();
 
@@ -761,7 +811,13 @@ async fn connector_and_task_failures_are_both_described() {
     let connector_reason = "resolving MQTT host 'mqtt.nervix.test' failed: the name does not exist";
     let backoff = Duration::from_secs(1);
 
-    context.record_retry(task_reason, backoff, EmitterRetryKind::Infrastructure, None);
+    context.record_retry(
+        task_reason,
+        backoff,
+        EmitterRetryKind::Infrastructure,
+        None,
+        None,
+    );
     host.record_transient_error(connector_reason.to_string(), Duration::from_millis(25));
 
     let observed = transient_error(&context).assured("both failures remain published");
@@ -876,7 +932,7 @@ async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
     );
 
     let mut ignored_context = emitter_context();
-    ignored_context.error_policies.general = GeneralErrorPolicy::Ignore;
+    ignored_context.general_error_policy = GeneralErrorPolicy::Ignore;
     let (ignored_acks, ignored_completion) = AckSet::root();
     ignored_context.emitter_host().handle_general_error(
         &EmitterRecordAcknowledgements::new(ignored_acks),
@@ -947,6 +1003,7 @@ async fn a_retry_keeps_its_held_acknowledgements_alive_at_the_committed_alive_in
             reason: None,
             kind: EmitterRetryKind::Infrastructure,
             give_up_at: None,
+            hint: None,
         },
     );
 
@@ -1223,7 +1280,8 @@ async fn a_task_ended_without_a_stop_deadline_leaves_its_emitter_unfinished() {
 async fn an_emitter_without_an_open_emitter_holds_nothing_to_finish() {
     let context = emitter_context();
     let mut connector = EmitterConnectorState::Unavailable {
-        retry_open: false,
+        external_code: None,
+        retry_open: None,
         reason: "test emitter is unavailable".to_string(),
     };
 
@@ -1270,19 +1328,8 @@ fn emitter_outcomes_follow_both_failure_owners_and_end_with_the_task_binding() {
     observed("value=0");
 }
 
-/// An error-route policy that sends every message error to the relay `failed_values`.
-fn sending_to_an_error_relay() -> ErrorPolicies {
-    ErrorPolicies {
-        message: MessageErrorPolicy::Dlq {
-            relay: RelayName::parse("failed_values").expect("a valid relay name"),
-            assignments: Vec::new(),
-        },
-        ..ErrorPolicies::handled_by_log()
-    }
-}
-
 #[test]
-fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_relay() {
+fn an_emitter_keeps_what_its_error_arms_read_of_a_row_only_when_they_read_rows() {
     let context = emitter_context();
     let routing = DomainRouting::new(DomainRoutingSnapshot::default());
     let mut routing = DomainRoutingCache::new(routing.shared());
@@ -1305,10 +1352,10 @@ fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_re
             )
             .expect("one source row for the one published row")
             .rejected_record_input(0)
-            .expect("the published row has what its error route reads")
+            .expect("the published row has what its error arms read")
     };
 
-    // LOG reads only the error, so the emitter keeps nothing more than the row it publishes.
+    // Arms that read only the error keep nothing more than the row the emitter publishes.
     {
         let logging = batch_context(
             &context,
@@ -1327,9 +1374,8 @@ fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_re
         assert!(input.materialized_state.is_empty());
     }
 
-    let policies = sending_to_an_error_relay();
     let sending = EmitterBatchContext {
-        error_policies: &policies,
+        error_arms_read_rows: true,
         ..batch_context(
             &context,
             &mut routing,
@@ -1343,7 +1389,7 @@ fn an_emitter_keeps_what_its_error_route_reads_only_when_it_sends_to_an_error_re
     assert_eq!(
         input.record.value("value").expect("readable value"),
         Some(RuntimeValue::I64(7)),
-        "an error route that sends to a relay reads the source row"
+        "an error arm that sends to a relay reads the source row"
     );
     assert!(input.partial_output.is_some());
     assert_eq!(input.materialized_state, state);
@@ -1373,9 +1419,8 @@ async fn a_failed_batch_missing_its_kept_source_rows_follows_the_general_error_p
     let output_metrics = output_metrics(&context);
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
-    let policies = sending_to_an_error_relay();
     let batch_context = EmitterBatchContext {
-        error_policies: &policies,
+        error_arms_read_rows: true,
         ..batch_context(
             &context,
             &mut routing,

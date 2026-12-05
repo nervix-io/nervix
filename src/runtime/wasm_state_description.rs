@@ -4,7 +4,7 @@
 //! - **Owns.** The scratch render of a committed checkpoint for a state inspection: instantiating
 //!   the pinned module, initializing it with the branch's configuration, restoring the committed
 //!   checkpoint, calling `nervix_describe_state`, validating the sections the guest returns and
-//!   discarding the instance, on the node's extension workers under the processor's execution
+//!   discarding the instance, behind the node's data-path semaphore under the processor's execution
 //!   limits and the read's deadline, and the lifecycle diagnostic of every render that fails.
 //! - **Depends on.** Compiled WASM processors, the committed checkpoints this node holds, the
 //!   processor's execution plan and relay schemas, the domain clock, the Arrow IPC scanner and the
@@ -29,11 +29,12 @@ use std::collections::BTreeSet;
 
 use arrow_schema::DataType;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, MemoryClass};
+use nervix_execution::{Cancellation, CpuSemaphore, MemoryClass};
 use nervix_models::{
     WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmStateEntryKey,
 };
+use nervix_primitives::time::Instant;
 use nervix_wasm::{
     CompiledWasmProcessor, SavedStateRejection, WasmExecutionContext, WasmGuestOperation,
     WasmStateDescription,
@@ -95,9 +96,9 @@ pub(crate) enum WasmStateDescriptionError {
     Deadline { budget: Duration },
     #[error("the read stopped waiting for the render")]
     Cancelled,
-    #[error("the node's extension workers did not run the render")]
+    #[error("the node's data-path semaphore did not run the render")]
     Execution,
-    #[error("the render could not start its scheduler on an extension worker")]
+    #[error("the render could not start its scheduler behind the data-path semaphore")]
     Scheduler,
     #[error("the domain clock has no execution time for the render")]
     Clock,
@@ -255,7 +256,7 @@ struct WasmRenderFailure {
     report: Report<WasmInstanceError>,
 }
 
-/// Everything one scratch render takes onto an extension worker.
+/// Everything one scratch render takes onto the blocking thread a data-path permit admits it to.
 struct WasmRenderJob {
     compiled: Arc<CompiledWasmProcessor>,
     limits: nervix_models::WasmProcessorLimits,
@@ -264,12 +265,13 @@ struct WasmRenderJob {
     committed: StdArc<WasmGuestState>,
     module: WasmBranchModule,
     revision: Option<u64>,
-    budget: Duration,
+    deadline: Instant,
 }
 
 impl WasmRenderJob {
-    /// Runs the render on this extension worker, with a scheduler of its own that drives the
-    /// guest's calls, until it finishes or the read's budget ends it.
+    /// Runs the render on this blocking thread, which a data-path permit admitted, with a
+    /// scheduler of its own that drives the guest's calls, until it finishes or the read's budget
+    /// ends it.
     fn run(
         self,
         cancellation: &Cancellation,
@@ -303,9 +305,12 @@ impl WasmRenderJob {
                 });
             }
         };
-        let budget = self.budget;
-        let rendered = scheduler.block_on(nervix_primitives::time::timeout(
-            budget,
+        let deadline = self.deadline;
+        let budget = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_default();
+        let rendered = scheduler.block_on(nervix_primitives::time::timeout_at(
+            deadline,
             self.render(cancellation),
         ));
         match rendered {
@@ -534,7 +539,7 @@ impl Runtime {
             .revision
             .processors
             .processor(ModelKind::WasmProcessor, processor)?;
-        let BranchedProcessorOperationSpec::WasmProcessor {
+        let ParametrizedProcessorOperationSpec::WasmProcessor {
             output_routes,
             resource,
             resource_version,
@@ -565,16 +570,19 @@ impl Runtime {
     }
 
     /// The guest's description of `source`'s committed checkpoint, rendered on a scratch instance
-    /// within `budget` and discarded. A render that fails reports its stage and diagnostic in the
+    /// before the read's deadline and discarded. A render that fails reports its stage and diagnostic in the
     /// description and changes nothing else: the live instance, its checkpoints and the
     /// processor's error policy never see it.
     pub(crate) async fn render_wasm_state_description(
         &self,
         plan: &WasmDescriptionPlan,
         source: &WasmDescriptionSource,
-        budget: Duration,
+        deadline: Instant,
     ) -> WasmGuestStateDescription {
-        let render = match self.render_wasm_state_sections(plan, source, budget).await {
+        let render = match self
+            .render_wasm_state_sections(plan, source, deadline)
+            .await
+        {
             Ok(sections) => WasmGuestStateRender::Described { sections },
             Err(failure) => {
                 tracing::debug!(
@@ -596,7 +604,7 @@ impl Runtime {
         &self,
         plan: &WasmDescriptionPlan,
         source: &WasmDescriptionSource,
-        budget: Duration,
+        deadline: Instant,
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let module = plan.module(source);
         let mut restored_revision = None;
@@ -667,11 +675,11 @@ impl Runtime {
             committed: source.committed.clone(),
             module: module.clone(),
             revision: source.revision(),
-            budget,
+            deadline,
         };
         let rendered = executor
-            .run_cpu(
-                CpuClass::Extension,
+            .run_behind(
+                CpuSemaphore::DataPath,
                 reservation,
                 move |_reservation, cancellation| job.run(cancellation),
             )
@@ -969,14 +977,14 @@ mod tests {
 
         assert_eq!(
             format!("{failure:#}"),
-            "wasm processor 'counting_guest' state description failed (unbranched, resource \
+            "wasm processor 'counting_guest' state description failed (unparametrized, resource \
              'counting_guest' version 1 file 'guest.wasm', export 'nervix_describe_state', saved \
              state revision 3): the description does not fit one read: it carries 200 sections in \
              4096 bytes, where one read carries at most 128 sections in 1024 bytes"
         );
     }
 
-    /// The module of the unbranched `counting_guest` processor every render test describes.
+    /// The module of the unparametrized `counting_guest` processor every render test describes.
     fn counting_module() -> WasmBranchModule {
         WasmBranchModule {
             processor: ModelName::parse("counting_guest").assured("a literal name"),
@@ -1054,7 +1062,7 @@ mod tests {
         )
     }
 
-    /// Renders `wat`'s guest on the executor's extension workers, as a read does, restoring
+    /// Renders `wat`'s guest behind the executor's data-path semaphore, as a read does, restoring
     /// `committed` when it holds saved state, within `budget`.
     async fn render(
         wat: String,
@@ -1096,19 +1104,19 @@ mod tests {
             committed: StdArc::new(state),
             module: counting_module(),
             revision,
-            budget,
+            deadline: Instant::now() + budget,
         };
         let reservation = executor
             .try_reserve(MemoryClass::StateRead, 1)
             .assured("an idle executor admits one byte of state reads");
         executor
-            .run_cpu(
-                CpuClass::Extension,
+            .run_behind(
+                CpuSemaphore::DataPath,
                 reservation,
                 move |_reservation, cancellation| job.run(cancellation),
             )
             .await
-            .assured("the extension workers run the render")
+            .assured("the data-path semaphore admits the render")
     }
 
     /// The sections of a render that must succeed.

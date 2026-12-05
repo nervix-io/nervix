@@ -27,13 +27,13 @@ use crate::{
     AckMode, AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation, AlterJunction,
     AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
     AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
-    BranchSelection, CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor,
-    CreateReorderer, Expression, FlushPolicy, InferencerExecutionMode, InferencerStateBinding,
+    CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
+    Expression, FlushPolicy, InferencerExecutionMode, InferencerStateBinding,
     InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
     InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
     InferencerTensorSchema, InferencerTensorSchemaError, InferencerWorkingMemory, Literal,
-    MaterializedStateDependency, MaterializedStatePolicy, ParseAsType, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs,
+    MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization, ParseAsType,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs,
 };
 
 fn named<N>(raw: &str) -> N
@@ -96,7 +96,7 @@ fn junction_alter_preserves_order_and_rejects_ambiguous_routes_atomically() {
                 },
             ),
         ]),
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
@@ -137,7 +137,7 @@ fn junction_alter_applies_ordered_collection_filter_dependency_and_route_updates
                 max_batch_size: "1MiB".to_string(),
             },
         )]),
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
@@ -245,7 +245,7 @@ fn junction_alter_reports_each_typed_lookup_and_last_element_error() {
         name: named("route_events"),
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::single(named("accepted")),
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: vec![MaterializedStateDependency {
@@ -388,7 +388,7 @@ fn deduplicator() -> CreateDeduplicator {
         name: named("dedup_events"),
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         deduplicate_on: vec![Expression::Literal(Literal::I64(1))],
         max_time: "10m".to_string(),
         mode: AckMode::Attached,
@@ -403,7 +403,7 @@ fn reorderer() -> CreateReorderer {
         name: named("order_events"),
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         order_by: vec![Expression::Literal(Literal::I64(1))],
         max_time: "10m".to_string(),
         mode: AckMode::Attached,
@@ -552,7 +552,7 @@ fn processor_alters_are_atomic_and_report_typed_target_errors() {
 }
 
 #[test]
-fn reingestor_alter_is_ordered_atomic_and_rejects_node_branching() {
+fn reingestor_alter_is_ordered_atomic_and_rejects_node_parametrization() {
     let mut reingestor = CreateReingestor {
         labels: Default::default(),
         name: named("repartition"),
@@ -592,14 +592,14 @@ fn reingestor_alter_is_ordered_atomic_and_rejects_node_branching() {
                     AlterProcessorOperation::SetMode {
                         mode: AckMode::Attached,
                     },
-                    AlterProcessorOperation::SetBranching {
-                        branching: BranchSelection::unbranched(),
+                    AlterProcessorOperation::SetParametrization {
+                        parametrization: NodeParametrization::unparametrized(),
                     },
                 ],
             })
             .expect_err("the alteration is rejected")
             .current_context(),
-        &AlterReingestorError::Processor(AlterProcessorError::BranchingUnsupported)
+        &AlterReingestorError::Processor(AlterProcessorError::ParametrizationUnsupported)
     );
     assert_eq!(reingestor, before, "failed ALTER must not partially apply");
     assert_eq!(
@@ -634,7 +634,7 @@ fn inferencer(
         name: named("scorer"),
         from: ProcessorInputs::single(named("features")),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("scores"))]),
-        branched_by: BranchSelection::unbranched(),
+        parametrized_by: NodeParametrization::unparametrized(),
         resource: named("models"),
         resource_version: 1,
         file: "score.onnx".to_string(),

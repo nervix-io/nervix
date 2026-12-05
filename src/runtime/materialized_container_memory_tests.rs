@@ -20,8 +20,7 @@ use ordered_float::OrderedFloat;
 
 use super::{
     super::{
-        SealedRecordIdentities, SealedRecordIdentity, archive_identities,
-        decode_aligned_rkyv_once,
+        SealedRecordIdentities, SealedRecordIdentity, archive_identities, decode_aligned_rkyv_once,
     },
     *,
 };
@@ -31,8 +30,7 @@ use crate::runtime_schema::{
 };
 
 fn name(text: &str) -> FieldName {
-    FieldName::try_from(text.to_string())
-        .assured("a test field name satisfies the field grammar")
+    FieldName::try_from(text.to_string()).assured("a test field name satisfies the field grammar")
 }
 
 fn key(fields: Vec<(&str, RuntimeValue)>) -> Option<BranchKey> {
@@ -62,15 +60,23 @@ fn datetime() -> RuntimeValue {
     )
 }
 
-/// The keys of the groups a relay's records carry: the unbranched record; short and long texts,
+/// The keys of the groups a relay's records carry: the unparametrized record; short and long texts,
 /// escaped ones among them; every scalar kind; lists; more fields than one B-tree leaf holds;
 /// inherited keys; and many records of small keys.
 fn key_groups() -> Vec<Vec<Option<BranchKey>>> {
     vec![
         vec![None],
-        vec![key(vec![("tenant", RuntimeValue::String("north".to_string()))])],
+        vec![key(vec![(
+            "tenant",
+            RuntimeValue::String("north".to_string()),
+        )])],
         (0..200)
-            .map(|index| key(vec![("tenant", RuntimeValue::String(format!("tenant-{index}")))]))
+            .map(|index| {
+                key(vec![(
+                    "tenant",
+                    RuntimeValue::String(format!("tenant-{index}")),
+                )])
+            })
             .collect(),
         vec![key(vec![(
             "text",
@@ -82,7 +88,10 @@ fn key_groups() -> Vec<Vec<Option<BranchKey>>> {
             ("c", RuntimeValue::Bool(false)),
             ("d", RuntimeValue::F64(OrderedFloat(-1.0e-300))),
             ("e", datetime()),
-            ("f", RuntimeValue::Duration(DurationValue::from_nanoseconds(i64::MIN))),
+            (
+                "f",
+                RuntimeValue::Duration(DurationValue::from_nanoseconds(i64::MIN)),
+            ),
             ("g", RuntimeValue::String("x".repeat(40))),
             ("h", RuntimeValue::String(String::new())),
         ])],
@@ -94,19 +103,18 @@ fn key_groups() -> Vec<Vec<Option<BranchKey>>> {
                 datetime(),
             ]),
         )])],
-        vec![key(
-            (0..30)
-                .map(|index| {
-                    (
-                        ["f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09",
-                         "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19",
-                         "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29"]
-                            [index],
-                        RuntimeValue::I64(i64::try_from(index).assured("a small index")),
-                    )
-                })
-                .collect(),
-        )],
+        vec![key((0..30)
+            .map(|index| {
+                (
+                    [
+                        "f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09",
+                        "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19",
+                        "f20", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29",
+                    ][index],
+                    RuntimeValue::I64(i64::try_from(index).assured("a small index")),
+                )
+            })
+            .collect())],
         (0..20)
             .map(|index| inherited(format!("tenant-{index}"), index))
             .collect(),
@@ -145,7 +153,9 @@ fn allocated(stats: alloc_count::AllocStats) -> u64 {
 fn sealing_identities_allocates_at_most_what_their_seal_charges() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     for keys in key_groups() {
-        let seal = tally_of(&keys).seal().assured("a test group's seal is counted");
+        let seal = tally_of(&keys)
+            .seal()
+            .assured("a test group's seal is counted");
         let section = executor
             .try_reserve(MemoryClass::Bulk, seal.section)
             .assured("an idle pool admits a test section");
@@ -181,7 +191,9 @@ fn sealing_identities_allocates_at_most_what_their_seal_charges() {
 fn opening_identities_allocates_at_most_what_their_opening_charges() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     for keys in key_groups() {
-        let seal = tally_of(&keys).seal().assured("a test group's seal is counted");
+        let seal = tally_of(&keys)
+            .seal()
+            .assured("a test group's seal is counted");
         let section = executor
             .try_reserve(MemoryClass::Bulk, seal.section)
             .assured("an idle pool admits a test section");
@@ -208,8 +220,8 @@ fn opening_identities_allocates_at_most_what_their_opening_charges() {
         let bound = identity_kept_bound(length).assured("a test section's bound fits");
         assert!(
             kept <= bound,
-            "the keys of a {length}-byte identity section keep {kept} bytes, past the {bound} \
-             its reader admits"
+            "the keys of a {length}-byte identity section keep {kept} bytes, past the {bound} its \
+             reader admits"
         );
         let mut converted = Vec::with_capacity(keys.len());
         for identity in decoded.identities {
@@ -218,7 +230,9 @@ fn opening_identities_allocates_at_most_what_their_opening_charges() {
         }
         let mut retained = 0_u64;
         for key in converted.iter().flatten() {
-            retained += key.retained_bytes().assured("a test key's bytes are counted");
+            retained += key
+                .retained_bytes()
+                .assured("a test key's bytes are counted");
         }
         assert!(
             retained <= kept,
@@ -242,7 +256,9 @@ fn a_branch_key_holds_what_its_representation_counts() {
             let converted = converted
                 .assured("a test key converts")
                 .assured("a branched key converts to a key");
-            let retained = converted.retained_bytes().assured("a test key's bytes are counted");
+            let retained = converted
+                .retained_bytes()
+                .assured("a test key's bytes are counted");
             assert!(
                 retained <= bound.kept,
                 "a converted key holds {retained} bytes, past the {} its conversion keeps",
@@ -279,7 +295,9 @@ fn nested_batch(rows: usize) -> StdArc<RuntimeRecordBatch> {
     let ids = (0..rows)
         .map(|row| (row % 3 != 0).then(|| i64::try_from(row).assured("a small row")))
         .collect::<Int64Array>();
-    let flags = (0..rows).map(|row| Some(row % 2 == 0)).collect::<BooleanArray>();
+    let flags = (0..rows)
+        .map(|row| Some(row % 2 == 0))
+        .collect::<BooleanArray>();
     let texts = (0..rows)
         .map(|row| (row % 4 != 1).then(|| "t".repeat(row % 50)))
         .collect::<StringArray>();
@@ -434,10 +452,16 @@ fn a_page_bound_holds_every_layout_its_bytes_allow() {
         }
         let count = u64::try_from(rows.len()).assured("a test group's rows fit u64");
         let bound = RowsLayout::bound(&schema, count, bytes).assured("a test page is bounded");
-        let projected = layout.projected_buffers().assured("a test layout is counted");
+        let projected = layout
+            .projected_buffers()
+            .assured("a test layout is counted");
         let body = layout.body_bytes().assured("a test layout is counted");
         let gather = layout.gather_working().assured("a test layout is counted");
-        assert!(projected <= bound.projected, "{projected} > {}", bound.projected);
+        assert!(
+            projected <= bound.projected,
+            "{projected} > {}",
+            bound.projected
+        );
         assert!(body <= bound.body, "{body} > {}", bound.body);
         assert!(gather <= bound.gather, "{gather} > {}", bound.gather);
     }

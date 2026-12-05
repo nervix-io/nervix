@@ -20,7 +20,9 @@ fn orders(len: usize) -> [Vec<usize>; 3] {
     let ascending = (0..len).collect::<Vec<_>>();
     let descending = (0..len).rev().collect::<Vec<_>>();
     // 7919 is prime, so stepping by it visits every residue of any smaller length once.
-    let scattered = (0..len).map(|index| (index * 7919) % len.max(1)).collect::<Vec<_>>();
+    let scattered = (0..len)
+        .map(|index| (index * 7919) % len.max(1))
+        .collect::<Vec<_>>();
     [ascending, descending, scattered]
 }
 
@@ -45,8 +47,7 @@ fn an_ordered_set_of_fingerprints_never_allocates_past_its_bound() {
             assert_eq!(set.len(), len, "every key is in the set");
             assert_eq!(allocations.bytes_deallocated, 0, "inserting frees no node");
             assert_eq!(allocations.realloc_calls, 0, "inserting moves no node");
-            let bound = btree_map_bytes::<BranchKeyFingerprint, ()>(len)
-                .unwrap_or(u64::MAX);
+            let bound = btree_map_bytes::<BranchKeyFingerprint, ()>(len).unwrap_or(u64::MAX);
             let allocated = u64::try_from(allocations.bytes_allocated).unwrap_or(u64::MAX);
             assert!(
                 allocated <= bound,
@@ -96,7 +97,10 @@ fn a_hash_set_never_allocates_past_its_bound() {
             set
         });
         assert_eq!(set.len(), capacity, "every entry is in the set");
-        assert_eq!(allocations.realloc_calls, 0, "a set within its capacity never grows");
+        assert_eq!(
+            allocations.realloc_calls, 0,
+            "a set within its capacity never grows"
+        );
         let bound = hash_set_bytes::<Option<u64>>(capacity).unwrap_or(u64::MAX);
         let allocated = u64::try_from(allocations.bytes_allocated).unwrap_or(u64::MAX);
         assert!(

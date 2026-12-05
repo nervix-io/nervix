@@ -18,7 +18,7 @@ fn instanced_kafka_emitter(instances: &str) -> String {
     format!(
         "CREATE KAFKA TOPIC EMITTER spread FROM orders {instances} TO kafka_main TOPIC 'orders' \
          MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING my_codec INHERIT ALL FLUSH \
-         IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+         IMMEDIATE ON GENERAL ERROR LOG;"
     )
 }
 
@@ -169,7 +169,7 @@ fn a_single_instance_entity_refuses_instances_with_its_declared_reason() {
         for instances in ["INSTANCES 2", "INSTANCES PER PARTITION", "INSTANCES 1"] {
             let source = format!(
                 "CREATE {head} EMITTER single FROM orders {instances} {tail} FLUSH IMMEDIATE ON \
-                 MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+                 GENERAL ERROR LOG;"
             );
             let error = parse_create_emitter(&source)
                 .err()

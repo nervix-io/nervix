@@ -7,7 +7,7 @@ periodic re-publication of the latest known value.
 
 ## Materialize The Relay
 
-Materialized state keeps the latest full record per branch instance. It is a relay property, and
+Materialized state keeps the latest full record per branch. It is a relay property, and
 an existing relay can adopt it with `ALTER RELAY`
 ([Altering Relays](relay.md#altering-relays)):
 
@@ -35,18 +35,17 @@ CREATE SCHEMA order_heartbeat (
   last_amount I64
 );
 
-CREATE RELAY order_heartbeats SCHEMA order_heartbeat BRANCHED BY by_customer;
+CREATE RELAY order_heartbeats SCHEMA order_heartbeat PARAMETRIZED BY by_customer;
 
 CREATE GENERATOR order_heartbeat_source
   USING MATERIALIZED STATE orders_by_customer
   EACH 5s
-  BRANCHED BY by_customer
+  PARAMETRIZED BY by_customer
   TO order_heartbeats
     SET customer = relay_state.orders_by_customer.customer,
         last_order_id = relay_state.orders_by_customer.order_id,
         last_amount = relay_state.orders_by_customer.amount
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;
 ```
@@ -67,7 +66,7 @@ due occurrence, then continues at the first future boundary without a catch-up b
 nervix-cli --domain quickstart subscribe heartbeat_watch order_heartbeats
 ```
 
-Nothing appears yet — a branched generator is silent until a branch exists. Produce one `acme`
+Nothing appears yet — a parametrized generator is silent until a branch exists. Produce one `acme`
 order and heartbeats start arriving every five seconds, repeating the latest `acme` order.
 Produce a `globex` order and a second, independent heartbeat stream joins in. Send a newer `acme`
 order and the `acme` heartbeat switches to it on the next tick.
@@ -87,30 +86,29 @@ required `F32[2]` input named `features` and a required `F32[1]` output named `s
 CREATE SCHEMA order_sample (amount F32, sampled_at DATETIME);
 CREATE SCHEMA order_sequence (series ARRAY<F32, 2>, sampled_at ARRAY<DATETIME, 2>);
 CREATE SCHEMA order_score (score ARRAY<F32, 1>);
-CREATE RELAY order_samples SCHEMA order_sample BRANCHED BY by_customer;
-CREATE RELAY order_sequences SCHEMA order_sequence BRANCHED BY by_customer;
-CREATE RELAY order_scores SCHEMA order_score BRANCHED BY by_customer;
+CREATE RELAY order_samples SCHEMA order_sample PARAMETRIZED BY by_customer;
+CREATE RELAY order_sequences SCHEMA order_sequence PARAMETRIZED BY by_customer;
+CREATE RELAY order_scores SCHEMA order_score PARAMETRIZED BY by_customer;
 
 CREATE GENERATOR sample_orders
   USING MATERIALIZED STATE orders_by_customer EACH 5s
-  BRANCHED BY by_customer TO order_samples
+  PARAMETRIZED BY by_customer TO order_samples
     SET amount = relay_state.orders_by_customer.amount AS F32,
         sampled_at = now()
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE WINDOW PROCESSOR collect_samples FROM order_samples
-  WIDTH 2 MESSAGES STEP 2 MESSAGES BRANCHED BY by_customer
+  WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_customer
   TO order_sequences
     SET series = COLLECT_ARRAY(input.amount),
-        sampled_at = COLLECT_ARRAY(input.sampled_at)
-    ON MESSAGE ERROR LOG;
+        sampled_at = COLLECT_ARRAY(input.sampled_at);
 
 CREATE INFERENCER score_sequence FROM order_sequences
   USING RESOURCE sequence_model VERSION 1 FILE 'score.onnx' WORKING MEMORY RELEASED
   INPUTS { 'features' DENSE TENSOR<F32>[2] = input.series }
   OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
-  BRANCHED BY by_customer TO order_scores SET score = score
-  FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  PARAMETRIZED BY by_customer TO order_scores SET score = score
+  FLUSH IMMEDIATE;
 ```
 
 Each customer has its own two-sample array and score. `COLLECT_ARRAY` gets its fixed length from
@@ -161,12 +159,12 @@ CREATE SCHEMA analysis (
   matrix ARRAY<F32, 2, 3>
 );
 CREATE SCHEMA inferred (transformed ARRAY<F32, 2, 3>);
-CREATE RELAY readings SCHEMA reading BRANCHED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-CREATE RELAY samples SCHEMA reading BRANCHED BY by_tenant;
-CREATE RELAY unique_samples SCHEMA reading BRANCHED BY by_tenant;
-CREATE RELAY histories SCHEMA history BRANCHED BY by_tenant;
-CREATE RELAY matrices SCHEMA analysis BRANCHED BY by_tenant;
-CREATE RELAY scores SCHEMA inferred BRANCHED BY by_tenant;
+CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY samples SCHEMA reading PARAMETRIZED BY by_tenant;
+CREATE RELAY unique_samples SCHEMA reading PARAMETRIZED BY by_tenant;
+CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
+CREATE RELAY matrices SCHEMA analysis PARAMETRIZED BY by_tenant;
+CREATE RELAY scores SCHEMA inferred PARAMETRIZED BY by_tenant;
 ```
 
 The generator can sample the same materialized record more than once. The deduplicator lets
@@ -174,15 +172,15 @@ each `sample_id` contribute once per tenant during its retention period.
 
 ```plexus
 CREATE GENERATOR sample_readings USING MATERIALIZED STATE readings EACH 100ms
-  BRANCHED BY by_tenant TO samples
+  PARAMETRIZED BY by_tenant TO samples
     SET tenant = relay_state.readings.tenant,
         sample_id = relay_state.readings.sample_id,
         value = relay_state.readings.value
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 CREATE DEDUPLICATOR sample_once FROM samples
   DEDUPLICATE ON input.sample_id MAX TIME 5m
-  BRANCHED BY by_tenant TO unique_samples INHERIT ALL
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  PARAMETRIZED BY by_tenant TO unique_samples INHERIT ALL
+    FLUSH IMMEDIATE;
 ```
 
 The count window emits one history record when that branch has two distinct samples. It collects
@@ -190,36 +188,35 @@ both the raw readings and the three features of each reading.
 
 ```plexus
 CREATE WINDOW PROCESSOR collect_samples FROM unique_samples
-  WIDTH 2 MESSAGES STEP 2 MESSAGES BRANCHED BY by_tenant
+  WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
   TO histories
     SET values = COLLECT_ARRAY(input.value),
         neighborhoods = COLLECT_ARRAY([input.value - 2.0, input.value, input.value + 2.0]),
         sample_count = COUNT(input.value),
         total = SUM(input.value),
         average = AVG(input.value),
-        deviation = STDDEV_POP(input.value)
-    ON MESSAGE ERROR LOG;
+        deviation = STDDEV_POP(input.value);
 ```
 
 The junction flattens the neighborhoods, subtracts the average and divides by the list's
 deviation. It converts the normalized values to `F32` and reshapes the six cells. The junction's
-message-error policy handles per-message failures in this preparation. The inferencer receives
+error arms handle per-message failures in this preparation. The inferencer receives
 the required field already shaped to its declared input.
 
 ```plexus
-CREATE JUNCTION normalize_samples FROM histories BRANCHED BY by_tenant
+CREATE JUNCTION normalize_samples FROM histories PARAMETRIZED BY by_tenant
   TO matrices INHERIT ALL
     SET list_deviation = list_stddev_pop(input.values),
         normalized = list_div_scalar(list_sub_scalar(list_flatten(input.neighborhoods), input.average),
                                      coalesce(output.list_deviation, 1.0)),
         matrix = list_reshape(output.normalized AS ARRAY<F32, 6>, 2, 3)
-    FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 CREATE INFERENCER read_matrix FROM matrices
   USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
   INPUTS { 'matrix' DENSE TENSOR<F32>[2, 3] = input.matrix }
   OUTPUT SCHEMA { 'transformed' DENSE TENSOR<F32>[2, 3] }
-  BRANCHED BY by_tenant TO scores SET transformed = transformed
-  FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+  PARAMETRIZED BY by_tenant TO scores SET transformed = transformed
+  FLUSH IMMEDIATE;
 ```
 
 Subscribe to `unique_samples`, `matrices` and `scores`, and start the domain. Send sample ID 1

@@ -18,13 +18,13 @@ use nervix_consensus::{CommittedNodeObservations, GossipState};
 use nervix_execution::{CpuClass, MemoryClass};
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, InspectionFormat, NodeInspection, NodeInspectionRow,
-    ShowNodes,
+    NodeLoss, ShowNodes,
 };
 use thiserror::Error;
 
 use super::{
     SessionServiceImpl,
-    cluster_description::{property_lines, tag_lines},
+    cluster_description::{loss_line, property_lines, tag_lines},
     command_result::{CommandDiagnostic, CommandResult},
     model_mutation::{command_error, command_ok},
 };
@@ -37,6 +37,7 @@ struct NodeObservations {
     voters: BTreeSet<ClusterNodeName>,
     cordoned: BTreeSet<ClusterNodeName>,
     terminating: BTreeSet<ClusterNodeName>,
+    losses: BTreeMap<ClusterNodeName, NodeLoss>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
 }
 
@@ -107,6 +108,7 @@ impl NodeObservations {
             members: mut names,
             voters,
             cordoned,
+            losses,
             records,
         } = committed;
         let live = availability.live_node_ids();
@@ -124,6 +126,7 @@ impl NodeObservations {
             voters,
             cordoned,
             terminating,
+            losses,
             records,
         }
     }
@@ -158,6 +161,7 @@ impl NodeObservations {
                 voter: self.voters.contains(&name),
                 cordoned: self.cordoned.contains(&name),
                 terminating: self.terminating.contains(&name),
+                lost: self.losses.get(&name).copied(),
                 name,
                 record,
             });
@@ -180,9 +184,17 @@ impl NodeObservations {
         let mut lines = Vec::new();
         for node in &inspection.nodes {
             lines.push(format!(
-                "{} live={} voter={} cordoned={} terminating={}",
-                node.name, node.live, node.voter, node.cordoned, node.terminating
+                "{} live={} voter={} cordoned={} terminating={} lost={}",
+                node.name,
+                node.live,
+                node.voter,
+                node.cordoned,
+                node.terminating,
+                node.lost.is_some()
             ));
+            if let Some(loss) = &node.lost {
+                lines.push(loss_line(loss));
+            }
             let Some(record) = &node.record else {
                 lines.push("  record: not announced".to_string());
                 continue;

@@ -27,7 +27,7 @@ impl Arbitrary<'_> {
     /// runtime branch validation can read every key.
     pub fn remote_branch_key(&mut self) -> nervix_models::RemoteBranchKey {
         if !self.entropy().flag() {
-            return nervix_models::RemoteBranchKey::Unbranched;
+            return nervix_models::RemoteBranchKey::Unparametrized;
         }
         let count = self.entropy().count(2) + 1;
         let mut fields = Vec::with_capacity(count);

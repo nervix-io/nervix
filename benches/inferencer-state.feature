@@ -12,13 +12,13 @@ Feature: Cluster benchmark for one model with and without carried inference stat
       CREATE SCHEMA scores ( score <output_type> );
       CREATE WIRE JSON SCHEMA feature_wire MODE STRICT ( vector array );
       CREATE WIRE JSON CODEC feature_codec FROM WIRE SCHEMA feature_wire TO SCHEMA features;
-      CREATE RELAY features SCHEMA features UNBRANCHED;
-      CREATE RELAY scores SCHEMA scores UNBRANCHED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
+      CREATE RELAY scores SCHEMA scores UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST benchmark inference-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON benchmark PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR requests FROM intake MODE ACK MAX 16 ACK TIMEOUT 10s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING feature_codec
-        TO features INHERIT ALL UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO features INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
@@ -28,7 +28,7 @@ Feature: Cluster benchmark for one model with and without carried inference stat
         INPUTS { 'features' <tensor_type>[2] = input.vector <state_input> }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] <state_output> }
-        UNBRANCHED TO scores SET score = score FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+        UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;
       CREATE PLACEMENT local_inference FROM features TO scores REQUIRE COLOCATION;
       START;
       RELOCATE RELAY features ONTO NODE node-1 IGNORE PREFERENCES;

@@ -24,7 +24,7 @@ events_observer_prepare() {
         >"${case_dir}/observer-domain.txt" 2>&1 || return 1
     run_cli "${events_observer_domain}" "BEGIN;
 CREATE SCHEMA ${events_observer_relay} (event_id STRING);
-CREATE RELAY ${events_observer_relay} SCHEMA ${events_observer_relay} UNBRANCHED CAPACITY 1;
+CREATE RELAY ${events_observer_relay} SCHEMA ${events_observer_relay} UNPARAMETRIZED CAPACITY 1;
 COMMIT;" >"${case_dir}/observer-relay.txt" 2>&1 || return 1
     run_cli "${events_observer_domain}" 'START;' >"${case_dir}/observer-start.txt" 2>&1
 }

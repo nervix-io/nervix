@@ -70,8 +70,8 @@ mod tests {
     fn statement(options: &str, mode: &str, quiesce: &str) -> String {
         format!(
             "CREATE SYSLOG LISTENER INGESTOR intake FROM syslog_main {options}MODE {mode} ON \
-             QUIESCE {quiesce} DECODE USING syslog_codec TO events INHERIT ALL UNBRANCHED FLUSH \
-             IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;"
+             QUIESCE {quiesce} DECODE USING syslog_codec TO events INHERIT ALL UNPARAMETRIZED \
+             FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         )
     }
 

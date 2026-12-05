@@ -41,9 +41,9 @@ fn bolero_runtime_state_records_round_trip() {
                     crate::archive_properties::assert_record(&group.identities);
                 }
             }
-            for branched in [false, true] {
+            for parametrized in [false, true] {
                 let descriptor =
-                    crate::wasm_properties::Descriptors(values.0.clone()).descriptor(branched);
+                    crate::wasm_properties::Descriptors(values.0.clone()).descriptor(parametrized);
                 crate::archive_properties::assert_record(&descriptor);
             }
         });
@@ -966,7 +966,7 @@ fn an_unsupported_wasm_descriptor_skips_its_guest_blob_together() {
         entity: entity.clone(),
         schema: SchemaFingerprint::from_digest([3; 32]),
         branch_fingerprint: None,
-        branch: nervix_models::BranchKeyFields::Unbranched,
+        branch: nervix_models::BranchKeyFields::Unparametrized,
         generation: WasmStateGeneration::FIRST,
         revision: 4,
     };
@@ -1029,7 +1029,7 @@ fn unsupported_deduplicator_and_window_descriptors_skip_their_groups_together() 
         entity: deduplicator.clone(),
         schema: SchemaFingerprint::from_digest([3; 32]),
         branch_fingerprint: None,
-        branch: nervix_models::BranchKeyFields::Unbranched,
+        branch: nervix_models::BranchKeyFields::Unparametrized,
         revision: 5,
         keys: 1,
         groups: 1,
@@ -1041,7 +1041,7 @@ fn unsupported_deduplicator_and_window_descriptors_skip_their_groups_together() 
         schema: SchemaFingerprint::from_digest([4; 32]),
         model: nervix_models::WindowModelDigest::from_digest([5; 32]),
         branch_fingerprint: None,
-        branch: nervix_models::BranchKeyFields::Unbranched,
+        branch: nervix_models::BranchKeyFields::Unparametrized,
         revision: 6,
         incarnation: 1,
         first_sequence: Some(0),

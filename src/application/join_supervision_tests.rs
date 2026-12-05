@@ -71,6 +71,14 @@ fn clock_refusal(peer: &str, skew: ClockSkew) -> JoinOutcome {
     })
 }
 
+/// What the node that stops for `outcome` reports.
+fn refused_message(outcome: &JoinOutcome) -> String {
+    let JoinOutcome::Refused(error) = outcome else {
+        panic!("the outcome is a refusal");
+    };
+    error.to_string()
+}
+
 fn another_cluster(peer: &str) -> JoinRefusal {
     JoinRefusal {
         peer: node(peer),
@@ -178,6 +186,23 @@ fn a_newcomer_the_leader_refused_stops_naming_the_voter_it_cannot_run_beside() {
         judge.step(judged(refused_by_node_2(), &["node-1"])),
         JoinStep::Ended(cannot_run_beside_node_2())
     );
+}
+
+#[test]
+fn a_node_the_leader_refused_for_the_largest_membership_stops_naming_it() {
+    let full = AdmissionVerdict::MembershipFull { limit: 316 };
+    let refused = JoinOutcome::Refused(JoinRefusedError::MembershipFull { limit: 316 });
+    assert_eq!(
+        refused_message(&refused),
+        "the cluster already has its largest membership of 316 members"
+    );
+    for standing in [JoinStanding::Newcomer, JoinStanding::RecoveredMember] {
+        let judge = judge(standing);
+        assert_eq!(
+            judge.step(judged(full.clone(), &["node-1"])),
+            JoinStep::Ended(refused.clone())
+        );
+    }
 }
 
 #[test]

@@ -27,10 +27,10 @@ use crate::common::{
 /// How long a scenario waits for a call it makes to a node's listener to be answered.
 const CALL_WAIT: Duration = Duration::from_secs(30);
 
-/// The credentials work a node's executor reports: the jobs its credentials worker completed and
-/// the reservations its credentials memory granted.
-const CREDENTIALS_JOBS: &str = "nervix_execution_jobs_completed_total";
-const CREDENTIALS_JOBS_CLASS: &str = "class=\"credentials_cpu\"";
+/// The credentials work a node's executor reports: the jobs that gave back a permit of its password
+/// semaphore and the reservations its credentials memory granted.
+const PASSWORD_JOBS: &str = "nervix_execution_permit_jobs_completed_total";
+const PASSWORD_JOBS_SEMAPHORE: &str = "semaphore=\"password\"";
 const CREDENTIALS_RESERVATIONS: &str = "nervix_execution_memory_reservations_total";
 const CREDENTIALS_RESERVATIONS_CLASS: &str = "class=\"credentials\"";
 
@@ -262,27 +262,28 @@ async fn console_check_with_wrong_password_is_refused(
     );
 }
 
-/// One credentials figure of a node's executor, as a whole count.
-async fn credentials_figure(world: &ScenarioWorld, node: &str, metric: &str, class: &str) -> i64 {
+/// One credentials figure of a node's executor, the series `metric` selected by `label`, as a
+/// whole count.
+async fn credentials_figure(world: &ScenarioWorld, node: &str, metric: &str, label: &str) -> i64 {
     let value = world
         .cluster()
-        .read_observability_metric(node, metric, &[class.to_string()])
+        .read_observability_metric(node, metric, &[label.to_string()])
         .await
-        .unwrap_or_else(|error| panic!("node '{node}' reported no {metric}{{{class}}}: {error}"));
+        .unwrap_or_else(|error| panic!("node '{node}' reported no {metric}{{{label}}}: {error}"));
     value
         .checked_approx_into()
-        .unwrap_or_else(|| panic!("{metric}{{{class}}} on node '{node}' is not a count: {value}"))
+        .unwrap_or_else(|| panic!("{metric}{{{label}}} on node '{node}' is not a count: {value}"))
 }
 
 /// Opens a native session on `node` with `credentials`, asserts it was refused, and asserts the
-/// refusal cost the node exactly one credentials job and one credentials memory reservation.
+/// refusal cost the node exactly one password job and one credentials memory reservation.
 async fn assert_refused_after_one_verification(
     world: &ScenarioWorld,
     node: &str,
     credentials: RefusedCredentials<'_>,
 ) {
     let node = expand_placeholders(world, node);
-    let jobs = credentials_figure(world, &node, CREDENTIALS_JOBS, CREDENTIALS_JOBS_CLASS).await;
+    let jobs = credentials_figure(world, &node, PASSWORD_JOBS, PASSWORD_JOBS_SEMAPHORE).await;
     let reservations = credentials_figure(
         world,
         &node,
@@ -293,7 +294,7 @@ async fn assert_refused_after_one_verification(
     assert_session_refused(world, &node, credentials, "Unauthenticated").await;
     let expected_jobs = jobs
         .checked_add(1)
-        .assured("a node completes far fewer than i64::MAX credentials jobs");
+        .assured("a node completes far fewer than i64::MAX password jobs");
     let expected_reservations = reservations
         .checked_add(1)
         .assured("a node grants far fewer than i64::MAX credentials reservations");
@@ -301,16 +302,15 @@ async fn assert_refused_after_one_verification(
         .cluster()
         .wait_for_observability_metric_value(
             &node,
-            CREDENTIALS_JOBS,
-            &[CREDENTIALS_JOBS_CLASS.to_string()],
+            PASSWORD_JOBS,
+            &[PASSWORD_JOBS_SEMAPHORE.to_string()],
             expected_jobs,
             None,
         )
         .await
         .unwrap_or_else(|error| {
             panic!(
-                "a session with {credentials:?} must cost node '{node}' one credentials job: \
-                 {error}"
+                "a session with {credentials:?} must cost node '{node}' one password job: {error}"
             )
         });
     world

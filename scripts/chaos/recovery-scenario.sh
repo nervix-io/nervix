@@ -311,7 +311,8 @@ consensus_record() {
 
 # Prints one JSON record of a node's own SHOW CLUSTER STATUS answer in FILE: the node that
 # answered, its Raft state, leader, term and log positions, its voters, the nodes its gossip reports
-# live including itself, and the owner of each scheduled ingestor, relay and emitter.
+# live including itself, the nodes whose runs are recorded lost, and the owner of each scheduled
+# ingestor, relay and emitter.
 status_record() {
     local file="$1"
     local host="$2"
@@ -348,12 +349,14 @@ status_record() {
         --arg applied "$(status_value "${file}" raft.last_applied)" \
         --arg live "$(status_gossip_live "${file}")" \
         --arg voters "${voters}" \
+        --arg lost "$(status_value "${file}" raft.lost_nodes)" \
         --arg owners "${owners}" '
         def lines: split("\n") | map(select(length > 0));
         {host: $host, at_ns: $at_ns, answered: true, node: $node, state: $state, leader: $leader,
          term: ($term | tonumber? // null), last_log_index: ($last_log | tonumber? // null),
          last_applied: ($applied | tonumber? // null),
          live: ([$node] + ($live | lines) | unique), voters: ($voters | lines),
+         lost: (if $lost == "(none)" then [] else ($lost | split(", ") | map(split(" ")[0])) end),
          owners: ($owners | lines | map(split(" ") | {key: .[0], value: .[1]}) | from_entries)}'
 }
 
@@ -456,6 +459,30 @@ capture_all_metrics() {
         capture_metrics "${host}"
         cp "${artifact_dir}/public/metrics-${host}.txt" "${dir}/metrics-${host}.txt"
     done
+}
+
+# Sums the series of FAMILY in every metrics-*.txt of DIR, as capture_all_metrics records them,
+# whose labels hold every LABEL pair exactly, or prints absent when no series matches. A label pair
+# is written as Prometheus writes it, name="value", and holds no space.
+metric_series_total() {
+    local dir="$1"
+    local family="$2"
+    shift 2
+    awk -v family="${family}" -v required="$*" '
+        BEGIN { count = split(required, labels, " ") }
+        /^#/ || NF < 2 { next }
+        {
+            brace = index($1, "{")
+            if (brace == 0 || substr($1, 1, brace - 1) != family) { next }
+            series = substr($1, brace)
+            for (i = 1; i <= count; i++) {
+                if (series !~ ("[{,]" labels[i] "[,}]")) { next }
+            }
+            total += $2
+            found += 1
+        }
+        END { if (found == 0) { print "absent" } else { printf "%d\n", total } }
+    ' "${dir}"/metrics-*.txt
 }
 
 # Writes the events of one node container from START_NS through now, read from the run's live

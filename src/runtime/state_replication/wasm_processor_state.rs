@@ -17,18 +17,9 @@
     )
 )]
 
-use nervix_models::SHORTEST_POSITIVE_DURATION;
-
 use super::*;
 
 impl Runtime {
-    /// How long a wait for replica confirmations sleeps when no replica report wakes it before it
-    /// reads what the replicas hold again: one tenth of the replication poll, never less than
-    /// [`SHORTEST_POSITIVE_DURATION`].
-    fn replica_confirmation_recheck(&self) -> Duration {
-        (self.inner.state_replication_poll_interval / 10).max(SHORTEST_POSITIVE_DURATION)
-    }
-
     /// Wait until every assigned replica has installed the branch lifecycle that authorizes a
     /// branch checkpoint. A reset uses this before offering its first guest checkpoint, so a
     /// replica can never reject that checkpoint merely because the lifecycle announcement raced
@@ -98,12 +89,10 @@ impl Runtime {
             // A replica that is slow to confirm, while it lives, costs the reset latency: the
             // recheck follows a replaced replica, and only a shrunk plan or a superseded route
             // ends the wait.
-            let recheck = Instant::now()
-                .checked_add(self.replica_confirmation_recheck())
-                .assured("a fraction-of-a-second recheck stays within Instant");
+            let recheck = *self.inner.replica_confirmation_recheck.value();
             nervix_primitives::select! {
                 _ = &mut progressed => {}
-                _ = sleep_until(recheck) => {}
+                _ = sleep(recheck) => {}
             }
         }
     }
@@ -163,7 +152,7 @@ impl Runtime {
                         input_relay.as_str()
                     ))
                 })?;
-            let BranchedProcessorOperationSpec::WasmProcessor { output_routes, .. } =
+            let ParametrizedProcessorOperationSpec::WasmProcessor { output_routes, .. } =
                 &processor.spec.operation
             else {
                 return Err(OwnershipHandoffError::state(format!(
@@ -187,7 +176,7 @@ impl Runtime {
                 .collect::<OwnershipHandoffResult<Vec<_>>>()?;
             (processor, input_relay, input_schema, output_schemas)
         };
-        let BranchedProcessorOperationSpec::WasmProcessor {
+        let ParametrizedProcessorOperationSpec::WasmProcessor {
             resource,
             resource_version,
             file,
@@ -355,12 +344,10 @@ impl Runtime {
             if awaiting.is_empty() {
                 return Ok(durable.completed());
             }
-            let recheck = Instant::now()
-                .checked_add(self.replica_confirmation_recheck())
-                .assured("a recheck interval of a fraction of a second stays within Instant");
+            let recheck = *self.inner.replica_confirmation_recheck.value();
             nervix_primitives::select! {
                 _ = &mut progressed => {}
-                _ = sleep_until(recheck) => {}
+                _ = sleep(recheck) => {}
             }
         }
     }

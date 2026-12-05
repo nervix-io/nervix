@@ -371,6 +371,8 @@ pub(in crate::application) fn create_registry_error_response(
             format!("{err:#}"),
             find_identifier_span(query, &ModelName::from(client)),
         ),
+        RegistryError::LowerRouteParametrization { .. }
+        | RegistryError::CompileRouteParametrization { .. } => failed_at(format!("{err:#}"), None),
         _ => failed_at(format!("{err}"), None),
     }
 }
@@ -1033,8 +1035,8 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::IngestWebsocketsEndpointSource
         | ChoiceTarget::IngestSyslogSource
         | ChoiceTarget::IngestCodec
-        | ChoiceTarget::IngestUnbranchedRelay
-        | ChoiceTarget::IngestBranchedRelay
+        | ChoiceTarget::IngestUnparametrizedRelay
+        | ChoiceTarget::IngestParametrizedRelay
         | ChoiceTarget::BranchField
         | ChoiceTarget::ProcessorCompatibleInputRelay
         | ChoiceTarget::ProcessorInputBranchRelay
@@ -1335,8 +1337,8 @@ impl SessionServiceImpl {
             | ChoiceTarget::IngestWebsocketsEndpointSource
             | ChoiceTarget::IngestSyslogSource
             | ChoiceTarget::IngestCodec
-            | ChoiceTarget::IngestUnbranchedRelay
-            | ChoiceTarget::IngestBranchedRelay
+            | ChoiceTarget::IngestUnparametrizedRelay
+            | ChoiceTarget::IngestParametrizedRelay
             | ChoiceTarget::BranchField
             | ChoiceTarget::ProcessorCompatibleInputRelay
             | ChoiceTarget::ProcessorInputBranchRelay
@@ -1606,9 +1608,11 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let response =
-            Box::pin(self.process_command_with_reference(req, subscriptions, admission)).await?;
+            Box::pin(self.process_command_with_reference(req, subscriptions, admission, output))
+                .await?;
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -1622,6 +1626,7 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
+        output: &mut super::command_result::WasmStateOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let execution_reference = &req.execution_reference;
         let expected_transaction_position = req
@@ -1907,9 +1912,12 @@ impl SessionServiceImpl {
             },
             None => {
                 admission.admit()?;
-                let result =
-                    Box::pin(self.process_session_command_operations(operations, subscriptions))
-                        .await;
+                let result = Box::pin(self.process_session_command_operations(
+                    operations,
+                    subscriptions,
+                    output,
+                ))
+                .await;
                 CommandResponse::executed(
                     self.command_with_transaction_status(result, subscriptions)
                         .await,
@@ -2150,7 +2158,7 @@ mod tests {
         assert_eq!(response.message, "parse error");
         assert_eq!(response.diagnostics, vec![mapped]);
 
-        let query = "CREATE RELAY orders SCHEMA notification UNBRANCHED;";
+        let query = "CREATE RELAY orders SCHEMA notification UNPARAMETRIZED;";
         let identifier = named("orders");
         assert_eq!(find_identifier_span(query, &identifier), Some(13..19));
 
@@ -2184,8 +2192,8 @@ mod tests {
         let domain = DomainName::parse("default").expect("valid domain");
         let ingestor: ModelName = named("logs");
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM forwarder MODE NO ACK ON QUIESCE \
-                     SUSPEND DECODE USING lines TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE \
-                     ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                     SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
+                     IMMEDIATE ON GENERAL ERROR LOG;";
         let err =
             error_stack::Report::new(nervix_models::ClientConfigSchemaError::ReadByOtherSide {
                 key: "timeout_ms",
@@ -2214,8 +2222,8 @@ mod tests {
         let ingestor: ModelName = named("logs");
 
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM cache MODE NO ACK ON QUIESCE \
-                     SUSPEND DECODE USING lines TO events INHERIT ALL UNBRANCHED FLUSH IMMEDIATE \
-                     ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                     SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
+                     IMMEDIATE ON GENERAL ERROR LOG;";
         let err = error_stack::Report::new(RegistryError::IngestorClientConnectorMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
@@ -2236,7 +2244,7 @@ mod tests {
 
         let query = "CREATE HTTP ENDPOINT INGESTOR logs FROM socket MODE NO ACK ON QUIESCE BUFFER \
                      MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING lines TO events INHERIT ALL \
-                     UNBRANCHED FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;";
+                     UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
         let err = error_stack::Report::new(RegistryError::IngestorEndpointTypeMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
@@ -2289,12 +2297,12 @@ mod tests {
             .test_command(
                 CommandRequest {
                     query: "BEGIN; CREATE SCHEMA placement_event ( id I64 ); CREATE RELAY \
-                            plain_input SCHEMA placement_event UNBRANCHED; CREATE RELAY \
-                            eligible_state SCHEMA placement_event UNBRANCHED WITH MATERIALIZED \
-                            STATE LAST BY TIMESTAMP; CREATE RELAY plain_output SCHEMA \
-                            placement_event UNBRANCHED; CREATE JUNCTION eligible_processor FROM \
-                            plain_input UNBRANCHED TO plain_output INHERIT ALL FLUSH IMMEDIATE ON \
-                            MESSAGE ERROR LOG; COMMIT;"
+                            plain_input SCHEMA placement_event UNPARAMETRIZED; CREATE RELAY \
+                            eligible_state SCHEMA placement_event UNPARAMETRIZED WITH \
+                            MATERIALIZED STATE LAST BY TIMESTAMP; CREATE RELAY plain_output \
+                            SCHEMA placement_event UNPARAMETRIZED; CREATE JUNCTION \
+                            eligible_processor FROM plain_input UNPARAMETRIZED TO plain_output \
+                            INHERIT ALL FLUSH IMMEDIATE; COMMIT;"
                         .to_string(),
                     domain: Some(named("default")),
                     execution_reference: test_execution_reference(),
@@ -2464,17 +2472,18 @@ mod tests {
         queue_in_transaction(
             &service,
             &mut subscriptions,
-            "CREATE RELAY incoming SCHEMA event UNBRANCHED;",
+            "CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;",
         )
         .await;
         queue_in_transaction(
             &service,
             &mut subscriptions,
-            "CREATE RELAY outgoing SCHEMA event UNBRANCHED;",
+            "CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;",
         )
         .await;
 
-        let prefix = "CREATE JUNCTION normalizer FROM incoming UNBRANCHED TO outgoing SET value = ";
+        let prefix =
+            "CREATE JUNCTION normalizer FROM incoming UNPARAMETRIZED TO outgoing SET value = ";
         let functions = suggestion_values(&service, &subscriptions, &format!("{prefix}co")).await;
         assert!(functions.contains(&"coalesce".to_string()), "{functions:?}");
         assert!(!functions.contains(&"write_header".to_string()));
@@ -2565,7 +2574,7 @@ mod tests {
             &service,
             &mut subscriptions,
             "BEGIN; CREATE SCHEMA committed_order ( order_id I64 ); CREATE RELAY committed_orders \
-             SCHEMA committed_order UNBRANCHED; COMMIT;",
+             SCHEMA committed_order UNPARAMETRIZED; COMMIT;",
         )
         .await;
 
@@ -2587,7 +2596,7 @@ mod tests {
         queue_in_transaction(
             &service,
             &mut subscriptions,
-            "CREATE RELAY committed_orders SCHEMA committed_order UNBRANCHED;",
+            "CREATE RELAY committed_orders SCHEMA committed_order UNPARAMETRIZED;",
         )
         .await;
 
@@ -2776,14 +2785,14 @@ mod tests {
         queue_in_transaction(
             &service,
             &mut subscriptions,
-            "CREATE RELAY queued_state SCHEMA queued_event UNBRANCHED WITH MATERIALIZED STATE \
+            "CREATE RELAY queued_state SCHEMA queued_event UNPARAMETRIZED WITH MATERIALIZED STATE \
              LAST BY TIMESTAMP;",
         )
         .await;
         queue_in_transaction(
             &service,
             &mut subscriptions,
-            "CREATE RELAY queued_plain SCHEMA queued_event UNBRANCHED;",
+            "CREATE RELAY queued_plain SCHEMA queued_event UNPARAMETRIZED;",
         )
         .await;
 

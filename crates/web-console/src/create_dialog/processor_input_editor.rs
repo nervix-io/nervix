@@ -3,7 +3,7 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Browser editing of one input list's relay order, source predicates and collection,
-//!   a correlator's `RIGHT FROM` list included, and the node-wide branch selection the primary
+//!   a correlator's `RIGHT FROM` list included, and the node-wide parametrization the primary
 //!   list of a branch-preserving processor shows.
 //! - **Depends on.** Shared processor drafts and typed choice controls.
 //! - **Must not know.** Runtime input collection or registry implementation.
@@ -23,7 +23,7 @@ use super::{
     processor_draft::{ProcessorDraft, ProcessorFamily},
     processor_editor::indices,
     processor_input_draft::{InputList, InputListDraft},
-    processor_node_branch_editor::ProcessorNodeBranch,
+    processor_node_parametrization_editor::ProcessorNodeParametrization,
 };
 
 /// The static presentation of one input list's controls.
@@ -133,7 +133,7 @@ pub(super) fn ProcessorInputEditor(
     let controls = input_list_controls(list);
     // The node-wide branch is chosen once, beside the draft's primary list.
     let node_branch = (list == family.primary_input_list()).then(|| {
-        view! { <ProcessorNodeBranch family=family signals=signals request_tx=request_tx session_generation=session_generation /> }
+        view! { <ProcessorNodeParametrization family=family signals=signals request_tx=request_tx session_generation=session_generation /> }
     });
     let collects = move || read_list(draft, list, |inputs| inputs.collect.is_some());
     let section = view! {

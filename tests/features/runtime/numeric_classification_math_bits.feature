@@ -37,9 +37,9 @@ Feature: Numeric classification, math and bit functions
       CREATE JAQ JSON CODEC reading_batch_codec
         TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY readings SCHEMA reading UNBRANCHED;
-      CREATE RELAY derived_readings SCHEMA derived_reading UNBRANCHED;
-      CREATE RELAY reading_errors SCHEMA reading_error UNBRANCHED;
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY derived_readings SCHEMA derived_reading UNPARAMETRIZED;
+      CREATE RELAY reading_errors SCHEMA reading_error UNPARAMETRIZED;
       CREATE VHOST edge float-functions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor
@@ -47,13 +47,12 @@ Feature: Numeric classification, math and bit functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TO readings
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION derive_readings
         FROM readings
-        UNBRANCHED
+        UNPARAMETRIZED
         TO derived_readings
           SET id = input.id,
               is_not_a_number = is_nan(input.text AS F64),
@@ -67,7 +66,7 @@ Feature: Numeric classification, math and bit functions
               angle = degrees(atan2(input.y, input.x)),
               binary_log = log2(input.magnitude)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO reading_errors
+          ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION derived_readings_subscription TO derived_readings;
@@ -128,9 +127,9 @@ Feature: Numeric classification, math and bit functions
       CREATE JAQ JSON CODEC register_batch_codec
         TO SCHEMA register_sample
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE RELAY register_samples SCHEMA register_sample UNBRANCHED;
-      CREATE RELAY decoded_registers SCHEMA decoded_register UNBRANCHED;
-      CREATE RELAY register_errors SCHEMA register_error UNBRANCHED;
+      CREATE RELAY register_samples SCHEMA register_sample UNPARAMETRIZED;
+      CREATE RELAY decoded_registers SCHEMA decoded_register UNPARAMETRIZED;
+      CREATE RELAY register_errors SCHEMA register_error UNPARAMETRIZED;
       CREATE VHOST edge bit-functions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT register_ingress ON edge PATH '/registers';
       CREATE HTTP ENDPOINT INGESTOR register_ingestor
@@ -138,13 +137,12 @@ Feature: Numeric classification, math and bit functions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING register_batch_codec
         TO register_samples
           INHERIT ALL
-          UNBRANCHED
+          UNPARAMETRIZED
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION decode_registers
         FROM register_samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO decoded_registers
           SET id = input.id,
               masked = bitwise_and(input.flags, input.mask),
@@ -157,7 +155,7 @@ Feature: Numeric classification, math and bit functions
               halved = shift_right(input.value, input.right_count),
               rounded = round(input.value, -1)
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO register_errors
+          ON ANY ERROR SEND TO register_errors
           SET input_id = input.id,
               error_message = error.message;
       CREATE SUBSCRIPTION decoded_registers_subscription TO decoded_registers;
@@ -198,16 +196,15 @@ Feature: Numeric classification, math and bit functions
         id STRING,
         derived <result_type>
       );
-      CREATE RELAY register_samples SCHEMA register_sample UNBRANCHED;
-      CREATE RELAY derived_samples SCHEMA derived_sample UNBRANCHED;
+      CREATE RELAY register_samples SCHEMA register_sample UNPARAMETRIZED;
+      CREATE RELAY derived_samples SCHEMA derived_sample UNPARAMETRIZED;
       CREATE JUNCTION derive_samples
         FROM register_samples
-        UNBRANCHED
+        UNPARAMETRIZED
         TO derived_samples
           SET id = input.id,
               derived = <expression>
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:

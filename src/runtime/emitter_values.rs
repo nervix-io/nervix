@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** Binding one emitter's lowered `VALUES` mapping once, evaluating it once per batch
 //!   into an Arrow batch of mapped columns, the rows each batch still has to write, handing a row
-//!   emitter every run of successive projected batches of one source relay and concrete branch in one
+//!   emitter every run of successive projected batches of one source relay and branch in one
 //!   write, and handing a row request emitter each projected batch to prepare requests from, whose
 //!   prepared requests the emitter retains and hands back until the emitter answers for them.
 //! - **Depends on.** The VM's compile and execute API, Arrow batches, the connector contract's row
@@ -24,7 +24,7 @@ use nervix_connector::{
     MappedEmitterRows, RowEmitter, RowRequestEmitter,
 };
 
-use super::{emitter_record_writes::PreparedContent as _, *};
+use super::{internal_batch_payloads::PreparedContent as _, *};
 
 /// Why an emitter's `VALUES` mapping did not compile. The VM's own failure is beneath, and the
 /// emitter that starts the emitter names itself and its domain in the contexts above.
@@ -89,7 +89,7 @@ impl EmitterConnector for MappedRowEmitter {
     }
 
     /// Writes every buffered batch, projecting each once and handing the emitter each run of
-    /// successive batches of one source relay and concrete branch in one call.
+    /// successive batches of one source relay and branch in one call.
     ///
     /// A row emitter answers for each mapped row by its position, so a row it left unresolved is
     /// projected again by the next attempt and nothing is retained between attempts.
@@ -199,15 +199,15 @@ impl MappedRowEmitter {
             in_flight.set(crate::metrics::EmitterWorkKind::InFlight, rows.arch_into());
             self.connector.publish(write).await
         };
-        let outcome = context.received_outcome(rows, outcome);
+        let outcome = context.received_outcome(self.connector.kind().connector(), rows, outcome);
         RowAnswers::from(outcome)
             .apply(context, batches, acknowledgements)
             .await
     }
 }
 
-/// The source relay and concrete branch a buffered batch came from, which every batch of one write
-/// shares. A relay has one fixed named branch declaration, so the relay and the concrete key
+/// The source relay and branch a buffered batch came from, which every batch of one write
+/// shares. A relay has one fixed named parametrization, so the relay and the concrete key
 /// together identify the exact branch.
 #[derive(PartialEq)]
 struct CarrierSource {
@@ -215,7 +215,7 @@ struct CarrierSource {
     branch: Option<BranchKey>,
 }
 
-/// Successive projected batches of one source relay and concrete branch, which one write carries.
+/// Successive projected batches of one source relay and branch, which one write carries.
 struct ProjectedRun {
     source: CarrierSource,
     carriers: Vec<ProjectedValueRows>,
@@ -337,17 +337,31 @@ impl EmitterConnector for MappedRequestEmitter {
             )
             .await?;
         }
-        if row_requests.is_empty() {
-            return Ok(());
+        // A write that divides a request ends at it, and its parts and the requests after it are
+        // sent at once, in the next write. A part carries fewer rows than the request it came
+        // from, so the writes end.
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if row_requests.is_empty() {
+                return Ok(());
+            }
+            let PreparedWrite { records, payloads } = row_requests.next_write();
+            let request_count = records.len();
+            let outcome = self.connector.publish(records).await;
+            let outcome = context.received_row_request_outcome(
+                self.connector.kind().connector(),
+                request_count,
+                outcome,
+            );
+            let RowRequestAnswers { answers, divided } =
+                row_requests.row_request_answers(batches, payloads, outcome)?;
+            answers
+                .apply(context, batches, DeliveredAcknowledgements::Host)
+                .await?;
+            if !divided {
+                return Ok(());
+            }
         }
-        let PreparedWrite { records, payloads } = row_requests.next_write();
-        let request_count = records.len();
-        let outcome = self.connector.publish(records).await;
-        let outcome = context.received_outcome(request_count, outcome);
-        row_requests
-            .answers(batches, payloads, outcome)?
-            .apply(context, batches, DeliveredAcknowledgements::Host)
-            .await
     }
 }
 
@@ -383,15 +397,19 @@ impl CompiledSqlValuesProgram {
 }
 
 fn compile_sql_values_program(
-    label: &'static str,
-    namespace: &'static str,
     emitter: &EmitterName,
     mapping: &MappedValuesPlan,
     input_schema: StdArc<arrow_schema::Schema>,
     udfs: Option<&UdfExecutor>,
     vm_settings: nervix_vm::VmSettings,
 ) -> error_stack::Result<CompiledSqlValuesProgram, MappedValuesError> {
-    let parsed = &mapping.program;
+    let MappedValuesPlan {
+        label,
+        columns,
+        program: parsed,
+    } = mapping;
+    let label = *label;
+    let namespace = mapping.namespace();
     let empty_emitter_schema =
         StdArc::new(arrow_schema::Schema::new(Vec::<arrow_schema::Field>::new()));
     let infer_bindings = vec![
@@ -437,7 +455,7 @@ fn compile_sql_values_program(
         let Some(index) = site.operation_index.map(|index| index.arch_into()) else {
             continue;
         };
-        let Some(column) = mapping.columns.get(index) else {
+        let Some(column) = columns.get(index) else {
             continue;
         };
         let internal_target = format!("{namespace}.c{index}");
@@ -484,10 +502,6 @@ fn compile_sql_values_program(
 /// What one emitter's `VALUES` mapping is compiled from.
 pub(in crate::runtime) struct MappedValuesProjectionInit<'a> {
     pub(in crate::runtime) vm_settings: nervix_vm::VmSettings,
-    /// How this emitter names itself in diagnostics, such as `ClickHouse`.
-    pub(in crate::runtime) label: &'static str,
-    /// The expression scope this emitter's mapped columns are written through, such as `clickhouse`.
-    pub(in crate::runtime) namespace: &'static str,
     pub(in crate::runtime) emitter: &'a EmitterName,
     pub(in crate::runtime) mapping: &'a MappedValuesPlan,
     pub(in crate::runtime) input_schema: StdArc<arrow_schema::Schema>,
@@ -513,27 +527,18 @@ impl MappedValuesProjection {
     ) -> error_stack::Result<Self, MappedValuesError> {
         let MappedValuesProjectionInit {
             vm_settings,
-            label,
-            namespace,
             emitter,
             mapping,
             input_schema,
             udfs,
         } = init;
-        let program = compile_sql_values_program(
-            label,
-            namespace,
-            emitter,
-            mapping,
-            input_schema,
-            udfs,
-            vm_settings,
-        )?;
+        let program =
+            compile_sql_values_program(emitter, mapping, input_schema, udfs, vm_settings)?;
         let target_columns = mapping.columns.clone();
         let output_fields = program.program.output_schema.fields();
         if output_fields.len() != target_columns.len() {
             return Err(Report::new(MappedValuesError::ColumnCount {
-                label,
+                label: mapping.label,
                 emitter: emitter.clone(),
                 produced: output_fields.len(),
                 mapped: target_columns.len(),
@@ -758,9 +763,10 @@ mod tests {
     use nervix_connector::EmitterRowRequest;
     use nervix_connector_fake::{
         CarrierSelection as RecordedCarrier, EmitterObservations, FakeEmitter, HandedRequest,
-        PublishAnswer as RequestAnswer, PublishScript, RequestPreparation, RowRequests, Rows,
+        MemberAnswer, PublishAnswer as RequestAnswer, PublishScript, RequestPreparation,
+        RowRequests, Rows,
     };
-    use nervix_models::ClickHouseValueMapping;
+    use nervix_models::EmitterValueMapping;
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::*;
@@ -783,7 +789,7 @@ mod tests {
                 named::<FieldName>("tenant"),
                 RuntimeValue::String(tenant.to_string()),
             )])
-            .expect("one string field makes a concrete branch key")
+            .expect("one string field makes a branch key")
         });
         EmitterPublishBatch::from_input(named(relay), batch, Timestamp::from_unix_nanos(7))
     }
@@ -836,8 +842,8 @@ mod tests {
         );
     }
 
-    fn mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-        ClickHouseValueMapping {
+    fn mapping(column: &str, raw: &str) -> EmitterValueMapping {
+        EmitterValueMapping {
             column: column.to_string(),
             expression: expression(raw),
         }
@@ -851,13 +857,17 @@ mod tests {
             mapping("label", "input.name"),
             mapping("doubled", "input.value * 2"),
         ];
-        let mapping = MappedValuesPlan::decide(&emitter, "ClickHouse", "clickhouse", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
+            &values,
+        )
+        .expect("the mapping should lower");
 
         MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "ClickHouse",
-            namespace: "clickhouse",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
@@ -959,12 +969,16 @@ mod tests {
             mapping("nonzero", "nullif(input.value, 0)"),
             mapping("doubled", "input.value * 2"),
         ];
-        let mapping = MappedValuesPlan::decide(&emitter, "Iceberg", "iceberg", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::Iceberg,
+            ),
+            &values,
+        )
+        .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "Iceberg",
-            namespace: "iceberg",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
@@ -996,12 +1010,16 @@ mod tests {
         let emitter: EmitterName = named("test_emitter");
         let schema = test_schema(&[("value", ParseAsType::I64), ("name", ParseAsType::String)]);
         let values = vec![mapping("ratio", "100 / input.value")];
-        let mapping = MappedValuesPlan::decide(&emitter, "ClickHouse", "clickhouse", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
+            &values,
+        )
+        .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "ClickHouse",
-            namespace: "clickhouse",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
@@ -1031,7 +1049,7 @@ mod tests {
             .expect("a failed mapping carries its structured message error");
         assert_eq!(error.operation, MessageErrorOperation::Values);
         assert!(
-            error.message.contains("ClickHouse VALUES side error"),
+            error.message.contains("CLICKHOUSE VALUES side error"),
             "unexpected side error message: {}",
             error.message
         );
@@ -1064,7 +1082,7 @@ mod tests {
             EmitterRuntimeError::EncodeBatch
         ));
         assert!(report.contains::<RuntimeSchemaError>());
-        assert!(format!("{report:?}").contains("ClickHouse VALUES input projection failed"));
+        assert!(format!("{report:?}").contains("CLICKHOUSE VALUES input projection failed"));
     }
 
     /// The projection evaluates one program and builds one Arrow batch, so its allocation count is
@@ -1174,12 +1192,14 @@ mod tests {
     fn value_projection() -> MappedValuesProjection {
         let emitter: EmitterName = named("test_emitter");
         let values = [mapping("value", "input.value")];
-        let mapping = MappedValuesPlan::decide(&emitter, "OTEL", "otel", &values)
-            .expect("the mapping should lower");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Otel),
+            &values,
+        )
+        .expect("the mapping should lower");
         MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "OTEL",
-            namespace: "otel",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: input_schema().arrow_schema(),
@@ -1283,6 +1303,119 @@ mod tests {
         }
     }
 
+    /// A request the emitter divides ends its write. Its parts take its place and are sent at once,
+    /// in the next write, ahead of the request after them, and each part's answer settles only the
+    /// row it carries. Nothing is prepared again.
+    #[nervix_primitives::test]
+    async fn a_divided_request_is_sent_again_as_its_parts_at_once_ahead_of_the_requests_after_it() {
+        let context = emitter_context();
+        let ScriptedRequests {
+            mut connector,
+            observations,
+        } = scripted_requests([
+            RequestAnswer::DivideAt(1),
+            RequestAnswer::Members(vec![
+                MemberAnswer::Reject("refused".to_string()),
+                MemberAnswer::Deliver,
+                MemberAnswer::Deliver,
+            ]),
+        ]);
+        let (batch, completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
+        let mut batches = vec![batch];
+        let mut row_requests = PreparedPayloads::default();
+
+        connector
+            .publish_batches(
+                &context,
+                EmitterPublication {
+                    batches: &mut batches,
+                    payloads: &mut PreparedPayloads::default(),
+                    client_payloads: &mut PreparedPayloads::default(),
+                    requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut row_requests,
+                },
+            )
+            .await
+            .expect("the parts are answered in the write after the division");
+
+        assert_eq!(
+            observations.lock().requests(),
+            vec![
+                vec![
+                    HandedRequest::new(0, "preparation 0 of [0, 1]"),
+                    HandedRequest::new(1, "preparation 0 of [2, 3]"),
+                    HandedRequest::new(2, "preparation 0 of [4]"),
+                ],
+                vec![
+                    HandedRequest::new(0, "preparation 0 of [2, 3] part 0"),
+                    HandedRequest::new(1, "preparation 0 of [2, 3] part 1"),
+                    HandedRequest::new(2, "preparation 0 of [4]"),
+                ],
+            ],
+            "the parts are sent at once, before the request that followed the divided one"
+        );
+        let mut members = Vec::new();
+        for request in &observations.lock().writes[1] {
+            members.push(request.members.get());
+        }
+        assert_eq!(members, vec![1, 1, 1]);
+        assert_eq!(
+            observations.lock().preparations,
+            1,
+            "nothing is prepared again"
+        );
+        assert!(row_requests.is_empty());
+        assert_eq!(batches[0].resolved_rows(), vec![true; 5]);
+        let [first, second, third, fourth, fifth] =
+            completions.try_into().expect("the batch has five rows");
+        assert_eq!(first.wait().await, AckOutcome::Ack);
+        assert_eq!(second.wait().await, AckOutcome::Ack);
+        assert_eq!(
+            third.wait().await,
+            AckOutcome::NoAck("refused".to_string()),
+            "only the row its part's own answer refused is rejected"
+        );
+        assert_eq!(fourth.wait().await, AckOutcome::Ack);
+        assert_eq!(fifth.wait().await, AckOutcome::Ack);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_division_into_one_part_keeps_every_request_and_is_not_retried() {
+        let context = emitter_context();
+        let ScriptedRequests {
+            mut connector,
+            observations: _,
+        } = scripted_requests([RequestAnswer::DivideAt(2)]);
+        let (batch, _completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
+        let mut batches = vec![batch];
+        let mut row_requests = PreparedPayloads::default();
+
+        let error = connector
+            .publish_batches(
+                &context,
+                EmitterPublication {
+                    batches: &mut batches,
+                    payloads: &mut PreparedPayloads::default(),
+                    client_payloads: &mut PreparedPayloads::default(),
+                    requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut row_requests,
+                },
+            )
+            .await
+            .expect_err("a request of one row cannot be divided");
+
+        assert_eq!(
+            *error.current_context(),
+            EmitterRuntimeError::RowRequestDivision {
+                record: 2,
+                violation: RowRequestDivisionViolation::TooFewParts { parts: 1 },
+            }
+        );
+        assert!(!emitter_publish_error_is_retryable(&error));
+        assert_eq!(batches[0].resolved_rows(), vec![false; 5]);
+        assert_eq!(row_requests.next_write().records.len(), 3);
+    }
+
     #[nervix_primitives::test]
     async fn a_preparation_that_breaks_its_contract_keeps_nothing_and_is_not_retried() {
         let context = emitter_context();
@@ -1322,10 +1455,14 @@ mod tests {
     #[test]
     fn mapped_value_decision_requires_mappings() {
         let emitter = EmitterName::parse("output").expect("valid emitter name");
-        let errors =
-            [("Iceberg", "iceberg"), ("ClickHouse", "clickhouse")].map(|(label, namespace)| {
-                MappedValuesPlan::decide(&emitter, label, namespace, &[]).err()
-            });
+        let errors = [
+            nervix_models::ConnectorKind::Iceberg,
+            nervix_models::ConnectorKind::ClickHouse,
+        ]
+        .map(|kind| {
+            let label = crate::emitter_start_plan::EmitterPlanLabel::new(kind);
+            MappedValuesPlan::decide(&emitter, &label, &[]).err()
+        });
         for result in errors {
             let Some(error) = result else {
                 panic!("empty VALUES mappings must fail before compilation")
@@ -1343,12 +1480,16 @@ mod tests {
         let emitter: EmitterName = named("test_emitter");
         let schema = test_schema(&[("value", ParseAsType::I64)]);
         let values = [mapping("external_id", "input.missing")];
-        let mapping = MappedValuesPlan::decide(&emitter, "ClickHouse", "clickhouse", &values)
-            .assured("the syntactically valid fixture mapping lowers before type checking");
+        let mapping = MappedValuesPlan::decide(
+            &emitter,
+            &crate::emitter_start_plan::EmitterPlanLabel::new(
+                nervix_models::ConnectorKind::ClickHouse,
+            ),
+            &values,
+        )
+        .assured("the syntactically valid fixture mapping lowers before type checking");
         let report = MappedValuesProjection::compile(MappedValuesProjectionInit {
             vm_settings: nervix_vm::VmSettings::default(),
-            label: "ClickHouse",
-            namespace: "clickhouse",
             emitter: &emitter,
             mapping: &mapping,
             input_schema: schema.arrow_schema(),
@@ -1359,7 +1500,7 @@ mod tests {
         assert!(matches!(
             report.current_context(),
             MappedValuesError::TypeInference {
-                label: "ClickHouse",
+                label: "CLICKHOUSE",
                 emitter: failed,
             } if failed == &emitter
         ));

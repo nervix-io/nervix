@@ -41,12 +41,12 @@ use crate::registry::{
     error::RegistryError,
     graph::{ActiveNode, EdgeKind, expect_kind},
     validation::{
-        branching::relay_declared_branch_schema,
         expression::{
             LookupHashMapRewriteResult, collect_program_field_refs, lookup_hash_map_bindings,
             rewrite_lookup_hash_map_program,
         },
         materialized_state::referenced_materialized_stream_bindings,
+        parametrization::relay_branch_schema,
         schema::{
             arrow_schema_for_internal_schema, ensure_equal_internal_schema,
             ensure_internal_schema_compatibility, readonly_binding_for_internal_schema,
@@ -1739,7 +1739,7 @@ pub(in crate::registry) fn validate_generator_output(
         readonly_binding_for_internal_schema(&allowed_state_namespace, source_schema),
     ];
     if let Some(branch_schema) =
-        relay_declared_branch_schema(domain, identifier, models, &generator.materialized_relay)?
+        relay_branch_schema(domain, identifier, models, &generator.materialized_relay)?
     {
         bindings.push(readonly_binding_for_internal_schema(
             BRANCH_NAMESPACE,

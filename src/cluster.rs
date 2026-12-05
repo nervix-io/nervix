@@ -46,12 +46,13 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{GossipNode, GossipState};
 use nervix_dns::DnsLookupError;
 use nervix_interconnect::{
-    BootstrapExpectation, InterconnectRequest, PeerTarget, PoolClass, RequestContext, RequestError,
-    RequestSubquota, Transport as InterconnectTransport, TransportError,
+    BootstrapExpectation, InterconnectRequest, MAX_CLUSTER_ID_BYTES, PeerTarget, PoolClass,
+    ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding, RequestContext, RequestError,
+    RequestSubquota, RunProbes, Transport as InterconnectTransport, TransportError,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint, NodePrerequisites,
-    NodeServiceUrl,
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, MAX_NAME_LEN, NodeEndpoint,
+    NodePrerequisites, NodeServiceUrl,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -63,6 +64,7 @@ use nervix_primitives::{
 };
 use nervix_recovery::{Discarded as _, Reported as _};
 use rkyv::{Archive, Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, info, warn};
 
 #[cfg(test)]
@@ -74,11 +76,14 @@ mod membership;
 mod parameters;
 mod peer_health_watcher;
 mod prerequisites;
+mod run_probes;
 mod settings;
 use membership::LiveMembers;
 pub(crate) use membership::MembershipChange;
 use peer_health_watcher::PeerHealthStateWatcher;
 pub use prerequisites::{ClockSkew, PrerequisitesView, register_clock_probe_handler};
+use run_probes::PresentRunsWatcher;
+pub(crate) use run_probes::RunEvidence;
 pub use settings::{
     ClockSkewTolerance, GossipInterval, GossipReceiveQueueCapacity, GossipTombstoneGracePeriod,
     MembershipSettings, MembershipSettingsError, MembershipValues, NodeUnavailabilityTimeout,
@@ -144,12 +149,38 @@ const CHITCHAT_MESSAGE_HEADER_BYTES: usize = 3;
 const MAX_GOSSIP_MESSAGE_BYTES: usize =
     CHITCHAT_MESSAGE_BUDGET_BYTES + CHITCHAT_MESSAGE_HEADER_BYTES;
 
+/// The most members a cluster may have: how many nodes one gossip digest describes when each of
+/// their names is as long as a name may be and each of their gossip addresses is an IPv6 one, the
+/// largest entry. With more members, a digest would leave live ones out, and their peers would hear
+/// of them in some messages only.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Cluster Interconnect chapter bounds a cluster by how many nodes with the \
+                  longest name and an IPv6 gossip address one gossip digest describes"
+    )
+)]
+pub const LARGEST_MEMBERSHIP: usize = chitchat::max_digest_entries(MAX_NAME_LEN, true);
+
+/// The most members a cluster may have, which a scenario lowers to reach it with a few nodes.
+pub(crate) fn largest_membership(faults: &crate::ConfiguredFaultInjection) -> usize {
+    faults.lowered_membership().unwrap_or(LARGEST_MEMBERSHIP)
+}
+
+// A Syn carries the cluster identifier, with its length, in the room its digest leaves for the
+// delta of an answer, so the longest identifier takes nothing from the digest.
+const _: () = assert!(
+    size_of::<u16>() + MAX_CLUSTER_ID_BYTES <= chitchat::DELTA_RESERVE_LEN,
+    "a gossip Syn's cluster identifier must fit beside the largest digest"
+);
+
 #[cfg_attr(
     nervix_lint,
     nervix::value(cluster_access, reason = "gossip membership and cluster observations")
 )]
 pub struct ClusterHandle {
-    local_incarnation: nervix_models::ClusterNodeIncarnation,
+    local_run: ClusterNodeIdentity,
     chitchat: StdArc<nervix_primitives::unmodeled::sync::Mutex<Chitchat>>,
     /// The membership task owns the other reference and replaces this snapshot whenever the
     /// Chitchat live-node state watcher changes.
@@ -161,6 +192,8 @@ pub struct ClusterHandle {
     chitchat_server: Mutex<Option<ChitchatHandle>>,
     events: ClusterEvents,
     peer_health_state: watch::Sender<PeerHealthStateSnapshot>,
+    /// What this node's probes found of every member's recorded run.
+    run_probes: watch::Sender<RunProbes>,
     node_unavailability_timeout: nervix_primitives::publication::ArcSwap<Duration>,
     membership_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -432,6 +465,40 @@ impl PeerHealthProbeResult {
             observed_at,
         }
     }
+
+    /// The result of one probe of `target` that ended at `observed_at`, answered by the run it
+    /// names or failed.
+    pub(crate) fn of_probe(
+        target: PeerHealthProbeTarget,
+        answered: Result<ClusterNodeIdentity, Report<RequestError>>,
+        observed_at: Instant,
+    ) -> Self {
+        let outcome = match answered {
+            Ok(identity) if &identity == target.identity() => {
+                PeerHealthProbeOutcome::Healthy(identity)
+            }
+            Ok(identity) => {
+                debug!(
+                    ?target,
+                    ?identity,
+                    "application health probe returned a different identity"
+                );
+                PeerHealthProbeOutcome::Failure
+            }
+            Err(error) if error.current_context().is_capacity_exhaustion() => {
+                PeerHealthProbeOutcome::CapacityExhausted
+            }
+            Err(error) => {
+                debug!(
+                    ?target,
+                    error = %format_args!("{error:#}"),
+                    "application health probe failed"
+                );
+                PeerHealthProbeOutcome::Failure
+            }
+        };
+        Self::new(target, outcome, observed_at)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,42 +507,13 @@ pub(crate) enum PeerHealthResultDisposition {
     Superseded,
 }
 
-/// The effective state of one current peer-health target at a particular monotonic instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PeerHealthStatus {
-    /// No probe of the current target has completed.
-    Unobserved,
-    /// The latest observation is older than the node-unavailability interval.
-    Stale,
-    /// A recent observation decided nothing, such as a probe refused for local capacity.
-    Inconclusive,
-    /// The latest recent probe reached the peer's application.
-    Healthy,
-    /// Recent probes have failed for less than the node-unavailability interval.
-    Failure,
-    /// Probes have failed continuously for the node-unavailability interval.
-    Unavailable,
-}
-
-impl PeerHealthStatus {
-    /// Whether this status is recent evidence that keeps a peer available while Chitchat has
-    /// stopped listing it live. A healthy, briefly failing, or capacity-refused observation from
-    /// the current interval does; a peer with no observation in that interval, or one that failed
-    /// for the whole interval, falls back to its gossip liveness.
-    const fn bridges_gossip_lapse(self) -> bool {
-        match self {
-            Self::Healthy | Self::Failure | Self::Inconclusive => true,
-            Self::Unobserved | Self::Stale | Self::Unavailable => false,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct PeerHealthSnapshot {
     #[cfg(test)]
     revision: u64,
-    scheduling_revision: u64,
-    statuses: BTreeMap<ClusterNodeName, PeerHealthStatus>,
+    #[cfg(test)]
+    availability_revision: u64,
+    statuses: BTreeMap<ClusterNodeName, ProbeStanding>,
     targets: BTreeMap<ClusterNodeName, PeerHealthProbeTarget>,
     latest_outcomes: BTreeMap<ClusterNodeName, PeerHealthObservationKind>,
     observation_times: BTreeMap<ClusterNodeName, Instant>,
@@ -487,11 +525,12 @@ impl PeerHealthSnapshot {
         self.revision
     }
 
-    pub(crate) const fn scheduling_revision(&self) -> u64 {
-        self.scheduling_revision
+    #[cfg(test)]
+    pub(crate) const fn availability_revision(&self) -> u64 {
+        self.availability_revision
     }
 
-    pub(crate) fn status(&self, node_id: &ClusterNodeName) -> Option<PeerHealthStatus> {
+    pub(crate) fn status(&self, node_id: &ClusterNodeName) -> Option<ProbeStanding> {
         self.statuses.get(node_id).copied()
     }
 
@@ -510,7 +549,7 @@ impl PeerHealthSnapshot {
         self.statuses
             .iter()
             .filter_map(|(node_id, status)| {
-                if *status == PeerHealthStatus::Unavailable {
+                if *status == ProbeStanding::Unavailable {
                     Some(node_id.clone())
                 } else {
                     None
@@ -526,7 +565,7 @@ impl PeerHealthSnapshot {
         let Some(status) = self.status(&node.node_id) else {
             return false;
         };
-        status.bridges_gossip_lapse()
+        status.has_recent_evidence()
             && self
                 .targets
                 .get(&node.node_id)
@@ -561,26 +600,29 @@ pub(crate) enum PeerHealthObservationKind {
     CapacityExhausted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PeerHealthObservation {
-    outcome: PeerHealthObservationKind,
-    observed_at: Instant,
-    failure_since: Option<Instant>,
+impl ProbeFinding for PeerHealthObservationKind {
+    fn evidence(self) -> ProbeEvidence {
+        match self {
+            Self::Healthy => ProbeEvidence::Reached,
+            Self::Failure => ProbeEvidence::Failed,
+            Self::CapacityExhausted => ProbeEvidence::Undecided,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RetainedPeerHealth {
     target: PeerHealthProbeTarget,
-    observation: Option<PeerHealthObservation>,
+    history: ProbeHistory<PeerHealthObservationKind>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct PeerHealthStateSnapshot {
     revision: u64,
-    scheduling_revision: u64,
+    availability_revision: u64,
     next_endpoint_generation: u64,
     peers: BTreeMap<ClusterNodeName, RetainedPeerHealth>,
-    effective_statuses: BTreeMap<ClusterNodeName, PeerHealthStatus>,
+    effective_statuses: BTreeMap<ClusterNodeName, ProbeStanding>,
 }
 
 impl PeerHealthStateSnapshot {
@@ -588,8 +630,8 @@ impl PeerHealthStateSnapshot {
         self.revision
     }
 
-    const fn scheduling_revision(&self) -> u64 {
-        self.scheduling_revision
+    const fn availability_revision(&self) -> u64 {
+        self.availability_revision
     }
 
     fn replace_endpoints(
@@ -625,7 +667,7 @@ impl PeerHealthStateSnapshot {
                         endpoint_generation: self.issue_endpoint_generation(),
                         endpoint: endpoint.endpoint,
                     },
-                    observation: None,
+                    history: ProbeHistory::default(),
                 },
             };
             next.insert(node_id, retained);
@@ -635,20 +677,20 @@ impl PeerHealthStateSnapshot {
         if changed {
             let statuses = self.derive_effective_statuses(now, observation_freshness);
             // Discovery can stop probing a peer after both gossip and health exclude it. Its
-            // retirement changes diagnostics, but the scheduler already planned without it.
-            let eligibility_changed = self.peers.iter().any(|(node, peer)| {
+            // retirement changes diagnostics, but every reader of availability already excluded
+            // it.
+            let availability_changed = self.peers.iter().any(|(node, peer)| {
                 previous.get(node) != Some(peer)
                     || statuses.get(node) != self.effective_statuses.get(node)
             }) || previous.keys().any(|node| {
                 !self.peers.contains_key(node)
                     && (observed_live_nodes.contains(node)
-                        || self.effective_statuses.get(node)
-                            != Some(&PeerHealthStatus::Unavailable))
+                        || self.effective_statuses.get(node) != Some(&ProbeStanding::Unavailable))
             });
             self.effective_statuses = statuses;
             self.advance_revision();
-            if eligibility_changed {
-                self.advance_scheduling_revision();
+            if availability_changed {
+                self.advance_availability_revision();
             }
         } else {
             self.refresh_effective_statuses(now, observation_freshness);
@@ -683,39 +725,19 @@ impl PeerHealthStateSnapshot {
                 PeerHealthObservationKind::CapacityExhausted
             }
         };
-        if let Some(current) = peer.observation.as_ref()
-            && current.observed_at >= result.observed_at
+        if !peer
+            .history
+            .observe(outcome, result.observed_at, observation_freshness)
         {
             return PeerHealthResultDisposition::Superseded;
         }
-        let failure_since = if outcome == PeerHealthObservationKind::Failure {
-            match peer.observation.as_ref() {
-                Some(current)
-                    if current.outcome == PeerHealthObservationKind::Failure
-                        && result
-                            .observed_at
-                            .checked_duration_since(current.observed_at)
-                            .is_some_and(|elapsed| elapsed < observation_freshness) =>
-                {
-                    current.failure_since
-                }
-                Some(_) | None => Some(result.observed_at),
-            }
-        } else {
-            None
-        };
-        peer.observation = Some(PeerHealthObservation {
-            outcome,
-            observed_at: result.observed_at,
-            failure_since,
-        });
         let effective_statuses =
             self.derive_effective_statuses(result.observed_at, observation_freshness);
-        let scheduling_changed = effective_statuses != self.effective_statuses;
+        let availability_changed = effective_statuses != self.effective_statuses;
         self.effective_statuses = effective_statuses;
         self.advance_revision();
-        if scheduling_changed {
-            self.advance_scheduling_revision();
+        if availability_changed {
+            self.advance_availability_revision();
         }
         PeerHealthResultDisposition::Published {
             revision: self.revision,
@@ -731,7 +753,8 @@ impl PeerHealthStateSnapshot {
         PeerHealthSnapshot {
             #[cfg(test)]
             revision: self.revision,
-            scheduling_revision: self.scheduling_revision,
+            #[cfg(test)]
+            availability_revision: self.availability_revision,
             statuses: self.effective_statuses.clone(),
             targets: self
                 .peers
@@ -742,16 +765,16 @@ impl PeerHealthStateSnapshot {
                 .peers
                 .iter()
                 .filter_map(|(node_id, peer)| {
-                    let observation = peer.observation.as_ref()?;
-                    Some((node_id.clone(), observation.outcome))
+                    let outcome = peer.history.latest()?;
+                    Some((node_id.clone(), outcome))
                 })
                 .collect(),
             observation_times: self
                 .peers
                 .iter()
                 .filter_map(|(node_id, peer)| {
-                    let observation = peer.observation.as_ref()?;
-                    Some((node_id.clone(), observation.observed_at))
+                    let observed_at = peer.history.observed_at()?;
+                    Some((node_id.clone(), observed_at))
                 })
                 .collect(),
         }
@@ -768,7 +791,7 @@ impl PeerHealthStateSnapshot {
         }
         self.effective_statuses = next;
         self.advance_revision();
-        self.advance_scheduling_revision();
+        self.advance_availability_revision();
         true
     }
 
@@ -776,13 +799,13 @@ impl PeerHealthStateSnapshot {
         &self,
         now: Instant,
         observation_freshness: Duration,
-    ) -> BTreeMap<ClusterNodeName, PeerHealthStatus> {
+    ) -> BTreeMap<ClusterNodeName, ProbeStanding> {
         self.peers
             .iter()
             .map(|(node_id, peer)| {
                 (
                     node_id.clone(),
-                    peer.effective_status(now, observation_freshness),
+                    peer.history.standing(now, observation_freshness),
                 )
             })
             .collect()
@@ -795,7 +818,7 @@ impl PeerHealthStateSnapshot {
     ) -> Option<Instant> {
         self.peers
             .values()
-            .filter_map(|peer| peer.next_effective_transition(now, observation_freshness))
+            .filter_map(|peer| peer.history.next_transition(now, observation_freshness))
             .min()
     }
 
@@ -814,66 +837,11 @@ impl PeerHealthStateSnapshot {
             .assured("a process cannot publish u64::MAX peer-health revisions during its lifetime");
     }
 
-    fn advance_scheduling_revision(&mut self) {
-        self.scheduling_revision = self.scheduling_revision.checked_add(1).assured(
-            "a process cannot publish u64::MAX peer-health scheduling revisions during its \
+    fn advance_availability_revision(&mut self) {
+        self.availability_revision = self.availability_revision.checked_add(1).assured(
+            "a process cannot publish u64::MAX peer-health availability revisions during its \
              lifetime",
         );
-    }
-}
-
-impl RetainedPeerHealth {
-    fn effective_status(&self, now: Instant, observation_freshness: Duration) -> PeerHealthStatus {
-        let Some(observation) = self.observation.as_ref() else {
-            return PeerHealthStatus::Unobserved;
-        };
-        // An observation completed after `now` was read is recent but not yet evaluable.
-        let Some(age) = now.checked_duration_since(observation.observed_at) else {
-            return PeerHealthStatus::Inconclusive;
-        };
-        if age >= observation_freshness {
-            return PeerHealthStatus::Stale;
-        }
-        match observation.outcome {
-            PeerHealthObservationKind::Healthy => PeerHealthStatus::Healthy,
-            PeerHealthObservationKind::CapacityExhausted => PeerHealthStatus::Inconclusive,
-            PeerHealthObservationKind::Failure => {
-                let Some(failure_since) = observation.failure_since else {
-                    return PeerHealthStatus::Inconclusive;
-                };
-                let Some(failure_age) = now.checked_duration_since(failure_since) else {
-                    return PeerHealthStatus::Inconclusive;
-                };
-                if failure_age >= observation_freshness {
-                    PeerHealthStatus::Unavailable
-                } else {
-                    PeerHealthStatus::Failure
-                }
-            }
-        }
-    }
-
-    fn next_effective_transition(
-        &self,
-        now: Instant,
-        observation_freshness: Duration,
-    ) -> Option<Instant> {
-        let observation = self.observation.as_ref()?;
-        let stale_at = observation.observed_at.checked_add(observation_freshness)?;
-        if stale_at <= now {
-            return None;
-        }
-        if observation.outcome != PeerHealthObservationKind::Failure {
-            return Some(stale_at);
-        }
-        let unavailable_at = observation
-            .failure_since?
-            .checked_add(observation_freshness)?;
-        if unavailable_at > now && unavailable_at < stale_at {
-            Some(unavailable_at)
-        } else {
-            Some(stale_at)
-        }
     }
 }
 
@@ -886,6 +854,7 @@ pub(crate) struct ClusterStateWatcher<'a> {
     live_node_states:
         nervix_primitives::unmodeled::sync::watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
     peer_health_state: PeerHealthStateWatcher<'a>,
+    present_runs: PresentRunsWatcher<'a>,
 }
 
 impl ClusterStateWatcher<'_> {
@@ -895,14 +864,17 @@ impl ClusterStateWatcher<'_> {
         let Self {
             live_node_states,
             peer_health_state,
+            present_runs,
         } = self;
         let peer_health_change = peer_health_state.wait_for_change_or_next_transition();
+        let present_runs_change = present_runs.wait_for_change();
         async move {
             nervix_primitives::select! {
                 changed = live_node_states.changed() => changed.assured(
                     "the cluster handle retains its Chitchat state sender for its lifetime",
                 ),
                 _ = peer_health_change => {}
+                _ = present_runs_change => {}
             }
         }
     }
@@ -1121,11 +1093,9 @@ impl InterconnectGossipTransport {
                 let fault_injection = fault_injection.clone();
                 async move {
                     #[cfg(feature = "testing")]
-                    if fault_injection
-                        .gossip_exchange_is_blocked(context.peer_node_id(), &local_node_id)
-                    {
-                        std::future::pending::<()>().await;
-                    }
+                    fault_injection
+                        .hold_blocked_gossip_exchange(context.peer_node_id(), &local_node_id)
+                        .await;
                     transport.receive(context, request).await
                 }
             })
@@ -1409,7 +1379,7 @@ impl GossipSocket for InterconnectGossipSocket {
             if let ChitchatMessage::Syn { digest, .. } | ChitchatMessage::SynAck { digest, .. } =
                 &mut message
             {
-                self.freeze_startup_voter_digest(digest)?;
+                self.freeze_relayed_voter_digest(digest)?;
             }
             message
         };
@@ -1419,7 +1389,7 @@ impl GossipSocket for InterconnectGossipSocket {
 
 #[cfg(feature = "testing")]
 impl InterconnectGossipSocket {
-    fn freeze_startup_voter_digest<D: chitchat::Serializable + chitchat::Deserializable>(
+    fn freeze_relayed_voter_digest<D: chitchat::Serializable + chitchat::Deserializable>(
         &self,
         digest: &mut D,
     ) -> anyhow::Result<()> {
@@ -1440,7 +1410,7 @@ impl InterconnectGossipSocket {
                     .transport
                     .inner
                     .fault_injection
-                    .freeze_startup_voter_heartbeat(
+                    .freeze_relayed_voter_heartbeat(
                         self.transport.inner.interconnect.node_id(),
                         identity,
                         heartbeat,
@@ -1650,7 +1620,7 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
     });
 
     Ok(ClusterHandle {
-        local_incarnation: nervix_models::ClusterNodeIncarnation::new(generation_id),
+        local_run: ClusterNodeIdentity::new(node_id, ClusterNodeIncarnation::new(generation_id)),
         chitchat: chitchat_state,
         subscription_interest,
         prerequisites,
@@ -1658,6 +1628,7 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
         chitchat_server: Mutex::new(Some(chitchat)),
         events,
         peer_health_state: watch::channel(PeerHealthStateSnapshot::default()).0,
+        run_probes: watch::channel(RunProbes::default()).0,
         node_unavailability_timeout: nervix_primitives::publication::ArcSwap::from_pointee(
             settings.membership.node_unavailability_timeout(),
         ),
@@ -1665,9 +1636,40 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
     })
 }
 
+/// How the task that runs the gossip server ended.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GossipServerEnd {
+    /// Its task returned, as when it is told to stop.
+    #[error("its task returned")]
+    Returned,
+    /// Its task failed, with why.
+    #[error("{0}")]
+    Failed(String),
+}
+
 impl ClusterHandle {
+    /// Waits for the gossip server to end, and returns how it did. The node's shutdown of it ends
+    /// it as well, so the caller decides whether that end was expected.
+    pub(crate) fn gossip_server_end(&self) -> impl Future<Output = GossipServerEnd> + use<> {
+        let termination = self
+            .chitchat_server
+            .lock()
+            .as_ref()
+            .map(ChitchatHandle::termination_watcher);
+        async move {
+            let Some(termination) = termination else {
+                // This handle already stopped its gossip server, so there is none to wait for.
+                return std::future::pending().await;
+            };
+            match termination.await {
+                Ok(()) => GossipServerEnd::Returned,
+                Err(error) => GossipServerEnd::Failed(format!("{error:#}")),
+            }
+        }
+    }
+
     pub fn local_incarnation(&self) -> nervix_models::ClusterNodeIncarnation {
-        self.local_incarnation
+        self.local_run.incarnation()
     }
 
     pub async fn shutdown(&self) -> io::Result<()> {
@@ -1734,6 +1736,7 @@ impl ClusterHandle {
         ClusterStateWatcher {
             live_node_states: self.subscribe_live_node_states().await,
             peer_health_state: self.subscribe_peer_health_state(),
+            present_runs: self.subscribe_present_runs(),
         }
     }
 
@@ -1814,16 +1817,19 @@ impl ClusterHandle {
         live_nodes.remove(node)
     }
 
-    /// Current topology with established targets retained until application health fails.
+    /// Current topology with established targets retained until application health fails, and with
+    /// every member whose recorded run answers this node's probes.
     ///
     /// Membership reconciliation consumes [`Self::gossip_state`] directly. Runtime coordination
-    /// and scheduling use this availability view so a gossip lapse or unknown observation cannot
-    /// remove a previously established peer before its application-health interval expires.
+    /// uses this availability view so a gossip lapse or unknown observation cannot remove a
+    /// previously established peer before its application-health interval expires, and a member
+    /// gossip never introduced still takes part. Placement reads neither.
     pub(crate) async fn availability_state(&self) -> GossipState {
         let mut state = self.gossip_state().await;
         let known_nodes = self.known_nodes().await;
         self.peer_health_snapshot()
             .retain_known_nodes(&mut state, &known_nodes);
+        run_probes::list_present_runs(&mut state, self.present_runs(), &known_nodes);
         state
     }
 
@@ -2040,10 +2046,6 @@ impl ClusterHandle {
         effective.assured("the peer-health watch update closure always publishes its snapshot")
     }
 
-    pub(crate) fn peer_health_scheduling_revision_is_current(&self, expected: u64) -> bool {
-        self.peer_health_snapshot().scheduling_revision() == expected
-    }
-
     fn peer_health_status_lines(&self) -> Vec<String> {
         let effective = self.peer_health_snapshot();
         let now = Instant::now();
@@ -2056,13 +2058,13 @@ impl ClusterHandle {
             .iter()
             .map(|(node_id, peer)| {
                 let status = match effective.status(node_id) {
-                    Some(PeerHealthStatus::Healthy) => "connected",
-                    Some(PeerHealthStatus::Failure) => "probe-failed",
-                    Some(PeerHealthStatus::Unavailable) => "unavailable",
+                    Some(ProbeStanding::Healthy) => "connected",
+                    Some(ProbeStanding::Failure) => "probe-failed",
+                    Some(ProbeStanding::Unavailable) => "unavailable",
                     Some(
-                        PeerHealthStatus::Unobserved
-                        | PeerHealthStatus::Stale
-                        | PeerHealthStatus::Inconclusive,
+                        ProbeStanding::Unobserved
+                        | ProbeStanding::Stale
+                        | ProbeStanding::Inconclusive,
                     )
                     | None => "unknown",
                 };

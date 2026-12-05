@@ -8,8 +8,9 @@
 //!   archive, and each opening step from the section's length and the representation it decodes
 //!   into. Also the plan a page that carries a container sets aside by, the two places the encoding
 //!   steps draw their memory from (the node's pools, or memory taken one step ahead), and what
-//!   opening a relay container of a given layout takes, which a reader admits before it receives
-//!   the container.
+//!   opening a container takes: a relay container of a given layout, which a reader admits before
+//!   it receives the container, or a container held in memory, which its opener admits before it
+//!   opens the container.
 //! - **Depends on.** The sealed container's frames, header and sections, the representation of
 //!   branch keys and their remote form, the Arrow body codec's encoding and decoding charges and
 //!   the executor's memory classes.
@@ -37,9 +38,9 @@ use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteR
 
 use super::{
     BranchKey, CONTAINER_FRAME_BYTES, DecodedIdentity, MaterializedGenerationRecord,
-    MaterializedRecordLayout,
-    MaterializedSnapshotError, RestoredMaterializedRecord, RestoredRows, SECTION_FRAME_BYTES,
-    SealedRecordIdentities, SealedRecordIdentity, SealedSnapshotHeader,
+    MaterializedRecordLayout, MaterializedSnapshotError, RestoredMaterializedRecord, RestoredRows,
+    SECTION_FRAME_BYTES, SealedRecordIdentities, SealedRecordIdentity, SealedSnapshotHeader,
+    SliceCursor,
 };
 use crate::{
     runtime_schema::{
@@ -134,7 +135,8 @@ impl IdentityExpansion {
                 field,
             )?)
             .max(per_archived_byte(
-                size_of::<RemoteRuntimeElementValue>().checked_add(datetime.max(INLINE_TEXT_BYTES))?,
+                size_of::<RemoteRuntimeElementValue>()
+                    .checked_add(datetime.max(INLINE_TEXT_BYTES))?,
                 element,
             )?)
             .max(per_archived_byte(
@@ -159,7 +161,7 @@ impl IdentityExpansion {
         )?);
         let parts = BranchKey::decoded_parts()?;
         // Every branched key has at least one field, so its own part is counted with its first
-        // field's archive; an unbranched identity keeps nothing.
+        // field's archive; an unparametrized identity keeps nothing.
         let key = per_archived_byte(
             usize::try_from(parts.key.checked_add(parts.field)?).ok()?,
             identity.checked_add(field)?,
@@ -295,7 +297,10 @@ impl IdentityTally {
         let key = BranchKey::remote_footprint(branch).ok_or_else(too_large)?;
         self.records = self.records.checked_add(1).ok_or_else(too_large)?;
         self.heap = self.heap.checked_add(key.heap).ok_or_else(too_large)?;
-        self.archived = self.archived.checked_add(key.archived).ok_or_else(too_large)?;
+        self.archived = self
+            .archived
+            .checked_add(key.archived)
+            .ok_or_else(too_large)?;
         self.nested = self.nested.max(key.resolvers);
         Ok(())
     }
@@ -373,7 +378,10 @@ pub(super) fn column_encoding(
 
 /// The column section a group of `layout`'s rows encodes to, at most, for a schema whose empty
 /// section takes `framing` bytes.
-fn section_bound(layout: &RowsLayout, framing: u64) -> Result<u64, Report<MaterializedSnapshotError>> {
+fn section_bound(
+    layout: &RowsLayout,
+    framing: u64,
+) -> Result<u64, Report<MaterializedSnapshotError>> {
     let too_large = || Report::new(MaterializedSnapshotError::Admission);
     framing
         .checked_add(ARROW_BUFFER_ALIGNMENT)
@@ -432,9 +440,7 @@ impl MaterializedRecordLayout {
             )
             .ok_or_else(too_large)?;
         let per_group = size_of::<Reservation>()
-            .checked_add(
-                shared_allocation_bytes::<RuntimeRecordBatch>().ok_or_else(too_large)?,
-            )
+            .checked_add(shared_allocation_bytes::<RuntimeRecordBatch>().ok_or_else(too_large)?)
             .ok_or_else(too_large)?;
         let group_bytes = group_count.checked_mul(per_group).ok_or_else(too_large)?;
         let mut metadata_bytes: u64 = views
@@ -442,8 +448,7 @@ impl MaterializedRecordLayout {
             .ok_or_else(too_large)?
             .arch_into();
         if let RestoredRows::Relay = rows {
-            let unique =
-                hash_set_bytes::<Option<BranchKey>>(record_count).ok_or_else(too_large)?;
+            let unique = hash_set_bytes::<Option<BranchKey>>(record_count).ok_or_else(too_large)?;
             metadata_bytes = metadata_bytes.checked_add(unique).ok_or_else(too_large)?;
         }
         if rows.exceeds_ceiling(metadata_bytes, relay_budget) {
@@ -499,10 +504,10 @@ pub(super) fn column_decoding(
         .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
 }
 
-/// What opening a relay container takes, by the opener's own charge rules, which a reader admits
-/// before it receives the container.
+/// What opening a sealed container takes, by the opener's own charge rules, which its opener admits
+/// before any of it is spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) struct RelayOpening {
+pub(in crate::runtime) struct ContainerOpening {
     /// The scratch the container's decoders draw from, one section at a time, giving it back after
     /// each: the most the header's or any one section's decoding takes.
     pub(in crate::runtime) scratch: u64,
@@ -512,15 +517,133 @@ pub(in crate::runtime) struct RelayOpening {
     pub(in crate::runtime) metadata: u64,
 }
 
-impl RelayOpening {
-    /// All of it, which the reader admits as one charge.
-    pub(in crate::runtime) fn need(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
-        let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
-        self.scratch
-            .checked_add(self.sections)
-            .ok_or_else(too_large)?
+impl ContainerOpening {
+    /// What opening `container`, a container of `rows` of `schema`'s records held whole in memory,
+    /// takes on `executor`, read in place from its header and the lengths its frames declare,
+    /// without decoding a section. A container whose frames end early, name another section, leave
+    /// bytes over or pass a bound is refused here, as opening it would refuse it.
+    pub(in crate::runtime) fn of_container(
+        executor: &Executor,
+        schema: &ArrowSchema,
+        container: &[u8],
+        rows: RestoredRows,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let mut cursor = SliceCursor::new(container);
+        let header = cursor.take_header(executor.limits().snapshot_header_bytes.as_u64())?;
+        let mut count = OpeningCount::new(executor, schema, header.records, header.groups, rows)?;
+        for _ in 0..header.groups {
+            count.add(cursor.take_group()?)?;
+        }
+        cursor.finish()?;
+        Ok(count.finish())
+    }
+
+    /// What the opened rows keep: the share every step of the opening draws the charges it keeps
+    /// from.
+    pub(in crate::runtime) fn kept(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
+        self.sections
             .checked_add(self.metadata)
-            .ok_or_else(too_large)
+            .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
+    }
+
+    /// All of it, which a reader admits as one charge.
+    pub(in crate::runtime) fn need(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
+        self.kept()?
+            .checked_add(self.scratch)
+            .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
+    }
+}
+
+/// What opening a container takes, added up one group at a time by the opener's own charge rules,
+/// so that a declared layout and a container held in memory count alike.
+struct OpeningCount<'a> {
+    schema: &'a ArrowSchema,
+    rows: RestoredRows,
+    identity_limit: u64,
+    section_limit: u64,
+    relay_budget: u64,
+    /// The opened rows' views and uniqueness table.
+    metadata: u64,
+    /// `metadata` with what the identity sections added so far keep beside it.
+    kept_metadata: u64,
+    /// The most the header's or any one section added so far takes as scratch.
+    scratch: u64,
+    /// What the opened rows keep of the sections added so far.
+    sections: u64,
+}
+
+impl<'a> OpeningCount<'a> {
+    /// The count of a container of `rows` of `schema`'s records that declares `records` records in
+    /// `groups` groups, none of which it added yet.
+    fn new(
+        executor: &Executor,
+        schema: &'a ArrowSchema,
+        records: u64,
+        groups: u32,
+        rows: RestoredRows,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let limits = executor.limits();
+        let relay_budget = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let layout = MaterializedRecordLayout::of(records, groups, rows, relay_budget)?;
+        let metadata = layout.metadata_bytes.max(1);
+        Ok(Self {
+            schema,
+            rows,
+            identity_limit: limits.snapshot_record_bytes.as_u64(),
+            section_limit: limits.snapshot_section_bytes.as_u64(),
+            relay_budget,
+            metadata,
+            kept_metadata: metadata,
+            scratch: header_bytes(),
+            sections: 0,
+        })
+    }
+
+    /// Adds one group. A section past its bound, or row views past the ceiling of the container's
+    /// rows, are refused as opening the container would refuse them.
+    fn add(&mut self, group: SealedGroupLayout) -> Result<(), Report<MaterializedSnapshotError>> {
+        let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
+        if group.identities > self.identity_limit {
+            return Err(Report::new(MaterializedSnapshotError::RecordTooLarge {
+                size: group.identities,
+                limit: self.identity_limit,
+            }));
+        }
+        if group.columns > self.section_limit {
+            return Err(Report::new(MaterializedSnapshotError::SectionTooLarge {
+                size: group.columns,
+                limit: self.section_limit,
+            }));
+        }
+        let opening = GroupOpening::of(self.schema, group.identities, group.columns)?;
+        self.kept_metadata = self
+            .kept_metadata
+            .checked_add(identity_kept_bound(group.identities)?)
+            .ok_or_else(too_large)?;
+        if self
+            .rows
+            .exceeds_ceiling(self.kept_metadata, self.relay_budget)
+        {
+            return Err(too_large());
+        }
+        self.scratch = self
+            .scratch
+            .max(opening.identity_scratch)
+            .max(opening.column_scratch);
+        self.sections = self
+            .sections
+            .checked_add(opening.kept)
+            .ok_or_else(too_large)?;
+        Ok(())
+    }
+
+    /// What opening the counted container takes.
+    fn finish(self) -> ContainerOpening {
+        ContainerOpening {
+            scratch: self.scratch,
+            sections: self.sections,
+            metadata: self.metadata,
+        }
     }
 }
 
@@ -536,42 +659,15 @@ impl SealedContainerLayout {
         &self,
         executor: &Executor,
         schema: &ArrowSchema,
-    ) -> Result<RelayOpening, Report<MaterializedSnapshotError>> {
-        let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
-        let limits = executor.limits();
-        let identity_limit = limits.snapshot_record_bytes.as_u64();
-        let section_limit = limits.snapshot_section_bytes.as_u64();
-        let relay_budget = executor.memory(MemoryClass::Relay).capacity_bytes;
-        let groups = u32::try_from(self.groups.len()).map_err(|_| too_large())?;
-        let layout =
-            MaterializedRecordLayout::of(self.records, groups, RestoredRows::Relay, relay_budget)?;
-        let metadata = layout.metadata_bytes.max(1);
-        let mut scratch = header_bytes();
-        let mut sections = 0_u64;
+    ) -> Result<ContainerOpening, Report<MaterializedSnapshotError>> {
+        let groups = u32::try_from(self.groups.len())
+            .map_err(|_| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
+        let mut count =
+            OpeningCount::new(executor, schema, self.records, groups, RestoredRows::Relay)?;
         for group in &self.groups {
-            if group.identities > identity_limit {
-                return Err(Report::new(MaterializedSnapshotError::RecordTooLarge {
-                    size: group.identities,
-                    limit: identity_limit,
-                }));
-            }
-            if group.columns > section_limit {
-                return Err(Report::new(MaterializedSnapshotError::SectionTooLarge {
-                    size: group.columns,
-                    limit: section_limit,
-                }));
-            }
-            let opening = GroupOpening::of(schema, group.identities, group.columns)?;
-            scratch = scratch
-                .max(opening.identity_scratch)
-                .max(opening.column_scratch);
-            sections = sections.checked_add(opening.kept).ok_or_else(too_large)?;
+            count.add(*group)?;
         }
-        Ok(RelayOpening {
-            scratch,
-            sections,
-            metadata,
-        })
+        Ok(count.finish())
     }
 }
 
@@ -603,7 +699,8 @@ impl GroupFill {
         identity_limit: u64,
         section_limit: u64,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let columns = RowsLayout::new(schema).change_context(MaterializedSnapshotError::Admission)?;
+        let columns =
+            RowsLayout::new(schema).change_context(MaterializedSnapshotError::Admission)?;
         Ok(Self {
             identity_limit,
             section_limit,
@@ -972,7 +1069,9 @@ impl ResidentEncodingPlan {
                 .projected
                 .checked_add(layout.gather)
                 .ok_or_else(too_large)?,
-            writer: grown_vector_peak(written).ok_or_else(too_large)?.arch_into(),
+            writer: grown_vector_peak(written)
+                .ok_or_else(too_large)?
+                .arch_into(),
             encoded,
         };
         let steps = GroupSteps::of(0, &identities, &columns, section_limit)?;

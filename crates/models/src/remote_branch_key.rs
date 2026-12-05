@@ -1,7 +1,7 @@
 //! Concrete key fields and external partition provenance at storage and transport boundaries.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The one current representation of unbranched, direct and inherited key scopes.
+//! - **Owns.** The one current representation of unparametrized, direct and inherited key scopes.
 //! - **Depends on.** Remote field values and external partition coordinates.
 //! - **Must not know.** Routing, state ownership, codecs or runtime branch actors.
 
@@ -20,7 +20,7 @@ pub type InheritedRemoteBranchKey = InheritedBranchKeyFields<RemoteRuntimeField>
 /// original external coordinate so regrouping can compute ownership without hashing key fields.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum BranchKeyFields<T> {
-    Unbranched,
+    Unparametrized,
     Direct(Box<[T]>),
     Inherited(Box<InheritedBranchKeyFields<T>>),
 }
@@ -44,20 +44,20 @@ pub struct InheritedBranchKeyFields<T> {
 }
 
 impl<T> BranchKeyFields<T> {
-    pub fn branched(fields: Box<[T]>, origin: Option<InheritedPartitionOrigin>) -> Self {
+    pub fn parametrized(fields: Box<[T]>, origin: Option<InheritedPartitionOrigin>) -> Self {
         match origin {
             Some(origin) => Self::Inherited(Box::new(InheritedBranchKeyFields { fields, origin })),
             None => Self::Direct(fields),
         }
     }
 
-    pub fn is_branched(&self) -> bool {
-        !matches!(self, Self::Unbranched)
+    pub fn is_parametrized(&self) -> bool {
+        !matches!(self, Self::Unparametrized)
     }
 
     pub fn map_fields<U>(self, mut map: impl FnMut(T) -> U) -> BranchKeyFields<U> {
         match self {
-            Self::Unbranched => BranchKeyFields::Unbranched,
+            Self::Unparametrized => BranchKeyFields::Unparametrized,
             Self::Direct(fields) => BranchKeyFields::Direct(fields.into_iter().map(map).collect()),
             Self::Inherited(key) => {
                 BranchKeyFields::Inherited(Box::new(InheritedBranchKeyFields {
@@ -70,7 +70,7 @@ impl<T> BranchKeyFields<T> {
 
     pub fn fields(&self) -> Option<&[T]> {
         match self {
-            Self::Unbranched => None,
+            Self::Unparametrized => None,
             Self::Direct(fields) => Some(fields),
             Self::Inherited(key) => Some(&key.fields),
         }
@@ -78,7 +78,7 @@ impl<T> BranchKeyFields<T> {
 
     pub fn fields_mut(&mut self) -> Option<&mut [T]> {
         match self {
-            Self::Unbranched => None,
+            Self::Unparametrized => None,
             Self::Direct(fields) => Some(fields),
             Self::Inherited(key) => Some(&mut key.fields),
         }
@@ -100,7 +100,7 @@ impl<T> BranchKeyFields<T> {
 
     pub fn into_parts(self) -> Option<(Box<[T]>, Option<InheritedPartitionOrigin>)> {
         match self {
-            Self::Unbranched => None,
+            Self::Unparametrized => None,
             Self::Direct(fields) => Some((fields, None)),
             Self::Inherited(key) => Some((key.fields, Some(key.origin))),
         }
@@ -110,7 +110,7 @@ impl<T> BranchKeyFields<T> {
 impl<T: Serialize> Serialize for BranchKeyFields<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Unbranched => serializer.serialize_none(),
+            Self::Unparametrized => serializer.serialize_none(),
             Self::Direct(fields) => fields.serialize(serializer),
             Self::Inherited(key) => key.serialize(serializer),
         }
@@ -126,10 +126,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for BranchKeyFields<T> {
                 f.write_str("null, concrete key fields, or fields with an external partition")
             }
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(BranchKeyFields::Unbranched)
+                Ok(BranchKeyFields::Unparametrized)
             }
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(BranchKeyFields::Unbranched)
+                Ok(BranchKeyFields::Unparametrized)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, access: A) -> Result<Self::Value, A::Error> {
                 Vec::<T>::deserialize(de::value::SeqAccessDeserializer::new(access))

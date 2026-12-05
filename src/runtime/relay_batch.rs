@@ -13,7 +13,10 @@ use meticulous::OptionExt as _;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
 
-use super::{AcknowledgementKeepalive, BranchKey, RecordMetadataColumns};
+use super::{
+    AcknowledgementKeepalive, BranchKey, RecordMetadataColumns,
+    relay_held_messages::RelayMessageHold,
+};
 use crate::{
     metrics::DeliveryObservation,
     runtime_ack::AckSet,
@@ -34,6 +37,9 @@ pub(crate) struct RelayRecordBatch {
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) metadata: RecordMetadataColumns,
     pub(super) acks: Vec<AckSet>,
+    /// Lives across the owner buffer, dispatch and runtime consumer queues. The consumer drops
+    /// its share of this hold when it takes the batch.
+    pub(super) relay_hold: Option<Arc<RelayMessageHold>>,
 }
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -173,6 +179,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata: self.metadata.slice(offset, length),
             acks: self.acks[offset..end].to_vec(),
+            relay_hold: None,
         })
     }
     /// The Arrow rows the batch carries.
@@ -180,7 +187,7 @@ impl RelayRecordBatch {
         self.batch.batch()
     }
 
-    /// The concrete branch of every row, in row order.
+    /// The branch of every row, in row order.
     pub(crate) fn branch_keys(&self) -> &[Option<BranchKey>] {
         &self.keys
     }
@@ -203,6 +210,49 @@ impl RelayRecordBatch {
         )
     }
 
+    /// Takes `rows` out of the batch as messages, each with its row's acknowledgements, which leave
+    /// the batch: the rows stay in it with none. Every row is addressed before any acknowledgement
+    /// leaves, so a row that cannot be addressed leaves the batch whole.
+    pub(super) fn take_messages(
+        &mut self,
+        rows: &[usize],
+    ) -> error_stack::Result<Vec<RelayMessage>, RelayRecordBatchError> {
+        let row_count = self.batch.batch().num_rows();
+        if self.metadata.len() != row_count
+            || self.keys.len() != row_count
+            || self.acks.len() != row_count
+        {
+            return Err(Report::new(RelayRecordBatchError::SidecarCount {
+                arrow_rows: row_count,
+                metadata_rows: self.metadata.len(),
+                branch_keys: self.keys.len(),
+                ack_sets: self.acks.len(),
+            }));
+        }
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            records.push(self.runtime_row(*row)?);
+        }
+        let mut messages = Vec::with_capacity(rows.len());
+        for (row, record) in rows.iter().zip(records) {
+            let key = self
+                .keys
+                .get(*row)
+                .verified("the row was addressed above, and every sidecar holds one entry per row")
+                .clone();
+            let acks = self
+                .acks
+                .get_mut(*row)
+                .verified("the row was addressed above, and every sidecar holds one entry per row");
+            messages.push(RelayMessage {
+                key,
+                record,
+                acks: std::mem::take(acks),
+            });
+        }
+        Ok(messages)
+    }
+
     pub(super) fn single(
         schema: Arc<CompiledSchema>,
         key: Option<BranchKey>,
@@ -212,9 +262,9 @@ impl RelayRecordBatch {
         Self::from_messages(schema, vec![RelayMessage { key, record, acks }])
     }
 
-    /// One unbranched row of `schema` without acknowledgements, for tests outside the runtime.
+    /// One unparametrized row of `schema` without acknowledgements, for tests outside the runtime.
     #[cfg(test)]
-    pub(crate) fn unbranched_for_test(schema: Arc<CompiledSchema>, record: RuntimeRow) -> Self {
+    pub(crate) fn unparametrized_for_test(schema: Arc<CompiledSchema>, record: RuntimeRow) -> Self {
         meticulous::ResultExt::assured(
             Self::single(schema, None, record, AckSet::empty()),
             "a test row is built for the schema it is batched under",
@@ -252,6 +302,7 @@ impl RelayRecordBatch {
             batch,
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -293,6 +344,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -324,6 +376,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -370,6 +423,7 @@ impl RelayRecordBatch {
             batch,
             metadata,
             acks,
+            ..
         } = self;
         let batch = match batch.take(rows) {
             Ok(batch) => batch,
@@ -407,6 +461,7 @@ impl RelayRecordBatch {
             batch: Arc::new(batch),
             metadata,
             acks: select(acks, rows),
+            relay_hold: None,
         })
     }
 
@@ -496,6 +551,7 @@ impl RelayRecordBatch {
             batch: Arc::new(reordered_batch),
             metadata,
             acks: reorder_owned_values(acks, row_order),
+            relay_hold: None,
         })
     }
 
@@ -625,6 +681,7 @@ impl RelayRecordBatch {
             batch: Arc::new(concatenated),
             metadata,
             acks,
+            relay_hold: None,
         })
     }
 
@@ -635,6 +692,7 @@ impl RelayRecordBatch {
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
             acks: vec![AckSet::empty(); self.acks.len()],
+            relay_hold: None,
         }
     }
 
@@ -645,6 +703,7 @@ impl RelayRecordBatch {
             batch: self.batch.clone(),
             metadata: self.metadata.clone(),
             acks: self.acks.iter().map(AckSet::attached).collect::<Vec<_>>(),
+            relay_hold: None,
         }
     }
 
@@ -659,7 +718,13 @@ impl RelayRecordBatch {
                 .iter()
                 .map(|acks| acks.attached_for_receivers(receivers))
                 .collect::<Vec<_>>(),
+            relay_hold: self.relay_hold.clone(),
         }
+    }
+
+    pub(super) fn leave_relay(mut self) -> Self {
+        self.relay_hold = None;
+        self
     }
 
     pub(super) fn into_attached_fanout(self, output_count: usize) -> Vec<Self> {
@@ -808,6 +873,7 @@ pub(super) fn build_stream_record_batch_preserving_acks(
         batch,
         metadata: RecordMetadataColumns::from_rows(metadata),
         acks,
+        relay_hold: None,
     })
 }
 
@@ -1160,6 +1226,70 @@ mod tests {
                 next: 0,
             }
         ));
+    }
+
+    /// Taking rows out as messages moves only those rows' acknowledgements, and a batch with a row
+    /// it cannot address, or with misaligned sidecars, keeps every acknowledgement it holds.
+    #[test]
+    fn taking_messages_moves_only_their_acknowledgements_and_leaves_a_refused_batch_whole() {
+        let schema = test_schema();
+        let mut batch = test_batch(&schema, &[10, 20, 30]);
+        let mut completions = Vec::new();
+        for acks in &mut batch.acks {
+            let (root, completion) = AckSet::root();
+            *acks = root;
+            completions.push(completion);
+        }
+
+        let messages = batch
+            .take_messages(&[1])
+            .expect("a row of the batch is taken out");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].record.row_index(), 1);
+        assert!(!messages[0].acks.is_empty());
+        assert!(!batch.acks[0].is_empty());
+        assert!(
+            batch.acks[1].is_empty(),
+            "the taken row leaves its acknowledgements with its message"
+        );
+        assert!(!batch.acks[2].is_empty());
+
+        let unaddressed = batch
+            .take_messages(&[0, 3])
+            .expect_err("a row outside the batch cannot be addressed");
+        assert!(matches!(
+            unaddressed.current_context(),
+            RelayRecordBatchError::MetadataRowOutOfBounds {
+                row: 3,
+                metadata_rows: 3,
+            }
+        ));
+        assert!(
+            !batch.acks[0].is_empty(),
+            "a batch with a row it cannot address keeps every acknowledgement"
+        );
+        assert!(!batch.acks[2].is_empty());
+
+        batch.keys.pop();
+        let misaligned = batch
+            .take_messages(&[0])
+            .expect_err("misaligned sidecars are refused before any row is taken");
+        assert!(matches!(
+            misaligned.current_context(),
+            RelayRecordBatchError::SidecarCount {
+                arrow_rows: 3,
+                metadata_rows: 3,
+                branch_keys: 2,
+                ack_sets: 3,
+            }
+        ));
+        assert!(!batch.acks[0].is_empty());
+
+        for acks in &batch.acks {
+            acks.ack_success();
+        }
+        messages[0].acks.ack_success();
+        drop(completions);
     }
 
     #[test]

@@ -23,7 +23,7 @@ async fn filter_evaluation_uses_the_typed_operation_when_the_error_site_is_unmap
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
     )
@@ -83,7 +83,7 @@ async fn filter_predicate_evaluation_error_becomes_a_planned_message_error() {
             settings: nervix_vm::VmSettings::default(),
             available_materialized_streams: &HashMap::default(),
             available_lookups: &HashMap::default(),
-            current_branching: &ResolvedBranching::unbranched(),
+            current_parametrization: &ResolvedParametrization::unparametrized(),
             udfs: None,
         },
         RuntimeFilterScope::Source {

@@ -6,15 +6,14 @@ Feature: Typed error qualification through public streams
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA function_input (value STRING);
       CREATE SCHEMA function_output (result STRING);
-      CREATE RELAY function_inputs SCHEMA function_input UNBRANCHED;
-      CREATE RELAY function_outputs SCHEMA function_output UNBRANCHED;
+      CREATE RELAY function_inputs SCHEMA function_input UNPARAMETRIZED;
+      CREATE RELAY function_outputs SCHEMA function_output UNPARAMETRIZED;
       CREATE JUNCTION transform
         FROM function_inputs
-        UNBRANCHED
+        UNPARAMETRIZED
         TO function_outputs
           SET result = missing_transform(input.value)
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -108,16 +107,16 @@ Feature: Typed error qualification through public streams
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
       CREATE PARAMETRIZER by_other_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY calculations SCHEMA calculation BRANCHED BY by_tenant;
-      CREATE RELAY calculation_results SCHEMA calculation BRANCHED BY by_tenant;
-      CREATE RELAY calculation_errors SCHEMA calculation_error BRANCHED BY by_other_tenant;
+      CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_results SCHEMA calculation PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_other_tenant;
       CREATE JUNCTION calculate
         FROM calculations
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO calculation_results
           INHERIT ALL
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
           SET source_id = input.id;
       """
 
@@ -132,15 +131,14 @@ Feature: Typed error qualification through public streams
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_event (id STRING);
-      CREATE RELAY orders SCHEMA order_event UNBRANCHED;
-      CREATE RELAY accepted_orders SCHEMA order_event UNBRANCHED;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE RELAY accepted_orders SCHEMA order_event UNPARAMETRIZED;
       CREATE JUNCTION route_orders
         FROM orders
-        UNBRANCHED
+        UNPARAMETRIZED
         TO accepted_orders
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'route_orders' in domain '{{domain}}' is invalid: input relay `accepted_orders` is not configured"
       """
@@ -163,11 +161,10 @@ Feature: Typed error qualification through public streams
       CREATE JUNCTION route_orders
         FROM orders
         ATTACHED
-        UNBRANCHED
+        UNPARAMETRIZED
         TO accepted_orders
           INHERIT ALL
-          FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG;
+          FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -184,7 +181,7 @@ Feature: Typed error qualification through public streams
     And the leader node is configured with these Plexus commands
       """
       CREATE SCHEMA secret_event (id STRING, secret STRING SENSITIVE);
-      CREATE RELAY secret_events SCHEMA secret_event UNBRANCHED;
+      CREATE RELAY secret_events SCHEMA secret_event UNPARAMETRIZED;
       CREATE POSTGRES CLIENT database
         POOL SIZE MIN 1 MAX 4
         CONFIG { 'addr' = 'postgres://127.0.0.1:5432/events?sslmode=disable' };
@@ -195,7 +192,6 @@ Feature: Typed error qualification through public streams
         TO database TABLE 'existing_events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "id" = input.id, "secret" = input.secret } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
@@ -204,7 +200,6 @@ Feature: Typed error qualification through public streams
         TO database TABLE 'existing_events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "id" = input.id, "secret" = leak_sensitive(input.secret) } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       """
 
@@ -213,7 +208,7 @@ Feature: Typed error qualification through public streams
       | 1            |
       | 3            |
 
-  Scenario Outline: Processor message errors retain their concrete branch and omit sensitive input
+  Scenario Outline: Processor message errors retain their branch and omit sensitive input
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -248,9 +243,9 @@ Feature: Typed error qualification through public streams
         TO SCHEMA calculation;
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE RELAY calculations SCHEMA calculation BRANCHED BY by_tenant;
-      CREATE RELAY calculation_results SCHEMA calculation_result BRANCHED BY by_tenant;
-      CREATE RELAY calculation_errors SCHEMA calculation_error BRANCHED BY by_tenant;
+      CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_results SCHEMA calculation_result PARAMETRIZED BY by_tenant;
+      CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_tenant;
       CREATE VHOST edge typed-errors-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT calculation_ingress ON edge PATH '/calculations';
       CREATE HTTP ENDPOINT INGESTOR calculation_ingestor
@@ -258,17 +253,16 @@ Feature: Typed error qualification through public streams
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING calculation_codec
         TO calculations
           INHERIT ALL
-          BRANCHED BY by_tenant SET tenant = message.tenant
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR LOG
         ON GENERAL ERROR LOG;
       CREATE JUNCTION calculate
         FROM calculations
-        BRANCHED BY by_tenant
+        PARAMETRIZED BY by_tenant
         TO calculation_results
           SET id = input.id, result = input.numerator / input.denominator
           FLUSH IMMEDIATE
-          ON MESSAGE ERROR SEND TO calculation_errors
+          ON ANY ERROR SEND TO calculation_errors
           SET source_id = input.id,
               error_code = error.class,
               operation = error.operation,

@@ -21,7 +21,9 @@ impl StateInspection {
                 entity.node.identifier,
                 entity.domain
             ),
-            StateInspectionEntity::ClusterLicense => String::new(),
+            StateInspectionEntity::ClusterLicense | StateInspectionEntity::ClusterOperations => {
+                String::new()
+            }
         };
         let page = match &self.result {
             StateInspectionResult::Page(page) => page,
@@ -33,6 +35,9 @@ impl StateInspection {
         };
         if self.entity == StateInspectionEntity::ClusterLicense {
             return license_text(page);
+        }
+        if self.entity == StateInspectionEntity::ClusterOperations {
+            return operations_text(page);
         }
         writeln!(
             output,
@@ -163,11 +168,40 @@ fn license_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeE
     Ok(output)
 }
 
+/// One line per waiting operation, then one per entity it waits for, each a `name=value` list of
+/// the row's columns.
+fn operations_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeError>> {
+    let mut output = String::new();
+    for unit in &page.units {
+        for section in &unit.sections {
+            for frame in &section.frames {
+                for row in frame.batch().rows() {
+                    let mut line = section.name.trim_end_matches('s').to_string();
+                    for (index, field) in section.schema.fields.iter().enumerate() {
+                        let value = display_cell(row.get(index))?;
+                        write!(line, " {}={value}", field.name)
+                            .assured("writing to a String succeeds");
+                    }
+                    writeln!(output, "{line}").assured("writing to a String succeeds");
+                }
+            }
+        }
+    }
+    if output.is_empty() {
+        output.push_str("no operation waits\n");
+    }
+    Ok(output)
+}
+
+/// The text of one licensing or operations cell. A boolean reads `true` or `false`, and a null cell, a fact that
+/// has no value, such as a decision without a validity bound, reads `none`.
 fn display_cell(cell: Option<CellView<'_>>) -> Result<String, Report<WireDecodeError>> {
     Ok(match cell {
         Some(CellView::String(value)) => value.to_string(),
         Some(CellView::U64(value)) => value.to_string(),
         Some(CellView::Datetime(value)) => value.to_string(),
+        Some(CellView::Bool(value)) => value.to_string(),
+        Some(CellView::Null) => "none".to_string(),
         Some(value) => format!("{value:?}"),
         None => {
             return Err(Report::new(WireDecodeError::InvalidValue {
@@ -201,6 +235,9 @@ impl Serialize for StateInspection {
             }
             StateInspectionEntity::ClusterLicense => {
                 output.serialize_entry("scope", "cluster_license")?
+            }
+            StateInspectionEntity::ClusterOperations => {
+                output.serialize_entry("scope", "cluster_operations")?
             }
         }
         match &self.result {

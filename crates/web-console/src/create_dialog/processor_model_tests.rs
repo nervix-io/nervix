@@ -16,26 +16,29 @@ use std::collections::BTreeMap;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    Assignment, BranchSelection, CorrelationTimeoutAction, CreateCorrelator, CreateGenerator,
-    CreateInferencer, CreateStatement, CreateWasmProcessor, CreateWindowProcessor, Expression,
-    FlushPolicy, InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorMapping, InferencerTensorSchema, Inheritance,
-    MaterializedStateDependency, MaterializedStatePolicy, MessageErrorPolicy, Model, OutputBranch,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName, RequestedResourceVersion,
-    ResourceName, Statement, WindowBound, WindowStateLimit, expression_to_plexus,
+    Assignment, CorrelationTimeoutAction, CreateCorrelator, CreateGenerator, CreateInferencer,
+    CreateStatement, CreateWasmProcessor, CreateWindowProcessor, ErrorArmAction, ErrorArms,
+    Expression, FlushPolicy, InferencerStateBinding, InferencerStateInitial,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
+    InferencerTensorSchema, Inheritance, MaterializedStateDependency, MaterializedStatePolicy,
+    Model, NodeParametrization, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName,
+    RequestedResourceVersion, ResourceName, RouteParametrization, Statement, WindowBound,
+    WindowStateLimit, expression_to_plexus,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
 
 use super::{
     SelectedReference,
+    error_arms_draft::{ErrorActionDraft, ErrorArmDraft, ErrorArmsDraft, ErrorRecordDraft},
     ingestor_route_draft::{
         AssignmentDraft, FlushDraft, IngestRouteDraft, InheritDraft, InheritedFieldDraft,
-        InvocationDraft, MessageErrorDraft, RouteBranchDraft,
+        InvocationDraft, RouteParametrizationDraft,
     },
     processor_binding_draft::ProcessorBindingDraft,
     processor_correlator_draft::TimeoutDraft,
     processor_draft::{
-        NodeBranchDraft, ProcessorDraft, ProcessorFamily, StateDependencyDraft, StatePolicyDraft,
+        NodeParametrizationDraft, ProcessorDraft, ProcessorFamily, StateDependencyDraft,
+        StatePolicyDraft,
     },
     processor_inferencer_draft::{
         DimensionDraft, OrderedDrafts, StateBindingDraft, StateInitialDraft,
@@ -96,12 +99,14 @@ fn input_list(value: &ProcessorInputs) -> InputListDraft {
     }
 }
 
-fn branching(value: Option<&BranchSelection>) -> NodeBranchDraft {
+fn parametrization(value: Option<&NodeParametrization>) -> NodeParametrizationDraft {
     match value {
-        None => NodeBranchDraft::Unselected,
-        Some(BranchSelection::Unbranched) => NodeBranchDraft::Unbranched,
-        Some(BranchSelection::BranchedBy { parametrizer }) => {
-            NodeBranchDraft::Branched(Some(SelectedReference::chosen(parametrizer.clone())))
+        None => NodeParametrizationDraft::Unselected,
+        Some(NodeParametrization::Unparametrized) => NodeParametrizationDraft::Unparametrized,
+        Some(NodeParametrization::ParametrizedBy { parametrizer }) => {
+            NodeParametrizationDraft::Parametrized(Some(SelectedReference::chosen(
+                parametrizer.clone(),
+            )))
         }
     }
 }
@@ -147,14 +152,14 @@ fn inheritance(value: Option<&Inheritance>) -> InheritDraft {
     }
 }
 
-fn route_branch(value: Option<&OutputBranch>) -> RouteBranchDraft {
+fn route_branch(value: Option<&RouteParametrization>) -> RouteParametrizationDraft {
     match value {
-        None => RouteBranchDraft::Unselected,
-        Some(OutputBranch::Unbranched) => RouteBranchDraft::Unbranched,
-        Some(OutputBranch::BranchedBy {
+        None => RouteParametrizationDraft::Unselected,
+        Some(RouteParametrization::Unparametrized) => RouteParametrizationDraft::Unparametrized,
+        Some(RouteParametrization::ParametrizedBy {
             parametrizer,
             assignments: values,
-        }) => RouteBranchDraft::Branched {
+        }) => RouteParametrizationDraft::Parametrized {
             parametrizer: Some(SelectedReference::chosen(parametrizer.clone())),
             assignments: assignments(values),
         },
@@ -175,17 +180,35 @@ fn flush(value: Option<&FlushPolicy>) -> FlushDraft {
     }
 }
 
-fn message_error(value: &MessageErrorPolicy) -> MessageErrorDraft {
-    match value {
-        MessageErrorPolicy::Ignore => MessageErrorDraft::Ignore,
-        MessageErrorPolicy::Log => MessageErrorDraft::Log,
-        MessageErrorPolicy::Dlq {
-            relay,
-            assignments: values,
-        } => MessageErrorDraft::SendTo {
-            relay: Some(SelectedReference::chosen(relay.clone())),
-            assignments: assignments(values),
-        },
+/// The arms a form holds for `value`, each as its controls show it.
+pub(super) fn error_arms(value: &ErrorArms) -> ErrorArmsDraft {
+    let mut arms = Vec::with_capacity(value.len());
+    for arm in value.iter() {
+        let mut actions = Vec::new();
+        for action in arm.actions() {
+            actions.push(match action {
+                ErrorArmAction::SendTo {
+                    relay,
+                    assignments: values,
+                } => ErrorActionDraft::SendTo(ErrorRecordDraft {
+                    relay: Some(SelectedReference::chosen(relay.clone())),
+                    assignments: assignments(values),
+                }),
+                ErrorArmAction::Log => ErrorActionDraft::Log,
+                ErrorArmAction::Drop => ErrorActionDraft::Drop,
+            });
+        }
+        arms.push(ErrorArmDraft {
+            class: Some(arm.class),
+            where_clause: optional_expression(&arm.where_clause),
+            actions,
+            active_action: 0,
+            rethrow: arm.body.rethrows(),
+        });
+    }
+    ErrorArmsDraft {
+        arms,
+        active_arm: 0,
     }
 }
 
@@ -205,9 +228,9 @@ fn route(value: &ProcessorOutput) -> IngestRouteDraft {
         assignments: assignments(&construction.assignments),
         where_clause: optional_expression(&construction.where_clause),
         invocations,
-        branch: route_branch(value.branch.as_ref()),
+        parametrization: route_branch(value.parametrization.as_ref()),
         flush: flush(value.flush_policy.as_ref()),
-        message_error: message_error(&value.message_error_policy),
+        error_arms: error_arms(&value.error_arms),
     }
 }
 
@@ -216,7 +239,7 @@ struct SharedParts<'a> {
     name: String,
     from: &'a ProcessorInputs,
     output_routes: &'a ProcessorOutputs,
-    branched_by: Option<&'a BranchSelection>,
+    parametrized_by: Option<&'a NodeParametrization>,
     mode: nervix_models::AckMode,
     filter_where: &'a Option<Expression>,
     materialized_state: &'a [MaterializedStateDependency],
@@ -234,7 +257,7 @@ fn shared_draft(family: ProcessorFamily, parts: SharedParts<'_>) -> ProcessorDra
     draft.mode = parts.mode;
     draft.from = input_list(parts.from);
     draft.filter = optional_expression(parts.filter_where);
-    draft.branching = branching(parts.branched_by);
+    draft.parametrization = parametrization(parts.parametrized_by);
     draft.state = state(parts.materialized_state);
     draft.routes = parts.output_routes.routes.iter().map(route).collect();
     draft
@@ -275,7 +298,7 @@ fn window_draft(value: &CreateWindowProcessor) -> ProcessorDraft {
             name: value.name.to_string(),
             from: &value.from,
             output_routes: &value.output_routes,
-            branched_by: Some(&value.branched_by),
+            parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
             materialized_state: &value.materialized_state,
@@ -309,7 +332,7 @@ fn correlator_draft(value: &CreateCorrelator) -> ProcessorDraft {
             name: value.name.to_string(),
             from: &value.left,
             output_routes: &value.output_routes,
-            branched_by: Some(&value.branched_by),
+            parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
             materialized_state: &value.materialized_state,
@@ -330,7 +353,7 @@ fn correlator_draft(value: &CreateCorrelator) -> ProcessorDraft {
 fn generator_draft(value: &CreateGenerator) -> ProcessorDraft {
     let mut draft = ProcessorDraft::new(ProcessorFamily::Generator);
     draft.name = value.name.to_string();
-    draft.branching = branching(Some(&value.branched_by));
+    draft.parametrization = parametrization(Some(&value.parametrized_by));
     draft.routes = value.output_routes.routes.iter().map(route).collect();
     let generator = draft
         .generator_mut()
@@ -414,7 +437,7 @@ fn inferencer_draft(value: &CreateInferencer<RequestedResourceVersion>) -> Proce
             name: value.name.to_string(),
             from: &value.from,
             output_routes: &value.output_routes,
-            branched_by: Some(&value.branched_by),
+            parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
             materialized_state: &value.materialized_state,
@@ -438,7 +461,7 @@ fn wasm_draft(value: &CreateWasmProcessor<RequestedResourceVersion>) -> Processo
             name: value.name.to_string(),
             from: &value.from,
             output_routes: &value.output_routes,
-            branched_by: Some(&value.branched_by),
+            parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
             materialized_state: &value.materialized_state,
@@ -464,7 +487,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
-                branched_by: Some(&value.branched_by),
+                parametrized_by: Some(&value.parametrized_by),
                 mode: value.mode,
                 filter_where: &value.filter_where,
                 materialized_state: &value.materialized_state,
@@ -476,7 +499,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
-                branched_by: Some(&value.branched_by),
+                parametrized_by: Some(&value.parametrized_by),
                 mode: value.mode,
                 filter_where: &value.filter_where,
                 materialized_state: &value.materialized_state,
@@ -492,7 +515,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
-                branched_by: Some(&value.branched_by),
+                parametrized_by: Some(&value.parametrized_by),
                 mode: value.mode,
                 filter_where: &value.filter_where,
                 materialized_state: &value.materialized_state,
@@ -513,7 +536,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
-                branched_by: None,
+                parametrized_by: None,
                 mode: value.mode,
                 filter_where: &value.filter_where,
                 materialized_state: &value.materialized_state,

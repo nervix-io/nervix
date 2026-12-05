@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The provider behind the `IngestorHost` a unit's connector is composed, opened,
 //!   resumed and read with: the status the connector publishes beside its loop's, its error
-//!   events, the node's bounded executor, resolver and outward TLS policy, the end of the instance,
+//!   events, the node's bounded executor, resolver and outward TLS policy, the address its listeners bind, the end of the instance,
 //!   its declared event recorders and read-ahead overflow record, and the entity-specific services
 //!   its composer prepared.
 //! - **Depends on.** The connector contract's host services and the node-wide owners the runtime
@@ -17,11 +17,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{any::Any, time::Duration};
+use std::{any::Any, net::SocketAddr, time::Duration};
 
 use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, DomainOffsets, IngestorHost,
-    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, UndeclaredConnectorEvent,
+    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, SessionRetirement,
+    UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
@@ -38,6 +39,8 @@ pub(super) struct IngestorEntityServices {
     /// The signaling protocol the domain compiled for an ingestor that names one, as the shared
     /// value its connector reads.
     pub(super) signaling_protocol: Option<Box<dyn Any + Send + Sync>>,
+    /// The retirement the unit's instance owes its broker session, as the cluster committed it.
+    pub(super) session_retirement: Option<SessionRetirement>,
 }
 
 /// One ingestor unit's connector handle, together with the end of the instance it serves.
@@ -185,10 +188,10 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
     fn record_transient_error(&self, reason: String, retry_after: Duration) {
         self.status().connection.fail_connector(
             reason,
-            Some(RuntimeReconnectStatus {
-                backoff: retry_after,
-                retry_at: Instant::now() + retry_after,
-            }),
+            Some(IngestorRetryStatus::new(
+                retry_after,
+                nervix_models::ConnectorOutcome::Transient,
+            )),
         );
     }
 
@@ -245,10 +248,34 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
         self.entity.domain_offsets.clone()
     }
 
+    fn session_retirement(&self) -> Option<SessionRetirement> {
+        self.entity.session_retirement.clone()
+    }
+
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)> {
         match &self.entity.signaling_protocol {
             Some(protocol) => Some(protocol.as_ref()),
             None => None,
+        }
+    }
+
+    /// The configured address, unless the test harness gave this node's listeners another one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes the address its listener binds once when it opens"
+        )
+    )]
+    fn listener_bind_addr(&self, configured: SocketAddr) -> SocketAddr {
+        let dispatcher = self.runtime.inner.remote_dispatcher.load();
+        match dispatcher.as_deref() {
+            Some(dispatcher) => self
+                .runtime
+                .inner
+                .fault_injection
+                .listener_bind_addr(dispatcher.local_node_id(), configured),
+            None => configured,
         }
     }
 }

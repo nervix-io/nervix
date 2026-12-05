@@ -27,7 +27,7 @@
     )
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
@@ -38,6 +38,7 @@ use nervix_interconnect::{
     RelayGrantRefusal, RequestOutcome, RequestSubquota, StreamResetReason, TransferDirection,
     Transport, TransportSnapshot,
 };
+use nervix_models::{Timestamp, WaitingOperation};
 use nervix_primitives::{
     sync::{
         Arc, CancellationToken,
@@ -240,6 +241,7 @@ const DIRECTION_REASON: &[&str] = &["direction", "reason"];
 const OPERATION: &[&str] = &["operation"];
 const OPERATION_OUTCOME: &[&str] = &["operation", "outcome"];
 const OUTCOME: &[&str] = &["outcome"];
+const SEMAPHORE: &[&str] = &["semaphore"];
 const NO_LABELS: &[&str] = &[];
 
 /// Every series this collector exposes, in the order it produces them.
@@ -434,6 +436,50 @@ const SERIES: &[SeriesSpec] = &[
         labels: CLASS,
     },
     SeriesSpec {
+        name: "nervix_execution_permits",
+        help: "Jobs one CPU semaphore lets run on the blocking pool at once.",
+        kind: SeriesKind::Gauge,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_running",
+        help: "Permits of one CPU semaphore held now, by running jobs or by jobs granted one \
+               their task has not taken yet.",
+        kind: SeriesKind::Gauge,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_waiting",
+        help: "Jobs waiting for a permit of one CPU semaphore whose permits are all held, rather \
+               than being refused.",
+        kind: SeriesKind::Gauge,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_total",
+        help: "Jobs one CPU semaphore has granted a permit.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_jobs_completed_total",
+        help: "Jobs that have given back a permit of one CPU semaphore.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_wait_seconds_total",
+        help: "Time admitted jobs spent waiting for a permit of one CPU semaphore.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
+        name: "nervix_execution_permit_work_seconds_total",
+        help: "Time jobs spent running while they held a permit of one CPU semaphore.",
+        kind: SeriesKind::Counter,
+        labels: SEMAPHORE,
+    },
+    SeriesSpec {
         name: "nervix_node_scheduler_delay_seconds_total",
         help: "Total delay this node's reactor added to work that was already runnable.",
         kind: SeriesKind::Counter,
@@ -506,6 +552,18 @@ const SERIES: &[SeriesSpec] = &[
         labels: NO_LABELS,
     },
     SeriesSpec {
+        name: "nervix_waiting_operations",
+        help: "Requests for an operation that still wait, in this node's applied consensus state.",
+        kind: SeriesKind::Gauge,
+        labels: &["domain", "kind"],
+    },
+    SeriesSpec {
+        name: "nervix_waiting_operations_oldest_seconds",
+        help: "How long the oldest request that still waits has waited, on this node's clock.",
+        kind: SeriesKind::Gauge,
+        labels: &["domain", "kind"],
+    },
+    SeriesSpec {
         name: "nervix_cluster_timing_drift_nodes",
         help: "Live nodes whose timing prerequisites differ from the leader's, or -1 while no \
                leader record is known.",
@@ -537,6 +595,7 @@ impl InterconnectionCollector {
         let log = sources.inner.consensus.raft_log_retention();
         let snapshots = sources.inner.consensus.snapshot_retention();
         let history = sources.inner.consensus.command_execution_history();
+        let waiting = sources.inner.consensus.waiting_operations();
         let scheduler = sources.inner.scheduler.read();
         let drifting_nodes = sources.drifting_nodes();
 
@@ -546,6 +605,8 @@ impl InterconnectionCollector {
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &history);
+        let observed_at = super::current_wall_unix_nanos().map(Timestamp::from_unix_nanos);
+        waiting_operation_families(&mut families, &waiting, observed_at);
         cluster_families(&mut families, drifting_nodes);
         families.finish()
     }
@@ -860,40 +921,12 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
             budget: executor.credentials_memory,
         },
     ];
-    let workers = [
-        WorkerClassSample {
-            class: "control_cpu",
-            workers: executor.control_cpu,
-        },
-        WorkerClassSample {
-            class: "credentials_cpu",
-            workers: executor.credentials_cpu,
-        },
-        WorkerClassSample {
-            class: "data_cpu",
-            workers: executor.data_cpu,
-        },
-        WorkerClassSample {
-            class: "extension_cpu",
-            workers: executor.extension_cpu,
-        },
-        WorkerClassSample {
-            class: "bulk_cpu",
-            workers: executor.bulk_cpu,
-        },
-        WorkerClassSample {
-            class: "consensus_storage",
-            workers: executor.consensus_storage,
-        },
-        WorkerClassSample {
-            class: "filesystem_storage",
-            workers: executor.filesystem_storage,
-        },
-        WorkerClassSample {
-            class: "connector_storage",
-            workers: executor.connector_storage,
-        },
-    ];
+    let workers = executor
+        .worker_classes()
+        .map(|(class, workers)| WorkerClassSample {
+            class: class.as_str(),
+            workers,
+        });
 
     let mut limits = families.open("nervix_execution_operation_limit_bytes");
     for (operation, bytes) in [
@@ -987,6 +1020,57 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
             entry.workers.worked.as_secs_f64(),
         );
     }
+
+    let semaphores = executor.semaphores();
+    let mut permits = families.open("nervix_execution_permits");
+    for (semaphore, state) in &semaphores {
+        permits.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.permits.approx_into(),
+        );
+    }
+    let mut permit_running = families.open("nervix_execution_permit_jobs_running");
+    for (semaphore, state) in &semaphores {
+        permit_running.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.running.approx_into(),
+        );
+    }
+    let mut permit_waiting = families.open("nervix_execution_permit_jobs_waiting");
+    for (semaphore, state) in &semaphores {
+        permit_waiting.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.waiting.approx_into(),
+        );
+    }
+    let mut permit_admitted = families.open("nervix_execution_permit_jobs_total");
+    for (semaphore, state) in &semaphores {
+        permit_admitted.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.admitted.approx_into(),
+        );
+    }
+    let mut permit_completed = families.open("nervix_execution_permit_jobs_completed_total");
+    for (semaphore, state) in &semaphores {
+        permit_completed.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.completed.approx_into(),
+        );
+    }
+    let mut permit_waited = families.open("nervix_execution_permit_wait_seconds_total");
+    for (semaphore, state) in &semaphores {
+        permit_waited.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.waited.as_secs_f64(),
+        );
+    }
+    let mut permit_worked = families.open("nervix_execution_permit_work_seconds_total");
+    for (semaphore, state) in &semaphores {
+        permit_worked.sample(
+            &[("semaphore", semaphore.as_str())],
+            state.worked.as_secs_f64(),
+        );
+    }
 }
 
 fn scheduler_families(families: &mut Families, scheduler: &SchedulerDelaySnapshot) {
@@ -1028,6 +1112,43 @@ fn command_execution_families(families: &mut Families, history: &CommandExecutio
     if let Some(timestamp) = history.retry_fence {
         let nanos: f64 = timestamp.unix_nanos().approx_into();
         fence.sample(&[], nanos / NANOS_PER_SECOND);
+    }
+}
+
+/// How many requests of each kind wait on each domain, and for how long the oldest has waited. A
+/// domain without a waiting request has no series.
+fn waiting_operation_families(
+    families: &mut Families,
+    waiting: &[WaitingOperation],
+    observed_at: Option<Timestamp>,
+) {
+    let mut oldest = BTreeMap::new();
+    for operation in waiting {
+        let entry = oldest
+            .entry((operation.domain.as_str(), operation.kind.as_str()))
+            .or_insert((0_u64, operation.since));
+        entry.0 = entry
+            .0
+            .checked_add(1)
+            .assured("the count never exceeds the listed operations");
+        entry.1 = entry.1.min(operation.since);
+    }
+    let mut counts = families.open("nervix_waiting_operations");
+    for ((domain, kind), (count, _)) in &oldest {
+        counts.sample(
+            &[("domain", domain), ("kind", kind)],
+            (*count).approx_into(),
+        );
+    }
+    let mut ages = families.open("nervix_waiting_operations_oldest_seconds");
+    // A wall clock with no reading gives no age, and the count above still stands.
+    let Some(observed_at) = observed_at else {
+        return;
+    };
+    for ((domain, kind), (_, since)) in &oldest {
+        // A request made on another node's clock can lie ahead of this node's: it has not waited.
+        let age = observed_at.duration_since(*since).unwrap_or_default();
+        ages.sample(&[("domain", domain), ("kind", kind)], age.as_secs_f64());
     }
 }
 
@@ -1116,6 +1237,7 @@ mod tests {
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &CommandExecutionHistory::default());
+        waiting_operation_families(&mut families, &[], Some(Timestamp::from_unix_nanos(0)));
         cluster_families(&mut families, None);
         families.finish()
     }
@@ -1194,6 +1316,50 @@ mod tests {
         assert_eq!(
             families[1].get_metric()[0].get_gauge().value(),
             1_700_000_000.125
+        );
+    }
+
+    #[test]
+    fn waiting_operations_report_their_count_and_the_oldest_wait_per_domain_and_kind() {
+        let waiting = |domain: &str, since: i64| WaitingOperation {
+            id: None,
+            kind: nervix_models::WaitingOperationKind::Stop,
+            domain: nervix_models::DomainName::parse(domain)
+                .assured("the literal follows the name rule"),
+            since: Timestamp::from_unix_nanos(since),
+            limit: None,
+        };
+        let operations = [
+            waiting("a", 7_000_000_000),
+            waiting("a", 4_000_000_000),
+            waiting("b", 99_000_000_000),
+        ];
+        let mut families = Families::new();
+        waiting_operation_families(
+            &mut families,
+            &operations,
+            Some(Timestamp::from_unix_nanos(10_000_000_000)),
+        );
+        let families = families.finish();
+        let values = |family: &MetricFamily| {
+            family
+                .get_metric()
+                .iter()
+                .map(|metric| {
+                    (
+                        metric.get_label()[0].value().to_string(),
+                        metric.get_label()[1].value().to_string(),
+                        metric.get_gauge().value(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let stop = |domain: &str, value: f64| (domain.to_string(), "stop".to_string(), value);
+        assert_eq!(values(&families[0]), vec![stop("a", 2.0), stop("b", 1.0)]);
+        assert_eq!(
+            values(&families[1]),
+            vec![stop("a", 6.0), stop("b", 0.0)],
+            "a request of a clock ahead of this node's has not waited"
         );
     }
 

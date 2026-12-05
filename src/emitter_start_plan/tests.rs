@@ -11,7 +11,7 @@ use nervix_models::{
     CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis, CreateClientS3,
     CreateClientSentry, CreateClientSqs, CreateClientSyslog, CreateClientZeroMq,
-    EmitterBatchLegality, ErrorPolicies, FlushPolicy, OtelLogsEmitter, ProcessorInputs,
+    EmitterBatchLegality, FlushPolicy, GeneralErrorPolicy, OtelLogsEmitter, ProcessorInputs,
     RouteConstruction, SentryEventEmitter,
 };
 use nonzero_ext::nonzero;
@@ -23,8 +23,8 @@ fn expression(raw: &str) -> Expression {
     nervix_plexus::parse_expression(raw).expect("valid semantic expression")
 }
 
-fn value_mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-    ClickHouseValueMapping {
+fn value_mapping(column: &str, raw: &str) -> EmitterValueMapping {
+    EmitterValueMapping {
         column: column.to_string(),
         expression: expression(raw),
     }
@@ -106,7 +106,8 @@ fn emitter(connector: EmitterEntity) -> CreateEmitter {
         connector: Box::new(connector),
         batch: None,
         flush_policy: FlushPolicy::Immediate,
-        error_policies: ErrorPolicies::handled_by_log(),
+        error_arms: nervix_models::ErrorArms::NONE,
+        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -738,9 +739,9 @@ fn otel_plan_combines_values_and_attributes_in_declared_order() {
     assert_eq!(connector.attributes, ["customer"]);
     assert_eq!(
         connector.resource,
-        [OtelResourceAttribute {
+        [OtelResourcePlan {
             key: "service.name".to_string(),
-            value: OtelLiteral::String("orders".to_string()),
+            value: OtelResourceValue::String("orders".to_string()),
         }]
     );
 }
@@ -817,7 +818,7 @@ fn iceberg_plan_preserves_namespace_and_exact_commit_bytes() {
         panic!("the plan must be Iceberg");
     };
     assert_eq!(table.namespace.as_str(), "Analytics.Events");
-    assert_eq!(table.commit.max_size, 1_048_576);
+    assert_eq!(table.commit.max_size.get(), 1_048_576);
 }
 
 #[test]
@@ -980,7 +981,10 @@ fn carries_the_declared_client_and_the_emitter_parameters() {
         connector.table,
         named::<nervix_models::PostgresTableName>("orders")
     );
-    assert_eq!(connector.conflict_action, PostgresConflictAction::None);
+    assert_eq!(
+        connector.conflict_action,
+        nervix_models::PostgresConflictAction::None
+    );
     assert_eq!(connector.batch, batch_policy());
     assert_eq!(connector.pool, pool_bounds());
 }
@@ -1000,7 +1004,7 @@ fn plans_an_iceberg_emitter_with_its_storage_and_catalog_clients() {
     assert_eq!(connector.catalog, declared_client("catalog"));
     assert_eq!(connector.location, "s3://warehouse/orders");
     assert_eq!(connector.commit.interval, Duration::from_secs(1));
-    assert_eq!(connector.commit.max_size, 1_048_576);
+    assert_eq!(connector.commit.max_size.get(), 1_048_576);
 }
 
 #[test]
@@ -1035,9 +1039,11 @@ fn decides_a_broker_confirmation_window_timeout_and_retry_policy() {
         panic!("a Kafka emitter must be planned as Kafka");
     };
     assert_eq!(
-        connector.mode,
-        BrokerPublishingMode::Ack(AckConfirmation {
-            max_in_flight: nonzero!(17usize),
+        connector.publication,
+        BrokerPublication::Ack(PublicationConfirmation {
+            window: AckWindow::Parallel {
+                max: nonzero!(17u64),
+            },
             timeout: Duration::from_secs(3),
         })
     );
@@ -1064,9 +1070,9 @@ fn decides_transport_specific_mqtt_nats_and_sqs_modes() {
         panic!("an MQTT emitter must be planned as MQTT");
     };
     assert_eq!(
-        mqtt.mode,
-        MqttPublishingMode::Qos2(AckConfirmation {
-            max_in_flight: nonzero!(1usize),
+        mqtt.publication,
+        MqttPublication::Qos2(PublicationConfirmation {
+            window: AckWindow::Sequential,
             timeout: Duration::from_secs(7),
         })
     );
@@ -1097,8 +1103,10 @@ fn decides_transport_specific_mqtt_nats_and_sqs_modes() {
     };
     assert_eq!(
         stream.confirmation,
-        AckConfirmation {
-            max_in_flight: nonzero!(23usize),
+        PublicationConfirmation {
+            window: AckWindow::Parallel {
+                max: nonzero!(23u64)
+            },
             timeout: Duration::from_secs(11),
         }
     );
@@ -1200,22 +1208,24 @@ fn mqtt_unacknowledged() -> MqttTopicPublishingMode {
 
 #[test]
 fn each_quality_of_service_plans_with_the_confirmation_its_mode_declares() {
-    let confirmation = AckConfirmation {
-        max_in_flight: nonzero!(4usize),
+    let confirmation = PublicationConfirmation {
+        window: AckWindow::Parallel {
+            max: nonzero!(4u64),
+        },
         timeout: Duration::from_secs(2),
     };
     for (case, expected) in [
         (
             mqtt_case(MqttQos::Qos0, mqtt_unacknowledged()),
-            MqttPublishingMode::Qos0,
+            MqttPublication::Qos0,
         ),
         (
             mqtt_case(MqttQos::Qos1, mqtt_acknowledged()),
-            MqttPublishingMode::Qos1(confirmation),
+            MqttPublication::Qos1(confirmation),
         ),
         (
             mqtt_case(MqttQos::Qos2, mqtt_acknowledged()),
-            MqttPublishingMode::Qos2(confirmation),
+            MqttPublication::Qos2(confirmation),
         ),
     ] {
         let EmitterConnectorPlan::Mqtt(MqttEmitterPlan::Topic(plan)) =
@@ -1223,7 +1233,7 @@ fn each_quality_of_service_plans_with_the_confirmation_its_mode_declares() {
         else {
             panic!("an MQTT emitter must be planned as MQTT");
         };
-        assert_eq!(plan.mode, expected);
+        assert_eq!(plan.publication, expected);
     }
 }
 
@@ -1398,6 +1408,25 @@ fn reports_an_iceberg_catalog_client_of_another_kind() {
             client: named("catalog"),
             found: "S3",
         }
+    );
+}
+
+#[test]
+fn connector_diagnostics_name_the_iceberg_catalog_client() {
+    assert_eq!(
+        EmitterStartPlanError::MissingCatalogClient {
+            client: named("catalog"),
+        }
+        .to_string(),
+        "ICEBERG catalog client 'catalog' does not exist"
+    );
+    assert_eq!(
+        EmitterStartPlanError::CatalogClientKindMismatch {
+            client: named("catalog"),
+            found: "S3",
+        }
+        .to_string(),
+        "ICEBERG catalog client 'catalog' must be an ICEBERG_REST client, found S3"
     );
 }
 

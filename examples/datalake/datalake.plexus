@@ -441,42 +441,42 @@ CREATE IF NOT EXISTS SCHEMA device_branch (
 
 CREATE PARAMETRIZER by_device SCHEMA device_branch TTL 30m;
 
-CREATE RELAY device_activity_landing SCHEMA device_activity BRANCHED BY by_device CAPACITY 1024;
-CREATE RELAY edge_activity_landing SCHEMA edge_activity BRANCHED BY by_device CAPACITY 1024;
-CREATE RELAY auth_activity_landing SCHEMA auth_activity BRANCHED BY by_device CAPACITY 1024;
-CREATE RELAY edge_activity_enriched_landing SCHEMA edge_activity_enriched BRANCHED BY by_device CAPACITY 1024;
+CREATE RELAY device_activity_landing SCHEMA device_activity PARAMETRIZED BY by_device CAPACITY 1024;
+CREATE RELAY edge_activity_landing SCHEMA edge_activity PARAMETRIZED BY by_device CAPACITY 1024;
+CREATE RELAY auth_activity_landing SCHEMA auth_activity PARAMETRIZED BY by_device CAPACITY 1024;
+CREATE RELAY edge_activity_enriched_landing SCHEMA edge_activity_enriched PARAMETRIZED BY by_device CAPACITY 1024;
 
-CREATE RELAY device_connect_events SCHEMA device_activity BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY device_location_events SCHEMA device_activity BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY device_disconnect_events SCHEMA device_activity BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY edge_connect_events SCHEMA edge_activity_enriched BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY edge_disconnect_events SCHEMA edge_activity_enriched BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY auth_authorized_events SCHEMA auth_activity BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY auth_denied_events SCHEMA auth_activity BRANCHED BY by_device CAPACITY 256;
+CREATE RELAY device_connect_events SCHEMA device_activity PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY device_location_events SCHEMA device_activity PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY device_disconnect_events SCHEMA device_activity PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY edge_connect_events SCHEMA edge_activity_enriched PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY edge_disconnect_events SCHEMA edge_activity_enriched PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY auth_authorized_events SCHEMA auth_activity PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY auth_denied_events SCHEMA auth_activity PARAMETRIZED BY by_device CAPACITY 256;
 
-CREATE RELAY device_location_geo_events SCHEMA device_location_geo BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY device_location_geo_audit_events SCHEMA device_location_geo BRANCHED BY by_device CAPACITY 256;
-CREATE RELAY device_location_checked_events SCHEMA device_location_checked BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY device_edge_connect_events SCHEMA device_edge_connect BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY device_edge_connect_scored_events SCHEMA device_edge_connect BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY connected_sessions SCHEMA connected_session BRANCHED BY by_device CAPACITY 512;
-CREATE RELAY connect_without_auth_events SCHEMA device_edge_connect BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY uncorrelated_auth_events SCHEMA auth_activity BRANCHED BY by_device CAPACITY 128;
+CREATE RELAY device_location_geo_events SCHEMA device_location_geo PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY device_location_geo_audit_events SCHEMA device_location_geo PARAMETRIZED BY by_device CAPACITY 256;
+CREATE RELAY device_location_checked_events SCHEMA device_location_checked PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY device_edge_connect_events SCHEMA device_edge_connect PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY device_edge_connect_scored_events SCHEMA device_edge_connect PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY connected_sessions SCHEMA connected_session PARAMETRIZED BY by_device CAPACITY 512;
+CREATE RELAY connect_without_auth_events SCHEMA device_edge_connect PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY uncorrelated_auth_events SCHEMA auth_activity PARAMETRIZED BY by_device CAPACITY 128;
 
-CREATE RELAY disconnect_events_matched SCHEMA disconnect_event_matched BRANCHED BY by_device CAPACITY 256;
-CREATE RELAY device_disconnect_unmatched SCHEMA device_activity BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY edge_disconnect_unmatched SCHEMA edge_activity_enriched BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY disconnect_events_device_only SCHEMA disconnect_event_device_only BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY disconnect_events_edge_only SCHEMA disconnect_event_edge_only BRANCHED BY by_device CAPACITY 128;
+CREATE RELAY disconnect_events_matched SCHEMA disconnect_event_matched PARAMETRIZED BY by_device CAPACITY 256;
+CREATE RELAY device_disconnect_unmatched SCHEMA device_activity PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY edge_disconnect_unmatched SCHEMA edge_activity_enriched PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY disconnect_events_device_only SCHEMA disconnect_event_device_only PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY disconnect_events_edge_only SCHEMA disconnect_event_edge_only PARAMETRIZED BY by_device CAPACITY 128;
 
-CREATE RELAY security_auth_denied_events SCHEMA security_event BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY security_uncorrelated_auth_events SCHEMA security_event BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY security_connect_without_auth_events SCHEMA security_event BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY security_events SCHEMA security_event BRANCHED BY by_device CAPACITY 512;
+CREATE RELAY security_auth_denied_events SCHEMA security_event PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY security_uncorrelated_auth_events SCHEMA security_event PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY security_connect_without_auth_events SCHEMA security_event PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY security_events SCHEMA security_event PARAMETRIZED BY by_device CAPACITY 512;
 
-CREATE RELAY location_distance_alerts SCHEMA distance_alert BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY connection_distance_alerts SCHEMA distance_alert BRANCHED BY by_device CAPACITY 128;
-CREATE RELAY distance_alerts SCHEMA distance_alert BRANCHED BY by_device CAPACITY 256;
+CREATE RELAY location_distance_alerts SCHEMA distance_alert PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY connection_distance_alerts SCHEMA distance_alert PARAMETRIZED BY by_device CAPACITY 128;
+CREATE RELAY distance_alerts SCHEMA distance_alert PARAMETRIZED BY by_device CAPACITY 256;
 
 CREATE KAFKA CLIENT kafka_auth
   CONFIG {
@@ -518,9 +518,8 @@ CREATE MQTT TOPIC INGESTOR iot_device_activity
         event_type = lower(trim(message.event_type)),
         edge_id = lower(trim(message.edge_id)),
         firmware = lower(trim(message.firmware))
-    BRANCHED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
+    PARAMETRIZED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
     FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE NATS SUBJECT INGESTOR edge_server_activity
@@ -534,9 +533,8 @@ CREATE NATS SUBJECT INGESTOR edge_server_activity
         edge_id = lower(trim(message.edge_id)),
         edge_name = lower(trim(message.edge_name)),
         protocol = lower(trim(message.protocol))
-    BRANCHED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
+    PARAMETRIZED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
     FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE KAFKA TOPIC INGESTOR auth_server_activity
@@ -549,9 +547,8 @@ CREATE KAFKA TOPIC INGESTOR auth_server_activity
         event_type = lower(trim(message.event_type)),
         auth_result = lower(trim(message.auth_result)),
         edge_id = lower(trim(message.edge_id))
-    BRANCHED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
+    PARAMETRIZED BY by_device SET tenant_id = message.tenant_id, device_id = message.device_id
     FLUSH EACH 250ms MAX BATCH SIZE 1MiB
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE DEDUPLICATOR edge_location_lookup
@@ -559,7 +556,7 @@ CREATE DEDUPLICATOR edge_location_lookup
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO edge_activity_enriched_landing
     INHERIT ALL
     SET edge_region = lookup_hash_map('edge_sites_by_id', input.edge_id, 'region'),
@@ -567,64 +564,56 @@ CREATE DEDUPLICATOR edge_location_lookup
         edge_lat = lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_lat'),
         edge_lon = lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_lon')
     WHERE NOT is_null(lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_lat'))
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE DEDUPLICATOR device_activity_splitter
   FROM device_activity_landing
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO device_connect_events
     INHERIT ALL
     WHERE event_type = 'connect'
     FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG
   TO device_location_events
     INHERIT ALL
     WHERE event_type = 'location'
     FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG
   TO device_disconnect_events
     INHERIT ALL
     WHERE event_type = 'disconnect'
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE DEDUPLICATOR edge_activity_splitter
   FROM edge_activity_enriched_landing
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO edge_connect_events
     INHERIT ALL
     WHERE event_type = 'connect'
     FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG
   TO edge_disconnect_events
     INHERIT ALL
     WHERE event_type = 'disconnect'
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE DEDUPLICATOR auth_activity_splitter
   FROM auth_activity_landing
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO auth_authorized_events
     INHERIT ALL
     WHERE event_type = 'authorized' AND auth_result = 'allow'
     FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG
   TO auth_denied_events
     INHERIT ALL
     WHERE auth_result != 'allow'
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE WASM PROCESSOR geoip_device_location_resolver
   FROM device_location_events
@@ -634,7 +623,7 @@ CREATE WASM PROCESSOR geoip_device_location_resolver
   MAX FUEL 1000000000
   MAX MEMORY 64MiB
   MAX TABLE ELEMENTS 4096
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO device_location_geo_events
     SET source = source,
         event_id = event_id,
@@ -660,7 +649,6 @@ CREATE WASM PROCESSOR geoip_device_location_resolver
         geoip_geohash = geoip_geohash,
         nearest_hub = nearest_hub,
         distance_to_hub_km = distance_to_hub_km
-    ON MESSAGE ERROR LOG
   TO device_location_geo_audit_events
     SET source = source,
         event_id = event_id,
@@ -687,7 +675,6 @@ CREATE WASM PROCESSOR geoip_device_location_resolver
         nearest_hub = nearest_hub,
         distance_to_hub_km = distance_to_hub_km
     WHERE distance_to_hub_km > 0.0
-    ON MESSAGE ERROR LOG
   ON REJECTED STATE PRESERVE
   ON GLOBAL ERROR LOG;
 
@@ -696,7 +683,7 @@ CREATE DEDUPLICATOR device_location_distance
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO device_location_checked_events
     INHERIT ALL
     SET edge_name = lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_name'),
@@ -706,8 +693,7 @@ CREATE DEDUPLICATOR device_location_distance
         edge_lon = lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_lon'),
         distance_to_edge_km = 111.32 * sqrt(pow(lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_lat') - input.device_lat, 2.0) + pow((lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_lon') - input.device_lon) * cos(input.device_lat * 0.017453292519943295), 2.0))
     WHERE NOT is_null(lookup_hash_map('edge_sites_by_id', input.edge_id, 'edge_lat'))
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE CORRELATOR device_edge_connect_correlator
   LEFT FROM device_connect_events
@@ -717,7 +703,7 @@ CREATE CORRELATOR device_edge_connect_correlator
   MATCH EARLIEST
   MAX TIME 5s
   ON CORRELATION TIMEOUT DROP, DROP
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO device_edge_connect_events
     SET event_id = concat(left.event_id, '-', right.event_id),
         tenant_id = left.tenant_id,
@@ -740,20 +726,18 @@ CREATE CORRELATOR device_edge_connect_correlator
         edge_lat = right.edge_lat,
         edge_lon = right.edge_lon,
         distance_to_edge_km = NULL
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE DEDUPLICATOR connect_distance_score
   FROM device_edge_connect_events
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO device_edge_connect_scored_events
     INHERIT ALL
     SET distance_to_edge_km = 111.32 * sqrt(pow(input.edge_lat - input.device_lat, 2.0) + pow((input.edge_lon - input.device_lon) * cos(input.device_lat * 0.017453292519943295), 2.0))
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE CORRELATOR connected_session_correlator
   LEFT FROM device_edge_connect_scored_events
@@ -763,7 +747,7 @@ CREATE CORRELATOR connected_session_correlator
   MATCH EARLIEST
   MAX TIME 10s
   ON CORRELATION TIMEOUT SEND TO connect_without_auth_events, SEND TO uncorrelated_auth_events
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO connected_sessions
     SET event_id = concat(left.event_id, '-', right.event_id),
         tenant_id = left.tenant_id,
@@ -790,8 +774,7 @@ CREATE CORRELATOR connected_session_correlator
         edge_lon = left.edge_lon,
         distance_to_edge_km = left.distance_to_edge_km,
         risk_score = right.risk_score
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE CORRELATOR disconnect_correlator
   LEFT FROM device_disconnect_events
@@ -801,7 +784,7 @@ CREATE CORRELATOR disconnect_correlator
   MATCH EARLIEST
   MAX TIME 5s
   ON CORRELATION TIMEOUT SEND TO device_disconnect_unmatched, SEND TO edge_disconnect_unmatched
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO disconnect_events_matched
     SET event_id = concat(left.event_id, '-', right.event_id),
         tenant_id = left.tenant_id,
@@ -824,15 +807,14 @@ CREATE CORRELATOR disconnect_correlator
         edge_site_tier = right.edge_site_tier,
         edge_lat = right.edge_lat,
         edge_lon = right.edge_lon
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE DEDUPLICATOR device_disconnect_only_projector
   FROM device_disconnect_unmatched
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO disconnect_events_device_only
     INHERIT ALL EXCEPT source, event_type, ts, seq
     SET event_id = concat('device-only-', input.event_id),
@@ -847,15 +829,14 @@ CREATE DEDUPLICATOR device_disconnect_only_projector
         edge_site_tier = NULL,
         edge_lat = NULL,
         edge_lon = NULL
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE DEDUPLICATOR edge_disconnect_only_projector
   FROM edge_disconnect_unmatched
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO disconnect_events_edge_only
     INHERIT ALL EXCEPT source, event_type, ts, seq
     SET event_id = concat('edge-only-', input.event_id),
@@ -869,45 +850,42 @@ CREATE DEDUPLICATOR edge_disconnect_only_projector
         device_lon = NULL,
         battery_pct = NULL,
         firmware = NULL
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE DEDUPLICATOR denied_auth_security_mapper
   FROM auth_denied_events
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO security_auth_denied_events
     INHERIT ALL EXCEPT source, event_type, reason, ts, seq
     SET event_id = concat('security-', input.event_id),
         security_reason = 'auth_denied',
         observed_at = input.ts,
         source_event_id = input.event_id
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE DEDUPLICATOR uncorrelated_auth_security_mapper
   FROM uncorrelated_auth_events
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO security_uncorrelated_auth_events
     INHERIT ALL EXCEPT source, event_type, reason, ts, seq
     SET event_id = concat('security-', input.event_id),
         security_reason = 'authorized_without_device_edge_connect',
         observed_at = input.ts,
         source_event_id = input.event_id
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE DEDUPLICATOR connect_without_auth_security_mapper
   FROM connect_without_auth_events
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO security_connect_without_auth_events
     INHERIT ALL EXCEPT device_event_id, edge_event_id, device_connected_at, edge_connected_at, source_ip, device_lat, device_lon, battery_pct, firmware, edge_name, protocol, edge_region, edge_site_tier, edge_lat, edge_lon, distance_to_edge_km
     SET event_id = concat('security-', input.event_id),
@@ -917,24 +895,22 @@ CREATE DEDUPLICATOR connect_without_auth_security_mapper
         principal_id = 'unknown',
         auth_result = 'missing',
         risk_score = 0.0
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE JUNCTION security_event_junction
   FROM security_auth_denied_events, security_uncorrelated_auth_events, security_connect_without_auth_events
   ATTACHED
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO security_events
     INHERIT ALL
-    FLUSH EACH 250ms MAX BATCH SIZE 512kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 512kb;
 
 CREATE DEDUPLICATOR location_distance_alert_mapper
   FROM device_location_checked_events
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO location_distance_alerts
     INHERIT ALL EXCEPT source, event_id, event_type, source_ip, battery_pct, firmware, ts, seq, geoip_database, geoip_continent, geoip_country, geoip_region, geoip_city, geoip_lat, geoip_lon, geoip_geohash, nearest_hub, distance_to_hub_km, edge_name, edge_region, edge_site_tier
     SET alert_id = concat('distance-', input.event_id),
@@ -944,15 +920,14 @@ CREATE DEDUPLICATOR location_distance_alert_mapper
         observed_at = input.ts,
         threshold_km = 500.0
     WHERE distance_to_edge_km > 500.0
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE DEDUPLICATOR connection_distance_alert_mapper
   FROM connected_sessions
   ATTACHED
   DEDUPLICATE ON input.event_id
   MAX TIME 30m
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO connection_distance_alerts
     INHERIT ALL EXCEPT event_id, principal_id, device_event_id, edge_event_id, auth_event_id, device_connected_at, edge_connected_at, authorized_at, source_ip, battery_pct, firmware, edge_name, protocol, edge_region, edge_site_tier, risk_score
     SET alert_id = concat('distance-', input.event_id),
@@ -962,17 +937,15 @@ CREATE DEDUPLICATOR connection_distance_alert_mapper
         observed_at = input.authorized_at,
         threshold_km = 500.0
     WHERE distance_to_edge_km > 500.0
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE JUNCTION distance_alert_junction
   FROM location_distance_alerts, connection_distance_alerts
   ATTACHED
-  BRANCHED BY by_device
+  PARAMETRIZED BY by_device
   TO distance_alerts
     INHERIT ALL
-    FLUSH EACH 250ms MAX BATCH SIZE 256kb
-    ON MESSAGE ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 256kb;
 
 CREATE KAFKA TOPIC EMITTER kafka_security_events
   FROM security_events
@@ -982,7 +955,6 @@ CREATE KAFKA TOPIC EMITTER kafka_security_events
     ENCODE USING security_event_json_codec
   INHERIT ALL
   FLUSH EACH 1s MAX BATCH SIZE 1MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE REDIS PUBSUB EMITTER redis_distance_alerts
@@ -993,7 +965,6 @@ CREATE REDIS PUBSUB EMITTER redis_distance_alerts
     ENCODE USING distance_alert_json_codec
   INHERIT ALL
   FLUSH EACH 1s MAX BATCH SIZE 512kb
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE ICEBERG TABLE EMITTER iceberg_connected_sessions
@@ -1029,7 +1000,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_connected_sessions
       'risk_score' = input.risk_score
     }
   FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE ICEBERG TABLE EMITTER iceberg_device_locations
@@ -1068,7 +1038,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_device_locations
       'distance_to_edge_km' = input.distance_to_edge_km
     }
   FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE ICEBERG TABLE EMITTER iceberg_disconnect_matched_events
@@ -1100,7 +1069,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_disconnect_matched_events
       'edge_lon' = input.edge_lon
     }
   FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE ICEBERG TABLE EMITTER iceberg_disconnect_device_only_events
@@ -1132,7 +1100,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_disconnect_device_only_events
       'edge_lon' = input.edge_lon
     }
   FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE ICEBERG TABLE EMITTER iceberg_disconnect_edge_only_events
@@ -1164,7 +1131,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_disconnect_edge_only_events
       'edge_lon' = input.edge_lon
     }
   FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE ICEBERG TABLE EMITTER iceberg_security_events
@@ -1186,7 +1152,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_security_events
       'source_event_id' = input.source_event_id
     }
   FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE ICEBERG TABLE EMITTER iceberg_distance_alerts
@@ -1212,7 +1177,6 @@ CREATE ICEBERG TABLE EMITTER iceberg_distance_alerts
       'edge_lon' = input.edge_lon
     }
   FLUSH EACH 10s MAX BATCH SIZE 8MiB
-  ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 COMMIT;

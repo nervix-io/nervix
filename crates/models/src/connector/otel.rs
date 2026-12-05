@@ -26,9 +26,10 @@ use super::{
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientName, ConnectorKind, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
-    EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings, MappedValueTypes,
+    ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
+    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
+    EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, MappedValueTypes,
     OptionChoice, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
 };
 
@@ -256,6 +257,59 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &["gRPC responses above 4 MiB are refused."],
 };
 
+/// One status an OTLP receiver can answer an Export request with, and its declared outcome.
+const fn status(number: u32, outcome: ConnectorOutcome) -> ExternalOutcomeDeclaration {
+    ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Number(number),
+        outcome,
+    }
+}
+
+/// The statuses an OTLP receiver answers an Export request with, which `error.external_code` holds,
+/// and what each says of the request: the three-digit HTTP status under the `http/protobuf`
+/// protocol, or the decimal gRPC status code under `grpc`. The two spaces never share a number,
+/// because HTTP statuses run from 100 to 599 and gRPC status codes from 0 to 16.
+///
+/// `400` and `INVALID_ARGUMENT` (`3`) refuse what the request carries, and so does `413`, which says
+/// that the request is larger than the receiver takes. `401`, `403`, `404`, `UNAUTHENTICATED` (`16`),
+/// `PERMISSION_DENIED` (`7`), `NOT_FOUND` (`5`) and `UNIMPLEMENTED` (`12`) refuse the client as it is
+/// configured, which only an operator repairs. `429` and the gRPC codes the OTLP specification lets
+/// a client retry, `CANCELLED` (`1`), `DEADLINE_EXCEEDED` (`4`), `RESOURCE_EXHAUSTED` (`8`),
+/// `ABORTED` (`10`), `OUT_OF_RANGE` (`11`), `UNAVAILABLE` (`14`) and `DATA_LOSS` (`15`), are
+/// transient. A status named nowhere here is transient when it is an HTTP server error (`5xx`), and
+/// otherwise a misconfiguration, because the OTLP specification forbids retrying it unchanged.
+pub const OTEL_EXPORT_STATUS_CODES: ExternalCodeDeclaration = ExternalCodeDeclaration {
+    space: "OTLP transport status code",
+    form: "the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC \
+           status code under grpc",
+    example: "400",
+    outcomes: &[
+        // OTLP/HTTP.
+        status(400, ConnectorOutcome::RecordRejection),
+        status(413, ConnectorOutcome::RecordRejection),
+        status(401, ConnectorOutcome::Misconfiguration),
+        status(403, ConnectorOutcome::Misconfiguration),
+        status(404, ConnectorOutcome::Misconfiguration),
+        status(429, ConnectorOutcome::Transient),
+        // OTLP/gRPC: INVALID_ARGUMENT.
+        status(3, ConnectorOutcome::RecordRejection),
+        // UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND and UNIMPLEMENTED.
+        status(16, ConnectorOutcome::Misconfiguration),
+        status(7, ConnectorOutcome::Misconfiguration),
+        status(5, ConnectorOutcome::Misconfiguration),
+        status(12, ConnectorOutcome::Misconfiguration),
+        // CANCELLED, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, ABORTED, OUT_OF_RANGE, UNAVAILABLE and
+        // DATA_LOSS.
+        status(1, ConnectorOutcome::Transient),
+        status(4, ConnectorOutcome::Transient),
+        status(8, ConnectorOutcome::Transient),
+        status(10, ConnectorOutcome::Transient),
+        status(11, ConnectorOutcome::Transient),
+        status(14, ConnectorOutcome::Transient),
+        status(15, ConnectorOutcome::Transient),
+    ],
+};
+
 /// What every OTEL emitter declares: an export is one request the collector answers, and its fields
 /// are mapped directly rather than encoded by a codec.
 const fn otel_capabilities(
@@ -276,12 +330,7 @@ const fn otel_capabilities(
         options,
         envelope: &[],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "OTLP transport status code",
-            form: "the three-digit HTTP status under the http/protobuf protocol, or the decimal \
-                   gRPC status code under grpc",
-            example: "400",
-        }),
+        external_code: Some(OTEL_EXPORT_STATUS_CODES),
         bounds: OTEL_BOUNDS,
     }
 }

@@ -3,14 +3,15 @@
 use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, ResourceDescription, RestoreReport,
-    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
-    TransactionStatus,
+    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
+    RestoreReport, StopReport, TransactionInspection, TransactionOperationAdmission,
+    TransactionPreviewIdentity, TransactionStatus,
 };
 
 use crate::{
     backup::{decode_backup_archive, encode_backup_archive},
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
+    command_reports::{decode_command_reports, encode_command_reports},
     common::{Diagnostic, LeaderRedirect, OutcomeOrigin},
     resource::{decode_resource_description, encode_resource_description},
     restore::{decode_restore_report, encode_restore_report},
@@ -350,6 +351,11 @@ pub struct CommandOutcome {
     /// What a RESTORE that verified its archive applied, the step it failed at if one failed, or
     /// for a dry run what it would apply.
     pub restore: Option<Box<RestoreReport>>,
+    /// What the nodes discarded for the entities a DROP, or the COMMIT of a transaction that
+    /// dropped entities, dropped.
+    pub drop_report: Option<Box<DropReport>>,
+    /// How the stop a STOP requested ended and what it cut.
+    pub stop_report: Option<Box<StopReport>>,
 }
 
 impl CommandOutcome {
@@ -427,6 +433,7 @@ impl CommandOutcome {
             Some(report) => Some(encode_restore_report(encoder, report)?),
             None => None,
         };
+        let reports = encode_command_reports(encoder, self)?;
         Ok(wire::CommandOutcome::create(
             encoder.fbb(),
             &wire::CommandOutcomeArgs {
@@ -446,6 +453,8 @@ impl CommandOutcome {
                 resource,
                 backup,
                 restore,
+                drop_report: reports.drop_report,
+                stop_report: reports.stop_report,
             },
         ))
     }
@@ -524,6 +533,7 @@ impl CommandOutcome {
             Some(report) => Some(Box::new(decode_restore_report(decoder, report)?)),
             None => None,
         };
+        let reports = decode_command_reports(decoder, outcome)?;
         Ok(Self {
             execution_reference,
             origin,
@@ -540,6 +550,8 @@ impl CommandOutcome {
             resource,
             backup,
             restore,
+            drop_report: reports.drop_report,
+            stop_report: reports.stop_report,
         })
     }
 }

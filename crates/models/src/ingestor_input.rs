@@ -81,7 +81,9 @@ impl IngestorInput {
     pub fn executes_on_every_cluster_node(&self) -> bool {
         self.entity_kind()
             .capabilities()
-            .executes_on_every_cluster_node
+            .host
+            .execution
+            .is_every_node()
     }
 
     /// Whether the messages this input delivers carry transport headers that `read_header` and

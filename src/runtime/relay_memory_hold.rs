@@ -24,21 +24,9 @@
 use std::future::Future;
 
 use nervix_execution::{AdmissionError, MemoryClass, Reservation};
-use nervix_models::SHORTEST_POSITIVE_DURATION;
+use nervix_models::{RuntimeRelayMemoryRecheck, Setting};
 
 use super::*;
-
-/// How long held work waits before it reads the relay budget again.
-///
-/// The hold reads the budget instead of waiting in its queue. A place in that queue takes every
-/// byte the class releases until the place is satisfied, so a hold queued there would keep the
-/// node's other relay work behind it, including the work whose completion returns the room it
-/// waits for. Nothing notifies the hold of a release either: every relay operation on the node
-/// releases into this class, and none of them should pay for telling a hold.
-#[cfg(test)]
-pub(super) const RECHECK_INTERVAL: Duration = nervix_models::RemoteRelayTotalTimeout::DEFAULT
-    .checked_div(30_000)
-    .expect("a nonzero fixed divisor");
 
 /// A charge of `bytes` of relay memory that waits for room until `deadline`.
 #[derive(Debug, Clone, Copy)]
@@ -67,13 +55,17 @@ impl RelayMemoryHold {
     /// ends without a charge as soon as `cancelled` resolves. A charge the whole budget could never
     /// hold is refused at once, and one still without room at its deadline is refused with the
     /// budget's last refusal.
+    ///
+    /// The node's recheck cadence polls the budget directly. A place in the reservation queue
+    /// would hold released bytes ahead of the relay work that frees them. Polling also keeps
+    /// each release independent of any held deliveries.
     pub(super) async fn charge(
         self,
         executor: &Executor,
+        recheck: Setting<RuntimeRelayMemoryRecheck>,
         cancelled: impl Future<Output = ()>,
     ) -> Result<RelayMemoryHolding, Report<AdmissionError>> {
-        let recheck_interval = (self.deadline.saturating_duration_since(Instant::now()) / 30_000)
-            .max(SHORTEST_POSITIVE_DURATION);
+        let recheck_interval = *recheck.value();
         let mut cancelled = std::pin::pin!(cancelled);
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -102,10 +94,11 @@ impl RelayMemoryHold {
                     }
                 }
             }
-            let recheck = Instant::now()
-                .checked_add(recheck_interval)
-                .assured("the fixed recheck interval fits the monotonic clock")
-                .min(self.deadline);
+            let now = Instant::now();
+            let remaining = self.deadline.saturating_duration_since(now);
+            let recheck = now
+                .checked_add(recheck_interval.min(remaining))
+                .assured("the recheck stays within the representable admission deadline");
             nervix_primitives::select! {
                 biased;
                 () = &mut cancelled => return Ok(RelayMemoryHolding::Cancelled),

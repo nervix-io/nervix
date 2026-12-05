@@ -875,7 +875,7 @@ module Probe
       retained_batch.release
       Probe.report("OUTCOME #{outcome(producer, first)}")
 
-      # An application rejection finishes the batch through the emitter's message error policy.
+      # An application rejection finishes the batch through the emitter's error arms.
       second = submit(producer, Batch.build(input_schema, [Probe.plain_row(10, 'beta')]))
       Probe.report('SUBMITTED second')
       rejected = next_delivery(consumer)
@@ -985,11 +985,14 @@ module Probe
     raise 'typed cluster node preview' unless nodes.is_a?(NX::NodeInspection) && nodes.names == ['node-1'] && nodes.json.include?('"architecture":')
     report('INSPECTION nodes names=node-1')
     license = session.native.execute(session.native.prepare('DESCRIBE LICENSE;')).state_inspection
-    unless license.domain.nil? && license.entity_name.nil? && license.entity_kind == 'LICENSE' && license.counts.rows == 2 && license.counts.branches.zero?
+    unless license.domain.nil? && license.entity_name.nil? && license.entity_kind == 'LICENSE' && license.counts.rows == 3 && license.counts.branches.zero?
       raise 'typed cluster licensing observation'
     end
-    report('INSPECTION license rows=2')
-    execution = session.native.prepare('SHOW RELAY events MATERIALIZED STATE FOR UNBRANCHED LIMIT 1 FORMAT JSON;')
+    report('INSPECTION license rows=3')
+    license.units.fetch(0).sections.each do |section|
+      fields(section.schema, PART_ROWS).each { |field| report(field.line("INSPECTION license #{section.name}")) }
+    end
+    execution = session.native.prepare('SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;')
     outcome = session.native.execute(execution)
     inspection = outcome.state_inspection
     raise 'inspection domain' unless inspection.domain == ENV.fetch('NERVIX_PROBE_DOMAIN')
@@ -1023,7 +1026,7 @@ module Probe
     second = session.native.execute(session.native.prepare(query + " AFTER '#{token}' FORMAT JSON;")).state_inspection
     raise 'continuation page' unless second.continuation.nil? && second.counts.rows == 2 && second.units.fetch(0).sections.fetch(0).frames.fetch(0).row_count == 1
     raise 'distinct redacted pages' unless first.json != second.json && !first.json.include?('alpha-private') && !first.json.include?('first-private')
-    report('INSPECTION branched rows=2 pages=2')
+    report('INSPECTION parametrized rows=2 pages=2')
     session.close
     outcome = refused_outcome = first = second = unit = section = frame = nil
     GC.start

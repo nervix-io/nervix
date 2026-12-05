@@ -135,6 +135,18 @@ def bounds_rows(bounds):
     ]
 
 
+def outcome_rows(outcomes, answers):
+    """The row that states how an entity classifies the answers of its outside system: that its peer
+    answers nothing at all, or the outcome it declares for each particular answer, where it declares
+    any."""
+    if answers["class"] == "none":
+        return [("External outcomes", f"{answers['class']}: {answers['meaning']}")]
+    if not outcomes:
+        return []
+    declared = [f"`{entry['answer']}`: {entry['outcome']}" for entry in outcomes]
+    return [("External outcomes", "\n".join(declared))]
+
+
 def header_label(model):
     """A declared header model as `DESCRIBE` names it: its layout and names, then what carries each
     typed value where its values are typed."""
@@ -178,9 +190,12 @@ def entity_rows(row, side, notes):
             ("RATE LIMIT", rate_limit_text(row["rate_limit"])),
             ("Metadata", "\n".join(row["metadata"]) or absent(notes, row, "metadata")),
             ("Payload facts", "\n".join(row["payload"])),
-            ("Every live node", "yes" if row["every_node"] else "no; scheduled owner"),
+            ("Every live node", "yes" if row["host"]["every_node"] else "no; scheduled owner"),
+            ("How the host runs it", "\n".join(row["host"]["runs"])),
+            ("Node resolver", row["host"]["resolver"]),
             ("Position class", row["position"]), ("Acknowledgement confirmation", row["confirmation"]),
         ])
+        rows.extend(outcome_rows(row["external_outcomes"], row["answers"]))
         rows.extend(bounds_rows(row["bounds"]))
     else:
         frame_limits = row["frame_limits"]
@@ -202,6 +217,7 @@ def entity_rows(row, side, notes):
             ("PROPERTIES keys and exact types", "\n".join(row["properties"]) or absent(notes, row, "properties")),
             ("External code (`error.external_code`)", external_code_text(row, notes)),
         ])
+        rows.extend(outcome_rows(row["external_outcomes"], row["answers"]))
         rows.extend(bounds_rows(row["bounds"]))
         contract = row["value_contract"]
         if contract is not None:
@@ -277,6 +293,7 @@ def render_matrix(surface, notes):
     validate_notes(surface, notes)
     lines = ["# Connector Capabilities\n", "This reference is generated from the current declarations in Plexus, the Nervix graph definition language. Regenerate it with `just connector-matrix`; `just validate-connector-matrix` rejects drift in this chapter and the generated manual regions.\n",
              "The tables describe the implemented surface. A connector Epic can extend a declaration and regenerate these tables in the same change. Modes below are complete bodies after `MODE`; options retain their declared order, exact value types, presence and defaults. Locator rule names identify the vocabulary's validator; see [External Names](ingestors.md#external-names).\n",
+             "[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities) lists which resource each connector checks and the permission its lookup requires.\n",
              "Ingest and emit are separate contracts: consuming a broker position and publishing a record need different acknowledgements. Each mirror column compares every declared entity of the same connector on the other side and explains transport differences. An absent capability requires reviewed explanatory prose; stale or missing explanations fail validation.\n",
              "Client CONFIG keys below come from the same declaration used by validation, completion and public inspection. Keys are lowercase and case-sensitive; every key occurs at most once. Required keys, Nervix-owned value types and TLS identity pairs validate before storage. Driver property namespaces and address query options remain intentional pass-through; undeclared driver properties are confidential in public inspection. Kafka properties and Postgres, MySQL, Redis, RabbitMQ and NATS addresses also pass network-free driver checks before commit. Authentication, connectivity and checks requiring a remote service wait for initialization. Nervix-owned file values accept resource mount templates and must resolve to readable files; driver-owned file properties retain their native interpretation. HTTPS retains the driver's built-in trust roots; MQTT requires tls_ca_file exactly for mqtts and refuses its TLS files with a plaintext address, as its keys' conditional presence declares. tls_ca_file follows the connector's documented augmentation or replacement policy, and a client certificate requires its private key.\n"]
     for side, title in (("ingest", "Ingest"), ("emit", "Emit")):

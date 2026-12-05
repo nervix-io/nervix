@@ -137,7 +137,7 @@ Feature: Visual connector choices follow the entity declarations
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE WEBSOCKETS CLIENT reader CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
       """
     And the web console is opened on the leader node
@@ -161,13 +161,12 @@ Feature: Visual connector choices follow the entity declarations
     Then selector ".create-ingestor-codec [data-value='event_codec']" exists
     When selector ".create-ingestor-codec [data-value='event_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "events"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='events']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='events']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "HEADERS { 'x-trace' = 'stream' }"
     When selector ".create-submit" is clicked
@@ -197,7 +196,7 @@ Feature: Visual connector choices follow the entity declarations
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNBRANCHED;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
       """
     And the web console is opened on the leader node
@@ -222,13 +221,12 @@ Feature: Visual connector choices follow the entity declarations
     Then selector ".create-ingestor-codec [data-value='event_codec']" exists
     When selector ".create-ingestor-codec [data-value='event_codec']" is clicked
     And selector ".create-ingestor-timestamp [data-timestamp='now']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-branching [data-branch='unbranched']" is clicked
+    And selector ".create-ingestor-route .create-ingestor-parametrization [data-parametrization='unparametrized']" is clicked
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "events"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='events']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='events']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-route .create-ingestor-message-error [data-error='log']" is clicked
     And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "MODE ACK PARALLEL MAX 12 BATCH TIMEOUT 250ms ACK TIMEOUT 5s"
     When selector ".create-submit" is clicked

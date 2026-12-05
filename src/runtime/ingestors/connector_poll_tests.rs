@@ -5,7 +5,7 @@
 //!   ingestor host's poll intake, with the intake a paced ingestor's host has, through polls larger
 //!   and smaller than their bound.
 //! - **Depends on.** The poll intake's batches, the production ingestor host and the unfolding
-//!   domain fixture of the extension tests.
+//!   domain fixture of the data-path tests.
 //! - **Must not know.** Connector drivers or the paced loop that calls the host.
 
 #![cfg_attr(
@@ -16,7 +16,7 @@
 use nervix_connector::{IngestorPollMessage, RetainedIngestHeaders};
 
 use super::{
-    extension_tests::{PACED_INTAKE, UnfoldingDomain},
+    data_path_tests::{PACED_INTAKE, UnfoldingDomain},
     poll::PollIntakeBatches,
     *,
 };
@@ -43,7 +43,7 @@ fn messages_of_users(count: i64) -> Vec<IngestorPollMessage> {
 fn poll_of_users(count: i64) -> IngestorPoll {
     IngestorPoll {
         messages: messages_of_users(count),
-        failures: Vec::new(),
+        undecodable: Vec::new(),
         dropped_header_values: 0,
         observed_at: observed_at(),
     }

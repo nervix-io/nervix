@@ -11,14 +11,19 @@ use arrow_array::{
     types::{TimestampNanosecondType, UInt64Type},
 };
 use arrow_schema::{DataType, Field};
-use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor};
+use nervix_execution::{
+    ADMISSION_TOKEN_BYTES, ExecutionConfig, Executor, MemoryBudgets, OperationLimits,
+};
 use nervix_models::ParseAsType;
+use ubyte::ByteUnit;
 
-use super::*;
+use super::{capture::open_sealed_window, *};
 use crate::{
     runtime::{
         DeduplicatorKey, WindowProcessorState, test_schema, window_plan,
-        window_state::{WindowEntrySnapshot, encode_window_processor_snapshot},
+        window_state::{
+            WindowEntrySnapshot, WindowSnapshotError, encode_window_processor_snapshot,
+        },
     },
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue, test_runtime_row,
@@ -348,6 +353,109 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     );
 }
 
+/// A read opens every sealed window of a unit and keeps each open. What one needs beside the ones
+/// before it is room the read's share lacks, which runs the read again within a larger one.
+#[nervix_primitives::test]
+async fn a_read_of_several_sealed_windows_runs_again_within_the_share_they_need_together() {
+    let (_, snapshot, _) = window();
+    let executor = Executor::default();
+    let sealed = encode_window_processor_snapshot(&snapshot, 9, &executor)
+        .await
+        .expect("current native window encodes");
+    let sealed = &sealed;
+    let opened = executor
+        .within_allowance(MemoryClass::RestoreMetadata, 0, |share| async move {
+            let mut opened = Vec::new();
+            for _ in 0..3 {
+                let (_, admitted) = WindowCheckpointLayout::open_owned(
+                    &share,
+                    sealed.clone(),
+                    |sealed| Some(sealed.as_slice()),
+                    WindowSnapshotLifetime::Recorded,
+                )
+                .await?;
+                opened.push(admitted.expect("recorded branch lifetime"));
+            }
+            Ok::<_, Report<WindowSnapshotError>>(opened.len())
+        })
+        .await
+        .expect("the class holds the share three windows need")
+        .expect("the read finishes within the share they need");
+    assert_eq!(opened, 3);
+    assert_eq!(
+        executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+        0
+    );
+}
+
+/// A page waits for the room a sealed window needs, within a larger share if its own lacks it. Only
+/// a window the whole class could not hold is an answer of its own, and the page has it at once.
+#[nervix_primitives::test]
+async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never_hold_it() {
+    let (plan, snapshot, input) = large_window(8, 16 * 1024);
+    let sealed = encode_window_processor_snapshot(&snapshot, 9, &Executor::default())
+        .await
+        .expect("current native window encodes");
+    let generation = StdArc::new(Generation {
+        revision: 9,
+        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
+    });
+    let arguments = WindowArgumentColumns::snapshot_schema(&plan);
+    let schemas = WindowSnapshotSchemas {
+        input: &input,
+        arguments: &arguments,
+    };
+    let executor = Executor::default();
+    let opened = open_sealed_window(&executor, generation.clone(), schemas)
+        .await
+        .expect("the default class holds the window");
+    let kept = executor.memory(MemoryClass::StateRead).reserved_bytes;
+    drop(opened);
+
+    for (capacity, too_large) in [(kept, false), (kept - 1, true)] {
+        let executor = Executor::new(ExecutionConfig {
+            budgets: MemoryBudgets {
+                state_read: ByteUnit::Byte(capacity),
+                ..MemoryBudgets::default()
+            },
+            limits: OperationLimits {
+                relay_encoded_bytes: ByteUnit::Kibibyte(1),
+                relay_decoded_bytes: ByteUnit::Kibibyte(1),
+                relay_scratch_bytes: ByteUnit::Kibibyte(1),
+                ..OperationLimits::default()
+            },
+            ..ExecutionConfig::default()
+        })
+        .expect("a state-read class above two small relay operations is valid");
+        let generation = &generation;
+        let opened = executor
+            .within_allowance(MemoryClass::StateRead, 0, |state_read| async move {
+                state_read
+                    .within_allowance(MemoryClass::RestoreMetadata, 0, |share| async move {
+                        open_sealed_window(&share, generation.clone(), schemas).await
+                    })
+                    .await
+                    .expect("the class holds the window's metadata")
+            })
+            .await
+            .expect("no share larger than the class is asked for");
+        match opened {
+            Ok(window) => {
+                assert!(
+                    !too_large,
+                    "a class of {capacity} bytes opened a window that keeps {kept}"
+                );
+                drop(window);
+            }
+            Err(failure) => assert!(
+                too_large && matches!(failure.current_context(), ProcessorStatePageError::TooLarge),
+                "a class of {capacity} bytes and a window that keeps {kept}: {failure:?}"
+            ),
+        }
+        assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+    }
+}
+
 /// A live window of `rows` retained inputs, each carrying its own `payload` bytes.
 fn large_window(
     rows: u64,
@@ -410,14 +518,22 @@ fn large_window(
 
 #[nervix_primitives::test]
 async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest_follow() {
-    // 300 inputs of 64 KiB are 19 MiB. Gathering their columns charges twice that, more than the
-    // default executor's 32 MiB bulk class, while the page's own bounds admit every row.
+    // 300 inputs of 64 KiB require over 18 MiB of output buffers. Leave 16 MiB in the bulk class
+    // to exercise paging while the page's logical bounds admit every row.
     let (plan, snapshot, input) = large_window(300, 64 * 1024);
     let generation = StdArc::new(Generation {
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });
     let executor = Executor::default();
+    let room = 16 * 1024 * 1024;
+    let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+    let hold = capacity
+        .checked_sub(room)
+        .assured("the default bulk class holds more");
+    let _hold = executor
+        .try_reserve(MemoryClass::Bulk, hold)
+        .assured("the fixture holds the excess");
     let mut after = None;
     let mut sequences = Vec::new();
     let mut pages = 0_usize;
@@ -482,8 +598,8 @@ async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest
     );
 }
 
-/// A page another node reads sets aside, before any row, what its descriptor and each section
-/// body's framing take, and with each row it admits the bytes of the body that carries the row.
+/// A page another node reads sets aside what its descriptor takes, then charges a section's
+/// framing with its first row and body bytes with each row it admits.
 /// Under the same bulk class it therefore ends before a page its owner presents, and what it set
 /// aside travels with the page to its reply.
 #[nervix_primitives::test]
@@ -493,14 +609,20 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
     for entry in &snapshot.entries {
         row_bytes.push(held_row_bytes(&entry.record) + held_row_bytes(&entry.arguments) + 16);
     }
-    let metadata_rows = u64::try_from(plan.demands().len()).expect("bounded aggregates") + 1;
+    // Each accumulator carries a u32 index, a u64 count and one string. Their offsets include
+    // the terminating offset. The header has seven counters and three nullable slots.
+    let mut metadata_bytes = 7 * 8 + 3 + 4;
+    for demand in plan.demands() {
+        let kind = u64::try_from(demand.storage.as_ref().len()).assured("a storage name fits u64");
+        metadata_bytes += 4 + 8 + 4 + kind;
+    }
     let generation = StdArc::new(Generation {
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });
     let executor = Executor::default();
     let mut returned = Vec::new();
-    for reply in [PageReply::Local, PageReply::remote(&executor)] {
+    for reply in [PageReply::Local, PageReply::remote(&executor, u32::MAX)] {
         let branch = OpenBranch {
             key: None,
             registration: [7; 16],
@@ -548,6 +670,7 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
                 PageReply::Remote {
                     descriptor,
                     framing,
+                    ..
                 },
                 Some(set_aside),
             ) => {
@@ -560,7 +683,7 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
                 let rows_bytes: u64 = row_bytes[..rows].iter().sum();
                 assert_eq!(
                     set_aside.bodies.bytes(),
-                    3 * framing + rows_bytes + 256 * metadata_rows,
+                    3 * framing + rows_bytes + metadata_bytes,
                     "the bodies' memory is each section's framing and every returned row's bytes"
                 );
             }
@@ -574,6 +697,10 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
     let [local, remote] = returned.as_slice() else {
         panic!("one page of each kind");
     };
+    assert_eq!(
+        *local, 300,
+        "the gathered columns fit the owner's bulk class"
+    );
     assert!(*remote > 0, "the page another node reads returns rows");
     assert!(
         remote < local,

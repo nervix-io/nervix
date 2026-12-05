@@ -14,7 +14,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-in-{{test_id}}'
       };
@@ -22,8 +22,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-out-{{test_id}}'
       };
@@ -39,7 +38,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         }
         INHERIT ALL
         INVOKE write_header('trace', 'first'), write_header('trace', 'second')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And MQTT message is published to topic "mqtt_properties_in_{{test_id}}"
@@ -78,7 +77,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-types-{{test_id}}'
       };
@@ -90,7 +89,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING notification_codec
         PROPERTIES {'<property>' = <value>}
-        INHERIT ALL FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -117,7 +116,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'retry-in-{{test_id}}'
       };
@@ -125,8 +124,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'retry-out-{{test_id}}'
       };
@@ -142,7 +140,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         }
         INHERIT ALL
         INVOKE write_header('trace', 'first'), write_header('trace', 'second')
-        FLUSH IMMEDIATE ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And MQTT message is published to topic "mqtt_properties_in_{{test_id}}"
@@ -172,8 +170,8 @@ Feature: MQTT publications carry the envelope the statement prepares
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE RELAY notifications SCHEMA notification UNBRANCHED;
-      CREATE RELAY rejections SCHEMA rejected_notification UNBRANCHED;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE RELAY rejections SCHEMA rejected_notification UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_input CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'size-in-{{test_id}}'
       };
@@ -181,8 +179,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNBRANCHED FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'size-out-{{test_id}}'
       };
@@ -194,7 +191,7 @@ Feature: MQTT publications carry the envelope the statement prepares
           'content_type' = IF input.user_id = 41 THEN repeat('x', 1024) ELSE 'application/json' END
         }
         INHERIT ALL FLUSH IMMEDIATE
-        ON MESSAGE ERROR SEND TO rejections
+        ON ANY ERROR SEND TO rejections
           SET user_id = input.user_id, error_code = error.class, error_message = error.message
         ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION rejections_subscription TO rejections;
@@ -212,7 +209,7 @@ Feature: MQTT publications carry the envelope the statement prepares
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "user_id":41 | "error_code":"refused" | maximum packet size of 1024 bytes
+      "user_id":41 | "error_code":"destination_limit" | maximum packet size of 1024 bytes
       """
     When MQTT message is published to topic "mqtt_properties_in_{{test_id}}"
       """

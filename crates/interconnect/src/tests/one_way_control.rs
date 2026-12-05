@@ -22,7 +22,7 @@ fn placement() -> StatePlacementEnvelope {
         kind: ModelKind::Ingestor,
         identifier: ModelName::parse("source").expect("the fixture ingestor name is valid"),
         unit: nervix_models::Unit::SINGLE,
-        branch_key: nervix_models::RemoteBranchKey::Unbranched,
+        branch_key: nervix_models::RemoteBranchKey::Unparametrized,
     }
 }
 

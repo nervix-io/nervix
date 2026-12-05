@@ -77,31 +77,31 @@ async fn when_large_branch_state_workload_is_created(world: &mut ScenarioWorld) 
          I64 OPTIONAL, latency_p0 F64 OPTIONAL, note_bytes I64 OPTIONAL );
          CREATE SCHEMA tenant_key ( tenant STRING );
          CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
-         CREATE RELAY payments SCHEMA payment BRANCHED BY by_tenant;
-         CREATE RELAY unique_keys SCHEMA key_summary BRANCHED BY by_tenant;
-         CREATE RELAY metrics SCHEMA metric BRANCHED BY by_tenant;
-         CREATE RELAY metric_summaries SCHEMA metric_summary BRANCHED BY by_tenant;
+         CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant;
+         CREATE RELAY unique_keys SCHEMA key_summary PARAMETRIZED BY by_tenant;
+         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
          CREATE VHOST edge {host};
          CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
          CREATE HTTP ENDPOINT metric_ingress ON edge PATH '/metrics';
          CREATE HTTP ENDPOINT INGESTOR payment_source FROM payment_ingress MODE ACK MAX 8 ACK \
          TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING payment_codec TO payments \
-         INHERIT ALL BRANCHED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE \
-         ERROR LOG ON GENERAL ERROR LOG;
+         INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON \
+         GENERAL ERROR LOG;
          CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK ON QUIESCE \
          BUFFER MAX SIZE 2MiB RESPOND IMMEDIATE DECODE USING metric_codec TO metrics INHERIT ALL \
-         BRANCHED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON MESSAGE ERROR LOG \
-         ON GENERAL ERROR LOG;
+         PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON GENERAL ERROR \
+         LOG;
          CREATE DEDUPLICATOR unique_key_filter FROM payments DEDUPLICATE ON input.transaction_id, \
-         input.amount MAX TIME 30m BRANCHED BY by_tenant TO unique_keys SET tenant = \
+         input.amount MAX TIME 30m PARAMETRIZED BY by_tenant TO unique_keys SET tenant = \
          input.tenant, amount = input.amount, key_bytes = octet_length(input.transaction_id) \
-         FLUSH IMMEDIATE ON MESSAGE ERROR LOG;
+         FLUSH IMMEDIATE;
          CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 41 MESSAGES STEP 1 MESSAGES \
-         BRANCHED BY by_tenant TO metric_summaries SET tenant = FIRST(input.tenant), samples = \
-         COUNT(input.latency), total = SUM(input.latency), first_latency = FIRST(input.latency), \
-         last_latency = LAST(input.latency), smallest = MIN(input.latency), largest = \
-         MAX(input.latency), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, 10, 0, \
-         100, '1h'), note_bytes = SUM(octet_length(input.note)) ON MESSAGE ERROR LOG;
+         PARAMETRIZED BY by_tenant TO metric_summaries SET tenant = FIRST(input.tenant), samples \
+         = COUNT(input.latency), total = SUM(input.latency), first_latency = \
+         FIRST(input.latency), last_latency = LAST(input.latency), smallest = MIN(input.latency), \
+         largest = MAX(input.latency), latency_p0 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 0, \
+         10, 0, 100, '1h'), note_bytes = SUM(octet_length(input.note));
          START;"
     );
     let leader = current_leader_node(world).await;
@@ -448,7 +448,7 @@ async fn then_large_summaries_are_reported(
 
 /// The tenant a deduplicator or window descriptor's branch key names.
 fn branch_tenant(branch: Option<&[nervix_backup::StateField]>) -> String {
-    let fields = branch.assured("the workload's branch state is branched");
+    let fields = branch.assured("the workload's branch state is parametrized");
     let field = fields
         .iter()
         .find(|field| field.name == "tenant")

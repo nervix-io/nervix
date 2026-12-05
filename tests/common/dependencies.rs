@@ -17,8 +17,9 @@ pub(crate) use nervix_test_environment::{
     MONGODB_ADDR, MONGODB_MTLS_ADDR, MONGODB_REPLICA_SET_ADDR, MONGODB_TLS_ADDR, MQTT_ADDR,
     MQTT_TLS_ADDR, MYSQL_ADDR, MYSQL_TLS_ADDR, NATS_ADDR, NATS_TLS_ADDR, PULSAR_ADDR,
     PULSAR_ADMIN_ADDR, PULSAR_AUTH_ADDR, PULSAR_AUTH_TOKEN, PULSAR_TLS_ADDR, QUICKWIT_ADDR,
-    RABBITMQ_ADDR, RABBITMQ_MANAGEMENT_ADDR, RABBITMQ_TLS_ADDR, REDIS_ADDR, REDIS_TLS_ADDR,
-    RUSTFS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT,
+    RABBITMQ_ADDR, RABBITMQ_MANAGEMENT_ADDR, RABBITMQ_TLS_ADDR, REDIS_ADDR,
+    REDIS_REQUIRED_PASSWORD_ADDR, REDIS_SMALL_BULK_LIMIT_ADDR, REDIS_TLS_ADDR, RUSTFS_ADDR,
+    SQS_ENDPOINT, SQS_TLS_ENDPOINT,
     collector_exports::CollectorSignal,
     collector_output::{CollectorOutput, CollectorWait},
 };
@@ -182,6 +183,8 @@ impl TestDependencies {
         start_pulsar_auth => "pulsar-auth",
         start_rabbitmq => "rabbitmq",
         start_redis => "redis",
+        start_redis_with_small_bulk_limit => "redis-small-bulk-limit",
+        start_redis_that_requires_a_password => "redis-required-password",
         start_mqtt => "mqtt",
         start_clickhouse => "clickhouse",
         start_postgres => "postgres",
@@ -258,13 +261,6 @@ impl TestDependencies {
             return Ok(());
         };
         suite.lock().await.shutdown().await
-    }
-
-    pub(crate) async fn suite_container_ids() -> Vec<String> {
-        let Some(suite) = SUITE_DEPENDENCIES.get() else {
-            return Vec::new();
-        };
-        suite.lock().await.container_ids()
     }
 
     pub(crate) async fn container_exists(id: &str) -> io::Result<bool> {

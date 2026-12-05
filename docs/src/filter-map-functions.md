@@ -49,7 +49,7 @@ Use the smallest extension tier that fits the operation:
 | Tier | Trust required | Statefulness | Unit of work | Execution | Failure containment |
 | --- | --- | --- | --- | --- | --- |
 | Builtins | None beyond Nervix itself | Stateless | One expression call | Async-safe runtime execution | Per-row error channel |
-| Roto UDFs | Operator-trusted native code | Stateless | Vectorized column function with 1–8 arguments | The node's extension workers | Per-row errors, whole-batch errors, and a post-return watchdog |
+| Roto UDFs | Operator-trusted native code | Stateless | Vectorized column function with 1–8 arguments | Behind the node's data-path semaphore | Per-row errors, whole-batch errors, and a post-return watchdog |
 | WASM processors | Isolation suitable for third-party code | Branch-local guest state | Batch-and-route processor with guest-owned emission | One guest instance per branch | Message errors, global errors, and guest traps |
 
 Tenant-supplied or potentially non-terminating logic belongs on the WASM processor path. Roto UDF
@@ -66,7 +66,7 @@ in:
 | Context | Window aggregates | `read_header`, `read_headers` | `LOOKUP_HASH_MAP` | `now()`, `uuid_v4()`, `uuid_v7()` |
 | --- | --- | --- | --- | --- |
 | Ingestor `FILTER WHERE` and route `INHERIT`, `SET`, and `WHERE` | No | On a header-capable ingestor | Yes | Yes |
-| `BRANCHED BY ... SET` on ingestors and reingestors | No | No | Yes | Yes |
+| `PARAMETRIZED BY ... SET` on ingestors and reingestors | No | No | Yes | Yes |
 | Processor `FROM ... WHERE` and `FILTER WHERE`, and the routes of junctions, deduplicators, reorderers, reingestors, inferencers, and WASM processors | No | No | Yes | Yes |
 | Window route `SET` | Yes, and only here | No | No | Yes |
 | Window route `WHERE` | No | No | Yes | Yes |
@@ -74,7 +74,7 @@ in:
 | `DEDUPLICATE ON`, reorderer `BY`, and inferencer `INPUTS` | No | No | No | Yes |
 | Emitter `FROM ... WHERE`, route `SET`, `WHERE`, and `INVOKE`, `KEY` and other computed envelope values, HTTP `METHOD` and `PATH`, and SQS `FIFO GROUP` | No | No | Yes | Yes |
 | Emitter `VALUES` and OpenTelemetry `ATTRIBUTES` | No | No | No | Yes |
-| `ON MESSAGE ERROR SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
+| `ON ... ERROR` arm's `WHERE` and `SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
 | Materialized-state `DEFAULT` | No | No | No | No |
 | Session subscription `WHERE` | No | No | No | Yes |
 | Node selector | No | No | No | No |
@@ -181,7 +181,7 @@ Every builtin follows these rules unless its own description says otherwise:
 | Optional results | A result is optional when any argument is. `is_null`, `IS [NOT] DISTINCT FROM`, `now`, `uuid_v4`, `uuid_v7`, and `read_headers` are never optional; `coalesce`, `greatest`, and `least` are optional only when every argument is; and `TRY_CAST`, `JSON_VALUE`, `TRY_JSON_VALUE`, `nullif`, `LOOKUP_HASH_MAP`, `read_header`, `url_host`, `url_port`, `url_query`, `url_fragment`, `url_query_value`, the list functions `first`, `last`, `nth`, `sum`, `min`, `max`, and `mean`, and the [list statistics](#list-statistics) are always optional. An optional result initializes a required field only through an expression that is never null, such as `coalesce(<result>, <default>)`; assigning it directly is rejected when the statement is applied with `SET field '<field>' may be null but the output field is required`. |
 | Sensitivity | A result is sensitive when any argument is sensitive, including results such as `length(...)`, `is_null(...)`, and `count(...)` that do not contain the argument's value. A conditional is sensitive when its operand, any condition, or any result is. Literals and calls without arguments are not sensitive. Only `leak_sensitive(...)` removes sensitivity. |
 | Volatility | Every builtin is deterministic except `now()`, which returns one value for an execution, and `uuid_v4()` and `uuid_v7()`, which return a new value for every message. |
-| Errors | A function that can fail reports a per-message error and yields null for that message. Inside a conditional, only the selected arm can report one. [Errors](#errors) describes how an error reaches the message's error policy. |
+| Errors | A function that can fail reports a per-message error and yields null for that message. Inside a conditional, only the selected arm can report one. [Errors](#errors) describes how an error reaches the route's error arms. |
 
 Sensitivity is checked where a value is stored, never where it is only tested. Assigning a
 sensitive value to an output field that is not sensitive is rejected with `SET field '<field>'
@@ -206,30 +206,32 @@ The sections below name the kind and message of every failure. A failed message 
 the failed operation, and the message then takes its context's error handling:
 
 - A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`), in an ingestor's
-  `FILTER WHERE` or `BRANCHED BY ... SET`, in a generator route, and in an emitter's
-  `FROM ... WHERE`, route, or `VALUES` hands the message to the route's `ON MESSAGE ERROR` policy;
-  an ingestor `FILTER WHERE` failure goes to the policy of every route. `SET` runs before route
-  `WHERE`, so a `SET` failure is reported even for a message that `WHERE` would drop. A failed
-  branch `SET` reports the `set` operation and the message `branch SET failed with`, the kind, the
-  reason and the operation's range, and the error route reads the route's finalized output as
-  `partial_output`.
-- A failure in a processor's `FROM ... WHERE` or `FILTER WHERE`, or in the argument of a window
-  aggregate, is logged, and the message is not acknowledged.
+  `FILTER WHERE`, in a generator route, and in an emitter's `FROM ... WHERE`, route, or `VALUES`
+  offers the message to the route's error arms. An ingestor `FILTER WHERE` failure is offered to
+  the arms of every route. `SET` runs before route `WHERE`, so a `SET` failure is reported even for
+  a message that `WHERE` would drop.
+- When an ingestor or reingestor cannot evaluate `PARAMETRIZED BY ... SET` for a row, the route's
+  error arms receive that row with `error.operation = 'parametrization'`. The message starts with
+  `parametrization failed with` and gives the failure kind, reason and operation range. The arm
+  reads the route's finalized output as `partial_output`. The other rows continue.
+- A failure in a processor's `FROM ... WHERE` or `FILTER WHERE`, in a deduplicator's `DEDUPLICATE
+  ON` or a reorderer's `BY` key, or in the argument of a window aggregate, is logged, and the
+  message is not acknowledged. The null a failed key part yields is never the key's value: the
+  deduplicator remembers no key for that message and compares it with none, and the reorderer
+  never holds it.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
-- Deduplication keys, reorderer `BY` expressions, `CORRELATE WHERE` conditions, inferencer `INPUTS`
-  mappings, and a reingestor's `BRANCHED BY ... SET` have no message-error route. A reingestor whose
-  branch construction fails for one message fails every message of that batch: the failure is
-  logged, and none of them is acknowledged. Keep expressions that can fail out of them, or guard
-  them with a conditional, `TRY_CAST`, or `TRY_JSON_VALUE`.
+- `CORRELATE WHERE` conditions and inferencer `INPUTS` mappings fail before a route is selected.
+  Keep expressions that can fail out of them, or guard them with a conditional, `TRY_CAST`, or
+  `TRY_JSON_VALUE`.
 
-In an `ON MESSAGE ERROR SEND TO ... SET`, a function failure has the `error` scope below. Every
-failure an expression reports has the class `evaluation`; the kind appears in the message, which
-names the node, the program, the kind, and the reason, such as `junction 'enrich' FILTER-MAP side
-error division_by_zero: integer division by zero at 12..18`. The range at the end locates the
-failed operation within the route's program. When several operations fail for one message, the
-record reports the first. The scope is the one error record every error of a node has; [Runtime
-Message Errors](errors-and-diagnostics.md#runtime-message-errors) lists its ten classes.
+In the `WHERE` and the `SEND TO ... SET` of an error arm, a function failure has the `error` scope
+below. Every failure an expression reports has the class `evaluation`; the kind appears in the
+message, which names the node, the program, the kind, and the reason, such as `junction 'enrich'
+FILTER-MAP side error division_by_zero: integer division by zero at 12..18`. The range at the end
+locates the failed operation within the route's program. When several operations fail for one
+message, the record reports the first. The scope is the one error record every error of a node has;
+[Runtime Message Errors](errors-and-diagnostics.md#runtime-message-errors) lists its eleven classes.
 
 | Field | Type | Holds |
 | --- | --- | --- |
@@ -239,9 +241,9 @@ Message Errors](errors-and-diagnostics.md#runtime-message-errors) lists its ten 
 | `error.node_kind` | `STRING` | The kind of that node, such as `junction`, `emitter` or `window_processor` |
 | `error.external_code` | optional `STRING` | The outside system's own code for a refusal, such as a PostgreSQL SQLSTATE; null for every expression failure |
 | `error.message` | `STRING` | The message above. It never contains a value of the message, except as the [regular expressions](#regular-expressions) section describes |
-| `error.operation` | `STRING` | The clause that failed, such as `set`, `inherit`, `route_where`, `filter_where`, `source_where`, `values`, or `invoke` |
-| `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or null for a `WHERE` |
-| `error.fields` | `VEC<STRING>` | The assigned field and every field the failed expression reads |
+| `error.operation` | `STRING` | The clause that failed, such as `set`, `inherit`, `route_where`, `filter_where`, `source_where`, `values`, `invoke`, or a deduplicator's or reorderer's key, `deduplicate` or `reorder` |
+| `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or of the failed `DEDUPLICATE ON` or `BY` key part, or null for a `WHERE` |
+| `error.fields` | `VEC<STRING>` | The assigned field, if any, and every field the failed expression reads |
 | `error.occurred_at` | `DATETIME` | The execution's domain time |
 
 Some failures belong to a batch rather than to a message: a UDF trap, an invalid UDF result, or a
@@ -305,7 +307,7 @@ which must fit a `DURATION`: `106752d` is refused with `it does not fit a DURATI
 most 106751d 23h 47m 16s 854ms 775us 807ns`. A literal is never negative: `-30s` applies unary
 minus to `30s`, so it is the negative duration thirty seconds long, and `-1h 30m` negates the
 whole literal. [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) describes the
-operators a duration takes.
+operators a duration takes, and [Durations](schemas-and-codecs.md#durations) the type as a whole.
 
 Text, the CLI and the web console show a duration in the same literal form, its non-zero parts
 from days down to nanoseconds: `1h 30m`, `1s 500ms`, `1d 12h`. Zero shows as `0s`, and a duration
@@ -948,7 +950,7 @@ SET amount = TRY_JSON_VALUE(input.payload, '$.amount' AS F64),
 ```
 
 To tell a malformed document from a missing value, route the message through `JSON_EXISTS` or
-`JSON_VALUE` and read the error in `ON MESSAGE ERROR`, where the error names the defect.
+`JSON_VALUE` and read the error in an `ON EVALUATION ERROR` arm, where the error names the defect.
 
 As with `TRY_CAST`, the result of `TRY_JSON_VALUE` and `JSON_VALUE` is optional, so it initializes a
 required field only through an expression that is never null, such as
@@ -1020,13 +1022,12 @@ values the earliest argument is returned, so `greatest(-0.0, 0.0)` is `-0.0` and
 `greatest(0.0, -0.0)` is `0.0`. Every argument is evaluated, whichever one is returned.
 
 `clamp` takes three arguments of one exact type: any numeric type, `STRING`, `DATETIME`, or
-`DURATION`. It
-compares exactly as `<` and `>` do, so it returns a NaN value unchanged and keeps `-0.0` inside a
-range that starts at `0.0`. A null argument produces a null result. A message whose low bound is
-above its high bound, or whose floating-point bound is NaN, reports an `invalid_argument` error,
-`clamp lower bound is above its upper bound` or `clamp bound is NaN`, and yields null, so give a
-route whose bounds can cross an `ON MESSAGE ERROR` policy. A message with a null argument is never
-failed.
+`DURATION`. It compares exactly as `<` and `>` do, so it returns a NaN value unchanged and keeps
+`-0.0` inside a range that starts at `0.0`. A null argument produces a null result. A message whose
+low bound is above its high bound, or whose floating-point bound is NaN, reports an
+`invalid_argument` error, `clamp lower bound is above its upper bound` or `clamp bound is NaN`, and
+yields null, so give a route whose bounds can cross an `ON EVALUATION ERROR` arm. A message with a
+null argument is never failed.
 
 ## Context And Identity
 
@@ -2112,7 +2113,7 @@ Eight functions describe the values of one `ARRAY` or `VEC`, beside `sum`, `mean
 | `list_var_samp(list)`, `list_stddev_samp(list)` | numeric | optional `F64` | the list has fewer than two elements |
 | `list_median(list)` | numeric | optional `F64` | the list is empty |
 | `list_quantile(list, percentile)` | numeric; `percentile` a numeric literal from 0 to 100 | optional `F64` | the list is empty |
-| `list_argmin(list)`, `list_argmax(list)` | numeric, `BOOL`, `STRING`, `DATETIME` | optional `I64` | the list is empty |
+| `list_argmin(list)`, `list_argmax(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION` | optional `I64` | the list is empty |
 
 The results are always optional, as those of `mean`, `min`, and `first` are, and a null list gives
 null.
@@ -2253,7 +2254,7 @@ rows themselves, so even a large value that left the window leaves no rounding b
 expression fails for it, when a floating-point argument of `SUM`, `AVG`, a variance, standard
 deviation, covariance, `CORR`, `PERCENTILE_LINEAR_HISTOGRAM`, or a sketch is NaN or infinite, or
 when it would exceed the window's [`MAX STATE SIZE`](processors.md#window-processor) or pane limit.
-A refused row is logged and not acknowledged, whatever the route's `ON MESSAGE ERROR` policy says;
+A refused row is logged and not acknowledged, and no route's error arms receive it;
 a non-finite argument is reported by the first function, in alphabetical order, of the structure
 that reads it, such as `AVG requires finite floating-point arguments`. At emission, a `SUM` that
 does not fit its type, such as `SUM of the window does not fit Float32`, or a statistic that
@@ -2299,9 +2300,10 @@ bytes per bucket for each histogram, which `MAX STATE SIZE` does not count.
 ### Approximate Sketches
 
 `APPROX_COUNT_DISTINCT`, `APPROX_QUANTILE`, and `APPROX_TOP_K` answer from bounded sketches instead
-of the retained values. A route that uses one needs its window processor to declare `MAX STATE SIZE`,
-duration `WIDTH` and `STEP`, and, when it is branched, a branch with `MAX INSTANCES ... EVICT LRU`,
-as [Window processor](processors.md#window-processor) describes. The sketches ignore nulls and
+of the retained values. A route that uses one needs its window processor to declare `MAX STATE SIZE`
+and duration `WIDTH` and `STEP`. A parametrized window also needs its parametrizer to declare
+`MAX BRANCHES ... EVICT LRU`, as [Window processor](processors.md#window-processor) describes.
+The sketches ignore nulls and
 refuse non-finite floating-point values as described under **Errors** above.
 
 | Sketch | Algorithm | Accuracy | Reserved per pane |
@@ -2323,8 +2325,8 @@ in the window when it emits. A window with duration `WIDTH` `w` and pane length 
 `window processor '<name>' ... requires <bytes> bytes for <panes> sketch panes, above MAX STATE SIZE
 <limit> bytes`. At run time each branch charges the reservation of every sketch in every active pane,
 and of the merged sketch it builds at emission, beside the retained rows and their argument columns,
-and a row that would exceed `MAX STATE SIZE` is refused. The configured worst case across branches
-is therefore bounded by `MAX STATE SIZE * MAX INSTANCES`; an unbranched window has one state.
+and a row that would exceed `MAX STATE SIZE` is refused. The configured worst case per partition
+is `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
 
 **Expiry.** Panes are merged only from rows still in the active window and rebuilt after stepping,
 so a row that left the window never contributes to a later result. Mergeability does not make a
@@ -2357,12 +2359,13 @@ local execution admission and caches follow the node's
 | JSON document | 16,777,216 bytes and 128 levels of nesting | `JSON_VALUE` and `JSON_EXISTS`, with `invalid_argument`; `TRY_JSON_VALUE` yields null |
 | JSON path | 64 steps; array index up to 4,294,967,295 | Rejected when the statement is parsed |
 | `DATETIME` | `1677-09-21T00:12:43.145224192Z` through `2262-04-11T23:47:16.854775807Z`, in nanoseconds | Datetime functions and conversions, with `overflow` |
+| `DURATION` | `-106751d 23h 47m 16s 854ms 775us 808ns` through `106751d 23h 47m 16s 854ms 775us 807ns` | A literal, rejected when the statement is parsed; duration arithmetic and `to_duration`, with `overflow` |
 | Datetime format | 256 bytes per value, counting every directive at its longest | Rejected when the statement is applied |
 | `date_bin` width | 9,223,372,036,854,775,807 nanoseconds, about 292 years | Rejected when the statement is applied |
 | Fixed list width | 1 through 2,147,483,647 elements per fixed level | Declared list types and the fixed widths computed by list expressions and `COLLECT_ARRAY` |
 | Collected list offsets | At most 2,147,483,647 retained rows, cumulative bytes per text level or children per variable-list level | `COLLECT_VEC` and `COLLECT_ARRAY` at emission |
 | Window sketches | Precision 4–16; capacity 32–4096; `k` at most the capacity | Rejected when the processor is applied |
-| Window sketch state | `MAX STATE SIZE` per branch, and at most `MAX INSTANCES` branches | Rows refused at admission; see [Approximate Sketches](#approximate-sketches) |
+| Window sketch state | `MAX STATE SIZE` per branch, and at most `MAX BRANCHES` branches | Rows refused at admission; see [Approximate Sketches](#approximate-sketches) |
 
 The one bound on how long a builtin runs is the size of its input: every builtin finishes the batch
 it is evaluating, bounded by the limits above, so stopping a node or a processor takes effect
@@ -2572,11 +2575,11 @@ CREATE SCHEMA latency_window (
   distinct_clients I64
 );
 
-CREATE RELAY access_events SCHEMA access_event UNBRANCHED;
+CREATE RELAY access_events SCHEMA access_event UNPARAMETRIZED;
 
-CREATE RELAY access_summaries SCHEMA access_summary UNBRANCHED;
+CREATE RELAY access_summaries SCHEMA access_summary UNPARAMETRIZED;
 
-CREATE RELAY latency_windows SCHEMA latency_window UNBRANCHED;
+CREATE RELAY latency_windows SCHEMA latency_window UNPARAMETRIZED;
 
 CREATE VHOST functions_edge access.example.com;
 
@@ -2589,14 +2592,13 @@ CREATE HTTP ENDPOINT INGESTOR access_intake
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING access_codec
   TO access_events
     INHERIT ALL
-    UNBRANCHED
+    UNPARAMETRIZED
     FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG
   ON GENERAL ERROR LOG;
 
 CREATE JUNCTION describe_access
   FROM access_events
-  UNBRANCHED
+  UNPARAMETRIZED
   TO access_summaries
     SET client_address = ip_from_string(input.client),
         client_subnet = ip_to_string(ip_trunc(output.client_address, IF ip_family(output.client_address) = 4 THEN 24 ELSE 48 END)),
@@ -2615,21 +2617,19 @@ CREATE JUNCTION describe_access
         event_id = uuid_v7(),
         url_digest = hex_encode(sha256(bytes_from_utf8(lower(trim(input.url)))))
     WHERE NOT output.internal OR output.latency_band != 'fast'
-    FLUSH IMMEDIATE
-    ON MESSAGE ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE WINDOW PROCESSOR access_latency
   FROM access_events
   WIDTH 10s DURATION
   STEP 10s DURATION
   MAX STATE SIZE 1MiB
-  UNBRANCHED
+  UNPARAMETRIZED
   TO latency_windows
     SET requests = COUNT(input.client),
         mean_latency = AVG(input.latency_ms),
         p90_latency = APPROX_QUANTILE(input.latency_ms, 90, 64),
-        distinct_clients = APPROX_COUNT_DISTINCT(input.client, 12)
-    ON MESSAGE ERROR LOG;
+        distinct_clients = APPROX_COUNT_DISTINCT(input.client, 12);
 
 COMMIT;
 ```

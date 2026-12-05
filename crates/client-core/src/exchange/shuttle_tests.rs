@@ -180,6 +180,8 @@ fn foreign_execution_reply(request_id: RequestId) -> EncodedFrame<ServerFrame> {
             resource: None,
             backup: None,
             restore: None,
+            drop_report: None,
+            stop_report: None,
         })),
     })
 }
@@ -190,6 +192,7 @@ fn domain_listing_reply(request_id: RequestId) -> EncodedFrame<ServerFrame> {
         request_id,
         body: ReplyBody::DomainList(DomainList {
             domains: vec![DomainInfo {
+                waiting: Vec::new(),
                 start_version: 1,
                 domain: DomainName::parse("tenant").assured("a literal domain name"),
                 status: DomainStatus::Running,

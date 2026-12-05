@@ -101,10 +101,10 @@ PEM parsing and key consistency are checked at startup before stores or listener
 material is a typed failure, never a substituted identity. The [Client Session Protocol](client-session-protocol.md#native-grpc)
 owns the listener and certificate lifetime.
 
-Materialized relay inspection requires the payload schema and resolved branching from its
+Materialized relay inspection requires the payload schema and resolved parametrization from its
 captured schedule. Incomplete scheduled metadata is an inspection failure, never an empty
 sensitivity set. The prepared sensitivity governs local, stored and remote record rendering;
-the declared unbranched variant has no concrete key to render.
+the declared unparametrized variant has no concrete key to render.
 
 A backup cut's active phase is a typed state. Its completed phase measurements are an ordered
 sequence of typed phases and durations; an empty sequence means the first phase is still active.
@@ -223,11 +223,12 @@ and transaction planning fences include the captured records; data-plane payload
 admission prefixes remain volatile. A peer-pool publication retains the committed claim without replacing its connection
 slots, and `RelaySliceCursor` advances a contiguous prefix only after confirmed admission.
 
-Redis subscription plans carry a nonzero bounded message capacity and a validated idle deadline.
-The ingestor's absent subscription means it needs a resume. An installed subscription owns its
-bounded receiver and exact reader task; close and suspend join that task before replacing it.
-Queued messages precede its terminal read failure. These handles, queued payloads and parsing
-state remain volatile and are never part of a persisted Model.
+A Redis ingestor's plan carries its client's resolved entries and its subscription. Opening the
+ingestor reads a nonzero bounded message capacity and a validated idle deadline from those entries,
+so an opened instance always holds both. The ingestor's absent subscription means it needs a resume.
+An installed subscription owns its bounded receiver and exact reader task; close and suspend join
+that task before replacing it. Queued messages precede its terminal read failure. These handles,
+queued payloads and parsing state remain volatile and are never part of a persisted Model.
 
 Running MQTT acknowledgement state distinguishes automatic acknowledgement from manual
 acknowledgement with its bounded QoS 0 capacity. Each queued QoS 0 outcome owns its permit until
@@ -358,11 +359,12 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX GIVE UP A` archive signature identifies the current Model layout, including
+The registry's `NERVIX ERROR ARM` archive signature identifies the current Model layout, including
 the `parametrizer` kind text of the declared entity that defines a parametrization, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
 `REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses an ingestor body writes, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
-encoding, a Pulsar subscription's required type and an owned subscription's required start position,
+encoding, the `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with the `ROUND`,
+`CEIL` or `FLOOR` word of the coarse three, a Pulsar subscription's required type and an owned subscription's required start position,
 a Kafka consumer group's required start position, the direct, automatic inherited or grouped inherited partitions of a parametrizer,
 typed ingestor instancing, Sentry platform, an ingestor's `TIMESTAMP AT metadata.<field>` source,
 an SQS QUEUE emitter's `SEND` request shape,
@@ -373,8 +375,9 @@ mappings, a `REDIS PUBSUB` ingestor's subscription, which is either a `CHANNEL` 
 that header state, inferencer state bindings with their initial expressions, an inferencer's
 required working memory, the typed `payload` expression scope, an emitter's `INSTANCES`
 declaration, the `DURATION` type with the duration literals expressions, subscription
-bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, and an
-emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
+bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
+emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, and the error arms each route and
+emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
 rule. Domain configuration contains its pace; named placement rules belong to the Model index.
 Relocation selects whole nodes or exact partition/instance indices using the shared node identity.
@@ -385,12 +388,15 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_bfe352c69af44e98_` keyspaces and `ClusterState`
-metadata encoding 61 identify its stored shapes, including the `parametrizer` kind text, endpoint pause response choices,
+Consensus's `raft_072c680a1e8fe09f_` keyspaces and `ClusterState`
+metadata encoding 74 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
+the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
-inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
+inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`, the error arms of each route and emitter with the changes an `ALTER` makes to them, each codec's duration rules with their rounding words, the `DURATION` type with the duration literals Models hold, each node's trace export and web console pacing capabilities, each node's WASM memory guard and growth reserve, the database volume size each node record's capacity claim carries, interconnect capabilities
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
-carry no state-snapshot or WASM checkpoint deadline, remote acknowledgement timing that carries only
+carry separate relay memory, checkpoint announcement and replica confirmation cadences and omit
+state-snapshot and WASM checkpoint deadlines and a fixed ingestor error retry, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
 the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved
@@ -409,7 +415,7 @@ registry's instancing boundary checks native count conversion and the layout of 
 unit entries before materialization. An unaddressable declaration is a typed validation failure;
 its full-width Model remains representable independently of the target's execution capacity. The
 client placement union carries an instance index as an unsigned 64-bit value. Backup format
-major `9` and its unit-bearing record versions own an eight-byte primitive unit rank. The native
+major `10` and its unit-bearing record versions own an eight-byte primitive unit rank. The native
 `NervixKafkaState` checkpoint contains
 positions and an optional applied explicit-start generation. Pending canonical starts and
 subsequent unit-owned progress use that current shape. An unrecognized signature, namespace or
@@ -469,10 +475,14 @@ returns to it; only the completed retirement exchange permits another resume.
 It is not ordinary disconnection: trusting a retained session there would bypass the refused
 subscription or QoS grant, or read the preceding filter. This is exclusively owned, in-memory
 connection state, separate from a retained accepted broker session and from the runtime's
-input-plan retirement. The `MqttSessionRetirement` itself has two states, outstanding and
-complete, and only moves to complete: once an instance has retired the session and subscribed, or
-once the host's own cleanup retired it before any instance connected or before the host let the
-instance run on another node.
+input-plan retirement. The instance's own `MqttSessionRetirement` is outstanding until the cluster
+committed its payment. The `SessionRetirement` its host hands it says whether the host's own
+cleanup on its node already retired the session, in which case the instance only records the
+payment. The debt it pays is the
+committed `OwedSessionRetirements` of the instance's domain, one record generation per instance
+unit, which only the payment naming that generation clears; the node's own view settles a debt as
+retired or paid only under the generation it read, so a later change's debt is never taken for
+paid.
 
 **MQTT input retirement.** A retiring input keeps the previous typed plan and an optional
 replacement plan. Absence means the declaration is removed; stopping an execution whose input
@@ -483,8 +493,10 @@ Cleanup failure at a preceding endpoint is reported separately from failure to p
 replacement. A failed preceding configuration supplies no preservation proof: the explicit
 replacement must prepare all of its sessions. An entity swap keeps the preceding sessions until it
 can no longer be undone, so its preparation reaches only the replacement sessions the preceding
-input never connects. An absent `client_id` selects the domain-qualified
-default, with an instance suffix when needed.
+input never connects. A domain rebuild prepares none: each instance whose session may hold a subscription the
+replacement does not declare owes it a retirement the cluster committed with the change, and starts
+with an outstanding `MqttSessionRetirement`.
+An absent `client_id` selects the domain-qualified default, with an instance suffix when needed.
 
 **Pulsar received messages.** The driver message crosses one conversion boundary into checked
 publish and optional event `Timestamp` values and an `I64` sequence. The admitted message retains
@@ -532,10 +544,10 @@ publication before installation is a distinct connection failure, not a choice o
 The lazy connector waits through the publication primitive; its export connection timeout starts
 only after installation, preserving early startup spans.
 
-**Branching.** A validated branch declaration is either unbranched or carries its named branch
-and resolved schema together. The schema supplies the branch fields and their sensitivity, so a
+**Parametrization.** A parametrized node's validated configuration carries its parametrizer and
+resolved schema together. The schema supplies the branch fields and their sensitivity, so a
 runtime plan cannot pair a present branch schema with an independently missing sensitivity set.
-Unbranched execution has no branch key; a concrete key has a nonempty declared shape. An empty
+Unparametrized execution has no branch key; a concrete key has a nonempty declared shape. An empty
 field list or synthetic root identifier does not select a branch. A concrete key holds only finite
 floats, because the VM turns a non-finite float result into a row error and a non-finite float has
 no canonical text to key a branch by. A record's fields are not held to that rule: a payload number
@@ -548,27 +560,27 @@ branch schema when it holds exactly the schema's fields, each with a value of ex
 type; a missing or undeclared field and a value of another type are distinct
 `BranchKeyShapeError` states naming the field, never a value converted to fit. The subscription
 Row encoder holds each key to its relay's branch with that one check, and a restore holds every
-archived key it installs to the branching its restored entity declares before staging it; see
+archived key it installs to the parametrization its restored entity declares before staging it; see
 [Backup And Restore](./backup-and-restore.md#archived-branch-keys). Materialized-state reads use the
-incoming concrete branch, or the actual unbranched state, and reporting keeps the optional branch
+incoming branch, or the actual unparametrized state, and reporting keeps the optional branch
 identity until the display boundary. The structural ASCII graph projection is domain-free; a
 serialized graph retains its real typed domain.
 
-An emitter's buffered Arrow carrier keeps its typed source relay and optional concrete branch key.
+An emitter's buffered Arrow carrier keeps its typed source relay and optional branch key.
 The relay's declared branch name is fixed, so the pair identifies the exact source branch even if
 another relay uses the same key fields and values. Payload assembly compares the pair before
-combining carriers, and unbranched absence remains `None` throughout buffering and packing. Each
+combining carriers, and unparametrized absence remains `None` throughout buffering and packing. Each
 buffered row is one of three states: pending, carried by a batch payload or prepared request the
 emitter retains, or resolved. A retained payload's members are therefore neither packed or prepared
 again nor mistaken for resolved rows, which a delivered flag could not express.
 
 A client emitter's consumer, delivery identity and ACK attempt are separate typed identities.
-The optional concrete branch remains an internal `BranchKey`; the client sees only its opaque
+The optional branch remains an internal `BranchKey`; the client sees only its opaque
 fingerprint, never its key values. An attempt is pending or assigned to one consumer with one
 reference and deadline. Retry, timeout or detach makes that reference stale before another
 attempt becomes live. Confirmed ACK, retry and rejection results have bounded retention for
 idempotence and expire independently of the delivery identity. An absent consumer is not encoded
-as an empty consumer id, and an unbranched batch has no synthetic branch fingerprint.
+as an empty consumer id, and an unparametrized batch has no synthetic branch fingerprint.
 
 The Rust client's desired producer and consumer handles have distinct active, interrupted,
 restoring, reopen-required and closed states. An attachment belongs to one session exchange; a
@@ -748,13 +760,14 @@ uniform target is complete only when its effective membership entry is committed
 These are observation and planning values, not a second persisted membership encoding. See
 [Consensus Storage And Replication](consensus-storage-and-replication.md#follower-catch-up-and-learner-promotion).
 
-**Startup voter evidence.** The reconciliation task owns a process-local set of typed node names
-actually observed live, including observations made while following. An absent voter in that set
-means no live observation; Chitchat's current dead verdict does not supply one. A first relayed
-heartbeat can therefore leave a voter unobserved even though gossip knows its identity. Expiring the
-ten-second startup grace ends the observation requirement without declaring that voter live, and a
-leadership change retains the original deadline. The set is discarded after expiry. See
-[Whole-Cluster Restart Keeps Ownership](./shutdown.md#whole-cluster-restart-keeps-ownership).
+**Run standing and loss verdicts.** What a node's probes say about a member's recorded run is a typed
+standing: answering, replaced in its answers by a later unrecorded run, failing, silent for the whole
+node-unavailability interval, or unknown. An absent observation, one older than the interval and one
+refused for local capacity are all unknown, never a failure. The committed verdict that a run is lost
+is a record of its own under the node's name, holding the run, when the leader recorded it and the
+leader's term; a node that is not lost has no record rather than a false flag. A verdict exists only
+beside the node record of the run it judges and ends with it, and recovery refuses a state that holds
+one without the other. See [Judging A Run Lost](./interconnect.md#judging-a-run-lost).
 
 ## Identity Across Scheduling And Recovery
 
@@ -803,7 +816,7 @@ lost progress reports recover without another transfer; a promoted or replaced a
 reports through a retained token.
 
 The runtime checks a stored state's schema identity against the current scheduled identity before
-accepting it. WASM guest state additionally uses its generation for the concrete branch. A state
+accepting it. WASM guest state additionally uses its generation for the branch. A state
 from another schema or generation cannot become current merely because it has a later revision.
 Its required unit is a typed `Single`, `Partition(p)` or `Instance(i)` identity in the schedule,
 state placement, storage key, remote envelope and archive section. A checkpoint for one unit cannot
@@ -918,13 +931,18 @@ owned by that exact coordination identity. The exact operation's drain-status qu
 only after observing no affected admitted work or flush obligations. The operation's registry guard
 keeps its hold alive through that observation and publication. Request cancellation leaves the
 receiver-owned engagement and its original lease intact; retries await the same operation and
-renew no lease. The preparation deadline separately bounds engagement, drain and capture.
+extend no lease. The preparation deadline separately bounds engagement, drain and capture. A held
+operation's lease runs until its deadline, was taken up by the coordinator of a planned move, is
+ending once this node runs what is committed of that move, or ended. Only a running lease has a
+deadline, only a running lease is taken up, and an ending or ended one never is again.
 
-A domain schedule's planning snapshot keeps its captured consensus cordons with two distinct
-identity sets: all live voters and eligible placement destinations. Termination of an already
-cordoned voter leaves both sets unchanged; losing or restarting that voter changes its live
-identity and invalidates the plan. Schedule and transaction publication validate the composed
-destination set and retain the independent consensus topology fence.
+A domain schedule's planning snapshot keeps its captured committed topology, its cordons and loss
+verdicts included, with two distinct identity sets: the current runs of the voters that are not lost,
+and eligible placement destinations. Termination of an already cordoned voter leaves both sets
+unchanged; losing or restarting a voter changes the first set and invalidates a plan whose change
+places a unit on that node or moves one from it, and no other plan. Schedule and transaction
+publication compare both sets for the nodes the change uses, and retain the independent consensus
+fence of [what the change depends on](./consensus-storage-and-replication.md#what-a-change-of-a-domain-depends-on).
 The snapshot also retains the terminating live voters independently for destination diagnostics.
 After membership and liveness, relocation reports that process state before a committed cordon.
 Its terminating set is a captured diagnostic fact, while publication continues to fence the
@@ -1058,15 +1076,15 @@ context offers a fresh lookup; only lookup and transport failures are alerts.
 Incomplete schema, branch, relay, and subscription form values stay in browser drafts. The
 completed conversion creates the current schema, branch, or relay Model, with field order,
 optionality, sensitivity, wire format and mode intact, or the current subscription client
-statement. A relay draft's branching starts unselected, a state distinct from unbranched execution,
-so a completed relay is never unbranched by omission; its materialized state is absent until
+statement. A relay draft's parametrization starts unselected, a state distinct from unparametrized execution,
+so a completed relay is never unparametrized by omission; its materialized state is absent until
 `LAST BY TIMESTAMP` is chosen, because a relay without one is itself valid. A schema, branch, or
 relay selection retained after its captured domain changes is explicitly invalid until reselected;
 no empty name or fabricated Model stands for a missing selection.
 
-Junction and reingestor drafts use the same boundary. A junction's branch is unselected until the
-operator chooses unbranched execution or a named branch; a reingestor route separately chooses
-preserve, unbranched, or a named outgoing branch. A materialized dependency remains incomplete
+Junction and reingestor drafts use the same boundary. A junction's parametrization is unselected
+until the operator chooses unparametrized execution or a parametrizer. A reingestor route selects
+its own parametrization. A materialized dependency remains incomplete
 until its relay and absence policy are selected. Ordered input, dependency, assignment, and route
 drafts become the existing semantic Model only when every required choice and expression builds.
 Changing the captured domain or a dependent reference invalidates selected references while
@@ -1142,12 +1160,18 @@ past its step limit, a minimum above its maximum, or a size that is not a whole 
 such data fails to decode with a typed error and is never normalized into a valid value. A timestamp
 is its signed Unix nanoseconds, and every conversion into one goes through them, so two spellings of
 one instant, such as an offset and its UTC equivalent, or a leap second and the second after it, are
-one timestamp. Every duration Nervix reads from text, whether a Plexus literal, a domain-clock period
-or skew, a Model's timeout, interval, retention or TTL, a window aggregate's delay, or a node's
-command-line option, is read by one guarded parser in the vocabulary. It refuses text whose spans
-could add up to the most seconds a duration holds with a typed error; the grammar library it wraps
-would panic on such text instead of failing, and Clippy rejects every other way of reaching that
-library's parser.
+one timestamp. A `DURATION` is likewise its signed count of nanoseconds, held as one `DurationValue`
+wherever a single value passes between layers, such as a literal, a branch key field or a
+subscription binding. A plain count stands for it only in the column kernels that compute on it and
+where a boundary carries integers: an Arrow column, a session cell, a guest's or UDF's column, and
+the stored and peer archives. Every duration Nervix reads from text of its own, whether a Plexus
+literal, a domain-clock period or skew, a Model's timeout, interval, retention or TTL, a window
+aggregate's delay, or a node's command-line option, is read by one guarded parser in the vocabulary.
+It refuses text whose spans could add up to the most seconds a duration holds with a typed error;
+the grammar library it wraps would panic on such text instead of failing, and Clippy rejects every
+other way of reaching that library's parser. ISO 8601 text in a payload is a wire representation,
+which the codec's [encoding rule](./wire-schema-binding.md#encoding-rules) reads with its own
+parser.
 
 Archive validation establishes the archived structure, then each vocabulary value is checked when
 it is read back. A refusal in a list can therefore follow values that were already constructed.
@@ -1185,7 +1209,9 @@ arithmetic and failure contracts.
 
 One in-memory domain activation plan resolves each relay's compiled schema, branch retention and
 materialized-state presence; each codec's schema and wire definition; and each endpoint's VHOST and
-signaling reference. A missing reference is a typed planning failure before installation. The
+signaling reference. It plans each signaling protocol with its time limit as a duration instead of
+the text the statement wrote, and a WebSockets connection's start plan holds that planned protocol
+instead of its name. A missing reference is a typed planning failure before installation. The
 same plan shape feeds running and passive builds. Passive builds retain the planned materialized
 relay identities and endpoint routes, while admission remains stopped. A server-side listener stays
 bound on every live node independently of graph placement or domain leadership.
@@ -1226,14 +1252,14 @@ intake; held replies observe the event while later requests observe absence.
 
 A second in-memory decision, the domain's entrypoint plans, resolves every ingestor's connector,
 client, codec and routes and every reingestor's inputs, node filter and routes. It records how a
-route's records get their branch key as one of three states: unbranched, keeping the incoming key,
-or constructing a new key with a lowered program. The two branched states carry the branch and the
+route's records get their branch key as one of three states: unparametrized, keeping the incoming key,
+or constructing a new key with a lowered program. The two parametrized states carry the branch and the
 retention of the relay the route writes, so the branch a route declares and the branch its
 entrypoint retains are one value, and a route whose declaration disagrees with its relay fails
 planning. An ingestor's transport class is read from the one entity it declares rather than stored
 beside it. A Kafka ingestor's offsets are either a consumer group or domain offsets together with
-their placement. The planner lowers every filter, route and branch construction before a node binds
-them, so a bound route always carries its compiled program and a running task has no
+their placement. The planner lowers every filter, route construction and parametrization before a
+node binds them, so a bound route always carries its compiled program and a running task has no
 missing-program or undeclared-branch state to check.
 
 The Kafka ingestor's assignment knowledge distinguishes unknown, cleared and installed partitions.
@@ -1272,7 +1298,7 @@ Materialized archive descriptors and row identities are archive-owned types. The
 fingerprint binds once to the archived start generation for native storage, independently of the
 installation authority; payload values stay exact-schema Arrow columns. Typed branch identities,
 watermark ordering, counts and framing are validated before those values reach the runtime, and
-each record identity's branch must be a key of the restored relay's branching.
+each record identity's branch must be a key of the restored relay's parametrization.
 
 A captured archive section carries its publication key, content kind and staged artifact as named fields.
 Guest capture retains a selected checkpoint handle until its scheduled generation is checked;

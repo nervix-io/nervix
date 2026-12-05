@@ -2,7 +2,7 @@
 
 *Plexus, the Nervix graph definition language.*
 
-A WASM processor runs one guest instance per concrete branch, and each guest keeps computation state
+A WASM processor runs one guest instance per branch, and each guest keeps computation state
 that Nervix makes durable. The host checkpoints that state at the end of every guest callback,
 confirms it with the processor's replicas, restores it into every instance it recreates, and
 replaces it when a command, the guest itself, or the processor's rejected-state policy asks for a
@@ -106,15 +106,15 @@ match; a guest with its own snapshot format may apply stricter identity rules an
 
 ## Branch Ownership
 
-The runtime creates one guest instance per concrete branch. Each instance has its own Wasmtime
+The runtime creates one guest instance per branch. Each instance has its own Wasmtime
 store, linear memory, guest state, and timeout handles; a node shares only the compiled module
 between them. See [Module Sharing And Branch
 Memory](./wasm-processor-guests.md#module-sharing-and-branch-memory).
 
-An unbranched processor has exactly one execution, the explicit unbranched instance. It is never a
+An unparametrized processor has exactly one execution, the explicit unparametrized instance. It is never a
 branch with an empty key: its `BranchInit` payload carries no `branch_key`, its state placement
-names no branch, and a reset selects it with the explicit `UNBRANCHED` scope. A branched processor
-never has an unbranched instance.
+names no branch, and a reset selects it with the explicit `UNPARAMETRIZED` scope. A parametrized processor
+never has an unparametrized instance.
 
 The committed schedule gives each processor one owner and zero or more replicas. The owner runs
 every branch's instance and is the only node that checkpoints guest state. A replica holds durable
@@ -123,11 +123,11 @@ destination to prove it can restore a checkpoint. A passive revision for a stopp
 the complete validated checkpoint inventory and preserves its guest saves without executing guest
 callbacks or reading domain time. The guest validates the save when `START` installs the running
 revision. A stopped clock is not a missing-checkpoint outcome and cannot justify a state reset.
-The control plane, the inspection, and the diagnostics and logs of a branch's guest name a concrete
-branch by its fingerprint, a fixed-size digest of the canonical branch-key text, never by its field
+The control plane, the inspection, and the diagnostics and logs of a branch's guest name a branch
+by its fingerprint, a fixed-size digest of the canonical branch-key text, never by its field
 values.
 
-A concrete branch that is evicted for its `TTL` or its instance limit stops without a quiesce flush,
+A branch evicted for its `TTL` or the branch limit stops without a quiesce flush,
 and its live instance and the work it buffered are dropped with it, as for every evicted processor
 branch. Its guest-state checkpoint stays. Guest state is addressed by branch key and generation, not
 by the incarnation of the branch, so the same key appearing again restores the last checkpoint that
@@ -142,7 +142,7 @@ instance uses to execute belongs to that instance.
 | State | Where it lives | Survives |
 | --- | --- | --- |
 | Guest computation state, the bytes `nervix_dump_state` returns | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it |
-| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed domain schedule | Everything consensus survives |
+| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
 | Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
@@ -203,7 +203,7 @@ A zero-length save means the guest has no state: the next instance is initialize
 carries the branch configuration, so empty application state is still restored as state, and a
 snapshot taken under another branch configuration is rejected.
 For a restore into a differently named domain, the SDK accepts that name change while still
-checking the domain type, concrete branch key, and input and output schemas. The saved application
+checking the domain type, branch key, and input and output schemas. The saved application
 bytes are passed through unchanged.
 
 A restore either succeeds, or the guest rejects the saved state with one of the two reserved verdict
@@ -220,7 +220,7 @@ can discard state after a failed restore.
 ### Placements
 
 Every checkpoint is stored, served, replicated, transferred, and restored under a placement: the
-domain, the processor, its scheduled execution unit, the concrete branch or the unbranched
+domain, the processor, its scheduled execution unit, the branch or the unparametrized
 instance, the fingerprint of the schemas the processor's records are laid out by, and the branch's
 guest-state generation. A node
 places guest state only under the identity derived from the committed schedule in its applied typed
@@ -238,7 +238,7 @@ Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
 ### Generations
 
 A generation is one lifetime of a branch's guest state. The processor's schedule entry holds a
-default generation for every branch and a generation of its own for each concrete branch reset
+default generation for every branch and a generation of its own for each branch reset
 separately since the default last advanced. A new generation number is always the successor of the
 highest one the processor has handed out, so a branch's generation only moves forward.
 
@@ -250,8 +250,8 @@ generations; it never borrows another partition's state.
 | Event | Generation effect |
 | --- | --- |
 | The processor is created | Every branch starts in generation 1 |
-| A reset of one concrete branch | That branch moves to the next generation; every other branch keeps its own |
-| A reset of every branch, or of the unbranched instance | The default moves to the next generation and every per-branch generation is cleared, which also covers branches that exist only as stored checkpoints |
+| A reset of one branch | That branch moves to the next generation; every other branch keeps its own |
+| A reset of every branch, or of the unparametrized instance | The default moves to the next generation and every per-branch generation is cleared, which also covers branches that exist only as stored checkpoints |
 | A forced recovery after owner loss | Every branch moves to the next generation, in the publication that names the new owner |
 | A binding change: another resource, version, or module file | Every branch moves to the next generation, in the publication that commits the change |
 | A change of the schemas the processor's records are laid out by | No change; the state moves to a placement under the new fingerprint, which starts without a checkpoint |
@@ -377,9 +377,10 @@ round synchronizes the owner's branch lifecycle before it installs a branch chec
 replica refuses a checkpoint only when that lifecycle does not name the branch, as for an evicted
 branch. A node without stable storage acknowledges nothing.
 
-While the checkpoint waits, it wakes on each replica report and, at least every tenth of the local replication cadence (100 milliseconds by default),
-rereads the unit assignment publication the branch retains, which schedule installation replaces. A
-replica the schedule replaces is replaced in the wait. The wait fails when the
+While the checkpoint waits, it wakes on each replica report and rereads the unit assignment
+publication the branch retains. The node's `--runtime-replica-confirmation-recheck` (100
+milliseconds by default) also wakes the wait to check the assignment between reports. The wait
+follows a replacement replica when a new schedule installs. It fails when the
 schedule assigns fewer replicas than the checkpoint was captured for, and when this node no longer
 executes the processor. A live replica that cannot install the checkpoint logs each refused
 installation and tries again in its next round, and the callback's acknowledgements wait for it
@@ -389,7 +390,7 @@ until it confirms or the schedule replaces it.
 
 A callback's output is validated as a whole and dispatched before its checkpoint; only the
 acknowledgements wait. For every input the callback decided successfully — carried into an output
-row, listed as `acked`, routed through `ON MESSAGE ERROR`, or accepted by `ON GLOBAL ERROR IGNORE`
+row, listed as `acked`, handled by an error arm, or accepted by `ON GLOBAL ERROR IGNORE`
 after a failed callback — the branch task attaches one more share to the input's acknowledgement and
 owns it for the length of the checkpoint. The input succeeds once every delivery the callback made
 for it succeeded and that share is released. `nacked` inputs are negatively acknowledged at once.
@@ -531,9 +532,9 @@ again:
   never current, whatever revision it carries;
 - a replica acknowledgement counts only toward the placement it names, so an acknowledgement for a
   replaced generation never satisfies the current one;
-- a handoff or forced-recovery preparation is bound to the fingerprint of its complete target
-  schedule, which covers every generation, so a preparation staged before a transition cannot
-  activate after it;
+- a handoff or forced-recovery preparation is bound to the fingerprint of the unit's target
+  ownership, which covers every generation the unit's record names, so a preparation staged before a
+  transition cannot activate after it;
 - a restarted former owner is inert until it has applied the committed schedule, and a checkpoint of
   a branch whose generation moved on is refused before it is saved.
 
@@ -564,14 +565,14 @@ engagement](./data-plane-concurrency.md#dispatch-gate-engagement).
 ## Coordinated Reset
 
 A coordinated reset replaces the lifetime of one scope of one WASM processor: the explicit
-unbranched instance, one concrete branch, or every concrete branch. One operation on the leader
+unparametrized instance, one branch, or every branch. One operation on the leader
 serves every trigger.
 
 | Trigger | Reason reported | Request reference | Entry |
 | --- | --- | --- | --- |
 | `RESET WASM PROCESSOR ... STATE` | `TRANSACTION` | The statement's command execution reference | An ordered transaction step |
 | A guest request | `GUEST` | `wasm-guest-reset.` followed by a digest of the domain, processor, branch, and generation | The owner hands the request to the leader |
-| Rejected-state recovery | `REJECTED_SNAPSHOT` | `wasm-recovery.<generation>.` followed by the branch fingerprint or `unbranched` | The owner raises the refusal to the leader |
+| Rejected-state recovery | `REJECTED_SNAPSHOT` | `wasm-recovery.<generation>.` followed by the branch fingerprint or `unparametrized` | The owner raises the refusal to the leader |
 
 `OPERATOR` names a reset requested of the coordinator directly rather than through a transaction; no
 public interface issues one.
@@ -583,9 +584,9 @@ the session's active domain, or the domain `BEGIN` bound. A guest request and a 
 recovery start on the owner, where there is no session, and carry their domain with them.
 
 The leader admits a reset only when the domain exists and is running, the processor is scheduled
-with an owner, and the scope matches the processor's declaration: `UNBRANCHED` only for an
-unbranched processor, and a concrete branch or every branch only for a branched one. A concrete
-branch is named with `FOR BRANCH KEY { field = literal, ... }`, using exactly the declared branch-key
+with an owner, and the scope matches the processor's declaration: `UNPARAMETRIZED` only for an
+unparametrized processor, and a branch or every branch only for a parametrized one. A branch is named with
+`FOR BRANCH KEY { field = literal, ... }`, using exactly the declared branch-key
 fields with exact typed values, and it must be a branch the owner is running. The reset takes the
 domain's exclusive alteration lock, so a concurrent
 reset, lifecycle, model, placement, handoff, or rebinding operation is rejected rather than queued.
@@ -603,10 +604,15 @@ request reference with a different scope or reason is rejected.
    paths. Work suspended on a materialized dependency is discarded and negatively acknowledged, and
    the old timeout handles are cancelled. The owner then creates a fresh instance for every selected
    branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure
-   here restores the stopped branch tasks and releases the gate; nothing durable has changed.
+   here restores the stopped branch tasks and releases the gate; nothing durable has changed. The
+   preparation runs on a task of its own beside the processor's unit, so the unit keeps taking the
+   input of the branches outside the scope and answering its other commands while it runs ([Control
+   Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
 3. **Publishing.** The leader commits the schedule that advances the selected generation and records
-   the reset with its request, scope, reason, and the `Publishing` phase. Once this schedule is
-   applied the old checkpoints are unreachable and the reset cannot roll back. Live replicas install
+   the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
+   gate can activate it, so the commit is refused once one of them ended or the record of a unit of
+   the processor changed, and the reset then fails like one that could not prepare. Once this schedule
+   is applied the old checkpoints are unreachable and the reset cannot roll back. Live replicas install
    the new placement before the owner, in an activation ordered by the coordinator rather than the
    ordinary cluster runtime-revision barrier, because an owner whose initial checkpoint fails is the
    node that would keep that barrier incomplete.
@@ -773,11 +779,12 @@ Effective Delivery](./emitters.md#ack-semantics-and-effective-delivery).
 
 ## Observability
 
-`SHOW WASM PROCESSOR <name> STATE` reads a processor's guest-state facts through the typed state
-inspection envelope every `SHOW ... STATE` statement shares, with the same optional clauses:
-`FOR ALL BRANCHES`, `FOR UNBRANCHED` or `FOR BRANCH KEY { ... }` selects branches, `LIMIT n`
+`SHOW WASM PROCESSOR <name> STATE` reads a processor's guest-state facts through the typed [state
+inspection envelope](./state-inspection.md) every `SHOW ... STATE` statement shares, with the same
+optional clauses:
+`FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { ... }` selects branches, `LIMIT n`
 bounds the branch entries of one reply and `AFTER '<continuation>'` resumes after the last entry of
-an earlier reply, and `FORMAT TEXT` (the default) or `FORMAT JSON` picks the rendering. An omitted
+an earlier reply, and `FORMAT TEXT` (the default) or `FORMAT JSONL` picks the rendering. An omitted
 selection reads every branch. The page names the pinned module (`wasm_binding`: resource, version
 and file) and lists every execution unit of the processor with its owner, replicas and read origin
 and these typed facts:
@@ -787,7 +794,7 @@ and these typed facts:
 | Default generation | The lifetime of every branch that has not started one of its own |
 | Latest reset | Its request reference, scope, phase, reason, the generation it published for its scope, and its readiness |
 | Counts | Every selected branch entry, the selected checkpoints of the current lifetimes by stage, and the selected recorded recoveries by outcome, including entries beyond the page |
-| Branch entries | One per selected branch with a checkpoint in its current lifetime or a recorded rejected-state recovery, in branch order: the branch fingerprint (absent for the unbranched execution), the checkpoint's generation, committed and latest revision, stage and required and confirmed replica counts, the recovery's refused generation, rejection, request reference and outcome, and the guest-state description of a branch with a checkpoint |
+| Branch entries | One per selected branch with a checkpoint in its current lifetime or a recorded rejected-state recovery, in branch order: the branch fingerprint (absent for the unparametrized execution), the checkpoint's generation, committed and latest revision, stage and required and confirmed replica counts, the recovery's refused generation, rejection, request reference and outcome, and the guest-state description of a branch with a checkpoint |
 | Guest-state description | What the guest's [`nervix_describe_state`](./wasm-processor-guests.md#state-description) rendered of the branch's committed checkpoint on a scratch instance: the generation and committed revision it restored (no revision when the lifetime has committed nothing yet), and either each section's name, its fields with their types and optionality, and its row count, or the failure of the render with its stage and [diagnostic](./wasm-processor-guests.md#failure-diagnostics). Every field is reported sensitive and no value is carried, because guest state is always sensitive |
 
 The envelope's counts report a WASM unit's selected branches under `branches`; a WASM processor has
@@ -797,10 +804,12 @@ lines `DESCRIBE WASM PROCESSOR` prints followed, per returned entry, by one
 the guest-state description: a `guest state branch=<fingerprint> generation=<g> revision=<r>` line that
 states `values withheld, guest state is always sensitive` or names the failed stage and its
 diagnostic, and one `guest section branch=<fingerprint> name=<name> rows=<n> fields=<field> <TYPE>`
-line per section, with `OPTIONAL` after an optional field's type. The JSON rendering carries the
-same facts as `wasm` objects of the units, with snake-case stages, phases, reasons, readiness,
-rejections, outcomes and render stages, and each entry's `description` with its `generation`,
-`revision`, `outcome` (`described` or `failed`), and its `sections` or its `failure`.
+line per section, with `OPTIONAL` after an optional field's type. In JSON Lines, each line contains
+one record. A `read` record names the processor, its pinned binding and unit count. Each `unit`
+record carries its facts and counts, followed by one `branch` record per completed entry. Each
+branch has a continuation that resumes after it. The final `complete` record carries the complete
+counts and the page's continuation when more entries remain. Guest descriptions carry the
+restored generation and revision, the `described` or `failed` outcome, and the sections or failure.
 
 Guest state is always sensitive. A WASM guest can hold anything, including private keys it derives
 itself, and Nervix cannot tell which part of its state derives from sensitive data, so no read ever
@@ -811,26 +820,26 @@ values; a separate permission to read guest-state values will come later.
 The owner renders the description of every entry the page returns on a scratch instance: it
 instantiates the pinned module, initializes it with the branch's configuration, restores the
 committed checkpoint, calls `nervix_describe_state`, validates the sections like emitted output, and
-discards the instance. The render runs on the node's extension workers under the processor's
+discards the instance. The render runs behind the node's data-path semaphore under the processor's
 `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's
 deadline, and charges the
 size of the checkpoint it restores to the node's state-read memory while it runs. It never touches the instance that
-processes input, takes its execution lane, or advances a checkpoint, and a render that fails, traps,
-exhausts a limit or runs past the deadline fails only that entry's description: nothing is latched,
-no checkpoint fails and `ON GLOBAL ERROR` does not run. A page carries at most the node's
-`inspection-max-sections` guest sections, and an entry whose description alone exceeds that bound
-reports it as a failed render; the page stops before an entry whose description no longer fits the
-reply, so a reply that stops early carries a continuation. Before it answers, the owner checks the
-complete reply against the payload limit of the page operation once more, because entries can take
-a few more bytes together than one by one: it drops trailing entries until the reply fits and
-reports that more remain, and a page reduced to one entry whose reply still does not fit carries
-that entry's description as a failed render instead. A reply that does not fit even then is refused
-as `reply_too_large`. Half of the read's remaining time bounds the renders of one unit's page.
+processes input, takes its execution lane, or advances a checkpoint. A render that fails or traps
+before the deadline reports its failure within that entry. It leaves the live instance, checkpoints
+and error policy alone. A page carries at most the node's `inspection-max-sections` guest sections.
+An entry whose description alone exceeds the complete reply's bounds carries a failed description.
+A page ends before an entry that exceeds its remaining room and supplies a continuation.
+
+The read has one deadline. Owners pass completed entries to the serving node as they finish, and
+the serving node passes them on immediately. The deadline ends unfinished work and the record
+stream. A reader keeps the records it already received and can resume using the last completed
+branch's continuation. An interrupted command reports its typed refusal without claiming complete
+counts.
 
 | Signal | What it shows |
 | --- | --- |
 | `DESCRIBE WASM PROCESSOR <name>` | The pinned `resource`, `resource version`, and `file`, the `rejected state policy`, and per unit `state default generation`, the latest reset as `state reset: <PUBLISHING or READY>, <scope>, generation <n>` with its reason, readiness and request, a `rejected state recoveries` summary when any is recorded, and the checkpoint counts |
-| `SHOW WASM PROCESSOR <name> STATE` | The unit facts above and a bounded, resumable page of branch entries with their guest-state descriptions, in text or JSON |
+| `SHOW WASM PROCESSOR <name> STATE` | The unit facts above and a bounded, resumable read of branch entries with their guest-state descriptions, in text or JSON Lines |
 | Client outcome | `CommandOutcome::state` carries the typed envelope of a state read beside either rendering |
 | `DESCRIBE TRANSACTION` | The planned and actual effect of a transaction's `RESET WASM PROCESSOR` step |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `wasm_processor` component it reset with the cause |
@@ -908,8 +917,8 @@ Nervix does not provide, and these limits apply:
   recreates the processor's state. One that runs past its budget is prepared again by the next
   scheduling pass instead.
 - **A failed storage synchronization is permanent** until the node restarts.
-- **A whole-cluster restart keeps ownership** only for owners that rejoin within the ten-second
-  voter observation grace.
+- **A whole-cluster restart keeps ownership** only for owners that answer the new leader's health
+  probes before those have failed for the whole node-unavailability timeout, ten seconds by default.
 - **Evicted branches keep their state.** A branch key that returns after eviction restores its last
   committed checkpoint.
 - **A schema that returns to an earlier fingerprint** can make a checkpoint kept by a node that

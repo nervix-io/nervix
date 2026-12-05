@@ -38,19 +38,19 @@ pub(in crate::runtime) mod column_index;
 use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 pub(crate) use checkpoint_reader::CapturedMaterializedCheckpoint;
+pub(in crate::runtime) use container_memory::{
+    ContainerOpening, ResidentContainer, ResidentEncodingPlan, SealedContainerLayout,
+    SealedGroupLayout,
+};
 use container_memory::{
     EncodingCharges, GroupFill, GroupOpening, IdentityTally, column_decoding, column_encoding,
     empty_section_length, header_bytes, identity_decode_scratch, identity_kept_bound,
     identity_kept_bytes,
 };
-pub(in crate::runtime) use container_memory::{
-    ResidentContainer, ResidentEncodingPlan, SealedContainerLayout, SealedGroupLayout,
-};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
     AdmissionError, BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
-    StorageClass,
 };
 use nervix_models::RemoteRuntimeRecordMetadata;
 use nervix_primitives::sync::{Arc, StdArc};
@@ -268,8 +268,8 @@ struct SealedRecordIdentities {
     identities: Vec<SealedRecordIdentity>,
 }
 
-/// One record's typed concrete branch identity and the watermarks it was materialized with. An
-/// absent branch is the unbranched record, never every branch.
+/// One record's typed branch identity and the watermarks it was materialized with. An
+/// absent branch is the unparametrized record, never every branch.
 #[derive(Debug, Clone, PartialEq, Archive, RkyvSerialize, RkyvDeserialize)]
 struct SealedRecordIdentity {
     branch: nervix_models::RemoteBranchKey,
@@ -363,35 +363,12 @@ pub(in crate::runtime) fn inspect_sealed_container(
     payload: &[u8],
     header_limit: u64,
 ) -> Result<SealedSnapshotSummary, Report<MaterializedSnapshotError>> {
-    let mut cursor = SliceCursor { payload, offset: 0 };
-    if cursor.take(SEALED_SNAPSHOT_MAGIC.len(), "magic")? != SEALED_SNAPSHOT_MAGIC {
-        return Err(Report::new(MaterializedSnapshotError::NotASnapshot));
-    }
-    let header_bytes = u64::from(cursor.take_u32("header length")?);
-    if header_bytes > header_limit {
-        return Err(Report::new(MaterializedSnapshotError::HeaderTooLarge {
-            size: header_bytes,
-            limit: header_limit,
-        }));
-    }
-    let header_bytes = usize::try_from(header_bytes)
-        .map_err(|_| Report::new(MaterializedSnapshotError::Truncated { section: "header" }))?;
-    let header = decode_aligned_rkyv::<SealedSnapshotHeader>(cursor.take(header_bytes, "header")?)?;
+    let mut cursor = SliceCursor::new(payload);
+    let header = cursor.take_header(header_limit)?;
     for _ in 0..header.groups {
-        for expected in [
-            SealedSectionKind::RecordIdentities,
-            SealedSectionKind::RecordColumns,
-        ] {
-            // Inspection imposes only the actual container bounds, preserving its truncation
-            // outcome. Selective decoding separately supplies the configured section limit.
-            cursor.section_range(expected, u64::MAX)?;
-        }
+        cursor.take_group()?;
     }
-    if cursor.offset != payload.len() {
-        return Err(Report::new(MaterializedSnapshotError::Truncated {
-            section: "section body",
-        }));
-    }
+    cursor.finish()?;
     Ok(SealedSnapshotSummary {
         revision: header.revision,
         fence: header.fence,
@@ -409,6 +386,51 @@ struct SliceCursor<'a> {
 }
 
 impl<'a> SliceCursor<'a> {
+    fn new(payload: &'a [u8]) -> Self {
+        Self { payload, offset: 0 }
+    }
+
+    /// Read the container's frame and its header, whose declared length `limit` bounds.
+    fn take_header(
+        &mut self,
+        limit: u64,
+    ) -> Result<SealedSnapshotHeader, Report<MaterializedSnapshotError>> {
+        if self.take(SEALED_SNAPSHOT_MAGIC.len(), "magic")? != SEALED_SNAPSHOT_MAGIC {
+            return Err(Report::new(MaterializedSnapshotError::NotASnapshot));
+        }
+        let length = u64::from(self.take_u32("header length")?);
+        if length > limit {
+            return Err(Report::new(MaterializedSnapshotError::HeaderTooLarge {
+                size: length,
+                limit,
+            }));
+        }
+        let length = usize::try_from(length)
+            .map_err(|_| Report::new(MaterializedSnapshotError::Truncated { section: "header" }))?;
+        decode_aligned_rkyv::<SealedSnapshotHeader>(self.take(length, "header")?)
+    }
+
+    /// Move past the next group's two sections and return their lengths, which this imposes only
+    /// the container's own bounds on: a reader that decodes a section supplies its limit.
+    fn take_group(&mut self) -> Result<SealedGroupLayout, Report<MaterializedSnapshotError>> {
+        let identities = self.section_range(SealedSectionKind::RecordIdentities, u64::MAX)?;
+        let columns = self.section_range(SealedSectionKind::RecordColumns, u64::MAX)?;
+        Ok(SealedGroupLayout {
+            identities: identities.len().arch_into(),
+            columns: columns.len().arch_into(),
+        })
+    }
+
+    /// Refuse a container that carries more than the sections its header declares.
+    fn finish(&self) -> Result<(), Report<MaterializedSnapshotError>> {
+        if self.offset != self.payload.len() {
+            return Err(Report::new(MaterializedSnapshotError::Truncated {
+                section: "section body",
+            }));
+        }
+        Ok(())
+    }
+
     fn section_range(
         &mut self,
         expected: SealedSectionKind,
@@ -548,7 +570,7 @@ impl MaterializedGeneration {
         let artifact = container
             .finish(executor)
             .await?
-            .concatenate()
+            .concatenate(executor)
             .await
             .change_context(MaterializedSnapshotError::Execution)?;
         let artifact = Arc::new(artifact);
@@ -1202,7 +1224,7 @@ impl RestoredMaterializedSnapshot {
         }
     }
 
-    /// Apply the relay's one-record-per-concrete-branch contract after decoding the shared
+    /// Apply the relay's one-record-per-branch contract after decoding the shared
     /// columnar container. A window's retained-row container permits repeated keys instead.
     pub(in crate::runtime) async fn open_relay(
         executor: &Executor,
@@ -1214,7 +1236,10 @@ impl RestoredMaterializedSnapshot {
             // read, none of which answers a caller that waits on it, so a full bulk queue holds
             // it back.
             RelayContainerSource::Sealed(source) => {
-                Self::open(executor, schema, source, RestoredRows::Relay).await?
+                Self::open_sealed_relay(executor, schema, source).await?
+            }
+            RelayContainerSource::Transferred(container) => {
+                Self::open_transferred_relay(executor, schema, container).await?
             }
             RelayContainerSource::Received {
                 sealed,
@@ -1236,7 +1261,7 @@ impl RestoredMaterializedSnapshot {
                         .change_context(MaterializedSnapshotError::Execution)?;
                     if record.branch.is_none() && snapshot.records.len() != 1 {
                         return Err(MaterializedSnapshotError::decoding(
-                            "an unbranched materialized relay contains one record",
+                            "an unparametrized materialized relay contains one record",
                         ));
                     }
                     if !branches.insert(record.branch.clone()) {
@@ -1269,27 +1294,134 @@ impl RestoredMaterializedSnapshot {
         let (scratch, share) = memory
             .split(opening.scratch)
             .change_context(MaterializedSnapshotError::Admission)?;
+        let container = AdmittedContainer {
+            sealed,
+            scratch,
+            share,
+            sections: opening.sections,
+        };
+        Self::open_admitted_relay(executor, schema, container).await
+    }
+
+    /// Opens a relay container another node transferred here, whole in memory and charged to no
+    /// class yet.
+    ///
+    /// The container declares in place exactly what its opened rows keep. The opening takes that
+    /// as one state-read share while it holds nothing, and then the container with its decoders'
+    /// scratch as one bulk charge, so it holds nothing of the bulk class while it waits for
+    /// state-read room, and no decoder waits for bulk room behind the container it reads. Both waits
+    /// end once their room frees. A container whose frames are not a sealed snapshot's is refused
+    /// before it charges anything.
+    async fn open_transferred_relay(
+        executor: &Executor,
+        schema: &StdArc<ArrowSchema>,
+        container: Vec<u8>,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let opening =
+            ContainerOpening::of_container(executor, schema, &container, RestoredRows::Relay)?;
+        let length: u64 = container.len().arch_into();
+        let working = length
+            .checked_add(opening.scratch)
+            .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
+        let share = executor
+            .reserve(MemoryClass::StateRead, opening.kept()?)
+            .await
+            .change_context(MaterializedSnapshotError::Admission)?;
+        let working = executor
+            .reserve(MemoryClass::Bulk, working)
+            .await
+            .change_context(MaterializedSnapshotError::Admission)?;
+        let (charge, scratch) = working
+            .split(length)
+            .change_context(MaterializedSnapshotError::Admission)?;
+        let container = AdmittedContainer {
+            sealed: ChargedBytes::from_owned(container, charge),
+            scratch,
+            share,
+            sections: opening.sections,
+        };
+        Self::open_admitted_relay(executor, schema, container).await
+    }
+
+    /// Opens a relay container whose whole opening its owner admitted, drawing every step from that
+    /// memory. An opening that needs more is refused as an admission failure rather than opened
+    /// again.
+    async fn open_admitted_relay(
+        executor: &Executor,
+        schema: &StdArc<ArrowSchema>,
+        container: AdmittedContainer,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let AdmittedContainer {
+            sealed,
+            scratch,
+            share,
+            sections,
+        } = container;
         let mut cursor = SealedSource::memory_with_working(sealed, scratch);
-        let attempt = Self::open_within(
+        Self::open_provided(
             executor,
             schema,
             &mut cursor,
             RestoredRows::Relay,
-            ShareSource::Provided {
+            ProvidedShare { share, sections },
+        )
+        .await
+    }
+
+    /// Opens one of a window checkpoint's two containers, held in memory by its owner, within
+    /// `share`, the state-read memory its owner admitted for what `opening` says its rows keep.
+    ///
+    /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
+    /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
+    /// for bulk memory only while it holds none.
+    pub(in crate::runtime) async fn open_window(
+        executor: &Executor,
+        schema: &StdArc<ArrowSchema>,
+        container: &[u8],
+        opening: ContainerOpening,
+        share: Reservation,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let mut cursor = SealedSource::borrowed(executor, container);
+        Self::open_provided(
+            executor,
+            schema,
+            &mut cursor,
+            RestoredRows::Window,
+            ProvidedShare {
                 share,
                 sections: opening.sections,
             },
         )
+        .await
+    }
+
+    /// Opens a container within the share its caller admitted for its whole opening, drawing every
+    /// charge its rows keep from that share. An opening that needs more is refused as an admission
+    /// failure rather than opened again.
+    async fn open_provided(
+        executor: &Executor,
+        schema: &StdArc<ArrowSchema>,
+        cursor: &mut SealedSource<'_>,
+        rows: RestoredRows,
+        provided: ProvidedShare,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let attempt = Self::open_within(
+            executor,
+            schema,
+            cursor,
+            rows,
+            ShareSource::Provided(provided),
+        )
         .await?;
         let OpenAttempt::Opened(snapshot) = attempt else {
-            // The memory admitted for the layout does not hold the opening: less than the layout
-            // names, or a header that declares more records than the layout does.
+            // The memory admitted for the container does not hold its opening: less than its layout
+            // names, or a header that declares more records than that layout does.
             return Err(Report::new(MaterializedSnapshotError::Admission));
         };
         Ok(snapshot)
     }
 
-    /// Open a sealed snapshot against the schema installed here.
+    /// Open a relay's sealed snapshot against the schema installed here.
     ///
     /// Every length the container declares is checked against the limit for the section it names
     /// and against the bytes that actually remain, so a truncated or overstated snapshot is
@@ -1303,11 +1435,10 @@ impl RestoredMaterializedSnapshot {
     /// open takes while it holds nothing else of the bulk class. So the open waits for room only
     /// while it holds nothing of the class it waits for, and it fails only for a share larger than
     /// the whole class.
-    pub(in crate::runtime) async fn open(
+    async fn open_sealed_relay(
         executor: &Executor,
         schema: &StdArc<ArrowSchema>,
         source: SealedSource<'_>,
-        rows: RestoredRows,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let mut cursor = source;
         let mut share = None;
@@ -1317,7 +1448,7 @@ impl RestoredMaterializedSnapshot {
                 executor,
                 schema,
                 &mut cursor,
-                rows,
+                RestoredRows::Relay,
                 ShareSource::Reserve(share),
             )
             .await?
@@ -1568,20 +1699,6 @@ impl RestoredMaterializedSnapshot {
         }
         Ok(())
     }
-
-    /// The most bulk scratch a decoder of a container of `length` bytes of `schema`'s records
-    /// takes for one section: its header's, one record section's or one column section's, each at
-    /// most as long as the container and its section's bound.
-    pub(in crate::runtime) fn decode_scratch_bound(
-        executor: &Executor,
-        schema: &ArrowSchema,
-        length: u64,
-    ) -> Result<u64, Report<MaterializedSnapshotError>> {
-        let limits = executor.limits();
-        let identities = identity_decode_scratch(length.min(limits.snapshot_record_bytes.as_u64()))?;
-        let columns = column_decoding(schema, length.min(limits.snapshot_section_bytes.as_u64()))?;
-        Ok(header_bytes().max(identities).max(columns.scratch))
-    }
 }
 
 /// One record's branch key and watermarks, decoded from its group's identity section before the
@@ -1605,9 +1722,15 @@ enum ShareSource {
     /// A state-read share the attempt waits for: of this many bytes, or of what the container's
     /// size suggests.
     Reserve(Option<u64>),
-    /// A share its caller already holds, admitted for a container whose sections keep exactly
-    /// `sections` bytes once decoded.
-    Provided { share: Reservation, sections: u64 },
+    /// A share its caller already holds.
+    Provided(ProvidedShare),
+}
+
+/// A state-read share admitted for a container whose sections keep exactly `sections` bytes once
+/// decoded.
+struct ProvidedShare {
+    share: Reservation,
+    sections: u64,
 }
 
 impl ShareSource {
@@ -1637,7 +1760,7 @@ impl ShareSource {
                 };
                 RetainedShare::reserve(executor, share.max(metadata_bytes)).await
             }
-            Self::Provided { share, sections } => {
+            Self::Provided(ProvidedShare { share, sections }) => {
                 // A container opened within memory admitted for its declared layout has exactly
                 // that layout: what its sections keep is what the admission counted for them.
                 if cursor.scanned_retained_bytes(header.groups, schema)? != Some(sections) {
@@ -1796,10 +1919,24 @@ impl RetainedShare {
     }
 }
 
+/// A relay container held whole in memory with everything its opening takes admitted.
+struct AdmittedContainer {
+    sealed: ChargedBytes,
+    /// The bulk memory its decoders draw from, one section at a time.
+    scratch: Reservation,
+    /// What the opened rows draw the charges they keep from, admitted for sections that keep
+    /// exactly `sections` bytes once decoded.
+    share: Reservation,
+    sections: u64,
+}
+
 /// Where a relay container [`RestoredMaterializedSnapshot::open_relay`] opens comes from.
 pub(in crate::runtime) enum RelayContainerSource<'a> {
     /// A sealed container this node holds, opened under a state-read share the opening waits for.
     Sealed(SealedSource<'a>),
+    /// A container another node transferred, whole in memory and charged to no class yet: the
+    /// opening charges it.
+    Transferred(Vec<u8>),
     /// A container another node sent, opened within `memory`, which its reader admitted by the
     /// container's declared `layout` before receiving it.
     Received {
@@ -1897,12 +2034,9 @@ impl<'a> SealedSource<'a> {
     }
 
     /// A container held under a bulk charge, with `working`, the bulk scratch its decoders draw
-    /// from. Its owner takes both as one charge, of the container and
-    /// [`RestoredMaterializedSnapshot::decode_scratch_bound`], while it holds nothing of the class.
-    pub(in crate::runtime) fn memory_with_working(
-        sealed: ChargedBytes,
-        working: Reservation,
-    ) -> Self {
+    /// from, at least the [`ContainerOpening::scratch`] of its opening. An opening that holds
+    /// both waits for no memory, so only an opening whose whole need was admitted reads one.
+    fn memory_with_working(sealed: ChargedBytes, working: Reservation) -> Self {
         Self::Memory {
             sealed,
             offset: 0,
@@ -1913,7 +2047,7 @@ impl<'a> SealedSource<'a> {
     /// Open an already resident snapshot one bounded section at a time, charging each copied
     /// section only while its decoder reads it. A persisted window container can exceed the bulk
     /// budget without holding the whole container under that budget during restore.
-    pub(in crate::runtime) fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
+    fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
         Self::Borrowed {
             bytes,
             offset: 0,
@@ -2012,27 +2146,23 @@ impl<'a> SealedSource<'a> {
             .take()
             .assured("the selected checkpoint is held between storage reads");
         let result = executor
-            .run_storage(
-                StorageClass::Filesystem,
-                charge,
-                move |charge, cancellation| {
-                    let result = (|| {
-                        cancellation
-                            .check()
-                            .change_context(MaterializedSnapshotError::Execution)?;
-                        let capacity =
-                            usize::try_from(length).map_err(MaterializedSnapshotError::decoding)?;
-                        let mut bytes = vec![0; capacity];
-                        source
-                            .read_exact(&mut bytes)
-                            .map_err(MaterializedSnapshotError::decoding)?;
-                        Ok::<_, Report<MaterializedSnapshotError>>(ChargedBytes::from_owned(
-                            bytes, charge,
-                        ))
-                    })();
-                    (source, result)
-                },
-            )
+            .run_blocking(charge, move |charge, cancellation| {
+                let result = (|| {
+                    cancellation
+                        .check()
+                        .change_context(MaterializedSnapshotError::Execution)?;
+                    let capacity =
+                        usize::try_from(length).map_err(MaterializedSnapshotError::decoding)?;
+                    let mut bytes = vec![0; capacity];
+                    source
+                        .read_exact(&mut bytes)
+                        .map_err(MaterializedSnapshotError::decoding)?;
+                    Ok::<_, Report<MaterializedSnapshotError>>(ChargedBytes::from_owned(
+                        bytes, charge,
+                    ))
+                })();
+                (source, result)
+            })
             .await
             .change_context(MaterializedSnapshotError::Execution)?;
         *reader = Some(result.0);
@@ -2517,7 +2647,8 @@ where
 {
     let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
     aligned.extend_from_slice(bytes);
-    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned).map_err(MaterializedSnapshotError::decoding)
+    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)
+        .map_err(MaterializedSnapshotError::decoding)
 }
 
 #[cfg(test)]

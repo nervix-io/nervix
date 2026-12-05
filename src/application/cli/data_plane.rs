@@ -24,8 +24,6 @@ pub struct DataPlaneArgs {
     pub ingest_group_idle_flush: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeUnacknowledgedPollBatch::NAME, long = nervix_models::RuntimeUnacknowledgedPollBatch::NAME, env = "NERVIX_RUNTIME_UNACKNOWLEDGED_POLL_BATCH", help = super::settings::capability_help::<nervix_models::RuntimeUnacknowledgedPollBatch>("Messages requested per unacknowledged broker poll", <nervix_models::RuntimeUnacknowledgedPollBatch as nervix_models::SettingDefinition>::default_value(&())))]
     pub unacknowledged_poll_batch: Option<u64>,
-    #[arg(id = nervix_models::RuntimeIngestorErrorRetry::NAME, long = nervix_models::RuntimeIngestorErrorRetry::NAME, env = "NERVIX_RUNTIME_INGESTOR_ERROR_RETRY", help = super::settings::capability_help::<nervix_models::RuntimeIngestorErrorRetry>("Delay after a transient ingestor error", HumanDuration(<nervix_models::RuntimeIngestorErrorRetry as nervix_models::SettingDefinition>::default_value(&()))))]
-    pub ingestor_error_retry: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeReconnectInitial::NAME, long = nervix_models::RuntimeReconnectInitial::NAME, env = "NERVIX_RUNTIME_RECONNECT_INITIAL", help = super::settings::capability_help::<nervix_models::RuntimeReconnectInitial>("Initial reconnect delay for host-owned retry", HumanDuration(<nervix_models::RuntimeReconnectInitial as nervix_models::SettingDefinition>::default_value(&()))))]
     pub reconnect_initial: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeReconnectMax::NAME, long = nervix_models::RuntimeReconnectMax::NAME, env = "NERVIX_RUNTIME_RECONNECT_MAX", help = super::settings::capability_help::<nervix_models::RuntimeReconnectMax>("Maximum reconnect delay for host-owned retry", HumanDuration(<nervix_models::RuntimeReconnectMax as nervix_models::SettingDefinition>::default_value(&()))))]
@@ -34,6 +32,12 @@ pub struct DataPlaneArgs {
     pub branch_expiration_scan: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeReplicationPoll::NAME, long = nervix_models::RuntimeReplicationPoll::NAME, env = "NERVIX_RUNTIME_REPLICATION_POLL", help = super::settings::capability_help::<nervix_models::RuntimeReplicationPoll>("Cadence of state replication polls", HumanDuration(<nervix_models::RuntimeReplicationPoll as nervix_models::SettingDefinition>::default_value(&()))))]
     pub replication_poll: Option<HumanDuration>,
+    #[arg(id = nervix_models::RuntimeRelayMemoryRecheck::NAME, long = nervix_models::RuntimeRelayMemoryRecheck::NAME, env = "NERVIX_RUNTIME_RELAY_MEMORY_RECHECK", help = super::settings::capability_help::<nervix_models::RuntimeRelayMemoryRecheck>("Delay before a held relay delivery checks for room again", HumanDuration(<nervix_models::RuntimeRelayMemoryRecheck as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub relay_memory_recheck: Option<HumanDuration>,
+    #[arg(id = nervix_models::RuntimeCheckpointAnnouncementRetry::NAME, long = nervix_models::RuntimeCheckpointAnnouncementRetry::NAME, env = "NERVIX_RUNTIME_CHECKPOINT_ANNOUNCEMENT_RETRY", help = super::settings::capability_help::<nervix_models::RuntimeCheckpointAnnouncementRetry>("Delay before a checkpoint owner repeats an offer to lagging replicas", HumanDuration(<nervix_models::RuntimeCheckpointAnnouncementRetry as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub checkpoint_announcement_retry: Option<HumanDuration>,
+    #[arg(id = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, long = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, env = "NERVIX_RUNTIME_REPLICA_CONFIRMATION_RECHECK", help = super::settings::capability_help::<nervix_models::RuntimeReplicaConfirmationRecheck>("Delay before a WASM checkpoint or reset checks its replica assignment again", HumanDuration(<nervix_models::RuntimeReplicaConfirmationRecheck as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub replica_confirmation_recheck: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeCatchUpConcurrency::NAME, long = nervix_models::RuntimeCatchUpConcurrency::NAME, env = "NERVIX_RUNTIME_CATCH_UP_CONCURRENCY", help = super::settings::capability_help::<nervix_models::RuntimeCatchUpConcurrency>("Checkpoint fetches admitted in one catch-up round", <nervix_models::RuntimeCatchUpConcurrency as nervix_models::SettingDefinition>::default_value(&())))]
     pub catch_up_concurrency: Option<u64>,
     #[arg(id = nervix_models::RuntimeCatchUpPages::NAME, long = nervix_models::RuntimeCatchUpPages::NAME, env = "NERVIX_RUNTIME_CATCH_UP_PAGES", help = super::settings::capability_help::<nervix_models::RuntimeCatchUpPages>("Catalog pages visited in one catch-up round", <nervix_models::RuntimeCatchUpPages as nervix_models::SettingDefinition>::default_value(&())))]
@@ -73,11 +77,13 @@ impl DataPlaneArgs {
             ingest_group_max_rows: self.ingest_group_max_rows,
             ingest_group_idle_flush: self.ingest_group_idle_flush.map(|value| value.0),
             unacknowledged_poll_batch: self.unacknowledged_poll_batch,
-            ingestor_error_retry: self.ingestor_error_retry.map(|value| value.0),
             reconnect_initial: self.reconnect_initial.map(|value| value.0),
             reconnect_max: self.reconnect_max.map(|value| value.0),
             branch_expiration_scan: self.branch_expiration_scan.map(|value| value.0),
             replication_poll: self.replication_poll.map(|value| value.0),
+            relay_memory_recheck: self.relay_memory_recheck.map(|value| value.0),
+            checkpoint_announcement_retry: self.checkpoint_announcement_retry.map(|value| value.0),
+            replica_confirmation_recheck: self.replica_confirmation_recheck.map(|value| value.0),
             catch_up_concurrency: self.catch_up_concurrency,
             catch_up_pages: self.catch_up_pages,
             retained_removals: self.retained_removals,
@@ -102,11 +108,17 @@ impl DataPlaneArgs {
             ingest_group_max_rows: Some(settings.ingest_group_max_rows()),
             ingest_group_idle_flush: Some(HumanDuration(settings.ingest_group_idle_flush())),
             unacknowledged_poll_batch: Some(settings.unacknowledged_poll_batch()),
-            ingestor_error_retry: Some(HumanDuration(settings.ingestor_error_retry())),
             reconnect_initial: Some(HumanDuration(settings.reconnect_initial())),
             reconnect_max: Some(HumanDuration(settings.reconnect_max())),
             branch_expiration_scan: Some(HumanDuration(settings.branch_expiration_scan())),
             replication_poll: Some(HumanDuration(settings.replication_poll())),
+            relay_memory_recheck: Some(HumanDuration(settings.relay_memory_recheck())),
+            checkpoint_announcement_retry: Some(HumanDuration(
+                settings.checkpoint_announcement_retry(),
+            )),
+            replica_confirmation_recheck: Some(HumanDuration(
+                settings.replica_confirmation_recheck(),
+            )),
             catch_up_concurrency: Some(settings.catch_up_concurrency()),
             catch_up_pages: Some(settings.catch_up_pages()),
             retained_removals: Some(settings.retained_removals()),
@@ -156,10 +168,6 @@ impl DataPlaneArgs {
             self.unacknowledged_poll_batch,
         );
         command_line.optional(
-            nervix_models::RuntimeIngestorErrorRetry::NAME,
-            self.ingestor_error_retry,
-        );
-        command_line.optional(
             nervix_models::RuntimeReconnectInitial::NAME,
             self.reconnect_initial,
         );
@@ -171,6 +179,18 @@ impl DataPlaneArgs {
         command_line.optional(
             nervix_models::RuntimeReplicationPoll::NAME,
             self.replication_poll,
+        );
+        command_line.optional(
+            nervix_models::RuntimeRelayMemoryRecheck::NAME,
+            self.relay_memory_recheck,
+        );
+        command_line.optional(
+            nervix_models::RuntimeCheckpointAnnouncementRetry::NAME,
+            self.checkpoint_announcement_retry,
+        );
+        command_line.optional(
+            nervix_models::RuntimeReplicaConfirmationRecheck::NAME,
+            self.replica_confirmation_recheck,
         );
         command_line.optional(
             nervix_models::RuntimeCatchUpConcurrency::NAME,

@@ -20,23 +20,23 @@ use crate::{
     row_batch::RowBatchBuilder,
 };
 
-/// Writes one bounded batch of a single concrete branch without a subscription identity.
+/// Writes one bounded batch of a single branch without a subscription identity.
 pub struct StateRowsEncoder {
     batch: RowBatchBuilder,
 }
 
 impl StateRowsEncoder {
-    pub fn unbranched(limits: &SessionLimits) -> Self {
+    pub fn unparametrized(limits: &SessionLimits) -> Self {
         Self {
             batch: RowBatchBuilder::new(Encoder::new(limits.transfer_bytes(), limits)),
         }
     }
 
-    pub fn branched(
+    pub fn parametrized(
         limits: &SessionLimits,
         write_key: impl FnOnce(&mut CellWriter<'_, 'static>) -> Result<(), Report<WireEncodeError>>,
     ) -> Result<Self, Report<WireEncodeError>> {
-        let mut encoder = Self::unbranched(limits);
+        let mut encoder = Self::unparametrized(limits);
         encoder.batch.branch_key(write_key)?;
         Ok(encoder)
     }

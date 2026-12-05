@@ -271,7 +271,7 @@ Feature: Restore configuration, users and resources from a backup archive
       CREATE WIRE JSON SCHEMA zip_code_entry_wire MODE STRICT ( zip string, city string );
       CREATE WIRE JSON CODEC zip_code_entry_codec FROM WIRE SCHEMA zip_code_entry_wire TO SCHEMA zip_code_entry;
       CREATE HASH MAP zip_codes_by_zip KEY zip FROM RESOURCE zip_codes VERSION 1 PATH 'lookup.jsonl' DECODE USING zip_code_entry_codec;
-      CREATE RELAY zip_codes_seen SCHEMA zip_code_entry UNBRANCHED;
+      CREATE RELAY zip_codes_seen SCHEMA zip_code_entry UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "domain.nvxb" reporting JSON
@@ -376,7 +376,7 @@ Feature: Restore configuration, users and resources from a backup archive
     And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA zip_code_entry ( zip STRING, city STRING );
-      CREATE RELAY zip_codes_seen SCHEMA zip_code_entry UNBRANCHED;
+      CREATE RELAY zip_codes_seen SCHEMA zip_code_entry UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "domain.nvxb" reporting JSON
