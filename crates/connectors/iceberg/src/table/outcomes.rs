@@ -21,7 +21,7 @@ use nervix_models::{
     ConnectorOutcome, ExternalCodeDeclaration, ExternalErrorCode, ExternalResponseCode,
 };
 
-use super::{ICEBERG, IcebergTableEmitter};
+use super::{ICEBERG, IcebergEmitterError, IcebergTableEmitter};
 
 pub(super) fn declaration() -> ExternalCodeDeclaration {
     IcebergTableEmitter::KIND
@@ -103,10 +103,31 @@ pub(super) fn classify(error: IcebergError) -> (ConnectorOutcome, Report<Iceberg
 
 pub(super) fn commit_failure(error: IcebergError) -> Report<EmitterWriteError> {
     let (outcome, report) = classify(error);
-    let description = format!("failed to commit Iceberg staged batches: {report:#}");
-    report
-        .change_context(commit_error(outcome))
-        .attach_printable(description)
+    report_commit(report, outcome)
+}
+
+pub(super) fn commit_operation_failure(
+    error: IcebergError,
+    operation: IcebergEmitterError,
+) -> Report<EmitterWriteError> {
+    let (outcome, report) = classify(error);
+    report_commit(report.change_context(operation), outcome)
+}
+
+pub(super) fn local_commit_failure(error: IcebergEmitterError) -> Report<EmitterWriteError> {
+    report_commit(Report::new(error), ConnectorOutcome::Transient)
+}
+
+pub(super) fn data_file_failure(error: IcebergError) -> Report<EmitterWriteError> {
+    commit_operation_failure(error, IcebergEmitterError::WriteDataFiles)
+}
+
+fn report_commit<C: error_stack::Context>(
+    report: Report<C>,
+    outcome: ConnectorOutcome,
+) -> Report<EmitterWriteError> {
+    let report = report.change_context(IcebergEmitterError::Commit);
+    IcebergEmitterError::host_report(report, commit_error(outcome))
 }
 
 #[cfg(test)]
@@ -121,7 +142,10 @@ mod tests {
 
     #[test]
     fn signing_failures_keep_their_outcome_through_the_storage_wrapper() {
+        use meticulous::OptionExt as _;
         use reqsign_core::ErrorKind as SignError;
+
+        use super::super::storage::ObjectStoreOperation;
 
         for (kind, expected) in [
             (
@@ -138,9 +162,25 @@ mod tests {
         ] {
             let signing = reqsign_core::Error::new(kind, "signing detail");
             let storage = opendal::raw::new_request_sign_error(signing.into());
-            let error = IcebergError::new(ErrorKind::Unexpected, "object-store operation failed")
-                .with_source(storage);
-            assert_eq!(commit_failure(error).current_context().outcome(), expected);
+            let error = ObjectStoreOperation::Write.failure(storage);
+            let report = data_file_failure(error);
+            assert_eq!(report.current_context().outcome(), expected);
+            let driver = report
+                .downcast_ref::<IcebergError>()
+                .assured("the emitted report retains the driver error");
+            let failure = driver
+                .source()
+                .and_then(|source| source.downcast_ref::<IcebergEmitterError>())
+                .assured("the driver error carries the connector's object-store operation");
+            let IcebergEmitterError::ObjectStore { operation, source } = failure else {
+                panic!("expected a typed storage failure, got {failure:?}");
+            };
+            assert_eq!(*operation, ObjectStoreOperation::Write);
+            let signing = source
+                .source()
+                .and_then(|source| source.downcast_ref::<reqsign_core::Error>())
+                .assured("the signer error is still present beneath OpenDAL");
+            assert_eq!(signing.kind(), kind);
         }
     }
 
