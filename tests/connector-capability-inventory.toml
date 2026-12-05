@@ -750,7 +750,7 @@ scenarios = [
 capability = "SUBJECT"
 entity = "NATS STREAM EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter rejects a subject its named stream does not capture" },
+  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter holds what it publishes while its stream does not capture its subject and delivers it once the stream does" },
 ]
 
 [[capability]]
@@ -2567,7 +2567,8 @@ scenarios = [
 capability = "error.external_code"
 entity = "NATS STREAM EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter rejects a subject another stream captures with the server's JetStream error code" },
+  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter rejects a message larger than its stream takes with the server's JetStream error code" },
+  { feature = "tests/features/runtime/nats_emission.feature", scenario = "A NATS STREAM emitter holds what another stream captures and gives it up with the server's JetStream error code" },
 ]
 
 [[capability]]

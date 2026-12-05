@@ -96,6 +96,7 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("../../../docker/nats/nats-token.conf"),
     include_bytes!("../../../docker/nats/nats-nkey.conf"),
     include_bytes!("../../../docker/nats/nats-jwt.conf"),
+    include_bytes!("../../../docker/nats/nats-permissions.conf"),
     OTEL_COLLECTOR_CONFIG,
     include_bytes!("../../../docker/prometheus/prometheus.yml"),
     include_bytes!("../../../docker/prometheus/web.yml"),
@@ -230,6 +231,8 @@ pub const NATS_TLS_ADDR: &str = "nats_tls_addr";
 pub const NATS_TOKEN_ADDR: &str = "nats_token_addr";
 pub const NATS_NKEY_ADDR: &str = "nats_nkey_addr";
 pub const NATS_CREDENTIALS_ADDR: &str = "nats_credentials_addr";
+/// The JetStream server that refuses its public test users some subjects and lookups.
+pub const NATS_PERMISSIONS_ADDR: &str = "nats_permissions_addr";
 pub const SQS_ENDPOINT: &str = "sqs_endpoint";
 pub const SQS_TLS_ENDPOINT: &str = "sqs_tls_endpoint";
 pub const CLICKHOUSE_ADDR: &str = "clickhouse_addr";
@@ -1144,7 +1147,9 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         Ok(())
     }
 
-    /// Independent servers enforce each public NATS authentication method.
+    /// Independent servers enforce each public NATS authentication method, and one of them the
+    /// permissions its users have: it refuses them some subjects and lookups with a notice of its
+    /// own, as `docker/nats/nats-permissions.conf` declares.
     pub async fn start_nats_auth(&mut self) -> io::Result<()> {
         if !self.mark_starting("nats-auth").await? {
             return Ok(());
@@ -1173,6 +1178,11 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                 role: "nats-credentials",
                 endpoint: NATS_CREDENTIALS_ADDR,
                 config: include_bytes!("../../../docker/nats/nats-jwt.conf"),
+            },
+            AuthenticationServer {
+                role: "nats-permissions",
+                endpoint: NATS_PERMISSIONS_ADDR,
+                config: include_bytes!("../../../docker/nats/nats-permissions.conf"),
             },
         ] {
             nervix_primitives::task::consume_budget().await;
