@@ -688,19 +688,22 @@ macro_rules! connector_emitters {
         )+
 
         // An entity whose every answer judges a whole operation has no answer that rejects a
-        // record.
+        // record, wherever it declares its outcomes.
         $(
-            const _: () = assert!(
-                <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.judges_records()
-                    || match <$Model as $crate::EmitterDeclaration>::CAPABILITIES.external_code {
-                        Some(code) => {
-                            !$crate::ExternalOutcomeDeclaration::rejects_a_record(code.outcomes)
-                        }
-                        None => true,
-                    },
-                "an emitter entity whose answers never judge a single record declares no record \
-                 rejection"
-            );
+            const _: () = {
+                let declared = match <$Model as $crate::EmitterDeclaration>::CAPABILITIES
+                    .external_code
+                {
+                    Some(code) => code.outcomes,
+                    None => <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES,
+                };
+                assert!(
+                    <$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.judges_records()
+                        || !$crate::ExternalOutcomeDeclaration::rejects_a_record(declared),
+                    "an emitter entity whose answers never judge a single record declares no \
+                     record rejection"
+                );
+            };
         )+
     };
 }

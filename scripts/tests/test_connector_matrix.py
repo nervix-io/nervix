@@ -131,7 +131,7 @@ class ConnectorMatrixTests(unittest.TestCase):
                     f"whole_operation: {meaning} |")
         surface = declarations()
         surface["emit"][0]["answers"] = {"class": "whole_operation", "meaning": meaning}
-        surface["emit"][0]["external_code"]["outcomes"] = [
+        surface["emit"][0]["external_outcomes"] = [
             {"answer": "403", "outcome": "misconfigured"},
             {"answer": "503", "outcome": "transient"},
         ]
