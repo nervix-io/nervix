@@ -21,7 +21,7 @@ use error_stack::ResultExt as _;
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, PerRecordOutcomeParts,
-    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts,
+    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts, measure_client_capacity_wait,
     physical_time::PhysicalDeadline,
 };
 use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
@@ -1131,6 +1131,22 @@ impl EmitterConnectorState {
         if buffer.is_empty() {
             return Ok(None);
         }
+        let (published, waited) = measure_client_capacity_wait(
+            control.give_up.measures_client_wait(),
+            self.publish_buffer(context, control, buffer, kind),
+        )
+        .await;
+        buffer.exclude_client_wait(waited);
+        published
+    }
+
+    async fn publish_buffer(
+        &mut self,
+        context: &EmitterConnectorContext,
+        control: &mut EmitterPublishControl<'_>,
+        buffer: &mut EmitterBatchBuffer,
+        kind: EmitterPublishAttemptKind,
+    ) -> EmitterRuntimeResult<Option<PublishReport>> {
         if self.needs_resume() {
             let acks = self.pending_acks(buffer);
             await_until_emitter_stop_deadline(

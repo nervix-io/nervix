@@ -13,9 +13,11 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
-use nervix_models::{ClientDeclaration, ClientPooling, ConnectorKind, Statement};
+use nervix_models::{
+    AlterClientOperation, ClientDeclaration, ClientPooling, ConnectorKind, Statement,
+};
 use strum::IntoEnumIterator as _;
 
 use crate::conformance_support::{assert_offers_exactly, created_model, refused};
@@ -200,4 +202,50 @@ fn completion_after_the_client_name_offers_exactly_its_declared_clauses() {
         }
         assert_offers_exactly(&prefix, &continuations);
     }
+}
+
+#[test]
+fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
+    for connector in [ConnectorKind::Http, ConnectorKind::ClickHouse] {
+        let text = statement(connector, &["MAX REQUESTS 4294967295"]);
+        let model = created_model(&text).expect("the maximum count is valid");
+        assert_eq!(model.client_max_requests(), Some(NonZeroU32::MAX));
+        let canonical = model
+            .to_canonical_plexus()
+            .expect("the client has canonical text");
+        assert_eq!(created_model(&canonical), Some(model));
+
+        for invalid in ["MAX REQUESTS 0", "MAX REQUESTS 4294967296"] {
+            assert!(refused(&statement(connector, &[invalid])), "{invalid}");
+        }
+    }
+}
+
+#[test]
+fn alter_client_completes_and_parses_both_supported_changes() {
+    let prefix = "ALTER CLIENT destination ";
+    assert_offers_exactly(
+        prefix,
+        &["SET MAX REQUESTS 2", "SET CONFIG {'key' = 'value'}"],
+    );
+
+    let Ok(Statement::AlterClient(limit)) =
+        crate::statement::parse_statement("ALTER CLIENT destination SET MAX REQUESTS 2;")
+    else {
+        panic!("the client request limit can be altered");
+    };
+    assert!(matches!(
+        limit.operation,
+        AlterClientOperation::SetMaxRequests(maximum) if maximum.get() == 2
+    ));
+    let Ok(Statement::AlterClient(settings)) =
+        crate::statement::parse_statement("ALTER CLIENT destination SET CONFIG {'key' = 'value'};")
+    else {
+        panic!("client configuration can still be altered");
+    };
+    assert!(matches!(
+        settings.operation,
+        AlterClientOperation::SetConfig(_)
+    ));
+    assert!(refused("ALTER CLIENT destination SET MAX REQUESTS 0;"));
 }
