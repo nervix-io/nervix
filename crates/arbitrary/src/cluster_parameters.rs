@@ -62,7 +62,6 @@ impl Arbitrary<'_> {
             licensing_request_timeout: Some(parameter_duration(entropy)),
             licensing_retry_backoff_max: Some(parameter_duration(entropy)),
             licensing_stream_idle_timeout: Some(parameter_duration(entropy)),
-            payload_unfold_limit: Some(entropy.boundary_biased(1..=u64::from(u32::MAX))),
             remote_ack_alive_interval: Some(ack_unit * 1),
             remote_ack_sweep_interval: Some(ack_unit * 1),
             remote_relay_total_timeout: Some(ack_unit * 50),

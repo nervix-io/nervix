@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX INFLT REQ` registry signature and `raft_746183c5c8efa5fd_`
+The `NERVIX INFLT REQ` registry signature and `raft_6869a3521c9387c9_`
 consensus namespace identify the current Model layout before decoding. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
 properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
@@ -96,7 +96,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_746183c5c8efa5fd_` consensus namespace identifies the
+and the `raft_6869a3521c9387c9_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -104,7 +104,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_746183c5c8efa5fd_` namespace and `ClusterState` encoding 77
+`raft_6869a3521c9387c9_` namespace and `ClusterState` encoding 78
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -161,7 +161,7 @@ contain synthetic data and describe the current shapes.
 | Domain entity label maps | `entity-label-maps` | Every exact key and UTF-8 value survives complete JSON and archive equality, with empty values distinct from absence |
 | Label mutation sequences | `entity-label-mutations` | The complete map equals an independently updated string map after every merge or idempotent removal |
 | Malformed current label maps | `entity-label-decoding` | Current archived invalid-key bytes and invalid or duplicate JSON assignments are refused; the complete valid archive remains unchanged |
-| Committed cluster parameters | `cluster-parameters` | All 42 class-typed parameter values, including the coherent remote ACK timing group, payload unfold limit and UDF compile budget, duration nanoseconds, byte limits, counts and revision identities survive validated archive and JSON round trips with complete equality |
+| Committed cluster parameters | `cluster-parameters` | All 41 class-typed parameter values, including the coherent remote ACK timing group and UDF compile budget, duration nanoseconds, byte limits, counts and revision identities survive validated archive and JSON round trips with complete equality |
 | Committed node records and their typed announcement messages | `node-records` | Complete commit revision, node name, incarnation, explicit unknown or positive CPU and memory measurements, transport/DNS/database/consensus policy, runtime, shutdown, operational (web console pacing included) and engine/connector host capacities, all four positive receive bounds, every detected and undetected property outcome and tags at their bounds survive canonical durable encoding and validated JSON; current announcement requests and every publication outcome survive the same validated archive codec |
 | Verdicts that a node's recorded run is lost, the commands that record and withdraw them, and their typed refusals | `node-losses` | The complete run, time and leader term of a verdict, the run, time and tenure of each command, and every refusal survive the production canonical storage codec |
 | A domain's Models and the record of each of its units in control-plane storage | `scheduled-units` | The complete Models, and each unit's complete record, including its generation, unit kind, full-width ordinal, primary, assigned nodes and ownership state, survive archive encoding unchanged |

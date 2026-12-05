@@ -815,8 +815,10 @@ under the same name.
 
 An endpoint that decodes a payload but cannot dispatch or flush its ingest group uses the same
 rendered report chain in its runtime event and log. An unfolding admission refusal, which only a
-stopping node or an unfolding larger than its whole memory class leaves, logs its report chain
-while preserving the endpoint's refusal outcome.
+stopping node leaves, logs its report chain while preserving the endpoint's refusal outcome. A value
+larger than its whole memory class is the codec's refusal of the payload at that value,
+`CodecError::ValueExceedsMemory` above the `AdmissionError::ExceedsBudget` that names the class and
+both sizes.
 
 In endpoint `MODE ACK`, the public HTTP or WebSocket reply exposes exactly the shared client
 submission outcome's class and cause labels. A codec or local route refusal is HTTP 400 with
@@ -2628,13 +2630,14 @@ the processing cadence and avoids putting source payloads in reports.
 ### Decode Rejections
 
 An input payload its ingestor's codec refuses is the codec's own judgement of that payload, which
-presenting the payload again would only repeat. `PayloadDecodeFailure::Codec` carries that refusal,
-and `PayloadDecodeFailure::NotAdmitted` the executor's refusal to unfold the payload now, which
-judged nothing. The two are told apart by these typed variants, never by text. An ingest group that
-decodes a batch keeps decoding the payloads after a codec refusal and returns each refusal with the
-payload's place in its batch. An unfolding refusal takes the whole batch back out of the group and
-is returned as the batch's own failure, which the ingestor host reports beneath its intake's dispatch
-failure.
+presenting the payload again would only repeat. A batch's decoding reports that refusal as a
+`DecodeEvent::Failed` carrying the codec's report and the payload's place in its batch, after the
+runs of messages the payload produced before the failure, and keeps decoding the payloads after it.
+The executor's refusal to unfold a payload now, which judged nothing, is the batch's own failure,
+`UnfoldingNotAdmitted`, which the ingestor host reports beneath its intake's failure; the messages
+decoded and not yet accepted are dropped from the group. A lookup reads each line whole and tells the
+two apart as `PayloadDecodeFailure::Codec` and `PayloadDecodeFailure::NotAdmitted`. They are told
+apart by these typed variants, never by text.
 
 The ingestor host, or the endpoint that received the payload, turns each codec refusal into a
 `DecodeRejection`: a UUIDv7 reference, the class `codec`, the operation `decode`, what refused the
