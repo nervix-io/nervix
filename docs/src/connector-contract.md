@@ -1420,6 +1420,25 @@ quotes each part separately. Its declared placeholder bound is shared with the s
 the bound narrows rows by mapped column count. The [MySQL manual](emitters.md#mysql) gives its
 exact binary binding and conflict semantics.
 
+Its `verify_entity` prepares the emitter's insert for one row, which the server answers as it would
+the insert while it stores nothing: a missing table, or the missing database of a two-part name
+(1146, 1049), is named, a missing column (1054) is named after the connector reads the table's
+columns from `information_schema.COLUMNS`, a target that cannot take the insert (3105, 1471) cannot
+be used as configured, another answer the entity declares a misconfiguration refuses the client
+access, and every other failure leaves the table undecided. A prepared insert stays good until an
+insert's answer says the setup is wrong. The entity's declared table classifies every answer by its
+error number first and by its SQLSTATE's class after: classes `22` and `23` and the numbers 1153,
+1265, 1366 and 3819 refuse the insert's rows, a refused login, a missing database, table, column or
+privilege and a table that cannot take the insert are misconfigurations, and every other answer
+leaves the rows unresolved for the host to retry. A pool whose first connection the server refuses
+as configured fails to open as a misconfiguration. So does one whose login the driver cannot
+complete, because the server asks for an authentication method the client does not use: one the
+driver does not implement, such as `sha256_password`, which the server also asks for instead of
+refusing an account that does not exist, or a cleartext or old-password login the client's address
+does not enable. The connector reads that from the driver's typed error, since the server sent no
+answer, and a checkout refused either way fails its write as a misconfiguration and refuses the
+table check.
+
 The insert measure counts SQL text and binary bound values, excluding packet headers, parameter
 types and the execute null bitmap. It does not narrow a write by the server's
 `max_allowed_packet`; operators leave protocol headroom below that setting. Mounted TLS files
@@ -5211,7 +5230,8 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | The emitter checks for the authorized collection at startup and checks again if a write answers with `NamespaceNotFound`. | A privilege on the collection is sufficient for this names-only lookup. [MongoDB collection lookup](https://www.mongodb.com/docs/manual/reference/command/listcollections/) |
-| `CLICKHOUSE TABLE`, `MYSQL TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
+| `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
+| `CLICKHOUSE TABLE` | The write itself addresses the table. | The write uses the table's `INSERT` privilege. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
 | `ZEROMQ PULL`, `ZEROMQ PUSH` | None. The entity declares that its peer answers nothing: the address locates a peer socket, not a queue, topic or table a lookup could confirm, so `verify_entity` performs no lookup. | None. |

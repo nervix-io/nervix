@@ -1,7 +1,9 @@
 //! Outside the layer order: the MySQL table emitter's own tests, through its production owner.
 //!
 //! - **Owns.** The table emitter's unit tests and Bolero properties: insert statements, bound
-//!   values and their measure, server-error classification, and its pool's open and checkouts.
+//!   values and their measure, the classification of every server answer by the declared table
+//!   and of a login the driver cannot complete, the check of the table before the emitter writes,
+//!   and its pool's open and checkouts.
 //! - **Depends on.** The table module it tests, the fake emitter host and Arrow test batches.
 //! - **Must not know.** A running MySQL server: a test that dials one dials a port that refuses it.
 
@@ -15,7 +17,7 @@ use super::*;
 fn invalid_insert_clause_keeps_its_typed_cause_at_the_host_boundary() {
     let failure = MySqlTableEmitter::conflict_clause(&[], MySqlConflictAction::DoUpdate)
         .expect_err("an update needs mapped values");
-    let report = MySqlWriteError::into_report(failure);
+    let report = MySqlWriteError::into_report(failure, &events());
     assert!(report.contains::<MySqlWriteError>());
 }
 
@@ -54,7 +56,7 @@ fn server_rejection_keeps_safe_classification_without_quoting_a_row() {
         ExternalErrorCode::new("1406 (22001)"),
         "the rejected row carries the error number and SQLSTATE as MySQL writes them"
     );
-    let report = MySqlWriteError::into_report(report);
+    let report = MySqlWriteError::into_report(report, &events());
     let diagnostic = format!("{report:?}");
     assert!(report.contains::<MySqlWriteError>());
     assert!(diagnostic.contains("22001"));
@@ -100,44 +102,69 @@ fn a_packet_above_max_allowed_packet_is_over_the_destination_limit() {
 /// emitter gives up on reports as `error.external_code`; a failure no server answered has none.
 #[test]
 fn a_failure_the_server_answered_keeps_its_code() {
-    let retried = MySqlWriteError::into_report(MySqlWriteError::report_execute(
-        mysql_async::Error::Server(mysql_async::ServerError {
+    let retried = MySqlWriteError::into_report(
+        MySqlWriteError::report_execute(mysql_async::Error::Server(mysql_async::ServerError {
             state: "40001".to_string(),
             code: 1213,
             message: "Deadlock found".to_string(),
-        }),
-    ));
+        })),
+        &events(),
+    );
     assert_eq!(
         retried.downcast_ref::<ExternalErrorCode>(),
         ExternalErrorCode::new("1213 (40001)").as_ref()
     );
 
-    let unanswered = MySqlWriteError::into_report(Report::new(MySqlWriteError::Deadline));
+    let unanswered =
+        MySqlWriteError::into_report(Report::new(MySqlWriteError::Deadline), &events());
     assert_eq!(unanswered.downcast_ref::<ExternalErrorCode>(), None);
 }
 
+/// A row is refused for good only by an answer the emitter declares a record rejection: a data
+/// exception or integrity violation by its SQLSTATE class, and a packet above
+/// `max_allowed_packet`, an ENUM value its column does not allow, a value its column cannot hold
+/// and a violated CHECK constraint by their error numbers, whatever their SQLSTATE.
 #[test]
-fn classifies_only_definitive_mysql_server_errors_as_record_errors() {
-    for state in ["22001", "22003", "22007", "23000"] {
+fn classifies_only_the_declared_row_refusals_as_record_errors() {
+    let refused = |code: u16, state: &str| {
+        MySqlWriteError::Server {
+            state: state.to_string(),
+            code,
+        }
+        .is_record_error()
+    };
+    for state in ["22001", "22003", "22007", "22032", "23000"] {
         assert!(
-            is_record_server_error(state, 0),
+            refused(0, state),
             "{state} should be a definitive record error"
         );
     }
-    assert!(is_record_server_error("08S01", 1153));
+    assert!(refused(1153, "08S01"));
     assert!(
-        is_record_server_error("HY000", 3819),
+        refused(1265, "01000"),
+        "an ENUM or SET value its column does not allow refuses its row under 01000"
+    );
+    assert!(
+        refused(3819, "HY000"),
         "a violated CHECK constraint names the rows of one insert even under HY000"
     );
     assert!(
-        is_record_server_error("HY000", 1366),
+        refused(1366, "HY000"),
         "invalid string values are definitive record errors even when MySQL reports HY000"
     );
-    for state in ["08S01", "40001", "42S02", "HY000"] {
-        assert!(
-            !is_record_server_error(state, 0),
-            "{state} requires infrastructure retry"
-        );
+    for state in ["08S01", "40001", "42S02", "HY000", "01000"] {
+        assert!(!refused(0, state), "{state} requires infrastructure retry");
+    }
+
+    // A failure MySQL did not answer refuses neither the rows nor the setup.
+    for unanswered in [
+        MySqlWriteError::Execute,
+        MySqlWriteError::CheckOut,
+        MySqlWriteError::Deadline,
+    ] {
+        assert_eq!(unanswered.answer(), None);
+        assert!(!unanswered.is_record_error());
+        assert!(!unanswered.refuses_setup());
     }
 }
 
@@ -348,6 +375,8 @@ fn test_emitter(conflict_action: MySqlConflictAction) -> MySqlTableEmitter {
         connections: Box::new(NoConnections),
         table: MySqlTableName::parse("limit_a_t0192a1b2c3d4e5f60718293a4b5c6d7e")
             .expect("the test table name is valid"),
+        columns: vec!["seq".to_string()],
+        verified: true,
         conflict_action,
         limits: RowRequestLimits::from(EmitterBatchPolicy {
             max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)
@@ -481,7 +510,7 @@ async fn connection_pool_failure_keeps_the_acquire_diagnostic_at_the_pool_bounda
         Err(error) => error,
     };
     assert!(matches!(error.current_context(), MySqlWriteError::Pool));
-    let report = MySqlWriteError::into_report(error);
+    let report = MySqlWriteError::into_report(error, &connector.table);
     assert!(report.contains::<MySqlWriteError>());
     assert!(format!("{report:?}").contains("pool-acquire-detail"));
 }
@@ -688,7 +717,8 @@ fn mysql_supplies_maintenance_only_for_a_positive_minimum() {
 
 fn table_config() -> MySqlTableEmitterConfig {
     MySqlTableEmitterConfig {
-        table: MySqlTableName::parse("events").expect("the test table name is valid"),
+        table: events(),
+        columns: vec!["seq".to_string()],
         conflict_action: MySqlConflictAction::None,
         batch: EmitterBatchPolicy {
             max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)
@@ -789,4 +819,644 @@ async fn a_refused_driver_checkout_is_reported_as_the_keepers_checkout() {
         report.contains::<mysql_async::Error>(),
         "the driver's error stays beneath the checkout: {report:?}"
     );
+}
+
+/// The table the tests that open no connection write to.
+fn events() -> MySqlTableName {
+    MySqlTableName::parse("events").expect("the test table name is valid")
+}
+
+/// A report whose driver error carries MySQL's answer, error number `code` with `state`,
+/// beneath `context`, as a checkout, a validation or a prepare keeps it.
+fn answered<C: error_stack::Context>(code: u16, state: &str, context: C) -> Report<C> {
+    Report::new(mysql_async::Error::Server(mysql_async::ServerError {
+        state: state.to_string(),
+        code,
+        message: "the server's own text".to_string(),
+    }))
+    .change_context(context)
+}
+
+/// A write's own failure for MySQL's answer to its insert, error number `code` with `state`.
+fn insert_answered(code: u16, state: &str) -> Report<MySqlWriteError> {
+    Report::new(MySqlWriteError::Server {
+        state: state.to_string(),
+        code,
+    })
+}
+
+/// Every answer the emitter declares a misconfiguration fails the write as one, which its host
+/// shows and retries at the retry policy's maximum delay, and keeps the answer as the code the
+/// rows name if the emitter gives them up.
+#[test]
+fn every_declared_misconfiguration_fails_the_write_as_misconfigured() {
+    for (code, state) in [
+        (1044, "42000"),
+        (1045, "28000"),
+        (1049, "42000"),
+        (1054, "42S22"),
+        (1142, "42000"),
+        (1143, "42000"),
+        (1146, "42S02"),
+        (1364, "HY000"),
+        (1471, "HY000"),
+        (1862, "HY000"),
+        (3105, "HY000"),
+        (3118, "HY000"),
+    ] {
+        let failure = insert_answered(code, state);
+        assert!(failure.current_context().refuses_setup(), "{code}");
+        assert!(!failure.current_context().is_record_error(), "{code}");
+        let report = MySqlWriteError::into_report(failure, &events());
+        assert_eq!(
+            report.current_context(),
+            &EmitterWriteError::Misconfigured { connector: MYSQL },
+            "{code}"
+        );
+        assert_eq!(
+            report.downcast_ref::<ExternalErrorCode>(),
+            ExternalErrorCode::new(format!("{code} ({state})")).as_ref()
+        );
+    }
+}
+
+/// A lost or refused connection, a lock wait that timed out and a deadlock leave the rows for
+/// the ordinary retry schedule, and so does an answer the emitter declares nothing for.
+#[test]
+fn transient_answers_leave_the_rows_for_the_ordinary_retry() {
+    for (code, state) in [
+        (1040, "08004"),
+        (1053, "08S01"),
+        (1205, "HY000"),
+        (1213, "40001"),
+        (1290, "HY000"),
+    ] {
+        let failure = insert_answered(code, state);
+        assert!(!failure.current_context().refuses_setup(), "{code}");
+        assert!(!failure.current_context().is_record_error(), "{code}");
+        let report = MySqlWriteError::into_report(failure, &events());
+        assert_eq!(
+            report.current_context(),
+            &EmitterWriteError::Publish { connector: MYSQL },
+            "{code}"
+        );
+    }
+}
+
+/// An insert MySQL answers that its table, or the database of its two-part name, does not exist
+/// keeps the table beneath the misconfigured write, which the host reports by its name; a
+/// missing column is named by the check that follows, not by the write.
+#[test]
+fn an_insert_answered_that_its_table_is_gone_keeps_the_table_beneath() {
+    for (code, state) in [(1146, "42S02"), (1049, "42000")] {
+        let report = MySqlWriteError::into_report(insert_answered(code, state), &events());
+        assert_eq!(
+            report.downcast_ref::<MissingExternalEntity>(),
+            Some(&MissingExternalEntity {
+                kind: TABLE,
+                name: "events".to_string(),
+            }),
+            "{code}"
+        );
+    }
+    let column = MySqlWriteError::into_report(insert_answered(1054, "42S22"), &events());
+    assert_eq!(column.downcast_ref::<MissingExternalEntity>(), None);
+}
+
+/// A connection the server refused as the client is configured fails the write as a
+/// misconfiguration and is described by the server's answer, which stays its code.
+#[test]
+fn a_checkout_the_server_refused_is_misconfigured_and_described_by_the_answer() {
+    let failure = answered(1045, "28000", MySqlWriteError::CheckOut)
+        .change_context(EmitterWriteError::NotInitialized { connector: MYSQL })
+        .change_context(MySqlWriteError::Pool);
+    let report = MySqlWriteError::into_report(failure, &events());
+    assert_eq!(
+        report.current_context(),
+        &EmitterWriteError::Misconfigured { connector: MYSQL }
+    );
+    assert_eq!(
+        report.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("1045 (28000)").as_ref()
+    );
+    let described = report.frames().find_map(|frame| match frame.kind() {
+        error_stack::FrameKind::Attachment(error_stack::AttachmentKind::Printable(text)) => {
+            Some(text.to_string())
+        }
+        error_stack::FrameKind::Context(_) | error_stack::FrameKind::Attachment(_) => None,
+    });
+    assert_eq!(
+        described.as_deref(),
+        Some("MySQL refused the connection with error 1045 (28000)")
+    );
+    assert_eq!(
+        report.downcast_ref::<MissingExternalEntity>(),
+        None,
+        "a refused login says nothing about the table"
+    );
+}
+
+/// A pool whose first connection the server refused as the client is configured fails to open
+/// as a misconfiguration, described by the server's answer; any other failure leaves it to
+/// initialize again.
+#[test]
+fn a_validation_the_server_refused_as_configured_fails_the_open_as_misconfigured() {
+    let refused = MySqlPool::open_failure(answered(1045, "28000", MySqlWriteError::CheckOut));
+    assert_eq!(
+        refused.current_context(),
+        &EmitterOpenError::DestinationMisconfigured { connector: MYSQL }
+    );
+    assert_eq!(
+        refused.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("1045 (28000)").as_ref()
+    );
+    assert!(
+        format!("{refused:?}").contains("MySQL refused the connection with error 1045 (28000)")
+    );
+
+    for failure in [
+        answered(1040, "08004", MySqlWriteError::CheckOut),
+        Report::new(mysql_async::Error::Driver(
+            mysql_async::DriverError::ConnectionClosed,
+        ))
+        .change_context(MySqlWriteError::Validate),
+    ] {
+        assert_eq!(
+            MySqlPool::open_failure(failure).current_context(),
+            &EmitterOpenError::Initialize { connector: MYSQL }
+        );
+    }
+}
+
+/// A report whose driver failed with `failure` beneath `context`, as a checkout or the pool's
+/// first validation keeps it.
+fn driver_failed<C: error_stack::Context>(
+    failure: mysql_async::DriverError,
+    context: C,
+) -> Report<C> {
+    Report::new(mysql_async::Error::Driver(failure)).change_context(context)
+}
+
+/// The first description `report` carries, which is how the host shows a failure.
+fn first_description<C>(report: &Report<C>) -> Option<String> {
+    report.frames().find_map(|frame| match frame.kind() {
+        error_stack::FrameKind::Attachment(error_stack::AttachmentKind::Printable(text)) => {
+            Some(text.to_string())
+        }
+        error_stack::FrameKind::Context(_) | error_stack::FrameKind::Attachment(_) => None,
+    })
+}
+
+/// A login the driver cannot complete because MySQL asked for an authentication method the client
+/// does not use, one for each way the driver refuses it.
+#[derive(Debug, Clone, Copy)]
+enum UnusableMethod {
+    Unsupported,
+    Cleartext,
+    OldPassword,
+}
+
+impl UnusableMethod {
+    const ALL: [Self; 3] = [Self::Unsupported, Self::Cleartext, Self::OldPassword];
+
+    /// The driver's failure for this login.
+    fn failure(self) -> mysql_async::DriverError {
+        match self {
+            Self::Unsupported => mysql_async::DriverError::UnknownAuthPlugin {
+                name: "sha256_password".to_string(),
+            },
+            Self::Cleartext => mysql_async::DriverError::CleartextPluginDisabled,
+            Self::OldPassword => mysql_async::DriverError::MysqlOldPasswordDisabled,
+        }
+    }
+
+    /// How the emitter describes a connection that could not log in for this reason.
+    fn described(self) -> &'static str {
+        match self {
+            Self::Unsupported => {
+                "MySQL asked the client to log in with 'sha256_password', which it cannot use"
+            }
+            Self::Cleartext => {
+                "MySQL asked the client to log in with 'mysql_clear_password', which its address \
+                 does not enable"
+            }
+            Self::OldPassword => {
+                "MySQL asked the client to log in with 'mysql_old_password', which its address \
+                 does not enable"
+            }
+        }
+    }
+}
+
+/// A login the driver cannot complete, because MySQL asked for an authentication method the
+/// client does not use, is refused as the client is configured wherever a connection logs in: the
+/// pool's first connection fails to open and a checkout fails its write, both described by the
+/// method and without a code, since MySQL answered nothing. Any other failure of the driver stays
+/// transient.
+#[test]
+fn a_login_the_driver_cannot_complete_is_refused_as_configured() {
+    for unusable in UnusableMethod::ALL {
+        let unopened =
+            MySqlPool::open_failure(driver_failed(unusable.failure(), MySqlWriteError::CheckOut));
+        assert_eq!(
+            unopened.current_context(),
+            &EmitterOpenError::DestinationMisconfigured { connector: MYSQL },
+            "{unusable:?}"
+        );
+        assert_eq!(
+            first_description(&unopened).as_deref(),
+            Some(unusable.described())
+        );
+        assert_eq!(unopened.downcast_ref::<ExternalErrorCode>(), None);
+
+        let unwritten = MySqlWriteError::into_report(
+            driver_failed(unusable.failure(), MySqlWriteError::CheckOut),
+            &events(),
+        );
+        assert_eq!(
+            unwritten.current_context(),
+            &EmitterWriteError::Misconfigured { connector: MYSQL },
+            "{unusable:?}"
+        );
+        assert_eq!(
+            first_description(&unwritten).as_deref(),
+            Some(unusable.described())
+        );
+        assert_eq!(unwritten.downcast_ref::<ExternalErrorCode>(), None);
+    }
+
+    let closed = MySqlWriteError::into_report(
+        driver_failed(
+            mysql_async::DriverError::ConnectionClosed,
+            MySqlWriteError::CheckOut,
+        ),
+        &events(),
+    );
+    assert_eq!(
+        closed.current_context(),
+        &EmitterWriteError::Publish { connector: MYSQL }
+    );
+    assert_eq!(first_description(&closed), None);
+}
+
+/// What MySQL's refusal to prepare the emitter's insert says about the table: the table, or the
+/// database of its two-part name, is missing; a missing column needs the table's columns; a
+/// missing privilege refuses the client; a table that cannot take the insert is ruled out; and
+/// anything else, an answer or not, decides nothing.
+#[test]
+fn a_refused_prepare_decides_what_its_answer_says_about_the_table() {
+    let emitter = test_emitter(MySqlConflictAction::None);
+    let name = emitter.table.as_str().to_string();
+    let decided = |failure: Report<MySqlLookupError>| -> EntityVerificationError {
+        match emitter.prepared_insert_refusal(failure) {
+            PreparationRefusal::Decided(report) => report.current_context().clone(),
+            PreparationRefusal::MissingColumn(_) => {
+                panic!("the answer names no missing column")
+            }
+        }
+    };
+    for (code, state) in [(1146, "42S02"), (1049, "42000")] {
+        assert_eq!(
+            decided(answered(code, state, MySqlLookupError::Prepare)),
+            EntityVerificationError::Missing(MissingExternalEntity {
+                kind: TABLE,
+                name: name.clone(),
+            }),
+            "{code}"
+        );
+    }
+    for (code, state) in [(1142, "42000"), (1143, "42000"), (1044, "42000")] {
+        assert_eq!(
+            decided(answered(code, state, MySqlLookupError::Prepare)),
+            EntityVerificationError::Refused {
+                kind: TABLE,
+                name: name.clone(),
+            },
+            "{code}"
+        );
+    }
+    for (code, state) in [(3105, "HY000"), (1471, "HY000")] {
+        assert_eq!(
+            decided(answered(code, state, MySqlLookupError::Prepare)),
+            EntityVerificationError::Incompatible {
+                kind: TABLE,
+                name: name.clone(),
+            },
+            "{code}"
+        );
+    }
+    let undecided = EntityVerificationError::Unavailable {
+        kind: TABLE,
+        name: name.clone(),
+    };
+    assert_eq!(
+        decided(answered(1205, "HY000", MySqlLookupError::Prepare)),
+        undecided
+    );
+    assert_eq!(
+        decided(
+            Report::new(mysql_async::Error::Driver(
+                mysql_async::DriverError::ConnectionClosed
+            ))
+            .change_context(MySqlLookupError::Prepare)
+        ),
+        undecided
+    );
+    assert!(matches!(
+        emitter.prepared_insert_refusal(answered(1054, "42S22", MySqlLookupError::Prepare)),
+        PreparationRefusal::MissingColumn(_)
+    ));
+}
+
+/// The first mapped column the table's columns do not name, compared regardless of case as
+/// MySQL compares column names, is the one the check reports, within its table.
+#[test]
+fn the_first_mapped_column_the_table_lacks_is_named_within_its_table() {
+    let mut emitter = test_emitter(MySqlConflictAction::None);
+    emitter.table = events();
+    emitter.columns = vec!["Seq".to_string(), "action".to_string(), "note".to_string()];
+    assert_eq!(
+        emitter.first_missing_column(vec!["seq".to_string(), "NOTE".to_string()]),
+        Some(MissingExternalEntity {
+            kind: COLUMN,
+            name: "events.action".to_string(),
+        })
+    );
+    assert_eq!(
+        emitter.first_missing_column(vec![
+            "SEQ".to_string(),
+            "Action".to_string(),
+            "note".to_string()
+        ]),
+        None
+    );
+}
+
+/// An emitter checks its table before it first writes, and a check it cannot run keeps it
+/// unverified, so the host keeps it from writing until a check succeeds.
+#[nervix_primitives::test]
+async fn a_fresh_emitter_checks_its_table_before_it_writes() {
+    let mut emitter = test_emitter(MySqlConflictAction::None);
+    emitter.verified = false;
+    assert!(emitter.needs_resume());
+    let check = emitter
+        .verify_entity()
+        .expect("an unverified emitter checks its table");
+    let Err(failure) = check.await else {
+        panic!("a pool that hands no connection over decides nothing about the table");
+    };
+    assert_eq!(
+        failure.current_context(),
+        &EntityVerificationError::Unavailable {
+            kind: TABLE,
+            name: emitter.table.as_str().to_string(),
+        }
+    );
+    assert!(emitter.needs_resume(), "a failed check verifies nothing");
+}
+
+/// A checkout the server refused as the client is configured refuses the check, so the host
+/// shows the emitter as misconfigured until the client can log in.
+#[nervix_primitives::test]
+async fn a_checkout_refused_as_configured_refuses_the_check() {
+    struct RefusedLogin;
+
+    #[async_trait]
+    impl ConnectionCheckout for RefusedLogin {
+        async fn connection(&self) -> EmitterWriteResult<MySqlConnection> {
+            Err(answered(1045, "28000", MySqlWriteError::CheckOut)
+                .change_context(EmitterWriteError::NotInitialized { connector: MYSQL }))
+        }
+    }
+
+    let mut emitter = test_emitter(MySqlConflictAction::None);
+    emitter.connections = Box::new(RefusedLogin);
+    emitter.verified = false;
+    let check = emitter
+        .verify_entity()
+        .expect("an unverified emitter checks its table");
+    let Err(failure) = check.await else {
+        panic!("a refused login cannot verify the table");
+    };
+    assert_eq!(
+        failure.current_context(),
+        &EntityVerificationError::Refused {
+            kind: TABLE,
+            name: emitter.table.as_str().to_string(),
+        }
+    );
+    assert_eq!(
+        failure.current_context().outcome(),
+        ConnectorOutcome::Misconfiguration
+    );
+}
+
+/// A checkout whose connection the driver could not log in, with the authentication method MySQL
+/// asked for, refuses the check of the table as a login MySQL refused does.
+#[nervix_primitives::test]
+async fn a_checkout_the_driver_cannot_log_in_refuses_the_check() {
+    struct UnusableLogin;
+
+    #[async_trait]
+    impl ConnectionCheckout for UnusableLogin {
+        async fn connection(&self) -> EmitterWriteResult<MySqlConnection> {
+            Err(driver_failed(
+                UnusableMethod::Unsupported.failure(),
+                MySqlWriteError::CheckOut,
+            )
+            .change_context(EmitterWriteError::NotInitialized { connector: MYSQL }))
+        }
+    }
+
+    let mut emitter = test_emitter(MySqlConflictAction::None);
+    emitter.connections = Box::new(UnusableLogin);
+    emitter.verified = false;
+    let check = emitter
+        .verify_entity()
+        .expect("an unverified emitter checks its table");
+    let Err(failure) = check.await else {
+        panic!("a login the driver cannot complete cannot verify the table");
+    };
+    assert_eq!(
+        failure.current_context(),
+        &EntityVerificationError::Refused {
+            kind: TABLE,
+            name: emitter.table.as_str().to_string(),
+        }
+    );
+}
+
+/// A verified emitter prepares nothing again after a transient failure, and checks its table
+/// again after an insert MySQL refused because the setup is wrong.
+#[test]
+fn an_insert_refused_for_its_setup_makes_the_emitter_check_again() {
+    let mut emitter = test_emitter(MySqlConflictAction::None);
+    assert!(!emitter.needs_resume());
+    assert!(emitter.verify_entity().is_none());
+
+    let retried = emitter.failed_insert(insert_answered(1205, "HY000"));
+    assert_eq!(
+        retried.current_context(),
+        &EmitterWriteError::Publish { connector: MYSQL }
+    );
+    assert!(
+        !emitter.needs_resume(),
+        "a lock wait says nothing about the setup"
+    );
+
+    let refused = emitter.failed_insert(insert_answered(1146, "42S02"));
+    assert_eq!(
+        refused.current_context(),
+        &EmitterWriteError::Misconfigured { connector: MYSQL }
+    );
+    assert!(emitter.needs_resume(), "a missing table is checked again");
+    assert!(emitter.verify_entity().is_some());
+}
+
+/// The characters a SQLSTATE is written with.
+const SQLSTATE_CHARACTERS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// A generated answer: an error number, a whole SQLSTATE of its own, and the last three
+/// characters of a SQLSTATE within each declared class.
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedAnswer {
+    code: u16,
+    state: [u8; 5],
+    rest: [u8; 3],
+}
+
+impl GeneratedAnswer {
+    /// `bytes` as SQLSTATE characters.
+    fn characters(bytes: &[u8]) -> String {
+        let mut characters = String::with_capacity(bytes.len());
+        for byte in bytes {
+            let index = usize::from(*byte) % SQLSTATE_CHARACTERS.len();
+            characters.push(char::from(SQLSTATE_CHARACTERS[index]));
+        }
+        characters
+    }
+}
+
+/// One answer the property sends through a failed insert, and the outcome it must reach.
+struct Answered {
+    code: u16,
+    state: String,
+    outcome: ConnectorOutcome,
+}
+
+/// The outcome the declaration gives an answer: by its error number where a row names it, by
+/// its SQLSTATE's class otherwise, and transient where neither is named.
+fn declared_outcome(code: u16, state: &str) -> ConnectorOutcome {
+    let number = ExternalResponseCode::Number(u32::from(code));
+    if let Some(outcome) = MYSQL_SERVER_ERROR_CODES.outcome_of(number) {
+        return outcome;
+    }
+    match MYSQL_SERVER_ERROR_CODES.outcome_of(ExternalResponseCode::Code(state)) {
+        Some(outcome) => outcome,
+        None => ConnectorOutcome::Transient,
+    }
+}
+
+/// Every error number and SQLSTATE class the emitter's table names, and any other answer,
+/// reach the outcome the table declares for them, by the number first and the class after,
+/// transient where neither is named, through the emitter's own handling of a failed insert:
+/// only a refused row is isolated, only a refused setup fails the write as a misconfiguration
+/// and makes the emitter check its table again, and the write keeps the answer as its external
+/// code. No row of the table is hidden behind an earlier one.
+#[test]
+fn bolero_every_mysql_answer_reaches_its_declared_outcome_through_a_failed_insert() {
+    let declared = MYSQL_SERVER_ERROR_CODES.outcomes;
+    let table = events();
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(64)
+        .with_type::<GeneratedAnswer>()
+        .for_each(|generated| {
+            let state = GeneratedAnswer::characters(&generated.state);
+            let rest = GeneratedAnswer::characters(&generated.rest);
+            let mut answers = Vec::with_capacity(declared.len() + 1);
+            for (index, rule) in declared.iter().enumerate() {
+                let earlier = &declared[..index];
+                let answer = match rule.answer {
+                    ExternalResponseCode::Number(number) => {
+                        let code =
+                            u16::try_from(number).expect("MySQL error numbers are two-byte values");
+                        assert_eq!(
+                            nervix_models::ExternalOutcomeDeclaration::outcome_of(
+                                earlier,
+                                ExternalResponseCode::Number(number),
+                            ),
+                            None,
+                            "{number}: a row before it names it"
+                        );
+                        Answered {
+                            code,
+                            state: state.clone(),
+                            outcome: rule.outcome,
+                        }
+                    }
+                    ExternalResponseCode::Class(class) => {
+                        let class_state = format!("{class}{rest}");
+                        assert_eq!(
+                            nervix_models::ExternalOutcomeDeclaration::outcome_of(
+                                earlier,
+                                ExternalResponseCode::Code(&class_state),
+                            ),
+                            None,
+                            "{class_state}: a row before class {class} names it"
+                        );
+                        // A number the table names decides before the class.
+                        let outcome = declared_outcome(generated.code, &class_state);
+                        Answered {
+                            code: generated.code,
+                            state: class_state,
+                            outcome,
+                        }
+                    }
+                    other => panic!("MySQL answers with a number and a SQLSTATE, never {other}"),
+                };
+                answers.push(answer);
+            }
+            answers.push(Answered {
+                code: generated.code,
+                state: state.clone(),
+                outcome: declared_outcome(generated.code, &state),
+            });
+            for Answered {
+                code,
+                state,
+                outcome,
+            } in answers
+            {
+                let failure = MySqlWriteError::Server {
+                    state: state.clone(),
+                    code,
+                };
+                assert_eq!(
+                    failure.is_record_error(),
+                    outcome == ConnectorOutcome::RecordRejection,
+                    "{code} ({state})"
+                );
+                assert_eq!(
+                    failure.refuses_setup(),
+                    outcome == ConnectorOutcome::Misconfiguration,
+                    "{code} ({state})"
+                );
+                let published = MySqlWriteError::into_report(Report::new(failure), &table);
+                let failed = match outcome {
+                    ConnectorOutcome::Misconfiguration => {
+                        EmitterWriteError::Misconfigured { connector: MYSQL }
+                    }
+                    ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                        EmitterWriteError::Publish { connector: MYSQL }
+                    }
+                };
+                assert_eq!(published.current_context(), &failed, "{code} ({state})");
+                assert_eq!(
+                    published.downcast_ref::<ExternalErrorCode>(),
+                    ExternalErrorCode::new(format!("{code} ({state})")).as_ref(),
+                    "{code} ({state})"
+                );
+            }
+        });
 }

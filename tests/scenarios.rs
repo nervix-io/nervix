@@ -267,6 +267,7 @@ mod mqtt_publish_properties;
 mod mqtt_sessions;
 mod mqtt_subscription_refusal;
 mod mysql_isolation;
+mod mysql_rules;
 mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
@@ -32099,18 +32100,26 @@ async fn prepare_mysql_table_schema(
     conn.query_drop(format!("DROP TABLE IF EXISTS `{table}`"))
         .await
         .expect("failed to drop MySQL table");
-    conn.query_drop(format!(
-        "CREATE TABLE `{table}` (mysql_user_id integer{}, mysql_now text, mysql_action text)",
-        if primary_key { " PRIMARY KEY" } else { "" }
-    ))
-    .await
-    .expect("failed to create MySQL table");
+    conn.query_drop(mysql_table_definition(&table, primary_key))
+        .await
+        .expect("failed to create MySQL table");
     drop(conn);
     pool.disconnect()
         .await
         .expect("failed to disconnect MySQL pool");
     world.mysql_table = Some(table);
     world.mysql_tls = tls;
+}
+
+/// The statement that creates a scenario's MySQL table `table`, in the database of the address it
+/// runs on: an integer user id, which is the primary key when `primary_key` asks for one, and the
+/// mapped instant and action as text.
+fn mysql_table_definition(table: &str, primary_key: bool) -> String {
+    let key = if primary_key { " PRIMARY KEY" } else { "" };
+    format!(
+        "CREATE TABLE `{}` (mysql_user_id integer{key}, mysql_now text, mysql_action text)",
+        table.replace('`', "``")
+    )
 }
 
 #[given(expr = "MongoDB collection {string} exists")]

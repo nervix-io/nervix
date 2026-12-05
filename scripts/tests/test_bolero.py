@@ -531,6 +531,7 @@ class InventoryTests(unittest.TestCase):
             "postgres-insert-measures",
             "postgres-sqlstate-outcomes",
             "mysql-insert-measures",
+            "mysql-error-outcomes",
             "prometheus-sample-encoding",
             "prometheus-query-plan",
             "prometheus-refused-queries",

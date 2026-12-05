@@ -4102,6 +4102,18 @@ a row whose packet the server still refuses as larger than `max_allowed_packet` 
 `destination_limit` with the code `1153 (08S01)`. Automatic sizing against that server setting is
 outside the current contract.
 
+Before it first writes, the emitter prepares its own insert for one row, with its `ON CONFLICT`
+clause, which MySQL answers as it would the insert itself while it stores nothing. A missing table
+or mapped column shows the emitter as misconfigured, naming it, such as
+`misconfigured: table 'orders' does not exist` or
+`misconfigured: column 'orders.action' does not exist`. A privilege the insert needs, `INSERT` on
+the table or on its mapped columns and `UPDATE` under `ON CONFLICT`, shows as
+`misconfigured: access to table 'orders' was refused`, and a target that cannot take the insert,
+such as a view or a mapped generated column, as `misconfigured: table 'orders' cannot be used as
+configured`. The emitter, which creates nothing, checks again at its `RETRY POLICY` maximum delay
+until the setup is repaired, and again after any insert MySQL refuses because the setup is wrong,
+such as a table dropped while the emitter writes.
+
 MySQL emitters may include an insert conflict policy after `VALUES`:
 
 <!-- connector-matrix:emit-mysql-table:start -->
@@ -4136,6 +4148,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | MySQL server error number and SQLSTATE: the error number, then the SQLSTATE in parentheses, as MySQL writes an error; for example `1062 (23000)` |
+| External outcomes | `1153`: record rejection<br>`1265`: record rejection<br>`1366`: record rejection<br>`3819`: record rejection<br>`1044`: misconfigured<br>`1045`: misconfigured<br>`1049`: misconfigured<br>`1054`: misconfigured<br>`1142`: misconfigured<br>`1143`: misconfigured<br>`1146`: misconfigured<br>`1364`: misconfigured<br>`1471`: misconfigured<br>`1862`: misconfigured<br>`3105`: misconfigured<br>`3118`: misconfigured<br>`1205`: transient<br>`1213`: transient<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 08`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | pool checkout, including connection and authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds each pool checkout when shorter: `timeout_ms`; unbounded when omitted |
 | Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
@@ -4159,6 +4172,38 @@ the first mapped column. This is a duplicate-key update and can run update trigg
 an insert-ignore operation. Without `ON CONFLICT`, the connector sends an ordinary insert;
 a duplicate-key rejection follows the error arms. `INSERT IGNORE`, `REPLACE` and `LOAD DATA`
 are not offered by this entity.
+
+MySQL answers a refused statement with an error number and a SQLSTATE, which a row's
+`error.external_code` holds together, such as `1062 (23000)`. The emitter's declared table, its
+External outcomes above, says what each answer means, by its error number first and by its
+SQLSTATE's class after. A row MySQL will never store is refused for its rows: a data exception
+(class `22`) or an integrity constraint violation (`23`), such as a value too long for its column,
+a duplicate key or a `NULL` in a `NOT NULL` column, a packet above `max_allowed_packet` (1153), an
+`ENUM` or `SET` value the column does not allow (1265), a value its column cannot hold (1366) and a
+violated `CHECK` constraint (3819). The emitter writes the rows of such an insert again one at a
+time, and a row MySQL still refuses on its own follows the error arms, named by its error number
+and SQLSTATE only, such as `MySQL rejected record with SQLSTATE 23000 and code 1062`, because the
+server's message can quote a value.
+A setup MySQL refuses is a misconfiguration: a refused login (1045), a locked account (3118), an
+expired password (1862), a database the user may not use (1044) or that does not exist (1049), a
+missing table (1146) or column (1054), a missing privilege on the table or a column (1142, 1143), a
+`NOT NULL` column without a default that `VALUES` leaves out (1364), a generated column `VALUES`
+writes (3105) and a target that cannot take inserts (1471). A login the client cannot complete is a
+misconfiguration too, although MySQL answers nothing: MySQL asks the client to log in with an
+authentication method it does not implement, such as `sha256_password`, or with
+`mysql_clear_password` or `mysql_old_password` while the client's address does not enable them
+through `enable_cleartext_plugin` or `secure_auth`. MySQL also asks for such a method instead of
+refusing an account that does not exist: it picks one of its own methods for each account name, so
+that a login does not reveal which accounts exist. The emitter keeps the rows, `DESCRIBE EMITTER`
+shows it as misconfigured, such as
+`misconfigured: MySQL refused the connection with error 1045 (28000)`,
+`misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use` or
+`misconfigured: table 'orders' does not exist`, and it retries at its `RETRY POLICY` maximum delay
+until the operator repairs the setup; its `GIVE UP AFTER` still applies. A login the client could
+not complete carries no `error.external_code`. A lost or refused
+connection (class `08`), a lock wait that timed out (1205), a deadlock (1213) and every other
+answer leave the insert's rows unresolved for `RETRY POLICY` as a transient publish failure, such
+as a read-only server (1290).
 
 The connector binds the following exact Plexus types through MySQL's binary protocol. Nullable
 values bind as SQL `NULL`. The target table must already exist and provide compatible columns.
