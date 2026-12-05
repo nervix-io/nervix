@@ -4441,6 +4441,7 @@ scheduled, so a capped hint reads shorter there.
   `EmitterOpenError::InvalidConfiguration`, beneath which a TLS failure names its client, and the
   host does not open the emitter again; a staging directory it cannot create, or an object-store
   HTTP client it cannot build, fails it as `EmitterOpenError::Initialize`, which the host retries.
+  The Iceberg emitter's operation context preserves the underlying filesystem or client error.
   Reading the TLS files and the host's trust store, and creating the staging directory, still run on
   the host's asynchronous task rather than on the
   [node's bounded executor](#blocking-work-and-the-nodes-executor).
@@ -4455,7 +4456,9 @@ scheduled, so a capped hint reads shorter there.
   ordinary backoff. The shared
   [verification contract](#verification-of-provisioned-entities) reports each outcome. The emitter
   keeps its catalog and retains staged work when a failed catalog write requires re-verifying the
-  destination. It keeps the contract's defaults for `suspend` and `close`.
+  destination. It keeps the contract's defaults for `suspend` and `close`. Catalog failures retain
+  their typed driver cause, and object-store failures identify the operation and keep the typed
+  OpenDAL error across Iceberg's storage interface.
 
   The Iceberg declaration classifies the catalog's typed HTTP or OAuth refusal and the object
   store's permission, signing credential or configuration failure as misconfiguration. The
