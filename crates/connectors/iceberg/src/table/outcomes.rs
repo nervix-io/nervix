@@ -303,7 +303,9 @@ mod tests {
                 let report = commit_failure(IcebergError::new(kind, &misleading_message));
                 assert_declared_answer(&report, kind.into_static());
                 assert_eq!(
-                    report.downcast_ref::<IcebergError>().map(IcebergError::kind),
+                    report
+                        .downcast_ref::<IcebergError>()
+                        .map(IcebergError::kind),
                     Some(kind)
                 );
             }
@@ -324,20 +326,18 @@ mod tests {
             let report = commit_failure(catalog);
             assert_unnamed_failure(&report);
             assert_eq!(
-                report.downcast_ref::<IcebergError>().map(IcebergError::kind),
+                report
+                    .downcast_ref::<IcebergError>()
+                    .map(IcebergError::kind),
                 Some(ErrorKind::Unexpected)
             );
             // An object-store server error and a call past its deadline, which OpenDAL reports
             // alike as a temporary `Unexpected` failure.
-            let storage =
-                opendal::Error::new(opendal::ErrorKind::Unexpected, &misleading_message)
-                    .set_temporary();
+            let storage = opendal::Error::new(opendal::ErrorKind::Unexpected, &misleading_message)
+                .set_temporary();
             let report = data_file_failure(ObjectStoreOperation::Write.failure(storage));
             assert_unnamed_failure(&report);
-            assert_eq!(
-                storage_kind(&report),
-                Some(opendal::ErrorKind::Unexpected)
-            );
+            assert_eq!(storage_kind(&report), Some(opendal::ErrorKind::Unexpected));
             // A configuration OpenDAL refuses before it sends any request.
             let refused =
                 opendal::Error::new(opendal::ErrorKind::ConfigInvalid, &misleading_message);

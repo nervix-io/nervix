@@ -790,10 +790,9 @@ mod tests {
 
         // A loopback port whose listener is gone refuses every connection, so no object store
         // answers the write.
-        let closed =
-            nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .await
-                .assured("a loopback port can be bound");
+        let closed = nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("a loopback port can be bound");
         let port = closed
             .local_addr()
             .assured("the bound port has an address")

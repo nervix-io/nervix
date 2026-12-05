@@ -644,8 +644,8 @@ impl ExternalAnswers {
         match self {
             Self::Classified => "the outcomes the entity declares classify the answers they name",
             Self::WholeOperation => {
-                "every answer judges a whole operation, never a single record: no answer rejects \
-                 a record, and an answer no declared outcome names is transient"
+                "every answer judges a whole operation, never a single record: no answer rejects a \
+                 record, and an answer no declared outcome names is transient"
             }
             Self::None => {
                 "the peer answers nothing; every failed send or receive is transient, no answer \

@@ -492,9 +492,8 @@ async fn fixture_catalog(dns: &DnsResolver, uri: String) -> RestCatalog {
         .client_config(&catalog_config, &Default::default())
         .assured("a catalog client without TLS files trusts the default roots");
     let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
-    let storage =
-        DnsStorageFactory::new(IcebergStorageBackend::S3, dns, &storage_root, None, &tls)
-            .assured("the object-store client can be built without a request");
+    let storage = DnsStorageFactory::new(IcebergStorageBackend::S3, dns, &storage_root, None, &tls)
+        .assured("the object-store client can be built without a request");
     let properties: BTreeMap<String, String> =
         IcebergCatalogProperties::pair(IcebergStorageBackend::S3, &[], &catalog_config)
             .assured("a catalog paired with an empty storage client sets no shared property")
