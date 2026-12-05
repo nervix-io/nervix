@@ -1233,8 +1233,10 @@ rules state.
 - A value computed from other settings or the machine is a named derivation on its owner, never a
   flag of its own. A derivation states a relationship its owner's contract fixes, such as a failure
   detector's timeout following its heartbeat. A fraction, multiple or offset of another setting
-  picked to reproduce a convenient default is a hidden tunable however it is named; the
-  `nervix::hidden_tunable` diagnostic does not see arithmetic on a setting, so review owns this.
+  picked to reproduce a convenient default is a hidden tunable however it is named. The
+  `nervix::hidden_tunable` diagnostic refuses a duration that a numeric literal divides or
+  multiplies outside a setting's own definition; review owns every other arithmetic on a setting,
+  and whether a definition's own derivation is one its contract fixes.
   Whatever mirrors a setting (the charge for a buffer it sizes, a chunk, a deadline, a restated
   default or bound) takes it from the resolved setting or its definition, and a charge covers what
   is allocated at every valid value. Defaults and bounds are written once, in the owning definition,

@@ -2311,11 +2311,10 @@ and fails with `ExecutionBuildError::StopEmitter` above the stop report, beneath
 drain as a printable attachment, which a rendered chain does not show, so `StopEmitter` carries that
 description and its message ends with it. A later stop can still end the retained task.
 
-The task bounds buffer draining by its deadline, then lets the emitter's finish answer within half the
-supervisor's response grace while still passing the original deadline to the emitter. A finish that
-reports unsent records at its deadline supplies its own count to the stop report. A buffer drain
-that misses the deadline, or a finish that never answers within that reporting window, reports the
-stop deadline instead.
+The task bounds buffer draining by its deadline, passes that deadline to the emitter's finish and
+waits for the finish's answer with no limit of its own. A finish that reports unsent records
+supplies its own count to the stop report, however late it answers. A buffer drain that misses the
+deadline, or a finish that reports success only after it, reports the stop deadline instead.
 
 ### Node Startup
 

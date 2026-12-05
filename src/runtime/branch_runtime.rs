@@ -1977,19 +1977,16 @@ impl BranchExecutionRuntime {
                 }
 
                 // Maintenance wakeups are physical, so their interval is a plain monotonic sleep.
-                // The branch's own deadline is logical and is awaited on the domain clock below.
-                let maintenance_sleep = if ownership_frozen {
-                    runtime_handle.ownership_freeze_recheck()
-                } else {
-                    next_expiration_scan
-                        .checked_duration_since(Instant::now())
-                        .unwrap_or(Duration::ZERO)
-                        .min(
-                            next_lru_snapshot
-                                .checked_duration_since(Instant::now())
-                                .unwrap_or(Duration::ZERO),
-                        )
-                };
+                // The branch's own deadline is logical and is awaited on the domain clock below. A
+                // frozen route does no maintenance: its freeze's change wakes it to look again.
+                let maintenance_sleep = next_expiration_scan
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or(Duration::ZERO)
+                    .min(
+                        next_lru_snapshot
+                            .checked_duration_since(Instant::now())
+                            .unwrap_or(Duration::ZERO),
+                    );
                 let awaited_branch_deadline = if ownership_frozen {
                     None
                 } else {
@@ -2111,7 +2108,7 @@ impl BranchExecutionRuntime {
                             break;
                         }
                     }
-                    _ = sleep(maintenance_sleep) => {}
+                    _ = sleep(maintenance_sleep), if !ownership_frozen => {}
                 }
             }
 

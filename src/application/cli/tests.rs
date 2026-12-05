@@ -47,7 +47,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 251] = [
+const SETTING_NAMES: [&str; 252] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -59,6 +59,7 @@ const SETTING_NAMES: [&str; 251] = [
     "runtime-relay-memory-recheck",
     "runtime-checkpoint-announcement-retry",
     "runtime-replica-confirmation-recheck",
+    "runtime-stop-report-after",
     "runtime-catch-up-concurrency",
     "runtime-catch-up-pages",
     "runtime-retained-removals",

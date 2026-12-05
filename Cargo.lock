@@ -7147,6 +7147,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "bolero",
  "bytes",
  "clickhouse",
  "error-stack",

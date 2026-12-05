@@ -1,12 +1,12 @@
 Feature: State snapshots written while a node stops
-  A window or deduplicator branch writes what it published last as its task stops, and goes on
-  writing it after that task was ended at its stop grace. A node keeps its databases until every such
-  write has finished, so a restart finds both the databases released and the state written.
+  A window or deduplicator branch writes what it published last as its task stops, and its task
+  waits for that write however long it takes. A node keeps its databases until every such write has
+  finished, so a restart finds both the databases released and the state written.
 
   The window is unparametrized, so its one branch task is the task the stop reaches: it publishes its
   rows as it stops, and only the write of that publication is left waiting.
 
-  Scenario Outline: A window snapshot that outlasts its processor's stop grace is written before a node of a <cluster_size> node cluster releases its database
+  Scenario Outline: A slow window snapshot is written before a node of a <cluster_size> node cluster releases its database
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started

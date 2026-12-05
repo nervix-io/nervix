@@ -453,7 +453,7 @@ impl Runtime {
             tasks
         };
         for task in tasks {
-            match task.discard(self.task_stop_grace()).await {
+            match task.discard(self.graceful_task_stop()).await {
                 Some(unit_released) => released.merge(unit_released),
                 None => warn!(
                     domain = domain.as_str(),
@@ -503,19 +503,8 @@ impl Runtime {
         };
         let tasks = tasks.unwrap_or_default();
         let released = self
-            .discard_reingestor_tasks(domain, entity, tasks.len())
+            .discard_reingestor_tasks(domain, entity, tasks, self.graceful_task_stop())
             .await;
-        for task in tasks {
-            nervix_primitives::task::consume_budget().await;
-            let mut task = task.into_task();
-            if nervix_primitives::time::timeout(self.task_stop_grace(), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                task.join_after_shutdown("dropped reingestor").await;
-            }
-        }
         // The reingestor's routes publish what they already built, as an entry point's routes do
         // when it ends, with no limit of their own.
         for route in routes.into_iter().flatten() {
@@ -650,14 +639,13 @@ impl Runtime {
             execution.routing.relay_transitions.remove(&relay);
             (owner_tasks, state_tasks, placements, services)
         };
+        // A drop is a hard operation: everything the relay held is already discarded and counted
+        // above, its services count a late batch as done, and its consumers left its fan-outs
+        // with their own drop, so its owner and state tasks hold nothing the drop waits for. They
+        // end at once, wherever they are, as an enforced stop ends them.
         for task in owner_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(error) = task
-                .stop(TaskStopWait::Teardown {
-                    grace: self.branch_task_stop_timeout(),
-                })
-                .await
-            {
+            if let Err(error) = task.stop(TaskStopWait::Now).await {
                 warn!(
                     domain = domain.as_str(),
                     relay = relay.as_str(),
@@ -668,7 +656,7 @@ impl Runtime {
         }
         for task in state_tasks {
             nervix_primitives::task::consume_budget().await;
-            if let Err(error) = task.stop(self.teardown_task_stop()).await {
+            if let Err(error) = task.stop(TaskStopWait::Now).await {
                 warn!(
                     domain = domain.as_str(),
                     relay = relay.as_str(),
