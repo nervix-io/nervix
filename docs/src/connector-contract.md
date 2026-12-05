@@ -1307,7 +1307,7 @@ declaration, including an empty set. Event names are observations, not Plexus op
 error strings.
 
 An ingestor with enumerable external partitions declares that capability and the typed native
-metadata field that carries its coordinate. Inherited branch construction consumes this
+metadata field that carries its coordinate. Parametrization for inherited partitions consumes this
 declaration; it cannot obtain a partition from an expression or manufacture an unobserved count.
 The control plane observes source topology and commits the coherent set, grouping and epoch
 before the host installs its connector plans. A connector executes that committed read set and

@@ -84,8 +84,10 @@ Every ingestor defines:
 window for `FLUSH IMMEDIATE`. It has no size boundary. Every route handles the errors of its rows
 with its own [error arms](processors.md#message-errors), and a route that writes none has every
 error reported and its row refused. Each route buffers and handles message-specific construction
-failures independently. The `SEND TO` of an arm uses that same route's interval and maximum
-batch-size boundaries for error-record delivery. `ON GENERAL ERROR` remains node-level because it
+failures independently. A failed key assignment in `PARAMETRIZED BY ... SET` has operation
+`parametrization` and the arm reads the finalized route output as `partial_output`. The `SEND TO`
+of an arm uses that same route's interval and maximum batch size for error-record delivery.
+`ON GENERAL ERROR` remains node-level because it
 handles ingestor or transport failures that are not tied to one message or output route.
 
 `MAX BATCH SIZE` counts logical Arrow value, offset, and validity bytes. It excludes unused Arrow
@@ -1158,7 +1160,7 @@ Every clause is required and there are no defaults:
   that admission is suspended, queued batches that were not admitted yet are refused as
   `suspended`, and the producer keeps them to send again once admission reopens.
 
-Timestamp selection, `FILTER WHERE`, route construction, `WHERE`, branch construction, route
+Timestamp selection, `FILTER WHERE`, route construction, `WHERE`, parametrization, route
 `FLUSH`, error arms, and `ON GENERAL ERROR` behave as for every ingestor; `message` and
 `input` read the submitted row. `metadata.user` is the opening session's authenticated user name,
 shared by every row of every batch that producer submits. It is a `STRING` field with the metadata
