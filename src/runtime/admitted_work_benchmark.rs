@@ -393,9 +393,28 @@ impl EmitterFlushBenchmark {
     }
 }
 
-/// One payload of JSON Lines decoded through a JAQ JSON codec's `ON INGESTION` program into ingest
-/// groups, as an ingestor's batch decoding reads it: piece by piece behind the data-path semaphore,
-/// every group's rows dropped once it fills, as a flush takes them.
+/// How a decoding benchmark's payload holds its records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JaqPayloadShape {
+    /// One JSON object per line, each of which unfolds into one message.
+    Lines,
+    /// One JSON array of every record, which `.[]` unfolds into one message per element.
+    Array,
+}
+
+impl JaqPayloadShape {
+    /// The name a benchmark reports for this shape.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lines => "lines",
+            Self::Array => "array",
+        }
+    }
+}
+
+/// One JSON payload decoded through a JAQ JSON codec's `ON INGESTION` program into ingest groups, as
+/// an ingestor's batch decoding reads it: piece by piece behind the data-path semaphore, every
+/// group's rows dropped once it fills, as a flush takes them.
 pub struct JaqDecodingBenchmark {
     runtime: nervix_primitives::runtime::Runtime,
     node: Runtime,
@@ -405,11 +424,15 @@ pub struct JaqDecodingBenchmark {
 }
 
 impl JaqDecodingBenchmark {
-    /// A payload of `values` JSON objects, one per line, each of which unfolds into one message,
+    /// A payload of `values` records held as `shape` says, each of which unfolds into one message,
     /// decoded into groups that close at `row_bound` rows.
-    pub fn new(values: usize, row_bound: usize) -> Self {
+    pub fn new(shape: JaqPayloadShape, values: usize, row_bound: usize) -> Self {
+        let program = match shape {
+            JaqPayloadShape::Lines => "{tenant: .tenant, value: .value}",
+            JaqPayloadShape::Array => ".[] | {tenant: .tenant, value: .value}",
+        };
         let transformations = CodecJaqTransformations {
-            on_ingestion: Some("{tenant: .tenant, value: .value}".to_string()),
+            on_ingestion: Some(program.to_string()),
             on_emitting: None,
             on_emitting_batch: None,
         };
@@ -431,17 +454,29 @@ impl JaqDecodingBenchmark {
             },
         )
         .assured("the benchmark codec declares an ON INGESTION program over its schema");
-        let mut payload = Vec::new();
-        for value in 0..values {
-            payload.extend_from_slice(
-                format!(
-                    "{{\"tenant\":\"tenant_{}\",\"value\":{value},\"note\":\"a field the program \
-                     drops\"}}\n",
-                    value % 16
-                )
-                .as_bytes(),
-            );
-        }
+        let records: Vec<serde_json::Value> = (0..values)
+            .map(|value| {
+                serde_json::json!({
+                    "tenant": format!("tenant_{}", value % 16),
+                    "value": value,
+                    "note": "a field the program drops",
+                })
+            })
+            .collect();
+        let payload = match shape {
+            JaqPayloadShape::Lines => {
+                let mut payload = Vec::new();
+                for record in &records {
+                    serde_json::to_writer(&mut payload, record)
+                        .assured("a JSON value serializes into memory");
+                    payload.push(b'\n');
+                }
+                payload
+            }
+            JaqPayloadShape::Array => {
+                serde_json::to_vec(&records).assured("a JSON array serializes into memory")
+            }
+        };
         Self {
             runtime: benchmark_runtime(),
             node: Runtime::default(),
@@ -461,7 +496,7 @@ impl JaqDecodingBenchmark {
         self.runtime.block_on(async {
             let domain = identifier::<DomainName>("jaq_decoding_benchmark");
             let ingestor = identifier::<nervix_models::IngestorName>("jaq_decoding_benchmark");
-            let metrics = self.node.metrics.resolve_global_node_message_metrics(
+            let metrics = self.node.metrics().resolve_global_node_message_metrics(
                 &domain,
                 ModelKind::Ingestor,
                 &nervix_models::ModelName::from(&ingestor),
