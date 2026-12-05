@@ -15,13 +15,37 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_connector::{PooledClient, PooledClientLease};
+use nervix_connector::{EmitterHost, PooledClient, PooledClientLease};
 use nervix_models::ClientPoolBounds;
 
 use super::*;
-use crate::runtime::shared_clients::LeasedPooledClient;
+use crate::runtime::shared_clients::{ClientWaitKind, LeasedPooledClient};
 
 impl EmitterConnectorContext {
+    /// The host for a request-writing emitter, with its named client's admission limit if set.
+    pub(super) async fn emitter_host_with_client_places(
+        &self,
+        client: &ClientName,
+        maximum: Option<std::num::NonZeroU32>,
+    ) -> EmitterRuntimeResult<EmitterHost> {
+        let Some(maximum) = maximum else {
+            return Ok(self.emitter_host());
+        };
+        let LeasedPooledClient { pooled, interest } = self
+            .runtime
+            .lease_request_places(&self.domain, client, maximum)
+            .await
+            .change_context(EmitterRuntimeError::InitializeConnector)?;
+        let waits = self.runtime.register_client_wait(
+            self.registry_key(),
+            client.clone(),
+            self.interactions.clone(),
+            ClientWaitKind::Request,
+        );
+        let lease = PooledClientLease::new(pooled, waits, interest);
+        Ok(EmitterHost::leasing_client_places(self.clone(), lease))
+    }
+
     /// Takes this emitter's interest in the node's instance of `client` as the pooled client `K`
     /// of its connector, opening the instance on first local use with `bounds`.
     ///

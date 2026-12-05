@@ -297,8 +297,8 @@ it would save is the state the reset discards.
    ownership has moved on is refused here, before anything is saved, persisted, or replicated.
 2. **Captured.** The guest saves with `nervix_dump_state`, and the bytes are stamped with the next
    revision. The owner shares the buffer with persistence and replication rather than copying it.
-3. **Locally durable.** The state store writes the checkpoint on its storage workers, never on the
-   worker running the guest, and returns once a synchronization of the node's storage covers the
+3. **Locally durable.** The state store writes the checkpoint in an ordinary blocking call, never on
+   the worker running the guest, and returns once a synchronization of the node's storage covers the
    write. The owner then announces the revision to its replicas.
 4. **Replica confirmed.** Every replica in the boundary has the revision on its own stable storage.
 5. **Committed.** The checkpoint becomes the committed checkpoint, and the acknowledgements the

@@ -31,6 +31,7 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        pool,
         tls_policy,
         reason = "the HTTP request emitter dials through its node's resolver under the node's \
                   outward TLS policy"
@@ -65,10 +66,10 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use nervix_connector::HttpRequestEmitter as _;
 use nervix_connector::{
-    DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterHttpRequest,
-    EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, RustlsClientConfigProvider,
-    physical_time::actual_utc_now,
+    ClientPlaces, DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterHttpRequest, EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, PooledClientLease,
+    RustlsClientConfigProvider, physical_time::actual_utc_now,
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{ClientConfigEntry, ConnectorKind, ExternalErrorCode};
@@ -125,6 +126,7 @@ pub struct HttpRequestEmitterConfig {
 /// request; dropping it after final headers means no incomplete response body can be reused.
 pub struct HttpRequestEmitter {
     dns: DnsResolver,
+    places: Option<PooledClientLease<ClientPlaces>>,
     /// TLS to an endpoint, offering HTTP/2 and HTTP/1.1.
     endpoint_tls: StdArc<RustlsClientConfig>,
     /// TLS to an `https` proxy, which carries tunnels and forwarded requests over HTTP/1.1.
@@ -259,7 +261,9 @@ impl HttpRequestEmitter {
             connector: HTTP_EMITTER,
         })?;
         let tls_policy = host.tls_policy();
-        Self::prepare_client(config, dns, &tls_policy)
+        let mut emitter = Self::prepare_client(config, dns, &tls_policy)?;
+        emitter.places = host.client_places();
+        Ok(emitter)
     }
 
     /// The emitter `config` declares: its client transport, its proxy and its TLS settings, read
@@ -298,6 +302,7 @@ impl HttpRequestEmitter {
         proxy_tls.alpn_protocols = vec![HTTP1_PROTOCOL.to_vec()];
         Ok(Self {
             dns,
+            places: None,
             endpoint_tls: StdArc::new(endpoint_tls),
             proxy_tls: StdArc::new(proxy_tls),
             timeout: transport.timeout,
@@ -318,6 +323,10 @@ impl HttpRequestEmitter {
     /// prepared request again to the redirect's `Location`. They share the attempt's one physical
     /// `timeout_ms`, so each request has what is left of it when it starts.
     async fn send(&self, request: &EmitterHttpRequest) -> HttpAttemptResult<FinalResponse> {
+        let _place = match &self.places {
+            Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
+            None => None,
+        };
         let attempt = OperationBudget::start(self.timeout, LookupShare::Whole);
         let mut url = Cow::Borrowed(request.target.url());
         let mut followed = 0_usize;

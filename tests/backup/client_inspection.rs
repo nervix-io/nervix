@@ -1,8 +1,8 @@
-//! Public restore progress while every filesystem worker is held.
+//! Public restore progress while client inspection is held at its blocking dispatch.
 //!
 //! Layer: test harness.
 //! - **Owns.** The client inspection boundary and the public restore outcome probe.
-//! - **Depends on.** Registered executors, first-poll observations and the scenario world.
+//! - **Depends on.** The command-pause registry and the scenario world.
 //! - **Must not know.** Client validation or restore application implementation.
 
 #![cfg_attr(
@@ -13,7 +13,7 @@
 use super::*;
 use crate::common::cluster;
 
-#[given(expr = "client inspection storage admission for domain {string} is observed")]
+#[given(expr = "client inspection of domain {string} is held at its blocking dispatch")]
 fn given_inspection_is_observed(world: &mut ScenarioWorld, domain: String) {
     let domain = DomainName::parse(&expand_placeholders(world, &domain)).assured("valid domain");
     world.fault_injection.observe_client_inspection_on(domain);
