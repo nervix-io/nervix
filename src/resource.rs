@@ -85,7 +85,7 @@ impl Default for ResourceStoreLimits {
     }
 }
 
-/// One open immutable archive. Each read runs on the filesystem pool and allocates at most one
+/// One open immutable archive. Each read is an ordinary blocking call and allocates at most one
 /// configured bulk chunk under its memory charge.
 pub struct ResourceArchiveReader {
     file: Option<fs::File>,
@@ -628,7 +628,7 @@ impl ResourceBundleStager {
             .change_context(ResourceStoreError::JoinBlockingTask)?
     }
 
-    /// Recursively discard a partially received bundle on the filesystem worker pool.
+    /// Recursively discard a partially received bundle in an ordinary blocking call.
     pub(crate) async fn abort(mut self) -> Result<(), Report<ResourceStoreError>> {
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         let root = self
@@ -782,7 +782,7 @@ impl ResourceStore {
         Ok(ChargedBytes::from_owned(bytes.to_vec(), reservation))
     }
 
-    /// Create a private temporary tree whose writes and cleanup use the filesystem worker pool.
+    /// Create a private temporary tree whose writes and cleanup are ordinary blocking calls.
     pub(crate) async fn create_bundle_stager(
         &self,
     ) -> Result<ResourceBundleStager, Report<ResourceStoreError>> {
@@ -816,7 +816,7 @@ impl ResourceStore {
         })
     }
 
-    /// Create a temporary archive and open it on the filesystem worker pool.
+    /// Create a temporary archive and open it in an ordinary blocking call.
     /// Non-security BLAKE3: starts an immutable content checksum, not a signature.
     pub async fn create_archive_stager(
         &self,
@@ -936,8 +936,8 @@ impl ResourceStore {
         Ok(())
     }
 
-    /// Open one immutable installed archive on a filesystem worker. The returned reader retains
-    /// that handle and performs each bounded read through the same execution policy.
+    /// Open one immutable installed archive in an ordinary blocking call. The returned reader
+    /// retains that handle and performs each bounded read through the same execution policy.
     pub async fn open_archive(
         &self,
         id: &ResourceId,
