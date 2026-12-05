@@ -6839,21 +6839,21 @@ scenario = "NATS ingestors and emitters authenticate with <method>"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A missing token, nkey or JWT identity on one and three nodes reports refusal on both ingestor and emitter while their host retries and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
+coverage = "A missing token, nkey or JWT identity on one and three nodes reports the refused login as misconfigured on the SUBJECT and STREAM ingestors and emitters while their host retries at its slowest and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "scenario.nats-client-authentication-refusal"
-invariant = "An authentication-refused boundary reports its connection error and remains safe to stop."
+invariant = "An authentication-refused boundary reports the server's refusal as misconfigured and remains safe to stop."
 invocation = "scenarios"
 scenario = "A NATS broker refuses a client without its required <method> identity"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: missing NATS identities exercise refusal, host retry and teardown on one and three nodes. Driver authentication and network I/O remain untracked."
+coverage = "Under scheduling stress: missing NATS identities exercise the misconfigured refusal of all four NATS entities, host retry and teardown on one and three nodes. Driver authentication and network I/O remain untracked."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "stress.nats-client-authentication-refusal"
-invariant = "An authentication-refused boundary reports its connection error and remains safe to stop."
+invariant = "An authentication-refused boundary reports the server's refusal as misconfigured and remains safe to stop."
 invocation = "stress-scenarios"
 scenario = "A NATS broker refuses a client without its required <method> identity"
 selections = ["deloxide-stress"]

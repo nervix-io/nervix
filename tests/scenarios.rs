@@ -204,6 +204,7 @@ use crate::common::{
     },
     server_process_cluster::ServerProcessCluster,
     sqs_answer_hold::SqsAnswerHold,
+    sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
     status_request::{STATUS_DIAGNOSTIC_BUDGET, STATUS_REQUEST_TIMEOUT, StatusRequestError},
     suite_watchdog::{
@@ -813,6 +814,9 @@ struct ScenarioWorld {
     /// The forwarder a scenario stood in front of the SQS service to hold the answer that carries a
     /// chosen message.
     sqs_answer_hold: Option<SqsAnswerHold>,
+    /// The answer script a scenario stood in front of the SQS service to deny actions and refuse a
+    /// chosen message.
+    sqs_answer_script: Option<SqsAnswerScript>,
     /// The TLS endpoint a scenario stood in front of a plaintext dependency to offer only algorithms
     /// the default outward TLS policy excludes.
     restricted_tls_endpoint: Option<RestrictedTlsEndpoint>,
@@ -975,6 +979,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("kafka_mock_broker", &self.kafka_mock_broker)
             .field("mqtt_publish_filter", &self.mqtt_publish_filter)
             .field("sqs_answer_hold", &self.sqs_answer_hold)
+            .field("sqs_answer_script", &self.sqs_answer_script)
             .field("restricted_tls_endpoint", &self.restricted_tls_endpoint)
             .field("iceberg_catalog_gate", &self.iceberg_catalog_gate)
             .field("nats_endpoint", &self.nats_endpoint)
@@ -10127,6 +10132,63 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     }
 }
 
+/// The WASM processor of the scenario's domain named `processor`.
+fn wasm_processor_ref(world: &ScenarioWorld, processor: &str) -> nervix_models::DomainNodeRef {
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let processor =
+        nervix_models::ModelName::try_from(expand_placeholders(world, processor).as_str())
+            .assured("the scenario WASM processor is an identifier-shaped name");
+    nervix_models::DomainNodeRef::node_in(
+        domain,
+        nervix_models::ModelKind::WasmProcessor,
+        processor,
+    )
+}
+
+/// The next preparation of a coordinated state reset of the WASM processor stops after it stopped
+/// a selected branch and before it builds that branch's fresh guest, wherever its unit runs.
+#[when(expr = "the next reset preparation of WASM processor {string} is held")]
+async fn when_wasm_state_reset_preparation_is_held(world: &mut ScenarioWorld, processor: String) {
+    let processor = wasm_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .pause_wasm_state_reset_preparation(processor);
+}
+
+/// A reset reaches its preparation only once the leader admitted it and engaged its gate, which
+/// takes a consensus write and a gate round on every live node.
+#[then(expr = "within {string} the reset preparation of WASM processor {string} reaches its hold")]
+async fn then_wasm_state_reset_preparation_reaches_its_hold(
+    world: &mut ScenarioWorld,
+    duration: String,
+    processor: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let processor = wasm_processor_ref(world, &processor);
+    nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_wasm_state_reset_preparation(&processor),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the reset preparation of {processor:?} did not reach its hold within {duration:?}")
+    });
+}
+
+#[when(expr = "the held reset preparation of WASM processor {string} is released")]
+async fn when_held_wasm_state_reset_preparation_is_released(
+    world: &mut ScenarioWorld,
+    processor: String,
+) {
+    let processor = wasm_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .release_wasm_state_reset_preparation(&processor);
+}
+
 #[when("runtime state replica installations fail on every node")]
 async fn when_runtime_state_replica_installations_fail(world: &mut ScenarioWorld) {
     world.fault_injection.fail_state_replica_installation();
@@ -10614,6 +10676,91 @@ async fn given_sqs_answer_hold(world: &mut ScenarioWorld) {
         url.to_string().trim_end_matches('/').to_string(),
     );
     world.sqs_answer_hold = Some(hold);
+}
+
+/// Stands an answer script in front of the plain SQS listener that can deny actions and refuse a
+/// chosen message, and records in placeholder `sqs_scripted_endpoint` the SQS endpoint that
+/// reaches the service through it.
+#[given("SQS is reached through an answer script")]
+async fn given_sqs_answer_script(world: &mut ScenarioWorld) {
+    let endpoint = started_dependency(world, SQS_ENDPOINT);
+    let mut url = url::Url::parse(&endpoint).expect("the SQS endpoint is a URL");
+    let script = SqsAnswerScript::start(url.clone())
+        .await
+        .unwrap_or_else(|error| {
+            panic!("the answer script to {endpoint} could not listen: {error}")
+        });
+    url.set_host(Some("127.0.0.1"))
+        .expect("a loopback address is a valid URL host");
+    url.set_port(Some(script.local_port()))
+        .expect("the SQS URL can carry the answer script's port");
+    world.placeholders.insert(
+        "sqs_scripted_endpoint".to_string(),
+        url.to_string().trim_end_matches('/').to_string(),
+    );
+    world.sqs_answer_script = Some(script);
+}
+
+/// Refuses every request for the chosen action. An empty query code sends only the JSON type.
+#[when(
+    expr = "the SQS answer script refuses every {string} request with status {int}, JSON error \
+            {string} and query code {string}"
+)]
+fn when_the_sqs_answer_script_refuses_every_request(
+    world: &mut ScenarioWorld,
+    action: String,
+    status: u16,
+    error_type: String,
+    query_code: String,
+) {
+    let status = http::StatusCode::from_u16(status)
+        .assured("the SQS refusal examples name valid HTTP statuses");
+    let query_code = if query_code.is_empty() {
+        None
+    } else {
+        Some(query_code)
+    };
+    world
+        .sqs_answer_script
+        .as_ref()
+        .verified("the preceding Given step started the SQS answer script")
+        .refuse_requests_for(
+            action,
+            SqsRequestRefusal {
+                status,
+                error_type,
+                query_code,
+            },
+        );
+}
+
+/// From now on the answer script refuses every message whose body carries `text` with the error
+/// code `code` and the message `message`, whether it is sent alone or in a batch.
+#[when(
+    expr = "the SQS answer script refuses the message carrying {string} with {string} and the \
+            message {string}"
+)]
+fn when_the_sqs_answer_script_refuses_the_message_carrying(
+    world: &mut ScenarioWorld,
+    text: String,
+    code: String,
+    message: String,
+) {
+    let text = expand_placeholders(world, &text);
+    world
+        .sqs_answer_script
+        .as_ref()
+        .expect("an answer script in front of the SQS service must be configured first")
+        .refuse_messages_carrying(text, SqsRefusal { code, message });
+}
+
+#[when("the SQS answer script passes every request")]
+fn when_the_sqs_answer_script_passes_every_request(world: &mut ScenarioWorld) {
+    world
+        .sqs_answer_script
+        .as_ref()
+        .expect("an answer script in front of the SQS service must be configured first")
+        .pass_every_request();
 }
 
 #[then(expr = "SQS queue {string} eventually has {int} messages in flight")]
@@ -30925,6 +31072,32 @@ async fn given_sqs_queue_exists(world: &mut ScenarioWorld, queue: String) {
         .expect("failed to declare sqs queue");
 }
 
+/// The operator provisions SQS queue `queue` while the cluster runs, as Nervix never creates one.
+#[when(expr = "the operator creates SQS queue {string}")]
+async fn when_the_operator_creates_sqs_queue(world: &mut ScenarioWorld, queue: String) {
+    let queue = expand_placeholders(world, &queue);
+    ensure_sqs_queue(world.dependencies.endpoints(), &queue)
+        .await
+        .unwrap_or_else(|error| panic!("failed to create SQS queue '{queue}': {error}"));
+}
+
+/// The operator provisions SQS queue `queue` while the cluster runs, and the scenario observes what
+/// reaches it from then on.
+#[when(expr = "the operator creates SQS queue {string} and observes it")]
+async fn when_the_operator_creates_sqs_queue_and_observes_it(
+    world: &mut ScenarioWorld,
+    queue: String,
+) {
+    let queue = expand_placeholders(world, &queue);
+    world.broker_observer = Some(
+        observe_sqs(world.dependencies.endpoints(), &queue)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("failed to create and observe SQS queue '{queue}': {error}")
+            }),
+    );
+}
+
 #[when(expr = "SQS queue {string} is deleted")]
 async fn when_sqs_queue_is_deleted(world: &mut ScenarioWorld, queue: String) {
     let queue = expand_placeholders(world, &queue);
@@ -32861,6 +33034,44 @@ async fn given_nats_jetstream_stream_exists(
     subject: String,
 ) {
     provision_nats_jetstream_stream(world, &stream, &subject).await;
+}
+
+/// The stream exists before the scenario's graph publishes to it, and refuses a message larger
+/// than `maximum` bytes.
+#[given(
+    expr = "NATS JetStream stream {string} exists for subject {string} and takes messages of at \
+            most {int} bytes"
+)]
+async fn given_nats_jetstream_stream_with_message_maximum_exists(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+    maximum: i32,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .provision_nats_stream_with_message_maximum(&stream, &subject, maximum)
+        .await
+        .expect("failed to provision NATS JetStream stream with a maximum message size");
+}
+
+/// An operator repairs a stream's setup while the scenario's graph already publishes to the subject
+/// it adds.
+#[when(expr = "NATS JetStream stream {string} is changed to capture subject {string} too")]
+async fn when_nats_jetstream_stream_captures_another_subject(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .extend_nats_stream_subjects(&stream, &subject)
+        .await
+        .expect("failed to change the subjects of a NATS JetStream stream");
 }
 
 /// An operator provisions the stream while the scenario's graph already publishes to its subject.
@@ -41704,6 +41915,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.mqtt_publication_endpoint = None;
                 world.rabbitmq_confirm_order = None;
                 world.sqs_answer_hold = None;
+                world.sqs_answer_script = None;
                 world.restricted_tls_endpoint = None;
                 world.iceberg_catalog_gate = None;
                 world.nats_endpoint = None;

@@ -1260,8 +1260,8 @@ retention of the relay the route writes, so the branch a route declares and the 
 entrypoint retains are one value, and a route whose declaration disagrees with its relay fails
 planning. An ingestor's transport class is read from the one entity it declares rather than stored
 beside it. A Kafka ingestor's offsets are either a consumer group or domain offsets together with
-their placement. The planner lowers every filter, route and branch construction before a node binds
-them, so a bound route always carries its compiled program and a running task has no
+their placement. The planner lowers every filter, route construction and parametrization before a
+node binds them, so a bound route always carries its compiled program and a running task has no
 missing-program or undeclared-branch state to check.
 
 The Kafka ingestor's assignment knowledge distinguishes unknown, cleared and installed partitions.

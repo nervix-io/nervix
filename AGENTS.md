@@ -940,8 +940,9 @@ No justification makes an inversion acceptable: not that it is temporary, smalle
   to its owner's other commands, and never refuses that work to stay responsive: the heavy work a
   command needs runs on the owner's data side, and the command is answered when that work completes
   while the owner keeps answering its other commands. New owners serve the two planes from separate
-  tasks. A loop that still serves both runs the heavy work a command needs as an attempt that runs
-  alone while it makes progress and answers commands beside it while it waits for capacity.
+  tasks. A loop that still serves both runs the heavy work a command needs on a task of its own that
+  reports back to the loop, which holds back only what that work changes, or as an attempt that
+  runs alone while it makes progress and answers commands beside it while it waits for capacity.
   [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#control-commands-beside-data-work)
   owns the rule and names the loops that still serve both planes.
 - In async code, a loop whose body performs async work calls

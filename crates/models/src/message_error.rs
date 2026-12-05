@@ -341,7 +341,8 @@ pub enum MessageErrorOperation {
     Set,
     Finalize,
     RouteWhere,
-    BranchSet,
+    /// A route's `PARAMETRIZED BY ... SET` computation for the outgoing branch key.
+    Parametrization,
     Values,
     Invoke,
     Encode,
@@ -368,7 +369,7 @@ impl MessageErrorOperation {
         Self::Set,
         Self::Finalize,
         Self::RouteWhere,
-        Self::BranchSet,
+        Self::Parametrization,
         Self::Values,
         Self::Invoke,
         Self::Encode,
@@ -393,7 +394,7 @@ impl MessageErrorOperation {
             Self::Set => 10,
             Self::Finalize => 11,
             Self::RouteWhere => 12,
-            Self::BranchSet => 13,
+            Self::Parametrization => 13,
             Self::Values => 14,
             Self::Invoke => 15,
             Self::Encode => 16,
@@ -624,6 +625,10 @@ mod tests {
         for (index, operation) in MessageErrorOperation::ALL.into_iter().enumerate() {
             assert_eq!(operation.index(), index);
         }
+        assert_eq!(
+            MessageErrorOperation::Parametrization.as_ref(),
+            "parametrization"
+        );
     }
 
     #[test]

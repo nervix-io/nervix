@@ -451,6 +451,11 @@ nothing, so these are outside the count:
 Fixtures pin each limit, so a new analyzer version that changes one fails a test. Inactive
 configuration branches stay visible.
 
+The fake analyzer used to check refusal messages executes a checked-in script. Each test supplies
+its version, report and diagnostics as separate data files. A different test's subprocess can
+briefly inherit a writable handle to one of those files. The version probe and analysis command
+still run because the script itself is never written during the tests.
+
 Missing analysis never reads as zero debt. The count fails, naming the cause, when the pinned
 binary is missing or reports another version; when the analyzer exits with an error or writes a
 warning, which it does only for a source it could not read or parse; when it measures no function;

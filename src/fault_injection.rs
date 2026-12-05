@@ -127,6 +127,7 @@ mod subscription_response;
 #[cfg(test)]
 mod syslog_tests;
 mod transaction_cleanup;
+mod wasm_reset_preparation;
 mod wasm_reset_publication;
 mod wasm_state_page_reply;
 

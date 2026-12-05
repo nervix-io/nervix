@@ -5,13 +5,15 @@
 //! - **Owns.** The plan each instance opens from and the client's `timeout_ms` it reads when it
 //!   opens. Looking the stream and the durable consumer up on every resume without ever creating
 //!   either, the check that an operator provisioned a pull consumer that acknowledges each message
-//!   explicitly, and the request limits the consumer sets. Letting the pull go when the instance
+//!   explicitly, and the request limits the consumer sets. Which failures of that lookup and check
+//!   are the setup's, by the outcomes the entity declares. Letting the pull go when the instance
 //!   suspends or closes, borrowed message headers and demand-driven typed delivery metadata, and
 //!   settling each delivery on its own through its pull.
-//! - **Depends on.** The connector contract's broker ingestor, deadlines and host handle, through
-//!   which an instance takes the node's bounded executor; the `subject` module's ingestor
-//!   connection and message headers; its `pull`; typed client configuration entries and vocabulary
-//!   names; `error-stack`; the primitives boundary's channels; and `async-nats`' JetStream API.
+//! - **Depends on.** The connector contract's broker ingestor, deadlines, entity verification and
+//!   host handle, through which an instance takes the node's bounded executor; the `subject`
+//!   module's ingestor connection and message headers; its `pull`; the crate's reading of its
+//!   server's refusals; typed client configuration entries and vocabulary names; `error-stack`;
+//!   the primitives boundary's channels and selection; and `async-nats`' JetStream API.
 //! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
 
 #![cfg_attr(
@@ -48,23 +50,28 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMessageMetadata,
-    IngestMetadataFailure, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, IngestorSettlement,
+    BrokerIngestorConnector, ConfiguredDeadline, EntityVerificationError, IngestMessageHeaders,
+    IngestMessageMetadata, IngestMetadataFailure, IngestMetadataRow, IngestMetadataValues,
+    IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError,
+    IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
+    IngestorSettlement, MissingExternalEntity,
 };
 use nervix_execution::Executor;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, IngestorMetadataType, NatsConsumerName, NatsStreamName,
-    Timestamp,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorMetadataType, NatsConsumerName,
+    NatsStreamName, Timestamp,
 };
 use nervix_primitives::sync::mpsc;
 use thiserror::Error;
 
-use super::pull::{NatsPullLimits, NatsStreamPull};
-use crate::subject::{NatsMessageHeaders, NatsSubjectIngestorPlan, PENDING_LOSS_SIGNALS};
-
-const NATS: &str = "nats";
+use super::{
+    CONSUMER_ENTITY, STREAM_ENTITY,
+    pull::{NatsPullLimits, NatsStreamPull},
+};
+use crate::{
+    answer::{NatsAnswer, NatsRefusalWatch, NatsRefusals},
+    subject::{NatsMessageHeaders, NatsSubjectIngestorPlan, PENDING_LOSS_SIGNALS},
+};
 
 /// What a NATS server answered when it refused a pull request, or ended it in a way a new one on
 /// the same connection does not repair: its status code, and the description it gave, absent when
@@ -88,24 +95,13 @@ impl fmt::Display for NatsPullRefusal {
 /// Why a NATS STREAM ingestor could not bind its consumer, pull from it, or settle a delivery.
 #[derive(Debug, Error)]
 pub enum NatsStreamIngestorError {
-    /// The client could not connect; the NATS client failure beneath it says why.
-    #[error("failed to connect the NATS client of a stream ingestor")]
+    /// The client could not connect; the NATS client failure, or the server's refusal of its
+    /// login, beneath it says why.
+    #[error("failed to connect the {connector} client of a stream ingestor", connector = ConnectorKind::Nats)]
     Connect,
-    /// The stream an operator names does not exist. Nervix never creates one, so the ingestor
-    /// reports it until the operator provisions it.
-    #[error("{connector} stream '{stream}' does not exist", connector = ConnectorKind::Nats)]
-    MissingStream { stream: NatsStreamName },
-    /// The consumer an operator names does not exist on its stream. Nervix never creates one, so
-    /// the ingestor reports it until the operator provisions it.
-    #[error(
-        "{connector} consumer '{consumer}' of stream '{stream}' does not exist",
-        connector = ConnectorKind::Nats
-    )]
-    MissingConsumer {
-        stream: NatsStreamName,
-        consumer: NatsConsumerName,
-    },
-    /// Whether the consumer exists could not be learned; the client's error is the cause beneath.
+    /// The lookup of the consumer failed. What it found beneath it: that the stream or the
+    /// consumer does not exist, which Nervix never creates, that the server refused the lookup,
+    /// or that the lookup could not learn either.
     #[error(
         "failed to verify {connector} consumer '{consumer}' of stream '{stream}'",
         connector = ConnectorKind::Nats
@@ -145,34 +141,39 @@ pub enum NatsStreamIngestorError {
         stream: NatsStreamName,
         consumer: NatsConsumerName,
     },
-    #[error("failed to request deliveries from a NATS JetStream consumer")]
+    #[error("failed to request deliveries from a {connector} JetStream consumer", connector = ConnectorKind::Nats)]
     Pull,
+    /// The server refused one of the instance's publishes or subscriptions, a pull request, an
+    /// acknowledgement or the subscription to the inbox its deliveries arrive on. Its notice is
+    /// beneath.
+    #[error("the {connector} server refused a step of the JetStream pull", connector = ConnectorKind::Nats)]
+    Refused,
     /// The server refused a pull request or ended it in a way a new one on the same connection does
     /// not repair.
-    #[error("the NATS JetStream consumer refused a pull request with {refusal}")]
+    #[error("the {connector} JetStream consumer refused a pull request with {refusal}", connector = ConnectorKind::Nats)]
     PullRefused { refusal: NatsPullRefusal },
-    #[error("a NATS JetStream delivery arrived with no pull request outstanding")]
+    #[error("a {connector} JetStream delivery arrived with no pull request outstanding", connector = ConnectorKind::Nats)]
     UnrequestedDelivery,
-    #[error("a NATS JetStream delivery carries no acknowledgement subject")]
+    #[error("a {connector} JetStream delivery carries no acknowledgement subject", connector = ConnectorKind::Nats)]
     UnacknowledgeableDelivery,
     /// The client lost its connection to the server, which ends the pull that connection carried.
-    #[error("NATS connection lost")]
+    #[error("{connector} connection lost", connector = ConnectorKind::Nats)]
     ConnectionLost,
     /// The instance holds no connection to settle a delivery on: it suspended, or a read failure
     /// ended its pull.
-    #[error("no NATS connection to settle a JetStream delivery on")]
+    #[error("no {connector} connection to settle a JetStream delivery on", connector = ConnectorKind::Nats)]
     Disconnected,
-    #[error("failed to acknowledge a NATS JetStream delivery")]
+    #[error("failed to acknowledge a {connector} JetStream delivery", connector = ConnectorKind::Nats)]
     Acknowledge,
-    #[error("failed to negatively acknowledge a NATS JetStream delivery")]
+    #[error("failed to negatively acknowledge a {connector} JetStream delivery", connector = ConnectorKind::Nats)]
     NegativelyAcknowledge,
-    #[error("failed to release a NATS JetStream pull")]
+    #[error("failed to release a {connector} JetStream pull", connector = ConnectorKind::Nats)]
     Release,
-    #[error("failed to drain the inbox of a NATS JetStream pull")]
+    #[error("failed to drain the inbox of a {connector} JetStream pull", connector = ConnectorKind::Nats)]
     DrainInbox,
-    #[error("failed to flush the negative acknowledgements of a NATS JetStream pull")]
+    #[error("failed to flush the negative acknowledgements of a {connector} JetStream pull", connector = ConnectorKind::Nats)]
     FlushRelease,
-    #[error("NATS batch timeout exceeds the monotonic clock range")]
+    #[error("{connector} batch timeout exceeds the monotonic clock range", connector = ConnectorKind::Nats)]
     BatchDeadline,
 }
 
@@ -207,21 +208,26 @@ impl NatsStreamIngestorPlan {
     /// opens the inbox its pull requests deliver to.
     ///
     /// The consumer is looked up, never created: a missing stream or consumer is reported by name
-    /// until an operator provisions it.
+    /// until an operator provisions it. The lookup is the instance's verification of what it
+    /// reads, so it performs no separate one.
     async fn pull(&self, executor: &Executor) -> NatsStreamIngestorResult<NatsStreamPull> {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
-        let client = NatsSubjectIngestorPlan::client_from_config(executor, &self.config, lost)
-            .await
-            .change_context(NatsStreamIngestorError::Connect)?;
+        let (refusals, mut refused) =
+            NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes());
+        let client =
+            NatsSubjectIngestorPlan::client_from_config(executor, &self.config, lost, refusals)
+                .await
+                .change_context(NatsStreamIngestorError::Connect)?;
         let context = async_nats::jetstream::new(client.clone());
         let stream = context
             .get_stream_no_info(self.stream.as_str())
             .await
-            .map_err(|source| Report::new(source).change_context(self.verify_failure()))?;
-        let info = stream
-            .consumer_info(self.consumer.as_str())
-            .await
-            .map_err(|error| self.lookup_failure(error))?;
+            .map_err(|source| {
+                Report::new(source)
+                    .change_context(self.unverified())
+                    .change_context(self.verify_failure())
+            })?;
+        let info = self.look_up(&stream, &mut refused).await?;
         self.check(&info.config)?;
         let limits = NatsPullLimits::of(&info.config);
         let config = pull::Config::try_from_consumer_config(info.config.clone()).verified(
@@ -242,26 +248,77 @@ impl NatsStreamIngestorPlan {
             deliveries,
             inbox,
             connection_lost,
+            refused,
             limits,
         ))
+    }
+
+    /// Looks the consumer up on `stream`. The server answers a lookup the client's user may not
+    /// make with nothing but its notice in `refused`, which ends the lookup as refused.
+    async fn look_up(
+        &self,
+        stream: &async_nats::jetstream::stream::Stream<()>,
+        refused: &mut NatsRefusalWatch,
+    ) -> NatsStreamIngestorResult<async_nats::jetstream::consumer::Info> {
+        let answered = nervix_primitives::select! {
+            biased;
+            answered = stream.consumer_info(self.consumer.as_str()) => answered,
+            refusal = refused.next() => {
+                let refused = NatsAnswer::refused_lookup(self.consumer_entity());
+                return Err(Report::new(refusal)
+                    .change_context(refused)
+                    .change_context(self.verify_failure()));
+            }
+        };
+        match answered {
+            Ok(info) => Ok(info),
+            Err(error) => Err(self.lookup_failure(error)),
+        }
     }
 
     /// What a failed consumer lookup means: the server's answer that the stream or the consumer
     /// does not exist, or a lookup that learned nothing.
     fn lookup_failure(&self, error: ConsumerInfoError) -> Report<NatsStreamIngestorError> {
-        match error.kind() {
+        let verification = match error.kind() {
             ConsumerInfoErrorKind::StreamNotFound => {
-                Report::new(NatsStreamIngestorError::MissingStream {
-                    stream: self.stream.clone(),
-                })
+                EntityVerificationError::Missing(self.stream_entity())
             }
             ConsumerInfoErrorKind::NotFound => {
-                Report::new(NatsStreamIngestorError::MissingConsumer {
-                    stream: self.stream.clone(),
-                    consumer: self.consumer.clone(),
-                })
+                EntityVerificationError::Missing(self.consumer_entity())
             }
-            _ => Report::new(error).change_context(self.verify_failure()),
+            ConsumerInfoErrorKind::InvalidName
+            | ConsumerInfoErrorKind::Offline
+            | ConsumerInfoErrorKind::Request
+            | ConsumerInfoErrorKind::JetStream(_)
+            | ConsumerInfoErrorKind::TimedOut
+            | ConsumerInfoErrorKind::NoResponders => self.unverified(),
+        };
+        Report::new(error)
+            .change_context(verification)
+            .change_context(self.verify_failure())
+    }
+
+    /// The stream the ingestor reads, as a lookup names what it did not find.
+    fn stream_entity(&self) -> MissingExternalEntity {
+        MissingExternalEntity {
+            kind: STREAM_ENTITY,
+            name: self.stream.as_str().to_owned(),
+        }
+    }
+
+    /// The consumer the ingestor reads, as a lookup names what it did not find.
+    fn consumer_entity(&self) -> MissingExternalEntity {
+        MissingExternalEntity {
+            kind: CONSUMER_ENTITY,
+            name: self.consumer.as_str().to_owned(),
+        }
+    }
+
+    /// A lookup that could not learn whether the consumer exists.
+    fn unverified(&self) -> EntityVerificationError {
+        EntityVerificationError::Unavailable {
+            kind: CONSUMER_ENTITY,
+            name: self.consumer.as_str().to_owned(),
         }
     }
 
@@ -484,11 +541,59 @@ pub struct NatsStreamIngestor {
 
 impl NatsStreamIngestor {
     /// The pull a settlement goes through, or the failure of an instance that holds none.
-    fn settling(&self, failure: IngestorError) -> IngestorResult<&NatsStreamPull> {
-        let Some(pull) = self.pull.as_ref() else {
+    fn settling(&mut self, failure: IngestorError) -> IngestorResult<&mut NatsStreamPull> {
+        let Some(pull) = self.pull.as_mut() else {
             return Err(Report::new(NatsStreamIngestorError::Disconnected).change_context(failure));
         };
         Ok(pull)
+    }
+
+    /// `failure` beneath the contract's failure of the operation it ended: a misconfiguration
+    /// where the setup prevents the operation, and otherwise `operation`, which the host tries
+    /// again on its schedule.
+    ///
+    /// The setup prevents it where the server answered with what the ingestor declares a
+    /// misconfiguration, where the lookup found the stream or the consumer missing or was refused,
+    /// and where the consumer is not one the ingestor can read as it declares.
+    fn beneath(
+        failure: Report<NatsStreamIngestorError>,
+        operation: IngestorError,
+    ) -> Report<IngestorError> {
+        if Self::prevented_by_setup(&failure) {
+            return failure.change_context(IngestorError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword(),
+            });
+        }
+        failure.change_context(operation)
+    }
+
+    fn prevented_by_setup(failure: &Report<NatsStreamIngestorError>) -> bool {
+        if NatsAnswer::misconfigures(failure, Self::KIND.external_outcomes()) {
+            return true;
+        }
+        if let Some(verification) = failure.downcast_ref::<EntityVerificationError>() {
+            return verification.outcome() == ConnectorOutcome::Misconfiguration;
+        }
+        match failure.current_context() {
+            NatsStreamIngestorError::PushConsumer { .. }
+            | NatsStreamIngestorError::AcknowledgementPolicy { .. } => true,
+            NatsStreamIngestorError::Connect
+            | NatsStreamIngestorError::VerifyConsumer { .. }
+            | NatsStreamIngestorError::Subscribe { .. }
+            | NatsStreamIngestorError::Pull
+            | NatsStreamIngestorError::Refused
+            | NatsStreamIngestorError::PullRefused { .. }
+            | NatsStreamIngestorError::UnrequestedDelivery
+            | NatsStreamIngestorError::UnacknowledgeableDelivery
+            | NatsStreamIngestorError::ConnectionLost
+            | NatsStreamIngestorError::Disconnected
+            | NatsStreamIngestorError::Acknowledge
+            | NatsStreamIngestorError::NegativelyAcknowledge
+            | NatsStreamIngestorError::Release
+            | NatsStreamIngestorError::DrainInbox
+            | NatsStreamIngestorError::FlushRelease
+            | NatsStreamIngestorError::BatchDeadline => false,
+        }
     }
 
     /// Lets the pull go, returning to the consumer what the client received for it.
@@ -517,8 +622,11 @@ impl IngestorConnector for NatsStreamIngestor {
         _instance_index: u64,
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
-            let release_timeout = ConfiguredDeadline::timeout(&plan.config)
-                .change_context(IngestorError::Misconfigured { connector: NATS })?;
+            let release_timeout = ConfiguredDeadline::timeout(&plan.config).change_context(
+                IngestorError::Misconfigured {
+                    connector: ConnectorKind::Nats.keyword(),
+                },
+            )?;
             Ok(Self {
                 plan,
                 executor: host.executor(),
@@ -535,27 +643,36 @@ impl IngestorConnector for NatsStreamIngestor {
     /// Suspension lets the pull go. The stream keeps undelivered messages within the operator's
     /// retention limits.
     async fn suspend(&mut self) -> IngestorResult<()> {
-        self.release()
-            .await
-            .change_context(IngestorError::Suspend { connector: NATS })
+        self.release().await.change_context(IngestorError::Suspend {
+            connector: ConnectorKind::Nats.keyword(),
+        })
     }
 
+    /// Connects, looks the consumer up and opens the inbox when the instance holds no pull. A
+    /// missing stream or consumer, a refused login or lookup, and a consumer the ingestor cannot
+    /// read are the setup's, which the host shows and tries again at its slowest.
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.pull.is_none() {
-            let pull = self
-                .plan
-                .pull(&self.executor)
-                .await
-                .change_context(IngestorError::Resume { connector: NATS })?;
-            self.pull = Some(pull);
+            let pulled = self.plan.pull(&self.executor).await;
+            match pulled {
+                Ok(pull) => self.pull = Some(pull),
+                Err(failure) => {
+                    return Err(Self::beneath(
+                        failure,
+                        IngestorError::Resume {
+                            connector: ConnectorKind::Nats.keyword(),
+                        },
+                    ));
+                }
+            }
         }
         Ok(IngestorResume::Ready)
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
-        self.release()
-            .await
-            .change_context(IngestorError::Close { connector: NATS })
+        self.release().await.change_context(IngestorError::Close {
+            connector: ConnectorKind::Nats.keyword(),
+        })
     }
 }
 
@@ -578,18 +695,30 @@ impl BrokerIngestorConnector for NatsStreamIngestor {
             return Ok(IngestorBatch::ResumeRequired);
         };
         let batch = pull.read(request, cancellation).await;
-        if batch.is_err() {
-            self.pull = None;
+        match batch {
+            Ok(batch) => Ok(batch),
+            Err(failure) => {
+                self.pull = None;
+                Err(Self::beneath(
+                    failure,
+                    IngestorError::Read {
+                        connector: ConnectorKind::Nats.keyword(),
+                    },
+                ))
+            }
         }
-        batch.change_context(IngestorError::Read { connector: NATS })
     }
 
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        let failure = IngestorError::Acknowledge { connector: NATS };
+        let failure = IngestorError::Acknowledge {
+            connector: ConnectorKind::Nats.keyword(),
+        };
         let pull = self.settling(failure)?;
         for position in positions {
             nervix_primitives::task::consume_budget().await;
-            pull.acknowledge(position).await.change_context(failure)?;
+            if let Err(settlement) = pull.acknowledge(position).await {
+                return Err(Self::beneath(settlement, failure));
+            }
         }
         Ok(())
     }
@@ -597,11 +726,15 @@ impl BrokerIngestorConnector for NatsStreamIngestor {
     /// A rejected delivery is negatively acknowledged, so the consumer delivers it again on the
     /// host's next read rather than once its `AckWait` passes.
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        let failure = IngestorError::Reject { connector: NATS };
+        let failure = IngestorError::Reject {
+            connector: ConnectorKind::Nats.keyword(),
+        };
         let pull = self.settling(failure)?;
         for position in positions {
             nervix_primitives::task::consume_budget().await;
-            pull.reject(position).await.change_context(failure)?;
+            if let Err(settlement) = pull.reject(position).await {
+                return Err(Self::beneath(settlement, failure));
+            }
         }
         Ok(())
     }
@@ -778,16 +911,34 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_missing_stream_or_consumer_is_reported_by_name() {
-        for (answer, expected) in [
-            (
-                lookup_refusal(10059, "stream not found"),
-                "NATS stream 'orders' does not exist",
-            ),
-            (
-                lookup_refusal(10014, "consumer not found"),
-                "NATS consumer 'nervix' of stream 'orders' does not exist",
-            ),
+    async fn a_missing_stream_or_consumer_is_the_setup_s_and_reported_by_name() {
+        struct Lookup {
+            answer: String,
+            missing: MissingExternalEntity,
+            expected_driver_error: ConsumerInfoErrorKind,
+        }
+
+        for Lookup {
+            answer,
+            missing,
+            expected_driver_error,
+        } in [
+            Lookup {
+                answer: lookup_refusal(10059, "stream not found"),
+                missing: MissingExternalEntity {
+                    kind: "NATS stream",
+                    name: "orders".to_owned(),
+                },
+                expected_driver_error: ConsumerInfoErrorKind::StreamNotFound,
+            },
+            Lookup {
+                answer: lookup_refusal(10014, "consumer not found"),
+                missing: MissingExternalEntity {
+                    kind: "NATS consumer",
+                    name: "nervix".to_owned(),
+                },
+                expected_driver_error: ConsumerInfoErrorKind::NotFound,
+            },
         ] {
             let server = ScriptedServer::start().await;
             let plan = plan(&server.addr());
@@ -804,15 +955,170 @@ mod tests {
                 .expect_err("a consumer that does not exist fails the resume");
             assert!(matches!(
                 error.current_context(),
-                IngestorError::Resume { connector: NATS }
+                IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
             ));
-            let cause = error
-                .downcast_ref::<NatsStreamIngestorError>()
-                .assured("the typed cause stays beneath the resume failure");
-            assert_eq!(cause.to_string(), expected);
+            assert_eq!(
+                error.downcast_ref::<EntityVerificationError>(),
+                Some(&EntityVerificationError::Missing(missing.clone()))
+            );
+            assert_eq!(
+                EntityVerificationError::description(&error),
+                Some(missing.to_string())
+            );
+            assert!(matches!(
+                error.downcast_ref::<NatsStreamIngestorError>(),
+                Some(NatsStreamIngestorError::VerifyConsumer { .. })
+            ));
+            let driver = error
+                .downcast_ref::<ConsumerInfoError>()
+                .assured("the lookup retained the driver's consumer error");
+            assert_eq!(driver.kind(), expected_driver_error);
             assert!(ingestor.needs_resume());
             script.await.assured("the script answers the lookup");
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_lookup_nothing_answers_leaves_the_consumer_unverified_and_is_retried_as_transient() {
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let host = host();
+        let script = nervix_primitives::task::spawn(async move {
+            let mut connection = server.greet(1024 * 1024).await;
+            let lookup = connection.expect_publish().await;
+            assert_eq!(lookup.subject, "$JS.API.CONSUMER.INFO.orders.nervix");
+            // No JetStream takes the request, so the server answers that nothing responds to it.
+            connection.reply_status(&lookup, 503).await;
+            connection
+        });
+        let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening a NATS STREAM ingestor connects nothing");
+        let error = timeout(OBSERVATION_BOUND, ingestor.resume(&host))
+            .await
+            .assured("the server's answer ends the lookup within the bound")
+            .expect_err("a lookup nothing answers fails the resume");
+        assert!(
+            matches!(
+                error.current_context(),
+                IngestorError::Resume { connector } if *connector == ConnectorKind::Nats.keyword()
+            ),
+            "a lookup that learns nothing is no setup problem"
+        );
+        assert_eq!(
+            error.downcast_ref::<EntityVerificationError>(),
+            Some(&EntityVerificationError::Unavailable {
+                kind: CONSUMER_ENTITY,
+                name: "nervix".to_owned(),
+            })
+        );
+        assert!(ingestor.needs_resume());
+        let _connection = script.await.assured("the script answers the lookup");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_lookup_the_server_refuses_is_refused_access_to_the_consumer() {
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let host = host();
+        let notice = "Permissions Violation for Publish to \"$JS.API.CONSUMER.INFO.orders.nervix\"";
+        let script = nervix_primitives::task::spawn(async move {
+            let mut connection = server.greet(1024 * 1024).await;
+            let lookup = connection.expect_publish().await;
+            assert_eq!(lookup.subject, "$JS.API.CONSUMER.INFO.orders.nervix");
+            connection.refuse(notice).await;
+            connection
+        });
+        let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening a NATS STREAM ingestor connects nothing");
+        let error = timeout(OBSERVATION_BOUND, ingestor.resume(&host))
+            .await
+            .assured("the refusal ends the lookup within the bound")
+            .expect_err("a refused lookup fails the resume");
+        assert!(matches!(
+            error.current_context(),
+            IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
+        ));
+        assert_eq!(
+            error.downcast_ref::<EntityVerificationError>(),
+            Some(&EntityVerificationError::Refused {
+                kind: CONSUMER_ENTITY,
+                name: "nervix".to_owned(),
+            })
+        );
+        assert_eq!(
+            error.downcast_ref::<NatsAnswer>(),
+            Some(&NatsAnswer::Refused {
+                notice: notice.to_owned(),
+            })
+        );
+        assert!(ingestor.needs_resume());
+        let _connection = script.await.assured("the script refuses the lookup");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_refused_login_fails_the_resume_as_the_setup_s() {
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let host = host();
+        let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening a NATS STREAM ingestor connects nothing");
+        let (resumed, ()) = timeout(
+            OBSERVATION_BOUND,
+            join(ingestor.resume(&host), server.refuse_login()),
+        )
+        .await
+        .assured("the refusal ends the resume within the bound");
+        let error = resumed.expect_err("a refused login opens no pull");
+        assert!(matches!(
+            error.current_context(),
+            IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
+        ));
+        assert_eq!(
+            error.downcast_ref::<NatsAnswer>(),
+            Some(&NatsAnswer::LoginRefused)
+        );
+        assert!(ingestor.needs_resume());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_refused_pull_ends_the_read_as_the_setup_s() {
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let host = host();
+        let notice = format!("Permissions Violation for Publish to \"{PULL_SUBJECT}\"");
+        let sent = notice.clone();
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, _inbox) = bind(&server).await;
+            expect_pull(&mut connection, 1).await;
+            connection.refuse(&sent).await;
+            connection
+        });
+        let mut ingestor = opened(plan, &host).await;
+        let read = timeout(
+            OBSERVATION_BOUND,
+            ingestor.next_batch(&host, SEQUENTIAL, &IngestorReadCancellation::new()),
+        )
+        .await
+        .assured("the refusal ends the read within the bound");
+        let Err(error) = read else {
+            panic!("a refused pull brings nothing");
+        };
+        assert!(matches!(
+            error.current_context(),
+            IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
+        ));
+        assert_eq!(
+            error.downcast_ref::<NatsAnswer>(),
+            Some(&NatsAnswer::Refused { notice })
+        );
+        assert!(
+            ingestor.needs_resume(),
+            "the instance lets the refused pull go and the host resumes it"
+        );
+        let _connection = script.await.assured("the script refuses the pull");
     }
 
     #[nervix_primitives::test]
@@ -853,6 +1159,13 @@ mod tests {
                 .await
                 .assured("the stand-in server answers the lookup within the bound")
                 .expect_err("a consumer the ingestor cannot read fails the resume");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
+                ),
+                "a consumer provisioned unlike the ingestor declares is the setup's"
+            );
             let cause = error
                 .downcast_ref::<NatsStreamIngestorError>()
                 .assured("the typed cause stays beneath the resume failure");
@@ -906,6 +1219,78 @@ mod tests {
         script
             .await
             .assured("the script follows the pulls and settlements");
+    }
+
+    #[nervix_primitives::test]
+    async fn failed_settlements_keep_their_driver_request_errors() {
+        use async_nats::{RequestError, RequestErrorKind};
+
+        const FIRST_ACK: &str = "$JS.ACK.orders.nervix.1.1.1.0.0";
+        const SECOND_ACK: &str = "$JS.ACK.orders.nervix.1.2.2.0.0";
+        let server = ScriptedServer::start().await;
+        let plan = plan(&server.addr());
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            expect_pull(&mut connection, 1).await;
+            connection
+                .deliver_for_reply(&inbox, FIRST_ACK, b"first")
+                .await;
+            let acknowledgement = connection.expect_publish().await;
+            assert_eq!(acknowledgement.subject, FIRST_ACK);
+            assert_eq!(acknowledgement.message, b"+ACK");
+            connection.reply_status(&acknowledgement, 503).await;
+
+            expect_pull(&mut connection, 1).await;
+            connection
+                .deliver_for_reply(&inbox, SECOND_ACK, b"second")
+                .await;
+            let rejection = connection.expect_publish().await;
+            assert_eq!(rejection.subject, SECOND_ACK);
+            assert_eq!(rejection.message, b"-NAK");
+            // Keep the server connected while the driver's request timer expires.
+            connection
+        });
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        let first = read(&mut ingestor, &host, SEQUENTIAL).await;
+        let position = std::slice::from_ref(first[0].position());
+        let failure = timeout(OBSERVATION_BOUND, ingestor.acknowledge(position))
+            .await
+            .assured("the server reports no responders within the bound")
+            .expect_err("no responder can confirm the acknowledgement");
+        assert!(matches!(
+            failure.current_context(),
+            IngestorError::Acknowledge { .. }
+        ));
+        assert!(matches!(
+            failure.downcast_ref::<NatsStreamIngestorError>(),
+            Some(NatsStreamIngestorError::Acknowledge)
+        ));
+        let driver = failure
+            .downcast_ref::<RequestError>()
+            .assured("the acknowledgement retains the driver's request error");
+        assert_eq!(driver.kind(), RequestErrorKind::NoResponders);
+
+        let second = read(&mut ingestor, &host, SEQUENTIAL).await;
+        let position = std::slice::from_ref(second[0].position());
+        let rejected = timeout(OBSERVATION_BOUND, ingestor.reject(position));
+        let (rejected, connection) = join(rejected, script).await;
+        let _connection = connection.assured("the script received the negative acknowledgement");
+        let failure = rejected
+            .assured("the driver's request timer expires before the test bound")
+            .expect_err("an unanswered negative acknowledgement cannot confirm the rejection");
+        assert!(matches!(
+            failure.current_context(),
+            IngestorError::Reject { .. }
+        ));
+        assert!(matches!(
+            failure.downcast_ref::<NatsStreamIngestorError>(),
+            Some(NatsStreamIngestorError::NegativelyAcknowledge)
+        ));
+        let driver = failure
+            .downcast_ref::<RequestError>()
+            .assured("the negative acknowledgement retains the driver's request error");
+        assert_eq!(driver.kind(), RequestErrorKind::TimedOut);
     }
 
     #[nervix_primitives::test]
@@ -1083,7 +1468,7 @@ mod tests {
         };
         assert!(matches!(
             error.current_context(),
-            IngestorError::Read { connector: NATS }
+            IngestorError::Read { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         let cause = error
             .downcast_ref::<NatsStreamIngestorError>()
@@ -1370,7 +1755,7 @@ mod tests {
             .expect_err("no connection can confirm an acknowledgement");
         assert!(matches!(
             acknowledged.current_context(),
-            IngestorError::Acknowledge { connector: NATS }
+            IngestorError::Acknowledge { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         let rejected = ingestor
             .reject(std::slice::from_ref(&position))
@@ -1378,7 +1763,7 @@ mod tests {
             .expect_err("no connection can take a delivery back");
         assert!(matches!(
             rejected.current_context(),
-            IngestorError::Reject { connector: NATS }
+            IngestorError::Reject { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         for error in [acknowledged, rejected] {
             assert!(matches!(
@@ -1432,7 +1817,7 @@ mod tests {
 
         assert!(matches!(
             error.current_context(),
-            IngestorError::Resume { connector: NATS }
+            IngestorError::Resume { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         assert!(matches!(
             error.downcast_ref::<NatsStreamIngestorError>(),
@@ -1479,7 +1864,12 @@ mod tests {
         }];
         let (lost, _connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (client, _connection) = join(
-            NatsSubjectIngestorPlan::client_from_config(&Executor::default(), &config, lost),
+            NatsSubjectIngestorPlan::client_from_config(
+                &Executor::default(),
+                &config,
+                lost,
+                NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes()).0,
+            ),
             server.accept(1024),
         )
         .await;

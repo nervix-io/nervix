@@ -127,10 +127,11 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
   `evaluation`, `limit`, `destination_limit`, `refused`, `unavailable`, `throttled`, `timeout`,
   `interrupted`, `internal`), `node_kind` the node's kind in its snake_case name (`junction`,
-  `emitter`, `window_processor`) and `operation` the work that failed (`set`, `publish`, `decode`,
-  `rate_limit`, `window`, ...). A node exposes a series only for a class and operation it has
-  produced, and its series leave with the node. Decode and `RATE LIMIT` rejections count here under
-  their ingestor beside their own families. No label carries a branch key or a payload value.
+  `emitter`, `window_processor`) and `operation` the work that failed (`set`, `parametrization`,
+  `publish`, `decode`, `rate_limit`, `window`, ...). A node exposes a series only for a class and
+  operation it has produced, and its series leave with the node. Decode and `RATE LIMIT`
+  rejections count here under their ingestor beside their own families. No label carries a branch
+  key or a payload value.
 - `nervix_placement_violating_units{domain}`: units of the domain whose live owner a winning
   `REQUIRE NODES` rule does not admit, as the physical node observes the committed schedule and
   node records
