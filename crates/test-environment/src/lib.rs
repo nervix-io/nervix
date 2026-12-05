@@ -858,6 +858,9 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                     .with_env_var("CLICKHOUSE_USER", "default")
                     .with_env_var("CLICKHOUSE_PASSWORD", "nervix")
                     .with_env_var("CLICKHOUSE_DB", "default")
+                    // Scenarios create the users an emitter's client logs in as, and grant them
+                    // the privileges a scenario needs.
+                    .with_env_var("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
                     .with_copy_to(
                         "/etc/clickhouse-server/config.d/https.xml",
                         include_bytes!("../../../docker/clickhouse/https.xml").to_vec(),

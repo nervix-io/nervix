@@ -221,6 +221,7 @@ mod cli_outcomes;
 mod cli_reference_completion;
 mod cli_repl;
 mod clickhouse_connections;
+mod clickhouse_rules;
 mod client_consumers;
 mod client_foreign_execution;
 mod client_producers;
@@ -31827,6 +31828,14 @@ async fn given_syslog_udp_endpoint_has_fixture_dns(world: &mut ScenarioWorld) {
     );
 }
 
+/// The statement that creates `table` with the columns every ClickHouse scenario table has.
+fn clickhouse_scenario_table(table: &str) -> String {
+    format!(
+        "CREATE TABLE {table} (clickhouse_user_id UInt32, clickhouse_now String, \
+         clickhouse_action String) ENGINE = Memory"
+    )
+}
+
 #[given(expr = "ClickHouse table {string} exists")]
 async fn given_clickhouse_table_exists(world: &mut ScenarioWorld, table: String) {
     let table = expand_placeholders(world, &table);
@@ -31838,10 +31847,7 @@ async fn given_clickhouse_table_exists(world: &mut ScenarioWorld, table: String)
     .expect("failed to drop ClickHouse table");
     clickhouse_post(
         world.dependencies.endpoints(),
-        &format!(
-            "CREATE TABLE {table} (clickhouse_user_id UInt32, clickhouse_now String, \
-             clickhouse_action String) ENGINE = Memory"
-        ),
+        &clickhouse_scenario_table(&table),
     )
     .await
     .expect("failed to create ClickHouse table");

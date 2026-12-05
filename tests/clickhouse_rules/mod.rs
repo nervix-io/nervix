@@ -1,0 +1,118 @@
+//! Outside the layer order: the steps of the ClickHouse answer and table verification scenarios.
+//!
+//! - **Owns.** A user a ClickHouse client connects as and the privileges it holds on the
+//!   scenario's table, and the changes an operator makes to that table while an emitter writes to
+//!   it.
+//! - **Depends on.** The scenario's prepared ClickHouse table and public ClickHouse SQL through the
+//!   observer's client.
+//! - **Must not know.** How an emitter verifies its table or what an answer of ClickHouse means to
+//!   it.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the ClickHouse answer scenario steps")
+)]
+
+use super::*;
+
+/// One identifier as ClickHouse SQL writes it, quoted so that its spelling and case are kept.
+fn quoted(identifier: &str) -> String {
+    format!("`{}`", identifier.replace('\\', "\\\\").replace('`', "\\`"))
+}
+
+/// One string literal as ClickHouse SQL writes it.
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// The table the scenario prepared, as its statements name it.
+fn prepared_table(world: &ScenarioWorld) -> String {
+    world
+        .clickhouse_table
+        .as_ref()
+        .expect("a ClickHouse table is prepared before it is changed")
+        .clone()
+}
+
+/// Runs `statement` as the scenario's observer, the server's administrator.
+async fn execute(world: &ScenarioWorld, statement: String) {
+    clickhouse_post(world.dependencies.endpoints(), &statement)
+        .await
+        .unwrap_or_else(|error| panic!("ClickHouse refused {statement:?}: {error}"));
+}
+
+/// Names the scenario's table without creating it, so an emitter starts against a table the
+/// operator has not provisioned yet.
+#[given(expr = "ClickHouse table {string} does not exist")]
+async fn clickhouse_table_does_not_exist(world: &mut ScenarioWorld, table: String) {
+    let table = expand_placeholders(world, &table);
+    execute(world, format!("DROP TABLE IF EXISTS {table}")).await;
+    world.clickhouse_table = Some(table);
+    world.clickhouse_tls = false;
+}
+
+/// Creates the scenario's table with the columns every ClickHouse scenario table has.
+#[when(expr = "ClickHouse creates the table")]
+#[when(expr = "ClickHouse creates the table again")]
+async fn clickhouse_creates_the_table(world: &mut ScenarioWorld) {
+    let table = prepared_table(world);
+    execute(world, clickhouse_scenario_table(&table)).await;
+}
+
+#[when("ClickHouse drops the table")]
+async fn clickhouse_drops_the_table(world: &mut ScenarioWorld) {
+    let table = prepared_table(world);
+    execute(world, format!("DROP TABLE {table}")).await;
+}
+
+#[given(expr = "ClickHouse drops column {string} of the table")]
+#[when(expr = "ClickHouse drops column {string} of the table")]
+async fn clickhouse_drops_column(world: &mut ScenarioWorld, column: String) {
+    let table = prepared_table(world);
+    let column = quoted(&column);
+    execute(world, format!("ALTER TABLE {table} DROP COLUMN {column}")).await;
+}
+
+#[when(expr = "ClickHouse adds column {string} of type {string} to the table")]
+async fn clickhouse_adds_column(world: &mut ScenarioWorld, column: String, ty: String) {
+    let table = prepared_table(world);
+    let column = quoted(&column);
+    execute(
+        world,
+        format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"),
+    )
+    .await;
+}
+
+/// A user an emitter's client can log in as, holding `privilege` on the scenario's table and
+/// nothing else.
+#[given(expr = "ClickHouse user {string} with password {string} may {word} the table")]
+#[when(expr = "ClickHouse user {string} with password {string} may {word} the table")]
+async fn clickhouse_user_may(
+    world: &mut ScenarioWorld,
+    user: String,
+    password: String,
+    privilege: String,
+) {
+    let user = quoted(&expand_placeholders(world, &user));
+    let password = literal(&password);
+    let privilege = match privilege.as_str() {
+        "insert" => "INSERT",
+        "read" => "SELECT",
+        other => panic!("unknown ClickHouse table privilege {other:?}"),
+    };
+    let table = prepared_table(world);
+    execute(
+        world,
+        format!("CREATE USER {user} IDENTIFIED WITH plaintext_password BY {password}"),
+    )
+    .await;
+    execute(world, format!("GRANT {privilege} ON {table} TO {user}")).await;
+}
+
+#[when(expr = "ClickHouse grants INSERT on the table to user {string}")]
+async fn clickhouse_grants_insert(world: &mut ScenarioWorld, user: String) {
+    let user = quoted(&expand_placeholders(world, &user));
+    let table = prepared_table(world);
+    execute(world, format!("GRANT INSERT ON {table} TO {user}")).await;
+}

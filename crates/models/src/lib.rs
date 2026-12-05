@@ -145,7 +145,8 @@ pub use completion::{
 };
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AzureBlobConfigEntry, BufferBound,
-    BufferCapacity, BufferOverflow, CLICKHOUSE_VALUE_ENCODINGS, CLIENT_CONFIG_REDACTION,
+    BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES, CLICKHOUSE_PAYLOAD_TOO_LARGE,
+    CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE, CLICKHOUSE_VALUE_ENCODINGS, CLIENT_CONFIG_REDACTION,
     ChoiceRequirement, ClickHouseConfigEntry, ClickHouseEmitter, ClickHouseEmitterChange,
     ClickHouseEmitterEntity, ClickHouseTableEmitter, ClickHouseTableEmitterChange,
     ClickHouseTableEmitterMode, ClickHouseTableName, ClickHouseTablePublishingMode,
