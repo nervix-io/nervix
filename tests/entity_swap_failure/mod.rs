@@ -58,6 +58,28 @@ fn entity_ref(world: &ScenarioWorld, kind: &str, name: &str) -> NodeRef {
 }
 
 #[given(
+    expr = "the capacity change of relay {string} in domain {string} on node {string} replaces \
+            window processor {string}"
+)]
+fn given_relay_capacity_change_replaces_window(
+    world: &mut ScenarioWorld,
+    relay: String,
+    domain: String,
+    node: String,
+    window: String,
+) {
+    let target = SwapTarget::new(world, &domain, &node);
+    let relay = nervix_models::RelayName::try_from(expand_placeholders(world, &relay).as_str())
+        .assured("the scenario names its relay validly");
+    world.fault_injection.swap_window_on_relay_capacity_change(
+        &target.node,
+        &target.domain,
+        relay,
+        entity_ref(world, "window_processor", &window),
+    );
+}
+
+#[given(
     expr = "every entity swap in domain {string} on node {string} fails while replacing {word} \
             {string}"
 )]

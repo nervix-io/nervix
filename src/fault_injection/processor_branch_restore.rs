@@ -49,4 +49,27 @@ impl FaultInjection {
         ))
         .await;
     }
+
+    /// Lets a scenario observe when a handover reaches a processor whose branches are restoring.
+    pub fn observe_processor_restore_input_drain(&self, processor: DomainNodeRef) {
+        self.arm_command_pause(CommandPausePoint::ProcessorRestoreInputDrain(processor));
+    }
+
+    pub async fn wait_for_processor_restore_input_drain(&self, processor: &DomainNodeRef) {
+        self.wait_for_command_pause(&CommandPausePoint::ProcessorRestoreInputDrain(
+            processor.clone(),
+        ))
+        .await;
+    }
+
+    pub(crate) fn record_processor_restore_input_drain(
+        &self,
+        domain: &DomainName,
+        processor: &NodeRef,
+    ) {
+        let point = CommandPausePoint::ProcessorRestoreInputDrain(processor.in_domain(domain));
+        if let Some(observation) = self.inner.command_pauses.get(&point) {
+            observation.reach();
+        }
+    }
 }
