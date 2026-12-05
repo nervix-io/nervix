@@ -1569,10 +1569,16 @@ The outcomes the SQS entities declare decide what it means: a record rejection
 fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
 `over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
 or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
-instance look its queue up again before its next request, a lookup that names the queue; anything
-else is the step's transient failure. None of the failures to reach the service is a record rejection, and none
-acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
-service that has not answered it within 10 seconds of the cancellation ends the read with
+instance look its queue up again before its next request, a lookup that names the queue. The SQS
+outcome declarations recognize both the query-compatible KMS code, such as
+`KMS.AccessDeniedException`, and the JSON error type, such as `KmsAccessDenied`. The diagnostic uses
+the code the SDK read from that response. A refused encryption policy, disabled or missing key, or
+invalid configured credential makes the host retry at the maximum delay for a misconfiguration.
+The host uses the ordinary retry schedule for throttling, unlisted answers, service-side faults,
+and `KMS.InvalidStateException` (JSON `KmsInvalidState`), which can describe a temporary key state.
+None of the failures to reach the service is a record rejection, and none acknowledges input. An
+ingestor read the host cancelled still waits for its receive in flight. A service that has not
+answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.
 
 An SQS batch send keeps typed reasons for entries that failed, results that were duplicated or named

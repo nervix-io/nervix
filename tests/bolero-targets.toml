@@ -4543,7 +4543,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/sqs/src/queue/__fuzz__/queue__answer__tests__bolero_sqs_answers_keep_their_code_and_get_the_outcome_both_entities_declare_for_them/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "sqs-service-answers"
 invariant = "Every error the queue service refuses a request or one batch entry with keeps its code and gets exactly the outcome the SQS emitter's and ingestor's declared tables give it, by its code and, where a declaration names one, a fragment of its message in any letter case: transient where the service names its own fault or no declaration names it, and never printing the service's message."
