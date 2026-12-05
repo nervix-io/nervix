@@ -624,6 +624,51 @@ async fn a_payload_root_resolves_once_every_run_and_its_own_share_did() {
     );
 }
 
+/// A payload decoded whole, as a lookup line is, appends every message of every value of a
+/// streaming codec, and fails at the first value it cannot read.
+#[nervix_primitives::test]
+async fn a_payload_decoded_whole_appends_every_value_or_fails_at_the_value_it_cannot_read() {
+    let runtime = Runtime::default();
+    let codec = unfolding_event_codec(".[]");
+    let mut decoder = JsonDecoder::default();
+    let mut builder = codec.schema().batch_builder(3);
+
+    let decoded = decode_whole_payload(
+        runtime.executor(),
+        &codec,
+        br#"[{"user_id":1},{"user_id":2}]
+[{"user_id":3}]"#,
+        &mut decoder,
+        &mut builder,
+    )
+    .await;
+    let Ok(messages) = decoded else {
+        panic!("a well-formed payload decodes");
+    };
+    assert_eq!(messages, 3);
+    assert_eq!(builder.rows(), 3);
+
+    let failed = decode_whole_payload(
+        runtime.executor(),
+        &codec,
+        br#"[{"user_id":4}]
+[{"user_id":"#,
+        &mut decoder,
+        &mut builder,
+    )
+    .await;
+    let Err(PayloadDecodeFailure::Codec(report)) = failed else {
+        panic!("a payload with a malformed value fails at the codec");
+    };
+    let CodecError::Unfold { position, .. } = report.current_context() else {
+        panic!("the failure places its cause in the payload: {report:?}");
+    };
+    assert_eq!(
+        *position,
+        crate::runtime_schema::UnfoldPosition::Input { input: 1 }
+    );
+}
+
 /// A payload with more messages than its group has room for closes the group as soon as its
 /// messages fill it, and goes on into the next one while the rest of it is read.
 #[nervix_primitives::test]
