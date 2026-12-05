@@ -5346,8 +5346,23 @@ manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-mysql"
 random_iterations = 256
-source = "crates/connectors/mysql/src/table/mod.rs"
+source = "crates/connectors/mysql/src/table/tests.rs"
 test = "table::tests::bolero_mysql_insert_measure_matches_binary_parameters"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/mysql/src/table/__fuzz__/table__tests__bolero_every_mysql_answer_reaches_its_declared_outcome_through_a_failed_insert/corpus"
+domain_version = 1
+features = []
+id = "mysql-error-outcomes"
+invariant = "Every error number and SQLSTATE class the MySQL emitter's table names, a SQLSTATE of each declared class built from any three characters, and any other error number and five-character SQLSTATE reach the outcome the table declares, by the number first and the class after, transient where neither is named, through the emitter's handling of a failed insert: only a refused row is isolated, only a refused setup fails the write as a misconfiguration and makes the emitter check its table again, the write keeps the answer as its external code, and no row of the table is hidden behind an earlier one."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-mysql"
+random_iterations = 256
+source = "crates/connectors/mysql/src/table/tests.rs"
+test = "table::tests::bolero_every_mysql_answer_reaches_its_declared_outcome_through_a_failed_insert"
 test_target = "lib"
 
 [[target]]
