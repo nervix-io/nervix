@@ -593,8 +593,8 @@ make an older checkpoint current.
 
 A checkpoint of an instance whose generation or ownership has already moved on is refused before
 anything is saved, persisted or replicated, and is reported as a `state authority check` failure.
-Checkpoints are written to the node's state store on its storage workers, never on the worker that
-runs the guest.
+Checkpoints are written to the node's state store in ordinary blocking calls, never on the worker
+that runs the guest.
 
 ACK tokens are separate from guest state. They are host-local hot-path runtime capabilities and are
 not persisted or replicated. If ACK state is lost with a processor owner, the upstream ingestor

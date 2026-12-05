@@ -51,6 +51,7 @@ fn emitter_alter_applies_operations_in_order_and_is_atomic() {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter_a"),
@@ -146,6 +147,7 @@ fn http_emitter_alter_replaces_body_explicitly_and_rejects_drop_encode() {
                     retry_policy: crate::EmitterRetryPolicy {
                         pacing: retry_policy.clone(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("api"),
@@ -171,6 +173,7 @@ fn http_emitter_alter_replaces_body_explicitly_and_rejects_drop_encode() {
                         retry_policy: crate::EmitterRetryPolicy {
                             pacing: retry_policy,
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("other_api"),
@@ -286,6 +289,7 @@ fn postgres_emitter() -> EmitterEntity {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("db"),
@@ -306,6 +310,7 @@ fn emitter_alter_sets_replaces_and_drops_the_batch_clause() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("emitter"),
@@ -415,6 +420,7 @@ fn batch_size_is_bounded_by_the_largest_sqs_message() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("queue_client"),
@@ -444,6 +450,7 @@ fn batch_size_is_bounded_by_the_largest_sqs_message() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("broker"),
@@ -466,6 +473,7 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("db"),
@@ -481,6 +489,7 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("db"),
@@ -496,6 +505,7 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("db"),
@@ -523,6 +533,7 @@ fn database_emitters_require_the_batch_clause_and_the_others_do_not() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("sentry"),
@@ -551,6 +562,7 @@ fn emitter_alter_reports_name_and_commit_policy_errors() {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -687,6 +699,7 @@ fn emitter_alter_checks_the_header_and_complete_destination_kind_atomically() {
                     max_backoff: "2s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
     }));
@@ -731,6 +744,7 @@ fn mqtt_topic_emitter() -> EmitterEntity {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("broker"),
@@ -780,6 +794,30 @@ fn set_instances_applies_where_the_entity_runs_several_and_is_refused_where_it_r
         &AlterEmitterError::SingleInstance(crate::SingleInstanceRefusal {
             entity: crate::EmitterEntityKind::Mqtt(crate::MqttEmitterEntity::Topic),
             reason: crate::SingleEmitterReason::OneClientIdentifier,
+        })
+    );
+    assert_eq!(single, before, "a refused ALTER must not partially apply");
+}
+
+/// `SET ON LOST IN FLIGHT` is refused on an entity whose transfers cannot break partway, and the
+/// refused statement changes nothing.
+#[test]
+fn set_on_lost_in_flight_is_refused_where_the_entity_takes_no_clause() {
+    let mut single = batching_emitter(mqtt_topic_emitter(), None);
+    let before = single.clone();
+    let refusal = single
+        .apply_alter(&AlterEmitter {
+            kind: crate::EmitterEntityKind::Mqtt(crate::MqttEmitterEntity::Topic),
+            emitter: named("event_emitter"),
+            operations: vec![AlterEmitterOperation::SetLostInFlight {
+                action: crate::LostInFlightAction::Resend,
+            }],
+        })
+        .expect_err("an MQTT topic emitter takes no ON LOST IN FLIGHT");
+    assert_eq!(
+        refusal.current_context(),
+        &AlterEmitterError::LostInFlight(crate::LostInFlightRefusal::Undeclared {
+            entity: crate::EmitterEntityKind::Mqtt(crate::MqttEmitterEntity::Topic),
         })
     );
     assert_eq!(single, before, "a refused ALTER must not partially apply");

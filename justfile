@@ -955,6 +955,8 @@ test-emitter-outcome-owners *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib metrics::connector {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::emitter_publishing::tests::interaction_metrics {{ quote(args) }}
+    cargo test --package nervix-server --features testing --lib runtime::emitter_record_writes {{ quote(args) }}
+    cargo test --package nervix-server --features testing --lib runtime::emitter_lost_in_flight {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::emitter_task::tests::emitter_outcomes {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::shared_clients::tests {{ quote(args) }}
 

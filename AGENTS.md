@@ -1103,9 +1103,14 @@ apply throughout the transition.
 ### Planned operations cost backpressure, never data
 
 - Only a cluster disruption may lose, refuse or repeat a record: a node crash, a network partition,
-  a failover or forced recovery of a node that stopped answering, or the ceiling the operator set
-  for a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)). Even then the
-  loss is the narrowest the disruption forces, and it is reported.
+  a failover or forced recovery of a node that stopped answering, the ceiling the operator set for
+  a whole operation expiring ([Liveness and deadlines](#liveness-and-deadlines)), or a connection to
+  an external system that closes, or stops answering, while data is in flight. Even then the loss is
+  the narrowest the disruption forces, and it is reported.
+- When a transfer that carries several messages breaks after part of it was written, Nervix never
+  guesses what the other side kept. The statement's declared `ON LOST IN FLIGHT` policy decides
+  whether those messages are sent again, counted as delivered or failed, and every such outcome is
+  reported and counted. No connector, host or fixed rule decides it for the user.
 - Everything else keeps every record it was given. That covers every planned or routine operation
   (an alteration, a move, a drain, a rebalance, a handoff, a pause or quiesce, a repartition, a
   reconciliation retry, a restart in order) and every temporary condition of a healthy cluster (a

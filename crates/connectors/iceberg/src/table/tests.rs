@@ -1611,7 +1611,7 @@ fn iceberg_retained_acknowledgements_resolve_every_staged_batch_at_once() {
 }
 
 #[nervix_primitives::test]
-async fn staged_batches_are_appended_and_loaded_on_the_filesystem_workers_under_their_charge() {
+async fn staged_batches_are_appended_and_loaded_in_ordinary_blocking_calls_under_their_charge() {
     let executor = Executor::default();
     let directory = tempfile::tempdir().assured("the staging directory is created");
     let path = directory.path().join("staging-1.arrow");

@@ -215,6 +215,7 @@ fn bolero_clickhouse_table_emitter_plan() {
             let table = generator.clickhouse_table_name();
             let batch = generator.batch_policy();
             let opened = ClickHouseTableEmitterPlan {
+                max_requests: None,
                 client: EmitterClientSpec {
                     name: named("warehouse"),
                     config: ResolvedClientConfig {

@@ -853,6 +853,8 @@ CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
 
 `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` clients require `POOL SIZE MIN <n> MAX <n>` after the
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
+`HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
+requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
 `ALTER CLIENT`, `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
 without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and effective CONFIG,
 marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>` preserves
@@ -867,9 +869,16 @@ ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-reader' };
 ```
 
 Each supplied key replaces its value or adds the entry if the key was absent. The client keeps every
-other setting, along with its connector, name, labels, resource mount and pool bounds. Write each
+other setting, along with its connector, name, labels, resource mount, pool bounds and request limit. Write each
 key at most once. Nervix checks the resulting configuration against the same rules as
 `CREATE <CONNECTOR> CLIENT`. A rejected change leaves the stored client definition in effect.
+
+Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
+
+```plexus
+ALTER CLIENT partner SET MAX REQUESTS 4;
+```
+
 A committed alteration of a running client's settings follows the
 [configuration change lifecycle](control-plane.md#alter-lock-and-quiesce-classification).
 

@@ -106,7 +106,8 @@ use nervix_server::{
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
 };
 use nervix_test_environment::{
-    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs, workspace_root,
+    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
+    counting_redis::CountingRedis, workspace_root,
 };
 use nervix_wasm::{
     WasmAckSidecar, WasmAckToken, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow,
@@ -258,6 +259,7 @@ mod kafka_metadata;
 mod kafka_producers;
 mod licensing;
 mod listener_bounds;
+mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
 mod mongodb_pool;
@@ -829,6 +831,8 @@ struct ScenarioWorld {
     tcp_forwarders: Option<TcpForwarders>,
     /// The addresses a scenario holds where no connection completes, for as long as it runs.
     unaccepted_addresses: Vec<UnacceptedAddress>,
+    /// A Redis endpoint that makes its command connections stay busy for a known time.
+    counting_redis: Option<CountingRedis>,
     /// The HTTP receivers a scenario started, by the name its steps give them.
     http_receivers: BTreeMap<String, HttpReceiver>,
     /// The forward HTTP proxies a scenario started, by the name its steps give them.
@@ -2436,7 +2440,12 @@ async fn when_http_receiver_releases_held_responses(
         Ok(response) => response,
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
-    http_receiver(world, &name).release_held_responses(response);
+    http_receiver(world, &name).set_held_response(Some(response));
+}
+
+#[given(expr = "HTTP receiver {string} holds scripted responses again")]
+fn given_http_receiver_holds_responses_again(world: &mut ScenarioWorld, name: String) {
+    http_receiver(world, &name).set_held_response(None);
 }
 
 #[then(expr = "HTTP receiver {string} eventually receives at least {int} request(s)")]
@@ -14067,6 +14076,70 @@ async fn query_application_progress(
     }
 }
 
+/// A failed application keeps reporting its failure until its committed runtime revision has
+/// prepared again. Wait for that revision to become ready on every node before sending records
+/// intended to exercise the replacement layout.
+#[then(
+    expr = "within {string} every node finishes the failed runtime installation reported by node \
+            {string}"
+)]
+async fn then_every_node_finishes_failed_runtime_installation(
+    world: &mut ScenarioWorld,
+    duration: String,
+    reporting_node: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the scenario declares a valid wait");
+    let reporting_node = expand_placeholders(world, &reporting_node);
+    let nodes = world.cluster().node_ids();
+    let deadline = PhaseDeadline::after(duration);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let reference = query_application_progress(world, &reporting_node, &reporting_node).await;
+        let target_revision = match &reference {
+            Ok(answer)
+                if answer.runtime_failure.is_none()
+                    && answer.runtime_prepared.is_some()
+                    && answer.runtime_prepared == answer.runtime_ready =>
+            {
+                answer.runtime_ready
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let mut waiting = Vec::new();
+        if let Some(target_revision) = target_revision {
+            for node in &nodes {
+                let answer = query_application_progress(world, node, node).await;
+                match answer {
+                    Ok(progress)
+                        if progress.runtime_failure.is_none()
+                            && progress.runtime_prepared == progress.runtime_ready
+                            && progress
+                                .runtime_ready
+                                .is_some_and(|ready| ready >= target_revision) =>
+                    {
+                        continue;
+                    }
+                    Ok(progress) => waiting.push(format!("{node}: {progress:?}")),
+                    Err(error) => waiting.push(format!("{node}: {error}")),
+                }
+            }
+        } else {
+            waiting.push(format!(
+                "{reporting_node}: failed revision has not become ready: {reference:?}"
+            ));
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        assert!(
+            !deadline.has_passed(),
+            "not every node finished the failed runtime installation within {duration:?}: \
+             {waiting:?}"
+        );
+        deadline.pause(Duration::from_millis(100)).await;
+    }
+}
+
 /// Whether `answer` reports every phase at `revision`, the runtime revision its reference node
 /// made ready, with an authoritative revision at least that runtime revision.
 fn answers_ready_revision(
@@ -23827,6 +23900,40 @@ async fn when_held_window_processor_branch_restore_is_released(
         .release_processor_branch_restore(&processor);
 }
 
+#[given(expr = "the next input drain during the restore of window processor {string} is observed")]
+fn given_window_processor_restore_input_drain_is_observed(
+    world: &mut ScenarioWorld,
+    processor: String,
+) {
+    let processor = window_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .observe_processor_restore_input_drain(processor);
+}
+
+#[then(
+    expr = "within {string} the handover reaches queued input while window processor {string} is \
+            restoring"
+)]
+async fn then_restoring_window_processor_receives_drained_input(
+    world: &mut ScenarioWorld,
+    duration: String,
+    processor: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the step declares a valid duration");
+    let processor = window_processor_ref(world, &processor);
+    nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_processor_restore_input_drain(&processor),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the handover of {processor:?} did not reach queued input within {duration:?}")
+    });
+}
+
 /// The window processor's next claim of a moved key stops once the key's holder released it and
 /// before the claiming unit installs its state, wherever that unit runs.
 #[when(expr = "the next partition install of window processor {string} is held")]
@@ -31283,6 +31390,34 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
 
 /// The user is the scenario's own, so no other scenario's access changes. Every command it sends
 /// runs, but the server answers each publish with a `NOPERM` error.
+#[given(expr = "a Redis endpoint at placeholder {string} delays every publish by {string}")]
+async fn given_redis_with_delayed_publishes(
+    world: &mut ScenarioWorld,
+    name: String,
+    delay: String,
+) {
+    assert!(world.counting_redis.is_none(), "the endpoint starts once");
+    let delay = parse_duration_text(&delay).assured("the step declares a valid response delay");
+    let server = CountingRedis::start_with_publish_delay(delay).await;
+    world.placeholders.insert(name, server.url());
+    world.counting_redis = Some(server);
+}
+
+#[then(expr = "the delayed Redis endpoint eventually answers {int} publishes")]
+async fn then_delayed_redis_answers_publishes(world: &mut ScenarioWorld, count: usize) {
+    let server = world
+        .counting_redis
+        .as_ref()
+        .verified("the scenario started the delayed Redis endpoint");
+    let observed = server.wait_for_publishes(count, BROKER_TIMEOUT).await;
+    assert_eq!(observed, count, "Redis answers every publish exactly once");
+    assert_eq!(
+        server.counts().accepted,
+        1,
+        "both emitters share one live connection"
+    );
+}
+
 #[given(expr = "a Redis user that may publish to no channel connects at placeholder {string}")]
 async fn given_redis_user_without_channels(world: &mut ScenarioWorld, placeholder: String) {
     initialize_scenario_identity(world);

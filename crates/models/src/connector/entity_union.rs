@@ -480,6 +480,9 @@ macro_rules! connector_emitters {
                 -> ::error_stack::Result<(), $crate::AlterEmitterError> {
                 match self { $(Self::$Variant(destination) => $crate::EmitterPublication::apply_change(destination, change),)+ }
             }
+            fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
+                match self { $(Self::$Variant(destination) => $crate::EmitterPublication::set_lost_in_flight(destination, action),)+ }
+            }
         }
 
         $(
@@ -513,6 +516,9 @@ macro_rules! connector_emitters {
                             requested: requested.kind(),
                         }))
                     }
+                }
+                fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
+                    self.mode.retry_policy_mut().lost_in_flight = Some(action);
                 }
             }
             impl From<$Mode> for $ModeChange {

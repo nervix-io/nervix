@@ -2207,6 +2207,12 @@ impl Runtime {
                 continue;
             };
             for unit in node.units.keys().copied() {
+                // A retained unit from the previous partition count takes no new input. A
+                // retained Single unit in particular must not become a whole-relay destination
+                // for batches addressed to the current partition units.
+                if node.is_holding_unit(unit) {
+                    continue;
+                }
                 let Some(target_node) = node.unit_execution_node(unit) else {
                     continue;
                 };

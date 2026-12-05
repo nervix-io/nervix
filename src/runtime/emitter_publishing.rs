@@ -21,7 +21,7 @@ use error_stack::ResultExt as _;
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, PerRecordOutcomeParts,
-    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts,
+    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts, measure_client_capacity_wait,
     physical_time::PhysicalDeadline,
 };
 use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
@@ -1131,6 +1131,22 @@ impl EmitterConnectorState {
         if buffer.is_empty() {
             return Ok(None);
         }
+        let (published, waited) = measure_client_capacity_wait(
+            control.give_up.measures_client_wait(),
+            self.publish_buffer(context, control, buffer, kind),
+        )
+        .await;
+        buffer.exclude_client_wait(waited);
+        published
+    }
+
+    async fn publish_buffer(
+        &mut self,
+        context: &EmitterConnectorContext,
+        control: &mut EmitterPublishControl<'_>,
+        buffer: &mut EmitterBatchBuffer,
+        kind: EmitterPublishAttemptKind,
+    ) -> EmitterRuntimeResult<Option<PublishReport>> {
         if self.needs_resume() {
             let acks = self.pending_acks(buffer);
             await_until_emitter_stop_deadline(
@@ -1511,7 +1527,9 @@ impl<Id: Copy> EmitterAnswer<Id> {
 /// The answers of an outcome as they arrive from an emitter of `connector` that stalled after it
 /// resolved `resolved` records: the answers for every record after the first `resolved`, in the
 /// order the host handed them over, never arrive, and the write fails as one whose outcome is
-/// unknown.
+/// unknown. The stall replaces whatever failure the emitter reported, records it said a broken
+/// transfer wrote included, so those stay unresolved like every other record the stall left
+/// unanswered.
 fn stalled_after_resolving<Id: Copy + Ord>(
     parts: PerRecordOutcomeParts<Id>,
     resolved: usize,
@@ -1612,69 +1630,98 @@ pub(super) async fn finish_rejected_records(
     let mut outcomes = context.interactions.record_outcomes();
     for rejected in rejected {
         nervix_primitives::task::consume_budget().await;
-        let EmitterRecordPosition {
-            batch_index,
-            row_index,
-        } = rejected.position;
-        let batch = batches.get_mut(batch_index).ok_or_else(|| {
-            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                "record rejection references missing emitter batch {batch_index}"
-            ))
-        })?;
-        let execution_now = batch.execution_now();
+        let position = rejected.position;
         let class = rejected.class();
+        let execution_now = row_execution_time(batches, position)?;
         let error = rejected.into_error(execution_now, operation);
-        let RejectedRecordInput {
-            record,
-            partial_output,
-            materialized_state,
-        } = batch.rejected_record_input(row_index)?;
-        let key = batch
-            .relay_batch()
-            .keys
-            .get(row_index)
-            .cloned()
-            .ok_or_else(|| {
-                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                    "record rejection row {row_index} has no branch key"
-                ))
-            })?;
-        let acks = batch
-            .relay_batch()
-            .acks
-            .get(row_index)
-            .cloned()
-            .ok_or_else(|| {
-                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                    "record rejection row {row_index} has no acknowledgment set"
-                ))
-            })?;
-        let newly_rejected = batch
-            .mark_rejected_after_delivery(row_index, async {
-                // The arms resolve the row however they end, so every outcome rejects it here.
-                context
-                    .runtime
-                    .handle_structured_message_error(MessageErrorHandling {
-                        routing: Some(&context.routing.load()),
-                        domain: &context.domain,
-                        node_kind: ModelKind::Emitter,
-                        node: &ModelName::from(&context.emitter),
-                        arms: Some(ErrorArmsSite::Emitter),
-                        message: RelayMessage { key, record, acks },
-                        error,
-                        partial_output,
-                        materialized_state,
-                        ingest_metadata: None,
-                        execution_now,
-                    })
-                    .await;
-            })
-            .await?;
+        let newly_rejected = route_row_error(context, batches, position, error).await?;
         if newly_rejected {
             outcomes.reject(class);
         }
     }
     Ok(())
+}
+
+/// The execution time of the batch the row at `position` came from, which the message error a row
+/// is given carries as its time.
+pub(super) fn row_execution_time(
+    batches: &[EmitterPublishBatch],
+    position: EmitterRecordPosition,
+) -> EmitterRuntimeResult<Timestamp> {
+    let batch = batches.get(position.batch_index).ok_or_else(|| {
+        Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+            "record rejection references missing emitter batch {}",
+            position.batch_index
+        ))
+    })?;
+    Ok(batch.execution_now())
+}
+
+/// Hands `error` to the emitter's error arms for the row at `position`, and resolves the row once
+/// the arms have handled it, however they end. Answers whether this resolved the row: a row an
+/// earlier answer resolved stays as it was.
+pub(super) async fn route_row_error(
+    context: &EmitterConnectorContext,
+    batches: &mut [EmitterPublishBatch],
+    position: EmitterRecordPosition,
+    error: RaisedMessageError,
+) -> EmitterRuntimeResult<bool> {
+    let EmitterRecordPosition {
+        batch_index,
+        row_index,
+    } = position;
+    let batch = batches.get_mut(batch_index).ok_or_else(|| {
+        Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+            "record rejection references missing emitter batch {batch_index}"
+        ))
+    })?;
+    let execution_now = batch.execution_now();
+    let RejectedRecordInput {
+        record,
+        partial_output,
+        materialized_state,
+    } = batch.rejected_record_input(row_index)?;
+    let key = batch
+        .relay_batch()
+        .keys
+        .get(row_index)
+        .cloned()
+        .ok_or_else(|| {
+            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                "record rejection row {row_index} has no branch key"
+            ))
+        })?;
+    let acks = batch
+        .relay_batch()
+        .acks
+        .get(row_index)
+        .cloned()
+        .ok_or_else(|| {
+            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                "record rejection row {row_index} has no acknowledgment set"
+            ))
+        })?;
+    batch
+        .mark_rejected_after_delivery(row_index, async {
+            // The arms resolve the row however they end, so every outcome rejects it here.
+            context
+                .runtime
+                .handle_structured_message_error(MessageErrorHandling {
+                    routing: Some(&context.routing.load()),
+                    domain: &context.domain,
+                    node_kind: ModelKind::Emitter,
+                    node: &ModelName::from(&context.emitter),
+                    arms: Some(ErrorArmsSite::Emitter),
+                    message: RelayMessage { key, record, acks },
+                    error,
+                    partial_output,
+                    materialized_state,
+                    ingest_metadata: None,
+                    execution_now,
+                })
+                .await;
+        })
+        .await
 }
 
 #[cfg(test)]

@@ -736,6 +736,9 @@ pub enum RuntimeCapability {
     /// An emitter's error route reading the code its outside system gave a refused record or a
     /// failed write as `error.external_code`.
     ExternalCode,
+    /// An emitter settling the records a transfer that broke partway had written by one
+    /// `ON LOST IN FLIGHT` action.
+    LostInFlight(crate::LostInFlightAction),
     /// A statement writing an option that takes a value.
     Option { keywords: &'static str },
     /// A statement making one choice of an option, or leaving the option out where that choice
@@ -807,6 +810,7 @@ impl Display for RuntimeCapability {
             Self::Publishing(kind) => write!(f, "MODE {}", kind.label()),
             Self::GiveUp => f.write_str("GIVE UP AFTER"),
             Self::ExternalCode => f.write_str("error.external_code"),
+            Self::LostInFlight(action) => write!(f, "ON LOST IN FLIGHT {}", action.keywords()),
             Self::Option { keywords } => f.write_str(keywords),
             Self::OptionChoice { keywords, choice } => write!(f, "{keywords} {choice}"),
             Self::Metadata { field } => write!(f, "metadata.{field}"),

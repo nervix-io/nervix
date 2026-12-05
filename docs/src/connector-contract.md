@@ -331,12 +331,20 @@ answered, fails or is abandoned, and `begin_wait` publishes a wait a connector b
 checkout the pool answers at once publishes nothing. `DESCRIBE EMITTER` shows the wait, and its
 duration is recorded in the emitter's pool-wait family when it ends.
 
+Postgres, MySQL and Redis reserve a borrower place before starting the timed driver checkout. HTTP
+and ClickHouse use the same admission mechanism when their client declares `MAX REQUESTS`. The
+runtime leases one set of request places per domain and named client on each node. The connector
+holds its place through the outbound request. A dropped or cancelled operation releases its place
+for the next request in arrival order. The host excludes time waiting for places from the retry
+clock of buffered batches.
+
 The MongoDB driver owns a pool per server inside the shared client. It reports checkout start,
 success and failure synchronously to the operation requesting the connection. The emitter scopes
 these callbacks to each collection lookup, insert and bulk write, and calls `begin_wait` when the
 operation yields with a checkout outstanding. The wait guard is dropped on success, failure or
 cancellation. The scope attributes the wait to the borrowing emitter even when several emitters
-share the same client. The driver still owns its checkout queue and connection limits.
+share the same client and excludes the observed checkout wait from the emitter's retry clock.
+The driver owns its checkout queue and connection limits.
 
 The Postgres table emitter uses this service. The server leases the named client's `PostgresPool`
 and builds the connector's typed plan with its table name, conflict action and batch limits before
@@ -874,8 +882,9 @@ within its `connect_timeout_ms`. No connection is opened with the driver's `#ins
 fragment, which the network-free address check accepts: the owner refuses it when a connection is
 asked for. A plaintext `redis://` or `valkey://` address reads no TLS file.
 
-The pool waits no longer than `connect_timeout_ms` for a connection to check out. Missing names, empty
-answers, silence and transport failures are connection outcomes. They do not
+The command pool waits for an available place. Its `connect_timeout_ms` starts when it grants the
+place and bounds checking out the connection. Missing names, empty answers, silence and transport
+failures are connection outcomes. They do not
 reject a record or confirm a publish; the host resumes the ingestor and retries failed emitter work
 according to its existing policy. A Pub/Sub connection broken by the broker or network is dropped
 and reopened with a new lookup, while an established connection is not interrupted solely because
@@ -1232,15 +1241,16 @@ wait follows from the key and what applies where the client leaves the key out. 
 not one either: it belongs to the node, an operator chooses it when the node starts, no statement or
 client changes it, and the entity declares what ending the wait does. Every node setting a
 declaration names, whether it bounds a buffer or a wait, is one the node declares, by the name its
-definition gives it, which the server's settings tests check. A wait that only the host's stop ends
-is declared unbounded. The deadline keys mean the same thing for every connector:
+definition gives it, which the server's settings tests check. A wait for client capacity is declared
+unbounded and can end when a place opens or the host cancels the operation. It uses no time from an
+operation deadline or `GIVE UP AFTER`. The deadline keys mean the same thing for every connector:
 
 | Key | What it bounds |
 | --- | --- |
 | `timeout_ms` | The whole of one request or operation: name resolution, connection setup, TLS and the answer. |
 | `connect_timeout_ms` | Establishing a connection: name resolution, the address attempts, TLS and the protocol's own handshake. |
 | `idle_timeout_ms` | Silence while waiting for peer activity on an established connection, including its liveness probe; expiry closes the connection. Each entity declares its activity and whether cancellation or handoff backpressure retains the activity deadline. |
-| `pool_acquire_timeout_ms` | One checkout from a connection pool: the wait for the pool, then opening or testing the connection it hands over, with name resolution, TLS and authentication. How long an accepted operation then runs is outside it. |
+| `pool_acquire_timeout_ms` | Opening or testing a connection after a borrower receives a place in the pool, including name resolution, TLS and authentication. The accepted operation has its own deadline. |
 
 A read that waits for whatever the peer sends next is bounded by the protocol's keep-alive or by
 `idle_timeout_ms`, and a write by `timeout_ms` or the retry policy. A key's value is a positive whole
@@ -1268,7 +1278,8 @@ retries on its policy. A listener serves many peers, so one that stalls is not t
 the bound closes that peer's connection, and the scenario observes the connection end no sooner than
 the bound while the listener goes on reading its other peers. A silent endpoint accepts connections
 and never answers or reads, a stallable endpoint in front of a dependency stops carrying bytes in
-both directions while its connections stay open, the NATS endpoint a scenario controls can go down
+both directions while its connections stay open, or, armed with a count, cuts the connection that
+carries a client's byte past it as a transfer that breaks partway, the NATS endpoint a scenario controls can go down
 and refuse every reconnection, so a Core NATS client cannot flush, and the HTTP and gRPC receivers
 can hold a response; scenarios stand them where the stall belongs.
 
@@ -1338,7 +1349,7 @@ or scenario registration, but neither substitutes for observing the transport.
 | Side | What the entity declares |
 | --- | --- |
 | Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
-| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
+| Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
 | Client | Whether it is pooled and bounds its pool with `POOL SIZE`, who reads its `CONFIG` keys (Nervix, the driver, or Nervix while the driver reads the address URL's query or the object store's and catalog's property namespaces), and the options its statement writes, such as a WebSocket client's signaling protocol. Every client declares its CONFIG key names, required or optional presence, value type, confidentiality, file role and Nervix or driver ownership, and which of its entities read each key: every ingestor and emitter that references the client, or only its ingestors or only its emitters. Only a client both sides reference declares a key for one side; a SYSLOG client does. The registry enforces that declaration where a statement binds a client, at `CREATE` and at every alteration that changes the client: an entity refuses a client that sets a key only the other side reads, naming the key and the side that reads it. A key may also be conditioned on another key's declared choice, as a SYSLOG TLS file is on `protocol`, which `CREATE CLIENT` holds it to. What an entity demands of a client beyond those declarations is the entity's own rule, which it applies at the same binding: a SYSLOG LISTENER binds only a literal socket address, requires a TLS identity, and refuses `connect_timeout_ms` where it performs no handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
@@ -2781,17 +2792,17 @@ of the ingestor. Until the leader has observed the topic, the units' plans are s
 no consumer. `SHARED` and `KEY_SHARED` also accept fixed counts, whose units each consume the whole
 topic.
 
-A Pulsar ingestor's client gives the driver one attempt at an operation. The driver would otherwise
-repeat a subscribe the broker answers with `ConsumerBusy` or `ServiceNotReady` without limit, which
-would leave a refused consumer waiting with nothing to report. The join's refusal reaches the
-connector instead, as `PulsarTopicIngestorError::SubscriptionRefused` with the broker's server error
-and reason. An owned subscription joins at open so that a statement following `START` finds it
-created, but a refusal for what holds right now, `ConsumerBusy` or `ServiceNotReady`, leaves the
-instance to its first resume, where it is the transient status and the host's retry cadence
-applies. Any other refusal fails the open, as a failure to subscribe does. The broker treats a
-redelivery request as a rewind on a `FAILOVER` or `EXCLUSIVE` subscription, and the driver does not
-clear its receive queue, so a rejection there can deliver the messages behind it twice; the
-position class stays replayable and delivery at least once.
+The generic composer hands the Pulsar ingestor its resolved configuration. `open` prepares the
+client from those entries under its host's outward TLS policy. The first `resume` connects the
+client, resolves any assigned partitions and joins the subscription. The host can finish applying
+the graph while that work proceeds. A failed connection or join appears in the ingestor's transient
+status, and the host tries again on its configured retry cadence. The driver makes one attempt per
+connection or operation. A broker that refuses the join, including with `ConsumerBusy` or
+`ServiceNotReady`, leaves its server error and reason in
+`PulsarTopicIngestorError::SubscriptionRefused`. The broker treats a redelivery request as a rewind
+on a `FAILOVER` or `EXCLUSIVE` subscription, and the driver keeps its receive queue, so a rejection
+there can deliver the messages behind it twice. The position class is replayable and delivery is
+at least once.
 
 The Pulsar retirement resolves the preceding input's client entries through its pinned mounts
 and keeps their lease through the removal. The connector connects a client, joins the subscription
@@ -2828,11 +2839,10 @@ the others, and that wait counts toward its own time: one whose time is over by 
 `RemovalDeadline`. A lone removal the broker refuses, because someone else is connected, is reported
 at once.
 
-Opening an owned subscription joins it. A provisioned subscription is joined by the instance's
-first resume instead, because a failed open ends the domain's execution start while a failed resume
-is the ingestor's transient status, retried on the ingestor's retry policy. Before joining, the
-instance subscribes with a non-durable cursor of the same name. While the durable subscription
-exists, the broker refuses that with `NotAllowedError` and the reason `Durable subscription with
+An owned subscription is created when a resume first joins it. For a provisioned subscription,
+the instance first checks for the durable subscription by subscribing with a non-durable cursor of
+the same name. While the durable subscription exists, the broker refuses that with
+`NotAllowedError` and the reason `Durable subscription with
 the same name already exists`; the reason, not the error code the broker also answers for other
 refusals such as a topic's subscription limit, is what says the subscription exists. Otherwise the
 broker opens the non-durable cursor, which the instance closes again before reporting the
@@ -3288,6 +3298,39 @@ alone applies it: it starts each buffered unit's clock at the unit's first faile
 between attempts, and fails the rows a unit still holds once its limit passed, with every unit that
 shares one of its retained payloads. A connector never measures the limit and never fails a record
 for it; the [give-up contract](./emitters.md#giving-up) states what the user observes.
+
+### Transfers that break partway
+
+An entity declares in `EmitterEntityCapabilities::lost_in_flight` whether a transfer of several
+messages can break after part of it was written: either its emitters take no `ON LOST IN FLIGHT`,
+or a partial transfer is possible, with its transfer unit, the publishing modes where it is, and
+the client transports, as a choice of one declared client `CONFIG` key, where it is. The grammar
+offers the clause after a mode's retry policy only where the entity declares a partial transfer in
+that mode and refuses it by name elsewhere; the registry requires it where the mode and the
+client's literal transport can break a transfer partway and refuses it everywhere else, on the
+complete result of every change; the console, the generated capability matrix and the capability
+inventory read the same declaration. `SYSLOG COLLECTOR` declares one in `MODE NO ACK` over `tcp` or
+`tls`, its transfer unit being the frames of one write on one connection.
+
+The connector decides nothing about the action. When its transfer breaks, it fails the write with
+`PerRecordOutcome::fail_in_flight`, naming the infrastructure failure and every record the transfer
+had at least partly written, in the order it wrote them; the records it never reached stay
+unanswered. Only a connector of an entity that declares a partial transfer reports any. The host
+checks those records like every other answer, against the write and at most once across every
+answer, and refuses a report from an emitter that declares no action as a broken contract, which
+fails the attempt without a retry. It then settles them in one owner, `emitter_lost_in_flight`, by
+the action the emitter's plan carries: `RESEND` keeps a record or request emitter's payloads
+retained with their bytes and members and a row emitter's rows pending, for the retry policy and
+`GIVE UP AFTER`; `ASSUME DELIVERED` resolves every member as delivered, acknowledging it as a
+confirmed member is, in the step that stops retaining its payload; and `FAIL` returns every member to
+the pending rows, as a rejected payload's members are, until each has an `unavailable` message
+error of the `publish` operation, without an `error.external_code`, that the emitter's error arms
+handle and that counts as a failed record. The records the transfer never wrote stay unresolved
+under every action, so the write's failure is retried. The host counts the members each occurrence
+settled in `nervix_emitter_records_lost_in_flight_total` by `action`, publishes the latest
+occurrence for `DESCRIBE EMITTER` and logs each at `debug`. A rebuilt outcome, such as the fault
+injector's stall, replaces the connector's failure and with it the records lost in flight. The
+[emitters manual](./emitters.md#lost-in-flight) states what the user observes.
 
 ### Finishing an emitter
 
