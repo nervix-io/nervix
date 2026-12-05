@@ -1666,6 +1666,27 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "SYSLOG COLLECTOR EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT RESEND writes the frames of a broken transfer again and loses none" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "SYSLOG COLLECTOR EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT ASSUME DELIVERED confirms the frames of a broken transfer and writes none of them again" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "SYSLOG COLLECTOR EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT FAIL gives the records of a broken transfer's frames an unavailable error and delivers the rest" },
+]
+
+[[capability]]
 capability = "STALLED PEER connect_timeout_ms"
 entity = "SYSLOG COLLECTOR EMITTER"
 scenarios = [

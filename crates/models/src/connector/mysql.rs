@@ -320,6 +320,7 @@ impl EmitterDeclaration for MySqlTableEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: MySqlTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(MySqlTableName::DECLARATION),

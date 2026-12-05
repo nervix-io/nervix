@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], ClickHouseTablePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(ClickHouseTablePublishingMode)
+    request_mode!(ClickHouseTablePublishingMode, ClickHouseTableEmitter)
 }
 pub(super) fn table_body<'src>() -> impl Parser<
     'src,

@@ -460,10 +460,23 @@ fn window_choices(mode: EmitterPublishingModeKind) -> &'static [&'static str] {
     }
 }
 
+/// No `ON LOST IN FLIGHT`, and every action where the entity offers the clause in `mode`.
+fn lost_in_flight_choices(
+    declaration: nervix_models::LostInFlightDeclaration,
+    mode: EmitterPublishingModeKind,
+) -> Vec<Option<nervix_models::LostInFlightAction>> {
+    let mut choices = vec![None];
+    if declaration.offered_in(mode) {
+        choices.extend(nervix_models::LostInFlightAction::ALL.map(Some));
+    }
+    choices
+}
+
 fn assert_publication(
     actual: EmitterPublishing<'_>,
     mode: EmitterPublishingModeKind,
     window: &str,
+    lost_in_flight: Option<nervix_models::LostInFlightAction>,
 ) {
     assert_eq!(actual.kind(), mode);
     assert_eq!(
@@ -474,6 +487,7 @@ fn assert_publication(
                 max_backoff: "1s".to_string()
             },
             give_up_after: Some("10m".to_string()),
+            lost_in_flight,
         }
     );
     match actual {
@@ -498,60 +512,107 @@ fn every_declared_publication_body_and_batch_shape_has_complete_form_coverage() 
         let capabilities = kind.capabilities();
         for publishing in capabilities.publishing_modes {
             for window in window_choices(publishing.kind) {
-                for body in body_choices(capabilities.body) {
-                    for batch in batch_choices(capabilities.batch) {
-                        let mut draft = filled(&fixture);
-                        draft.destination.publication = PublicationDraft {
-                            kind: Some(publishing.kind),
-                            window: match *window {
-                                "sequential" => WindowDraft::Sequential,
-                                "parallel" => WindowDraft::Parallel("3".to_string()),
-                                _ => WindowDraft::Unselected,
-                            },
-                            ack_timeout: "5s".to_string(),
-                            retry_backoff: "1ms".to_string(),
-                            retry_max: "1s".to_string(),
-                            give_up_after: "10m".to_string(),
-                        };
-                        for requirement in publishing.requires {
-                            let choice = requirement
-                                .choices
-                                .first()
-                                .assured("a declared requirement offers a choice");
-                            draft.destination.choose_option(requirement.option, choice);
-                        }
-                        draft.choose_body(*body);
-                        draft.inherit = InheritDraft::None;
-                        if *body == BodyChoice::Codec {
-                            draft.codec = Some(SelectedReference::chosen(
-                                CodecName::parse("encoder").assured("valid codec name"),
-                            ));
-                        }
-                        draft.batch.enabled = *batch;
-                        draft.batch.messages = "1".to_string();
-                        draft.batch.size = "1B".to_string();
-                        let actual = draft.build().assured(
-                            "the explicit declaration matrix uses a valid publication, body and \
-                             batch shape",
-                        );
-                        assert_eq!(actual.connector.kind(), kind);
-                        assert_publication(actual.connector.publishing(), publishing.kind, window);
-                        assert_eq!(actual.batch.is_some(), *batch);
-                        match (&actual.body, body) {
-                            (EmitterBody::Codec { codec }, BodyChoice::Codec) => {
-                                assert_eq!(codec.as_str(), "encoder")
+                for lost_in_flight in
+                    lost_in_flight_choices(capabilities.lost_in_flight, publishing.kind)
+                {
+                    for body in body_choices(capabilities.body) {
+                        for batch in batch_choices(capabilities.batch) {
+                            let mut draft = filled(&fixture);
+                            draft.destination.publication = PublicationDraft {
+                                kind: Some(publishing.kind),
+                                window: match *window {
+                                    "sequential" => WindowDraft::Sequential,
+                                    "parallel" => WindowDraft::Parallel("3".to_string()),
+                                    _ => WindowDraft::Unselected,
+                                },
+                                ack_timeout: "5s".to_string(),
+                                retry_backoff: "1ms".to_string(),
+                                retry_max: "1s".to_string(),
+                                give_up_after: "10m".to_string(),
+                                lost_in_flight,
+                            };
+                            for requirement in publishing.requires {
+                                let choice = requirement
+                                    .choices
+                                    .first()
+                                    .assured("a declared requirement offers a choice");
+                                draft.destination.choose_option(requirement.option, choice);
                             }
-                            (EmitterBody::WithoutBody, BodyChoice::WithoutBody)
-                            | (EmitterBody::Values, BodyChoice::Values)
-                            | (EmitterBody::Client, BodyChoice::Client) => {}
-                            _ => panic!("the selected body must retain its form"),
+                            draft.choose_body(*body);
+                            draft.inherit = InheritDraft::None;
+                            if *body == BodyChoice::Codec {
+                                draft.codec = Some(SelectedReference::chosen(
+                                    CodecName::parse("encoder").assured("valid codec name"),
+                                ));
+                            }
+                            draft.batch.enabled = *batch;
+                            draft.batch.messages = "1".to_string();
+                            draft.batch.size = "1B".to_string();
+                            let actual = draft.build().assured(
+                                "the explicit declaration matrix uses a valid publication, body \
+                                 and batch shape",
+                            );
+                            assert_eq!(actual.connector.kind(), kind);
+                            assert_publication(
+                                actual.connector.publishing(),
+                                publishing.kind,
+                                window,
+                                lost_in_flight,
+                            );
+                            assert_eq!(actual.batch.is_some(), *batch);
+                            match (&actual.body, body) {
+                                (EmitterBody::Codec { codec }, BodyChoice::Codec) => {
+                                    assert_eq!(codec.as_str(), "encoder")
+                                }
+                                (EmitterBody::WithoutBody, BodyChoice::WithoutBody)
+                                | (EmitterBody::Values, BodyChoice::Values)
+                                | (EmitterBody::Client, BodyChoice::Client) => {}
+                                _ => panic!("the selected body must retain its form"),
+                            }
+                            assert!(round_trip(actual, true));
                         }
-                        assert!(round_trip(actual, true));
                     }
                 }
             }
         }
     }
+}
+
+/// The clause is offered only where the entity declares that a transfer can break partway in the
+/// selected mode, and a mode that does not take it drops an action chosen earlier.
+#[test]
+fn on_lost_in_flight_is_offered_only_where_declared() {
+    let mut draft = EmitterDraft::default();
+    draft.choose_kind(EmitterEntityKind::Syslog(
+        nervix_models::SyslogEmitterEntity::Collector,
+    ));
+    assert!(!draft.destination.lost_in_flight_offered());
+    draft
+        .destination
+        .select_publishing(EmitterPublishingModeKind::NoAck);
+    assert!(draft.destination.lost_in_flight_offered());
+    draft.destination.publication.lost_in_flight =
+        Some(nervix_models::LostInFlightAction::AssumeDelivered);
+    draft
+        .destination
+        .select_publishing(EmitterPublishingModeKind::NoAck);
+    assert_eq!(
+        draft.destination.publication.lost_in_flight,
+        Some(nervix_models::LostInFlightAction::AssumeDelivered)
+    );
+
+    draft.choose_kind(EmitterEntityKind::Kafka(
+        nervix_models::KafkaEmitterEntity::Topic,
+    ));
+    draft
+        .destination
+        .select_publishing(EmitterPublishingModeKind::NoAck);
+    assert!(!draft.destination.lost_in_flight_offered());
+    draft.destination.publication.lost_in_flight = Some(nervix_models::LostInFlightAction::Resend);
+    draft
+        .destination
+        .select_publishing(EmitterPublishingModeKind::BrokerAck);
+    assert_eq!(draft.destination.publication.lost_in_flight, None);
 }
 
 #[test]

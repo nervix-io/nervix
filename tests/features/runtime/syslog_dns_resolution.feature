@@ -94,7 +94,7 @@ Feature: Syslog name resolution
         INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
@@ -156,7 +156,7 @@ Feature: Syslog name resolution
         INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
@@ -227,7 +227,7 @@ Feature: Syslog name resolution
         INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;

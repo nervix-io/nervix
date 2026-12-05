@@ -250,7 +250,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         ON GENERAL ERROR LOG;
       CREATE SYSLOG COLLECTOR EMITTER syslog_stranded FROM events
         TO syslog_down
-          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
         SET facility = 1 AS U8, severity = 3 AS U8, message = input.id
         FLUSH IMMEDIATE
