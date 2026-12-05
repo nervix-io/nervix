@@ -1,7 +1,6 @@
-//! Owner tests of the sealed container's charge rules: every derived charge holds what the step it
-//! charges allocates, measured on this thread, for every kind of key and column a relay's records
-//! carry. Each step's allocations are counted in full, which is never less than the most the step
-//! holds at once.
+//! Owner tests of the sealed container's charge rules: every derived charge holds the most the step
+//! it charges holds at once, measured on this thread by the test allocator's high-water mark, for
+//! every kind of key and column a relay's records carry.
 
 use arrow_array::{
     ArrayRef, BooleanArray, FixedSizeListArray, Int32Array, Int64Array, ListArray, RecordBatch,
@@ -20,13 +19,17 @@ use ordered_float::OrderedFloat;
 
 use super::{
     super::{
-        SealedRecordIdentities, SealedRecordIdentity, archive_identities, decode_aligned_rkyv_once,
+        RestoredMaterializedSnapshot, SealedRecordIdentities, SealedRecordIdentity,
+        archive_identities, decode_aligned_rkyv_once,
     },
     *,
 };
-use crate::runtime_schema::{
-    RuntimeRecordMetadata, RuntimeRow, RuntimeValue, batch_payload_bytes, test_runtime_row,
-    write_ipc_stream,
+use crate::{
+    runtime_schema::{
+        RuntimeRecordMetadata, RuntimeRow, RuntimeValue, batch_payload_bytes, test_runtime_row,
+        write_ipc_stream,
+    },
+    test_allocator::peak_of,
 };
 
 fn name(text: &str) -> FieldName {
@@ -142,15 +145,10 @@ fn tally_of(keys: &[Option<BranchKey>]) -> IdentityTally {
     tally
 }
 
-fn allocated(stats: alloc_count::AllocStats) -> u64 {
-    u64::try_from(stats.bytes_allocated + stats.bytes_reallocated)
-        .assured("a test step's allocations fit u64")
-}
-
 /// Sealing a group's identities holds at most what its seal charges: the remote identities with
 /// their keys' heap, the serializer's arena and the section, which stays within its bound.
 #[test]
-fn sealing_identities_allocates_at_most_what_their_seal_charges() {
+fn sealing_identities_holds_at_most_what_their_seal_charges() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     for keys in key_groups() {
         let seal = tally_of(&keys)
@@ -159,7 +157,7 @@ fn sealing_identities_allocates_at_most_what_their_seal_charges() {
         let section = executor
             .try_reserve(MemoryClass::Bulk, seal.section)
             .assured("an idle pool admits a test section");
-        let (stats, archived) = alloc_count::alloc_count!({
+        let (peak, archived) = peak_of(|| {
             archive_identities(
                 identities_of(&keys),
                 seal.arena,
@@ -176,19 +174,20 @@ fn sealing_identities_allocates_at_most_what_their_seal_charges() {
         );
         let held = seal.working + seal.section;
         assert!(
-            allocated(stats) <= held,
-            "sealing {} records allocates {} bytes, past the {held} its seal charges",
+            peak <= held,
+            "sealing {} records holds {} bytes at once, past the {held} its seal charges",
             keys.len(),
-            allocated(stats)
+            peak
         );
     }
 }
 
-/// Opening a group's identity section holds at most what its opening charges: decoding it takes
-/// at most its decode scratch, and the keys it converts into keep at most what their exact charge
-/// counts, which stays within the bound a reader admits from the section's length alone.
+/// Opening a group's identity section holds at most what its opening charges: decoding it holds at
+/// most its decode scratch, and the keys it converts into keep at most what their exact charge
+/// counts, which stays within the bound a reader admits from the section's length alone. What one
+/// key's conversion holds beside what it keeps is the key's own test's.
 #[test]
-fn opening_identities_allocates_at_most_what_their_opening_charges() {
+fn opening_identities_holds_at_most_what_their_opening_charges() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     for keys in key_groups() {
         let seal = tally_of(&keys)
@@ -205,41 +204,40 @@ fn opening_identities_allocates_at_most_what_their_opening_charges() {
         .assured("a test group's identities archive");
         let (bytes, _section) = archived.into_parts();
         let length = u64::try_from(bytes.len()).assured("a section's length fits u64");
-        let (stats, decoded) = alloc_count::alloc_count!({
-            decode_aligned_rkyv_once::<SealedRecordIdentities>(&bytes)
-        });
+        let (peak, decoded) =
+            peak_of(|| decode_aligned_rkyv_once::<SealedRecordIdentities>(&bytes));
         let decoded = decoded.assured("a test group's identities decode");
         let scratch = identity_decode_scratch(length).assured("a test section's scratch fits");
         assert!(
-            allocated(stats) <= scratch,
-            "decoding a {length}-byte identity section allocates {} bytes, past its scratch of \
-             {scratch}",
-            allocated(stats)
+            peak <= scratch,
+            "decoding a {length}-byte identity section holds {peak} bytes at once, past its \
+             scratch of {scratch}"
         );
         let kept = identity_kept_bytes(&decoded).assured("a test group's keys are counted");
+        let converted = RestoredMaterializedSnapshot::convert_identities(decoded, kept)
+            .assured("a test group's identities convert");
         let bound = identity_kept_bound(length).assured("a test section's bound fits");
         assert!(
             kept <= bound,
             "the keys of a {length}-byte identity section keep {kept} bytes, past the {bound} its \
              reader admits"
         );
-        let mut converted = Vec::with_capacity(keys.len());
-        for identity in decoded.identities {
-            let key = BranchKey::from_remote_key(identity.branch).assured("a test key converts");
-            converted.push(key);
-        }
         let mut retained = 0_u64;
-        for key in converted.iter().flatten() {
-            retained += key
-                .retained_bytes()
-                .assured("a test key's bytes are counted");
+        let mut restored = Vec::with_capacity(converted.len());
+        for identity in converted {
+            if let Some(key) = &identity.branch {
+                retained += key
+                    .retained_bytes()
+                    .assured("a test key's bytes are counted");
+            }
+            restored.push(identity.branch);
         }
         assert!(
             retained <= kept,
             "the keys of a {length}-byte identity section hold {retained} bytes, past the {kept} \
              they are charged"
         );
-        assert_eq!(converted, keys, "every key converts back to itself");
+        assert_eq!(restored, keys, "every key converts back to itself");
     }
 }
 
@@ -251,8 +249,8 @@ fn a_branch_key_holds_what_its_representation_counts() {
         for key in keys.into_iter().flatten() {
             let remote = BranchKey::to_remote_key(&Some(key.clone()));
             let bound = BranchKey::conversion_bound(&remote).assured("a test key is counted");
-            let (stats, converted) =
-                alloc_count::alloc_count!({ BranchKey::from_remote_key(remote.clone()) });
+            let (peak, converted) =
+                peak_of(|| { BranchKey::from_remote_key(remote.clone()) });
             let converted = converted
                 .assured("a test key converts")
                 .assured("a branched key converts to a key");
@@ -265,9 +263,9 @@ fn a_branch_key_holds_what_its_representation_counts() {
                 bound.kept
             );
             assert!(
-                allocated(stats) <= bound.kept + bound.transient,
-                "converting a key allocates {} bytes, past the {} and {} its conversion takes",
-                allocated(stats),
+                peak <= bound.kept + bound.transient,
+                "converting a key holds {} bytes at once, past the {} and {} its conversion takes",
+                peak,
                 bound.kept,
                 bound.transient
             );
@@ -399,7 +397,7 @@ fn layout_of(rows: &[RuntimeRow]) -> RowsLayout {
 /// exactly sized arrays and Arrow's IPC writer together allocate at most the projection's, the
 /// writer's and the section's charges, and the section stays within its bound.
 #[test]
-fn sealing_columns_allocates_at_most_what_their_seal_charges() {
+fn sealing_columns_holds_at_most_what_their_seal_charges() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     for rows in row_groups() {
         let schema = rows[0].arrow_schema();
@@ -409,7 +407,7 @@ fn sealing_columns_allocates_at_most_what_their_seal_charges() {
         let section = executor
             .try_reserve(MemoryClass::Bulk, charge.encoded)
             .assured("an idle pool admits a test section");
-        let (stats, written) = alloc_count::alloc_count!({
+        let (peak, written) = peak_of(|| {
             let projected = RuntimeRecordBatch::from_rows_in_layout(
                 StdArc::clone(&schema),
                 rows.iter(),
@@ -430,10 +428,10 @@ fn sealing_columns_allocates_at_most_what_their_seal_charges() {
         );
         let held = charge.projection + charge.writer + charge.encoded;
         assert!(
-            allocated(stats) <= held,
-            "sealing {} rows allocates {} bytes, past the {held} their seal charges",
+            peak <= held,
+            "sealing {} rows holds {} bytes at once, past the {held} their seal charges",
             rows.len(),
-            allocated(stats)
+            peak
         );
     }
 }

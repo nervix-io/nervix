@@ -124,7 +124,8 @@ pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
 pub use jaq_unfold::UnfoldPosition;
 pub(crate) use representation_memory::{
-    ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY, RemoteFootprint,
+    ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
+    RemoteFootprint,
     RowsLayout, alignment_padding, grown_text_capacity, inline_conversion_bound,
     json_string_length,
 };

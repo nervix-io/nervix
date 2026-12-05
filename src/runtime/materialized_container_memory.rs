@@ -44,7 +44,8 @@ use super::{
 };
 use crate::{
     runtime_schema::{
-        ARROW_BUFFER_ALIGNMENT, REMOTE_DATETIME_TEXT_CAPACITY, RowsLayout, RuntimeRecordBatch,
+        ARROW_BUFFER_ALIGNMENT, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
+        RowsLayout, RuntimeRecordBatch,
         SectionDecoding, SectionEncoding, alignment_padding,
     },
     std_collection_memory::{grown_vector_peak, hash_set_bytes, shared_allocation_bytes},
@@ -160,7 +161,7 @@ impl IdentityExpansion {
             element,
         )?);
         let parts = BranchKey::decoded_parts()?;
-        // Every branched key has at least one field, so its own part is counted with its first
+        // Every parametrized key has at least one field, so its own part is counted with its first
         // field's archive; an unparametrized identity keeps nothing.
         let key = per_archived_byte(
             usize::try_from(parts.key.checked_add(parts.field)?).ok()?,
@@ -239,6 +240,8 @@ pub(super) struct IdentityTally {
     archived: u64,
     /// The most serializer resolvers archiving one record's key holds at once.
     nested: u64,
+    /// The most one text's writer holds beside the text it grows, while the remote keys are built.
+    growing: u64,
 }
 
 /// What sealing one group's identities takes.
@@ -256,13 +259,16 @@ pub(super) struct IdentitySeal {
 
 impl IdentitySeal {
     /// What sealing an identity section of `section` bytes takes at most, from its length alone,
-    /// by the expansion of its representation: the remote identities it is archived from, and the
-    /// arena block that holds every resolver its archive takes.
+    /// by the expansion of its representation: the remote identities it is archived from with the
+    /// string one datetime's writer frees as it grows, and the arena block that holds every
+    /// resolver its archive takes.
     fn bound(section: u64) -> Result<Self, Report<MaterializedSnapshotError>> {
         let too_large = || Report::new(MaterializedSnapshotError::Admission);
         let expansion = IdentityExpansion::of_representation().ok_or_else(too_large)?;
         let remote = section
             .checked_mul(expansion.archived_from)
+            .ok_or_else(too_large)?
+            .checked_add(REMOTE_DATETIME_WRITER_CAPACITY)
             .ok_or_else(too_large)?;
         let resolvers = section
             .checked_mul(expansion.resolvers)
@@ -302,6 +308,7 @@ impl IdentityTally {
             .checked_add(key.archived)
             .ok_or_else(too_large)?;
         self.nested = self.nested.max(key.resolvers);
+        self.growing = self.growing.max(key.growing);
         Ok(())
     }
 
@@ -324,9 +331,10 @@ impl IdentityTally {
         inline.checked_add(self.archived).ok_or_else(too_large)
     }
 
-    /// What sealing these identities takes: the remote identities with their keys' heap, the arena
-    /// block whose capacity holds the resolvers of every identity beside the most one key's archive
-    /// holds at once, and the section.
+    /// What sealing these identities takes: the remote identities with their keys' heap and the
+    /// string one text's writer frees as it grows, the arena block whose capacity holds the
+    /// resolvers of every identity beside the most one key's archive holds at once, and the
+    /// section.
     pub(super) fn seal(&self) -> Result<IdentitySeal, Report<MaterializedSnapshotError>> {
         let too_large = || Report::new(MaterializedSnapshotError::Admission);
         let records = usize::try_from(self.records).map_err(|_| too_large())?;
@@ -334,7 +342,11 @@ impl IdentityTally {
             .checked_mul(size_of::<SealedRecordIdentity>())
             .ok_or_else(too_large)?;
         let remote: u64 = remote.arch_into();
-        let remote = remote.checked_add(self.heap).ok_or_else(too_large)?;
+        let remote = remote
+            .checked_add(self.heap)
+            .ok_or_else(too_large)?
+            .checked_add(self.growing)
+            .ok_or_else(too_large)?;
         let resolvers = records
             .checked_mul(size_of::<rkyv::Resolver<SealedRecordIdentity>>())
             .ok_or_else(too_large)?

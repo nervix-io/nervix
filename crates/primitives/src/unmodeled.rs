@@ -105,3 +105,8 @@ pub use tokio::select;
 /// storage a scope sets while it is polled.
 #[cfg(feature = "native")]
 pub use tokio::task_local;
+/// The standard library's thread-local storage, for code no model runs that every thread reaches,
+/// such as a process allocator's bookkeeping: a modeled thread-local would enter the model from
+/// outside it. Each operating-system thread has its own value, whatever the mode.
+#[cfg(feature = "native")]
+pub use std::thread_local;

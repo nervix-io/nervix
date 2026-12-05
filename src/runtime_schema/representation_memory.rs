@@ -33,19 +33,23 @@ use serde_json::Value as JsonValue;
 use super::{RuntimeRecordBatch, RuntimeRow, RuntimeSchemaError, RuntimeValue, arrow_body};
 use crate::std_collection_memory::{grown_vector_peak, hash_set_bytes, hash_table_peak};
 
-/// What a datetime's remote text holds at most, and so what its archive writes beyond the
-/// archived value. The remote form renders the datetime with chrono's RFC 3339 writer, which writes
-/// into a string of 32 bytes; the longest datetime chrono represents, six-digit year, nanoseconds
-/// and offset included, stays within one doubling of it.
+/// The string chrono's RFC 3339 writer renders a datetime's remote text into before it writes a
+/// byte.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "chrono renders RFC 3339 text into a 32-byte string that one doubling holds for \
-                  every datetime it represents"
+        reason = "chrono's RFC 3339 writer renders into a string it creates with a capacity of 32 \
+                  bytes"
     )
 )]
-pub(crate) const REMOTE_DATETIME_TEXT_CAPACITY: u64 = 64;
+pub(crate) const REMOTE_DATETIME_WRITER_CAPACITY: u64 = 32;
+
+/// What a datetime's remote text holds at most, and so what its archive writes beyond the
+/// archived value: the longest datetime chrono represents, six-digit year, nanoseconds and offset
+/// included, stays within one doubling of the string its writer starts from, which it frees as it
+/// grows ([`REMOTE_DATETIME_WRITER_CAPACITY`]).
+pub(crate) const REMOTE_DATETIME_TEXT_CAPACITY: u64 = REMOTE_DATETIME_WRITER_CAPACITY * 2;
 
 /// What one value's remote form takes and what archiving it writes, by the representation of the
 /// remote forms ([`RemoteRuntimeValue`] and [`RemoteRuntimeElementValue`], which carry the same
@@ -60,6 +64,9 @@ pub(crate) struct RemoteFootprint {
     /// The serializer resolvers that writing it holds at once: those of the elements of one list,
     /// beside those of the one element written at that moment.
     pub(crate) resolvers: u64,
+    /// The most any one of its texts' writers holds beside the text it grows into, for the moment
+    /// it moves: the string it started from. Each text is written apart, so one at most.
+    pub(crate) growing: u64,
 }
 
 impl RemoteFootprint {
@@ -80,12 +87,14 @@ impl RemoteFootprint {
             heap: u64::try_from(heap).ok()?,
             archived: u64::try_from(archived).ok()?,
             resolvers: u64::try_from(resolvers).ok()?,
+            growing: 0,
         };
         let mut nested = 0_u64;
         for element in elements {
             let element = element.remote_footprint()?;
             footprint.heap = footprint.heap.checked_add(element.heap)?;
             footprint.archived = footprint.archived.checked_add(element.archived)?;
+            footprint.growing = footprint.growing.max(element.growing);
             nested = nested.max(element.resolvers);
         }
         footprint.resolvers = footprint.resolvers.checked_add(nested)?;
@@ -850,12 +859,14 @@ impl RuntimeValue {
                     heap: length,
                     archived: length,
                     resolvers: 0,
+                    growing: 0,
                 })
             }
             Self::Datetime(_) => Some(RemoteFootprint {
                 heap: REMOTE_DATETIME_TEXT_CAPACITY,
                 archived: REMOTE_DATETIME_TEXT_CAPACITY,
                 resolvers: 0,
+                growing: REMOTE_DATETIME_WRITER_CAPACITY,
             }),
             Self::Array(elements) | Self::Vec(elements) => RemoteFootprint::of_elements(elements),
             Self::U8(_)

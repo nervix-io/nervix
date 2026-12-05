@@ -1273,9 +1273,13 @@ mod framing_tests {
             error.downcast_ref::<nervix_execution::AdmissionError>(),
             Some(&nervix_execution::AdmissionError::BudgetExhausted {
                 class: "bulk",
-                requested: input_bytes
-                    .checked_mul(2)
-                    .assured("the three-row input is far below the section limit"),
+                requested: RuntimeRecordBatch::snapshot_section_decoding(
+                    &section.schema,
+                    input_bytes,
+                )
+                .assured("a three-row section's decoding is counted")
+                .total()
+                .assured("a three-row section's decoding fits u64"),
             })
         );
         assert_eq!(
@@ -1553,11 +1557,11 @@ mod decoding_charge_tests {
         batches
     }
 
-    /// Decoding a snapshot section allocates at most what its decoding charge names: what the
-    /// decoded batch keeps beside what the decoding borrows. The decoding runs on a bulk worker,
-    /// whose thread counts its allocations.
+    /// Decoding a snapshot section holds at most what its decoding charge names: what the decoded
+    /// batch keeps beside what the decoding borrows. The decoding runs on a bulk worker, whose
+    /// thread measures the most it holds at once.
     #[nervix_primitives::test]
-    async fn decoding_a_section_allocates_at_most_its_charge() {
+    async fn decoding_a_section_holds_at_most_its_charge() {
         let executor = Executor::default();
         for batch in batches() {
             let mut buffer = BudgetedBuffer::new(executor.charge_nothing(MemoryClass::Bulk));
@@ -1573,12 +1577,12 @@ mod decoding_charge_tests {
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
             };
-            let (stats, decoded) = executor
+            let (held, decoded) = executor
                 .run_cpu(
                     CpuClass::Bulk,
                     executor.charge_nothing(MemoryClass::Bulk),
                     move |_charge, cancellation| {
-                        alloc_count::alloc_count!({
+                        crate::test_allocator::peak_of(|| {
                             decode_sections(&body, &contract, u64::MAX, cancellation)
                         })
                     },
@@ -1587,14 +1591,12 @@ mod decoding_charge_tests {
                 .assured("an idle executor runs the decoding");
             let decoded = decoded.assured("a test section decodes");
             assert_eq!(decoded.batch, batch, "the section decodes to its batch");
-            let allocated = u64::try_from(stats.bytes_allocated + stats.bytes_reallocated)
-                .assured("a test decoding's allocations fit u64");
             let charge = decoding
                 .total()
                 .assured("a test decoding's charge fits u64");
             assert!(
-                allocated <= charge,
-                "decoding {} rows from {encoded} bytes allocates {allocated} bytes, past its \
+                held <= charge,
+                "decoding {} rows from {encoded} bytes holds {held} bytes at once, past its \
                  charge of {charge}",
                 batch.num_rows()
             );

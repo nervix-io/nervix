@@ -921,6 +921,45 @@ impl WindowOpening {
     }
 }
 
+/// The state-read share the restore of the stored window `payload` admits as one charge before it
+/// opens either section: what both sections' openings declare their rows keep, a bound the opened
+/// rows give back the rest of.
+#[cfg(test)]
+pub(in crate::runtime) fn window_restore_share(
+    payload: &[u8],
+    executor: &Executor,
+    schemas: &WindowSnapshotSchemas<'_>,
+) -> u64 {
+    use meticulous::ResultExt as _;
+
+    let layout = layout::WindowCheckpointLayout::parse(
+        payload,
+        executor,
+        WindowSnapshotLifetime::Recorded,
+        None,
+    )
+    .assured("a stored test window's layout parses")
+    .assured("a stored test window has a lifetime");
+    let opening = WindowOpening::of_sections(
+        executor,
+        schemas,
+        &payload[layout.input.clone()],
+        &payload[layout.arguments.clone()],
+    )
+    .assured("a stored test window declares its opening");
+    let input = opening
+        .input
+        .kept()
+        .assured("a test window's input rows fit u64");
+    let arguments = opening
+        .arguments
+        .kept()
+        .assured("a test window's argument rows fit u64");
+    input
+        .checked_add(arguments)
+        .assured("a test window's rows fit u64")
+}
+
 /// Retains decoded input and argument admission while an observer holds their Arrow views.
 pub(in crate::runtime) struct AdmittedWindowSnapshot {
     pub(in crate::runtime) snapshot: WindowProcessorStateSnapshot,

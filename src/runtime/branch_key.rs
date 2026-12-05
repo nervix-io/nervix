@@ -446,6 +446,7 @@ impl BranchKey {
             heap: u64::try_from(heap).ok()?,
             archived: u64::try_from(archived).ok()?,
             resolvers: u64::try_from(resolvers).ok()?,
+            growing: 0,
         };
         let mut nested = 0_u64;
         for (name, value) in &key.inner().fields {
@@ -458,6 +459,7 @@ impl BranchKey {
                 .archived
                 .checked_add(name)?
                 .checked_add(value.archived)?;
+            footprint.growing = footprint.growing.max(value.growing);
             nested = nested.max(value.resolvers);
         }
         footprint.resolvers = footprint.resolvers.checked_add(nested)?;

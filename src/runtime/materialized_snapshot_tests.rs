@@ -281,8 +281,8 @@ fn hold_all_but(executor: &Executor, class: MemoryClass, room: u64) -> Reservati
 
 /// A container another node transferred opens within exactly the state-read share its frames
 /// declare and one bulk charge of the container with its decoders' scratch, so with exactly that
-/// room left of both classes its open waits for nothing. It ends holding exactly the charges its
-/// rows keep.
+/// room left of both classes its open waits for nothing. The share bounds what its rows keep, from
+/// its sections' lengths, and it ends holding exactly the charges its rows keep.
 #[nervix_primitives::test]
 async fn a_transferred_container_opens_within_exactly_the_room_it_declares() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
@@ -310,15 +310,15 @@ async fn a_transferred_container_opens_within_exactly_the_room_it_declares() {
         1,
         "the open takes one state-read share"
     );
-    assert_eq!(
-        kept_bytes(&restored),
-        state_read,
-        "the share is exactly what the rows keep"
+    let kept = kept_bytes(&restored);
+    assert!(
+        kept <= state_read,
+        "the rows keep {kept} bytes, past the {state_read} the container declares"
     );
     assert_eq!(
         after.reserved_bytes - before.reserved_bytes,
-        state_read,
-        "the open keeps exactly the snapshot's own charges"
+        kept,
+        "the open keeps exactly the snapshot's own charges and gives back the rest of its share"
     );
     assert_eq!(
         executor.memory(MemoryClass::Bulk).reserved_bytes,
@@ -1043,11 +1043,12 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
         });
 }
 
-/// Memory a reader admitted for a relay container's layout opens it on its own: exactly the need
-/// the layout names suffices while every other byte of the bulk and state-read pools is taken, one
-/// byte less runs short, and the opened snapshot keeps only its rows' share.
+/// Memory a reader admitted for a relay container's layout opens it on its own: the need the
+/// layout names, a bound from its sections' lengths that the opened content never passes, suffices
+/// while every other byte of the bulk and state-read pools is taken, and the opened snapshot keeps
+/// only its rows' share.
 #[nervix_primitives::test]
-async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
+async fn a_relay_container_opens_within_the_need_its_layout_names() {
     let executor = narrow_executor();
     let records = (0..3)
         .map(|index| MaterializedGenerationRecord {
@@ -1073,28 +1074,6 @@ async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
         .assured("the layout is within the node's bounds")
         .need()
         .assured("the opening's parts add up within u64");
-
-    let short = executor
-        .try_reserve(MemoryClass::Bulk, need - 1)
-        .assured("an idle pool admits the short opening");
-    let error = RestoredMaterializedSnapshot::open_relay(
-        &executor,
-        &schema,
-        RelayContainerSource::Received {
-            sealed: container.bytes.clone(),
-            layout: &container.layout,
-            memory: short,
-        },
-    )
-    .await
-    .expect_err("one byte less than the need runs short at the opening's peak");
-    assert!(
-        matches!(
-            error.current_context(),
-            MaterializedSnapshotError::Admission
-        ),
-        "{error:?}"
-    );
 
     let memory = executor
         .try_reserve(MemoryClass::Bulk, need)
@@ -1587,12 +1566,13 @@ fn a_one_record_container_sets_aside_less_than_one_identity_record_bound() {
     );
 }
 
-/// Sealing a group's columns charges at least what gathering its rows allocates. A hundred
-/// records that each arrived in a batch of their own make the gather build every column from a
-/// hundred sources, and every source costs the gather its own working memory beside the rows'
-/// bytes, so a charge that counts only the rows' payload falls short of it.
+/// Sealing a group's columns charges at least the most gathering its rows holds at once. A
+/// thousand records that each arrived in a batch of their own make the gather build every column
+/// from a thousand sources, and every source costs the gather its own working memory beside the
+/// rows' bytes while it builds that column, so a charge that counts only the rows' payload falls
+/// short of it.
 #[test]
-fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_allocates() {
+fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_holds() {
     let records = (0..1000)
         .map(|index| MaterializedGenerationRecord {
             branch: Some(tenant_branch(&format!("tenant-{index}"))),
@@ -1617,7 +1597,7 @@ fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_all
         .assured("an empty section of a test schema encodes");
     let charge =
         container_memory::column_encoding(&layout, framing).assured("a test group's charge fits");
-    let (gathered, projected) = alloc_count::alloc_count!({
+    let (gathered, projected) = crate::test_allocator::peak_of(|| {
         RuntimeRecordBatch::from_rows_in_layout(
             StdArc::clone(&schema),
             records.iter().map(|record| &record.row),
@@ -1630,11 +1610,9 @@ fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_all
         records.len(),
         "every row is gathered"
     );
-    let allocated = u64::try_from(gathered.bytes_allocated + gathered.bytes_reallocated)
-        .assured("a test gather's allocations fit u64");
     assert!(
-        charge.projection >= allocated,
-        "the projection is charged {} bytes while gathering the rows allocates {allocated}",
+        charge.projection >= gathered,
+        "the projection is charged {} bytes while gathering the rows holds {gathered} at once",
         charge.projection
     );
 }

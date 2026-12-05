@@ -38,20 +38,23 @@ compile_error!(
 );
 
 /// The process allocator for the whole crate: jemalloc, wrapped in tests by `alloc_count`'s counter
-/// so the allocation-counting tests of every module measure the same allocator.
+/// and the test allocator's high-water mark, so the allocation-counting tests of every module
+/// measure the same allocator.
 #[cfg(not(test))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// The test build's counting wrapper around the same allocator.
+/// The test build's counting wrappers around the same allocator.
 #[cfg(test)]
 #[global_allocator]
-static GLOBAL: alloc_count::AllocCounter<tikv_jemallocator::Jemalloc> =
-    alloc_count::AllocCounter(tikv_jemallocator::Jemalloc);
+static GLOBAL: test_allocator::PeakCounter<alloc_count::AllocCounter<tikv_jemallocator::Jemalloc>> =
+    test_allocator::PeakCounter(alloc_count::AllocCounter(tikv_jemallocator::Jemalloc));
 
 pub mod application;
 #[cfg(test)]
 mod archive_allocation_tests;
+#[cfg(test)]
+mod test_allocator;
 pub mod capacity;
 #[cfg(test)]
 mod captured_logs;
