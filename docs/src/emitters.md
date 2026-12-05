@@ -2667,6 +2667,10 @@ answer, and a subscription receives what a `NATS STREAM` emitter publishes to it
 either [NATS ingestor](ingestors.md#nats) reads what either emitter publishes to a subject it
 reads.
 
+Both emitters use `ordered_repeats` with exact names. If `write_header` writes `Trace=one`,
+`Route=blue`, then `Trace=two`, those three headers travel in that order. A name such as `trace`
+is distinct from `Trace`. The stream emitter also writes its JetStream headers as described below.
+
 <!-- connector-matrix:emit-nats-subject:start -->
 ```plexus,ignore
 CREATE NATS SUBJECT EMITTER <name>
@@ -2715,11 +2719,11 @@ subject, the written headers and the payload. Optional `REPLY TO <expression>` e
 `STRING` once for each outgoing record and sets its reply subject. It follows the publication
 subject rule. A literal is validated when the emitter is created or altered; an invalid computed
 name is rejected per record before any bytes are published.
-A retry retains that evaluated reply subject. Header writes retain their order, including
-interleaved repeated names, with exact name matching. `BATCH` is optional.
-The NATS protocol sets no message size of its own:
-each server announces its `max_payload`, and the client refuses a batch message above it before
-writing it, as [Broker and message emitters](#broker-and-message-emitters) describes.
+A retry retains that evaluated reply subject. `BATCH` is optional. Each NATS server announces its
+own `max_payload` limit. The client rejects a message above that limit before writing it, with
+error class `destination_limit`. The other messages can still be written. The rejection carries
+no `error.external_code` because the client rejects it before the server answers. See
+[Broker and message emitters](#broker-and-message-emitters) for how the limit applies to batches.
 
 `NO ACK` publishes through Core NATS. A write delivers its records only after the client's queued
 bytes have drained and their connection has flushed. The flush is local: the server answers
@@ -2792,23 +2796,25 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-emit).
 <!-- connector-matrix:emit-nats-stream:end -->
 
-`STREAM` names a stream an operator provisioned; Nervix never creates one. The emitter looks the
-stream up after it connects, within `ACK TIMEOUT`. While the stream does not exist the emitter is
-misconfigured and its records wait: `DESCRIBE EMITTER` shows `misconfigured: NATS stream '<stream>'
-does not exist` with the reconnect backoff, and the host looks the stream up again at the
-`RETRY POLICY`'s `MAX` until it is provisioned. A lookup the server refuses its user shows
-`misconfigured: access to NATS stream '<stream>' was refused` with the server's notice, and a
-refused login `misconfigured: NATS answered: Authorization Violation`. Once open, its client connects again after it loses its server as a
-`NATS SUBJECT` emitter's client does, and a stopping emitter has nothing to finish, since every
-publish ends with each record answered or retained for the retry. `SUBJECT` names one literal
-publication subject, under the rule of a
-`NATS SUBJECT` emitter's subject. Every message carries the expected-stream header,
-`Nats-Expected-Stream` with the stream's name, so JetStream stores it only in that stream. The
-stream and the subject are the same for every message, so a subject the named stream does not
-capture holds every message alike, whether no stream captures it or another one does (JetStream
-error code 10060), and so does a publish the server refuses its user: the emitter is misconfigured,
-`DESCRIBE EMITTER` shows the server's answer, the records wait and the emitter looks its stream up
-again at the `RETRY POLICY`'s `MAX`, and it delivers them once an operator repairs the setup.
+`STREAM` names a stream an operator provisioned. The emitter connects and looks it up within
+`ACK TIMEOUT` before publishing. If JetStream says the stream is missing (code `10059`),
+`DESCRIBE EMITTER` shows `misconfigured: NATS stream '<stream>' does not exist` with its reconnect
+backoff. A denied lookup shows `misconfigured: access to NATS stream '<stream>' was refused` with
+the server's notice. A refused login shows `misconfigured: NATS answered: Authorization
+Violation`. The records wait while the host retries these setup failures at its `RETRY POLICY`'s
+`MAX`. When the server gives no answer to the lookup, the emitter stays unready and retries on
+its normal transient schedule. Nervix only reads the stream configuration during this check.
+
+Once open, its client reconnects after it loses its server as a `NATS SUBJECT` emitter's client
+does. A stopping emitter has nothing to finish because each publish ends with each record
+answered or retained for retry. `SUBJECT` names one literal publication subject, under the rule of
+a `NATS SUBJECT` emitter's subject. JetStream checks that subject when it receives each message.
+The message carries `Nats-Expected-Stream` with the stream's name so JetStream stores it only in
+that stream. All messages share the same stream and subject. If no stream captures the subject,
+or a different stream captures it (JetStream code `10060`), the emitter is misconfigured and
+holds every message. A publish denied by the server also makes the emitter misconfigured.
+`DESCRIBE EMITTER` shows the server's answer. The emitter looks up its stream again at the
+`RETRY POLICY`'s `MAX` and delivers the waiting records once an operator repairs the setup.
 `GIVE UP AFTER` still ends the records it holds, with JetStream's code as `error.external_code`
 where the answer carried one. A message larger than the stream's maximum message size (JetStream
 error code 10054) or the server's `max_payload` is rejected alone through the error arms, with class
@@ -3023,7 +3029,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | DELAY 5s<br>DEDUPLICATION ID id |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | queue service error code: the error code the queue service names a refused entry or a failed request with; for example `InvalidMessageContents` |
-| External outcomes | `InvalidParameterValue with text containing deduplication`: transient<br>`InvalidMessageContents`: record rejection<br>`MessageTooLong`: record rejection<br>`InvalidParameterValue with text containing message body`: record rejection<br>`InvalidParameterValue with text containing message attribute`: record rejection<br>`InvalidParameterValue with text containing messagegroupid`: record rejection<br>`InvalidParameterValue with text containing message group id`: record rejection<br>`AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient |
+| External outcomes | `InvalidParameterValue with text containing deduplication`: transient<br>`InvalidMessageContents`: record rejection<br>`MessageTooLong`: record rejection<br>`InvalidParameterValue with text containing message body`: record rejection<br>`InvalidParameterValue with text containing message attribute`: record rejection<br>`InvalidParameterValue with text containing messagegroupid`: record rejection<br>`InvalidParameterValue with text containing message group id`: record rejection<br>`AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`KMS.AccessDeniedException`: misconfigured<br>`KmsAccessDenied`: misconfigured<br>`KMS.DisabledException`: misconfigured<br>`KmsDisabled`: misconfigured<br>`KMS.InvalidKeyUsageException`: misconfigured<br>`KmsInvalidKeyUsage`: misconfigured<br>`KMS.NotFoundException`: misconfigured<br>`KmsNotFound`: misconfigured<br>`KMS.OptInRequired`: misconfigured<br>`KmsOptInRequired`: misconfigured<br>`InvalidSecurity`: misconfigured<br>`InvalidClientTokenId`: misconfigured<br>`SignatureDoesNotMatch`: misconfigured<br>`UnrecognizedClientException`: misconfigured<br>`MissingAuthenticationToken`: misconfigured<br>`IncompleteSignature`: misconfigured<br>`ExpiredToken`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`KmsThrottled`: transient<br>`KMS.InvalidStateException`: transient<br>`KmsInvalidState`: transient<br>`RequestExpired`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup at start and a send: `timeout_ms`; unbounded when omitted |
 | Driver limits | A batch request holds at most 10 entries and 1 MiB; a record above 1 MiB is rejected. |
@@ -3067,13 +3073,18 @@ rejection. The error operation is `publish` and `error.external_code` carries th
 `MessageTooLong` gives `error.code = 'destination_limit'`. The other record rejections in the table
 give `error.code = 'refused'`.
 
-A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient. A
-refusal of a whole `SendMessageBatch` ends the write. A code the table lists as a record rejection
-is transient in that case because the response identifies no individual record. A batch reply
-also ends the write if it omits a result or returns an entry ID that is unknown or repeated. When
-a missing queue or denied access is classified as a misconfiguration, it appears on the
-`misconfigured:` line of `DESCRIBE EMITTER`. A misconfiguration makes the emitter use the retry
-policy's maximum delay, including when it occurs in just one unresolved batch entry.
+A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient.
+Throttling and `KMS.InvalidStateException` are also transient. The latter can report a temporary
+key state such as a replica key that AWS is still creating. A refusal of a whole
+`SendMessageBatch` ends the write. A code the table lists as a record rejection is transient in
+that case because the response identifies no individual record. A batch reply also ends the
+write if it omits a result or returns an entry ID that is unknown or repeated.
+
+A missing queue, denied access to a queue or its encryption key, and refusals of a key's
+configuration or the client's credentials appear on the `misconfigured:` line of
+`DESCRIBE EMITTER`. For example, `KMS.AccessDeniedException` means the configured AWS identity
+lacks permission to use the queue's encryption key. A misconfiguration makes the emitter use
+the retry policy's maximum delay, including when it occurs in just one unresolved batch entry.
 
 The retry sends records still awaiting an outcome, including ones the write had yet to send. If
 SQS accepts the first of three messages, refuses the second with `InvalidMessageContents` and

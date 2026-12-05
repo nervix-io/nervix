@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Binding the planned filters, route constructions and branch constructions of
+//! - **Owns.** Binding the planned filters, route constructions and parametrizations of
 //!   ingestors and reingestors to this node's relay schemas, lookups, materialized state and UDFs,
 //!   and preparing the parametrized entrypoints their routes feed, before a task runs them, and how a
 //!   bound route gives its records their branch key.
@@ -32,8 +32,8 @@ pub(crate) enum EntrypointProgram {
     SourceWhere { relay: RelayName },
     #[strum(to_string = "route to '{relay}'")]
     Route { relay: RelayName },
-    #[strum(to_string = "branch construction of the route to '{relay}'")]
-    Branch { relay: RelayName },
+    #[strum(to_string = "parametrization of the route to '{relay}'")]
+    Parametrization { relay: RelayName },
 }
 
 /// Why an ingestor or reingestor could not be bound to this node's runtime.
@@ -100,13 +100,13 @@ pub(super) enum BoundRouteParametrization {
     /// The records leave unparametrized.
     Unparametrized,
     /// The records receive the branch key this program constructs.
-    Constructed(CompiledBranchProgram),
+    Constructed(CompiledParametrizationProgram),
     Inherited(Box<BoundInheritedParametrization>),
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct BoundInheritedParametrization {
-    pub(super) program: CompiledBranchProgram,
+    pub(super) program: CompiledParametrizationProgram,
     pub(super) projection: crate::registry::InheritedBranchProjection,
 }
 
@@ -114,7 +114,7 @@ impl BoundRouteParametrization {
     pub(super) fn construction(
         &self,
     ) -> Option<(
-        &CompiledBranchProgram,
+        &CompiledParametrizationProgram,
         Option<crate::registry::InheritedBranchProjection>,
     )> {
         match self {
@@ -201,7 +201,7 @@ impl ExecutionBuildDeps<'_> {
         Ok(schema.clone())
     }
 
-    /// Compiles the branch construction of one route whose records leave for `relay`.
+    /// Compiles the parametrization of one route whose records leave for `relay`.
     fn bind_route_parametrization(
         &self,
         target: EntrypointTarget<'_>,
@@ -232,7 +232,7 @@ impl ExecutionBuildDeps<'_> {
                 relay,
             }));
         };
-        let program = bind_output_branch_program(
+        let program = bind_parametrization_program(
             target.node,
             lowered.program(),
             input,
@@ -241,7 +241,7 @@ impl ExecutionBuildDeps<'_> {
             context,
         )
         .map_err(|error| {
-            error.change_context(target.compile_failure(EntrypointProgram::Branch {
+            error.change_context(target.compile_failure(EntrypointProgram::Parametrization {
                 relay: relay.clone(),
             }))
         })?;
@@ -651,7 +651,7 @@ impl RelayRuntimeHandles<'_> {
     }
 }
 
-/// The schemas one route's branch construction reads and the relay whose branch it writes.
+/// The schemas one route's parametrization reads and the relay whose branch it writes.
 struct RouteBranchSchemas {
     relay: RelayName,
     input: RuntimeVmSchema,

@@ -1096,6 +1096,11 @@ Creation and alteration reject a matching name and identify the parametrization 
 The destination's `SET` expressions run for each row the route accepts, including when the input
 and destination share a key schema or their keys have equal values.
 
+If a row's key expression fails, the route's [error arms](#message-errors) receive an `EVALUATION`
+error with operation `parametrization`. An error relay uses the input relay's parametrizer. The arm
+can read the original row and the finalized route output. Other rows continue, and each row's
+acknowledgement follows the outcome of its own deliveries.
+
 A message passes its input's `FROM ... WHERE` and then the reingestor's `FILTER WHERE` before any
 route constructs it. State lookup uses the incoming branch. The reingestor resolves the outgoing
 branch before buffering the route, so each concrete outgoing branch has an independent flush
