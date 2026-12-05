@@ -1526,7 +1526,7 @@ Feature: Window processor runtime behavior
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA metric ( tenant STRING, latency I64 );
-      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, collected VEC<I64> );
+      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, first_latency I64, last_latency I64, total I64 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
@@ -1545,7 +1545,8 @@ Feature: Window processor runtime behavior
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency),
-          collected = COLLECT_VEC(input.latency);
+          first_latency = FIRST(input.latency), last_latency = LAST(input.latency),
+          total = SUM(input.latency);
       CREATE SUBSCRIPTION input_subscription TO metrics;
       START;
       """
@@ -1591,8 +1592,8 @@ Feature: Window processor runtime behavior
     # A row sent again after START would fill its window early and appear in it twice.
     Then within "60s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"acme"} | "sample_count":3 | "collected":[10,20,30]
-      key={"tenant":"globex"} | "sample_count":3 | "collected":[100,200,300]
+      key={"tenant":"acme"} | "sample_count":3 | "first_latency":10 | "last_latency":30 | "total":60
+      key={"tenant":"globex"} | "sample_count":3 | "first_latency":100 | "last_latency":300 | "total":600
       """
 
     Examples:
@@ -1616,7 +1617,7 @@ Feature: Window processor runtime behavior
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA metric ( tenant STRING, latency I64 );
-      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, collected VEC<I64> );
+      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, first_latency I64, last_latency I64, total I64 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
@@ -1635,7 +1636,8 @@ Feature: Window processor runtime behavior
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency),
-          collected = COLLECT_VEC(input.latency);
+          first_latency = FIRST(input.latency), last_latency = LAST(input.latency),
+          total = SUM(input.latency);
       CREATE SUBSCRIPTION input_subscription TO metrics;
       START;
       SHOW CLUSTER STATUS;
@@ -1673,6 +1675,6 @@ Feature: Window processor runtime behavior
     # A row sent again after the move would fill its window early and appear in it twice.
     Then within "60s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"acme"} | "sample_count":3 | "collected":[10,20,30]
-      key={"tenant":"globex"} | "sample_count":3 | "collected":[100,200,300]
+      key={"tenant":"acme"} | "sample_count":3 | "first_latency":10 | "last_latency":30 | "total":60
+      key={"tenant":"globex"} | "sample_count":3 | "first_latency":100 | "last_latency":300 | "total":600
       """
