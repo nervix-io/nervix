@@ -1073,6 +1073,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
 | `--runtime-checkpoint-announcement-retry` | 100ms | Delay before a checkpoint owner repeats an offer to lagging replicas |
 | `--runtime-replica-confirmation-recheck` | 100ms | Delay before a WASM checkpoint or reset checks its replica assignment again |
+| `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--runtime-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--runtime-catch-up-pages` | 64 | Catalog pages visited in one catch-up round |
 | `--runtime-retained-removals` | 1024 | Catalog removals retained for incremental replication |
@@ -1108,10 +1109,14 @@ State Read admission, preserving isolation between those owners. Provision both 
 reservation and its streaming working set in the relevant pools. Streaming snapshot and transfer
 chunks use the executor's `bulk_chunk_bytes`.
 Catalog pages derive their entry and variable-key byte allowance from the replication frame limit;
-they preserve ordered cursor progress without materializing the entire catalog. Task teardown
-receives one fifteenth of the domain drain budget, two seconds at the default. Internal drain,
-freeze and replication rechecks derive from their owning deadline or replication cadence, with a
-one-nanosecond floor. Every ONNX session, a branch's and a binding inspection's alike, uses one
+they preserve ordered cursor progress without materializing the entire catalog. No task has a stop
+limit of its own: a graceful stop waits for each task it ends until the task has finished the work
+in its hands, and an enforced stop ends it at once, so only the whole operation has a time limit
+([Shutdown And Recovery](./shutdown.md#terminal-teardown)). `--runtime-stop-report-after` decides
+only when a stop still waiting for a task reports it at `warn`, once. A task whose ownership is
+frozen for a handoff waits for the freeze's own change notification rather than polling it.
+Internal drain and replication rechecks derive from their owning deadline or replication cadence,
+with a one-nanosecond floor. Every ONNX session, a branch's and a binding inspection's alike, uses one
 intra-operation and one inter-operation thread because the executor already owns the parallel
 admission of model runs, and ONNX Runtime's full graph optimization level, the library's own
 default, declared so that an upgrade cannot change it. Whether a session keeps a memory arena and

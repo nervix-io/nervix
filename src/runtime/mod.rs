@@ -527,7 +527,7 @@ use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeR
 use entity_gate::{
     ActiveDomainAlter, BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation,
     EntityGateTasks, NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
-    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopWait,
+    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
 use entrypoint_routes::{
@@ -1076,7 +1076,6 @@ pub mod subscription_predicate_capability_compile_tests {
 /// What the data plane exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
-pub use entity_gate::branch_task_stop_timeout;
 pub(crate) use entity_gate::{
     EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
     EntityGateOperationError, OwnershipHold,

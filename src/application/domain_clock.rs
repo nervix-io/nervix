@@ -619,7 +619,13 @@ pub(in crate::application) async fn run_domain_clock_authority_reconciliation(
         }
         // A refused proposal changes nothing this loop observes, so a reassignment that did not
         // commit is proposed again after the retry interval rather than at the next change.
-        let retry = sleep(service.inner.raft_timings.heartbeat_interval() * 4 / 5);
+        let retry_after = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the authority reconciliation retries after four fifths of a heartbeat until its \
+             repair task declares that cadence https://app.clickup.com/t/86bd7cnba",
+            service.inner.raft_timings.heartbeat_interval() * 4 / 5
+        );
+        let retry = sleep(retry_after);
         tokio::pin!(retry);
         nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
