@@ -16662,9 +16662,7 @@ async fn when_ingestor_dispatch_pause_is_released(world: &mut ScenarioWorld, ing
 #[when(expr = "the decoding of ingestor {string} holds before value {int}")]
 async fn given_payload_decoding_hold(world: &mut ScenarioWorld, ingestor: String, value: usize) {
     let ingestor = world.ingestor_dispatch_ref(&ingestor);
-    world
-        .fault_injection
-        .hold_payload_decoding(ingestor, value);
+    world.fault_injection.hold_payload_decoding(ingestor, value);
 }
 
 #[then(expr = "ingestor {string} reaches the decoding hold")]

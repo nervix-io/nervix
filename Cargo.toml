@@ -928,6 +928,15 @@ fjall = { git = "https://github.com/glebpom/fjall.git", rev = "f2fad4eeb774943c0
 # failure. Pin the 1.2.4 fix that sends vectored TCP writes with MSG_NOSIGNAL on Linux and Android
 # until a release carries one.
 mio = { git = "https://github.com/glebpom/mio.git", rev = "2d7c39e458c66c958c95a0f261c5ee4f452f3cbc" }
+# jaq-json 2.0.3's slice reader never says where a value it read ends, so a reader that goes on from
+# that value, such as a payload decoded in pieces, had to find it again with jaq's slower byte
+# reader. Pin the v3.1.2 fork whose `read::Values` reports how far it read until a release carries
+# it; jaq-core, jaq-std and jaq-fmts come from the same commit, so every jaq crate shares one
+# jaq-core.
+jaq-core = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-fmts = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-json = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-std = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
 
 [profile.release]
 panic = "unwind"

@@ -392,3 +392,112 @@ impl EmitterFlushBenchmark {
         }
     }
 }
+
+/// One payload of JSON Lines decoded through a JAQ JSON codec's `ON INGESTION` program into ingest
+/// groups, as an ingestor's batch decoding reads it: piece by piece behind the data-path semaphore,
+/// every group's rows dropped once it fills, as a flush takes them.
+pub struct JaqDecodingBenchmark {
+    runtime: nervix_primitives::runtime::Runtime,
+    node: Runtime,
+    codec: nervix_primitives::sync::Arc<CompiledCodec>,
+    payload: Vec<u8>,
+    row_bound: usize,
+}
+
+impl JaqDecodingBenchmark {
+    /// A payload of `values` JSON objects, one per line, each of which unfolds into one message,
+    /// decoded into groups that close at `row_bound` rows.
+    pub fn new(values: usize, row_bound: usize) -> Self {
+        let transformations = CodecJaqTransformations {
+            on_ingestion: Some("{tenant: .tenant, value: .value}".to_string()),
+            on_emitting: None,
+            on_emitting_batch: None,
+        };
+        let codec = compile_codec(
+            &CreateCodec {
+                labels: Default::default(),
+                name: identifier("jaq_decoding_benchmark"),
+                wire_format: CodecWireFormat::JaqNative {
+                    format: CodecJaqFormat::Json,
+                    transformations: transformations.clone(),
+                },
+                schema: identifier("admitted_work_benchmark"),
+                encoding_rules: Vec::new(),
+            },
+            benchmark_schema(),
+            ResolvedCodecWireFormat::JaqNative {
+                format: CodecJaqFormat::Json,
+                transformations: &transformations,
+            },
+        )
+        .assured("the benchmark codec declares an ON INGESTION program over its schema");
+        let mut payload = Vec::new();
+        for value in 0..values {
+            payload.extend_from_slice(
+                format!(
+                    "{{\"tenant\":\"tenant_{}\",\"value\":{value},\"note\":\"a field the program \
+                     drops\"}}\n",
+                    value % 16
+                )
+                .as_bytes(),
+            );
+        }
+        Self {
+            runtime: benchmark_runtime(),
+            node: Runtime::default(),
+            codec,
+            payload,
+            row_bound,
+        }
+    }
+
+    /// The payload's bytes.
+    pub fn payload_bytes(&self) -> usize {
+        self.payload.len()
+    }
+
+    /// Decode the payload once, and answer how many messages it decoded into.
+    pub fn decode(&self) -> usize {
+        self.runtime.block_on(async {
+            let domain = identifier::<DomainName>("jaq_decoding_benchmark");
+            let ingestor = identifier::<nervix_models::IngestorName>("jaq_decoding_benchmark");
+            let metrics = self.node.metrics.resolve_global_node_message_metrics(
+                &domain,
+                ModelKind::Ingestor,
+                &nervix_models::ModelName::from(&ingestor),
+                None,
+                "received",
+            );
+            let mut collector = super::IngestRouteCollector::new(
+                super::IngestMetadataProjection::none(),
+                self.row_bound,
+                metrics,
+                nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+            );
+            let payload = [super::BatchPayload::Lent(self.payload.as_slice())];
+            let mut decoding = super::BatchDecoding::new(
+                &self.codec,
+                payload,
+                self.row_bound,
+                (&domain, &ingestor),
+            );
+            let mut messages = 0_usize;
+            loop {
+                let event = decoding.next(&self.node, &mut collector).await;
+                match event {
+                    Ok(super::DecodeEvent::Run { messages: run, .. }) => {
+                        messages = messages
+                            .checked_add(run)
+                            .assured("a payload unfolds into fewer messages than memory has bytes");
+                    }
+                    Ok(super::DecodeEvent::GroupFull) => collector.discard_unaccepted(),
+                    Ok(super::DecodeEvent::Ended { .. }) => {}
+                    Ok(super::DecodeEvent::Finished) => return messages,
+                    Ok(super::DecodeEvent::Failed { .. }) | Err(_) => {
+                        panic!("the benchmark payload decodes whole on an idle node")
+                    }
+                }
+            }
+        })
+    }
+}

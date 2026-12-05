@@ -281,6 +281,7 @@ mod inferencer_observation;
 mod inferencer_state;
 mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
+mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
 #[cfg(test)]
@@ -547,11 +548,13 @@ use http_request_fields::{
     HttpRequestFields, HttpRequestInput, HttpRequestSchemas, SourceRecords,
 };
 use inferencer_state::ReplicatedInferencerState;
+use ingest_decoding::{
+    BatchDecoding, BatchPayload, DecodeEvent, PayloadDecodeFailure, decode_whole_payload,
+};
 use ingest_group::{
-    BatchPayload, BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata,
-    EntrypointInput, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadDecodeFailure, RawIngestAcceptance, RefusedEntry, SplitPayloads,
-    decode_ingested_payload, prepare_parametrized_entrypoint_input,
+    BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata, EntrypointInput,
+    IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
+    IngestorRouteRuntimes, PayloadRoot, prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,

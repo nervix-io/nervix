@@ -594,14 +594,12 @@ impl Runtime {
             if line.trim().is_empty() {
                 continue;
             }
-            let decoded = decode_ingested_payload(
+            let decoded = decode_whole_payload(
                 self.executor(),
                 &codec,
                 line.as_bytes(),
                 &mut decoder,
                 &mut builder,
-                usize::try_from(self.cluster_parameters().payload_unfold_limit())
-                    .assured("validated payload limit fits usize"),
             )
             .await;
             let messages = match decoded {

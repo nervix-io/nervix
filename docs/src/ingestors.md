@@ -97,10 +97,13 @@ At runtime, the ingestor:
 - decodes inbound payloads into runtime records; a JAQ-backed codec may
   [unfold](schemas-and-codecs.md#unfolding-payloads) one payload into zero or more records
 - collects decoded records into a bounded ingest group that closes once it holds 1,024 or
-  more messages, or earlier when the ingestor goes quiet for 5 ms; the records of one payload always
-  join one group together, so a payload that unfolds past the remaining room closes its group
-  above 1,024. This bound is independent of every route `FLUSH` policy and caps the first Arrow
-  batch built from external input at 1,023 messages plus one payload's records
+  more messages, or earlier when the ingestor goes quiet for 5 ms. With a `JAQ JSON` or `JAQ CBOR`
+  codec, a payload whose records fill the group closes it at once, and the rest of the payload goes
+  on into the next group; only one value's records always stay together, so a value that unfolds
+  past the remaining room closes its group above 1,024. With every other codec the records of one
+  payload always join one group together, so a payload that unfolds past the remaining room closes
+  its group above 1,024. This bound is independent of every route `FLUSH` policy and caps the first
+  Arrow batch built from external input at 1,023 messages plus one value's or payload's records
 - executes `FILTER WHERE` once against that whole group
 - executes each route's ordered construction and `WHERE` program once against the surviving group
 - resolves the branch group from the referenced parametrizer
@@ -113,8 +116,9 @@ Branch execution receives these completed Arrow batches and does not buffer them
 flush policy.
 
 Ingestor acknowledgement is per payload. An acknowledged delivery mode acknowledges a payload once
-every record decoded from it has been acknowledged on every route it reached, and a negative
-acknowledgement of any of those records negatively acknowledges the payload.
+it was read to its end and every record decoded from it has been acknowledged on every route it
+reached, and a negative acknowledgement of any of those records negatively acknowledges the
+payload.
 `ACK PARALLEL MAX <n>` windows count payloads. A client ingestor's payload is one submitted batch.
 
 Timestamp selection and admission use one domain execution snapshot when the ingest group is
@@ -592,12 +596,14 @@ alteration decodes payloads buffered during its hold. `TIMESTAMP NOW` therefore 
 time. Bounds are per instance, and an endpoint has an independent buffer on every serving node.
 
 A payload stays in its buffer, counted in the buffered records and bytes and within `MAX SIZE`,
-until its messages enter their ingest group, and overflow never discards it while it drains. Its
-sender was already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
-transformation finds every data-path permit held, the payload waits for one rather than
-being refused, ahead of work that asks after it, and nothing behind it drains first. A new quiesce
-or a shutdown ends that wait and leaves the payload at the front of the buffer. A payload its codec
-refuses leaves the buffer as a decode rejection; see
+until its messages enter their ingest group, which with a `JAQ JSON` or `JAQ CBOR` codec is as soon
+as its first messages are decoded, and overflow never discards it while it drains. Its sender was
+already answered or its ingestor has moved past it, so when its codec's `ON INGESTION`
+transformation finds every data-path permit held, or no room in the relay class, the payload waits
+rather than being refused, ahead of work that asks after it, and nothing behind it drains first. A
+new quiesce or a shutdown before then ends that wait and leaves the payload at the front of the
+buffer; from then on the payload has left the buffer and finishes as work in motion. A payload its
+codec refuses leaves the buffer as a decode rejection, after the messages before the failure; see
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -635,8 +641,10 @@ Neither policy makes the ingestor present the payload again, and the other paylo
 continue through the ingestor's routes. An acknowledged delivery mode settles the refused payload's
 position on its transport together with the rest of the batch, so a Kafka consumer group commits
 past it and a RabbitMQ queue no longer holds it. In `MODE NO ACK` the payload is dropped with its
-rejection. A JAQ-backed codec that refuses one message an unfolding payload produced refuses the
-whole payload, and so does an unfolding that panics.
+rejection. A `JAQ JSON` or `JAQ CBOR` codec that refuses one value or message of an unfolding
+payload ends the payload there: the messages before it stay and move on, and nothing after it is
+read; so does an unfolding that panics. A codec that needs a payload's whole text, such as
+`JAQ YAML` or a protobuf `ON INGESTION`, refuses the whole payload.
 
 A paced poll's message its connector cannot decode into a payload before any codec sees it, such
 as a [Prometheus sample](#prometheus-samples) whose value is no number, takes the same path: the
@@ -666,9 +674,12 @@ its quiesce buffer retained.
 
 A codec with an `ON INGESTION` transformation [unfolds](schemas-and-codecs.md#unfolding-payloads)
 every payload behind the node's data-path semaphore, which also admits UDF calls, model runs and
-WASM state renders, one permit for each CPU by default. When every permit is held, a payload a
-source handed over waits for one and is never refused: a busy node delivers late, and it never drops
-what it was handed.
+WASM state renders, one permit for each CPU by default, and charges the node's relay memory for
+the part of the payload it reads and what it holds. When every permit is held, or the relay class
+has no room, a payload a source handed over waits, holding nothing, and is never refused: a busy
+node delivers late, and it never drops what it was handed. A payload's first messages move on
+before the rest of it is read, so a large payload waits between the parts it reads, and each wait
+follows the rules below.
 
 - An ingestor's payload, acknowledged or not, waits in its host before it is decoded. The ingestor
   takes nothing further from its source while it waits, so the wait reaches the transport as
@@ -680,10 +691,10 @@ what it was handed.
   coalesces the occurrences it missed into one poll at the newest due instant.
 - An [endpoint ingestor](#http-endpoint-and-websockets-endpoint)'s HTTP body waits for a permit
   too, for as long as its request lasts: its sender still holds the body and waits for the answer,
-  and a sender that gives up the request gives up its place in line. Only a node that is stopping, or a body
-  whose unfolding needs a charge larger than its whole memory class, is answered 503 without
-  `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and left for the sender to
-  send again. A WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for
+  and a sender that gives up the request gives up its place in line. Only a node that is stopping
+  is answered 503 without `Retry-After`, counted in `nervix_ingestor_unfolding_refused_total` and
+  left for the sender to send again. A body with a value larger than the whole relay class is a
+  decode rejection: `MODE ACK` answers 400 once the messages before that value were acknowledged. A WebSocket frame in `MODE NO ACK` has no answer its sender waits for, so it waits for
   a permit like an ingestor's payload, and its connection reads nothing further meanwhile. The frame counts as
   work its ingestor admitted, so a drain, an ownership handoff and a graceful stop wait for it, and
   it ends unprocessed only when its ingestor's intake ends.
@@ -706,15 +717,16 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
-motion, because the payload counts as work its ingestor admitted. When the ingestor stops before
-the payload has its permit, the payload is not delivered and its positions stay unconfirmed, so a
+motion, because the payload counts as work its ingestor admitted. When the ingestor stops while
+the payload waits, the rest of it is not delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
-quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains it,
-`DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension, under
-which a payload the ingestor already handed over still dispatches, lets it wait on until the workers
-have room.
+quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains
+it, `DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension,
+under which a payload the ingestor already handed over still dispatches, lets it wait on until the
+workers have room. With a `JAQ JSON` or `JAQ CBOR` codec that holds only until the batch's first
+messages are decoded: from then on they move on, and the batch is work in motion and finishes.
 
 ## Branch Semantics
 

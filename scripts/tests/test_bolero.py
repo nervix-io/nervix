@@ -436,6 +436,8 @@ class InventoryTests(unittest.TestCase):
             "codec-duration-rules",
             "codec-transforming-numbers",
             "jaq-native-numbers",
+            "jaq-piece-value-boundaries",
+            "jaq-piece-malformed-bytes",
             "jaq-yaml-string-values",
             "node-settings-command-line",
             "client-capabilities-command-line",

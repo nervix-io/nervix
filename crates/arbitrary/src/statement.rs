@@ -315,9 +315,6 @@ impl Arbitrary<'_> {
         let ack_unit =
             std::time::Duration::from_nanos(self.entropy.boundary_biased(1..=1_000_000_000));
         let assignments = vec![
-            nervix_models::ClusterParameterChange::PayloadUnfoldLimit(
-                self.entropy.boundary_biased(1..=u64::from(u32::MAX)),
-            ),
             nervix_models::ClusterParameterChange::RemoteAckAliveInterval(ack_unit),
             nervix_models::ClusterParameterChange::RemoteAckSweepInterval(ack_unit),
             nervix_models::ClusterParameterChange::RemoteRelayTotalTimeout(ack_unit * 50),
