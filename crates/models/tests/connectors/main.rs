@@ -18,30 +18,29 @@ use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_models::{
     AckWindow, AlterEmitter, AlterEmitterError, AlterEmitterOperation, BatchMessageLimit,
     BatchUnavailability, ClickHouseEmitter, ClickHouseEmitterEntity, ClickHouseTableEmitter,
-    ClickHouseValueMapping, ClientConsumerEmitter, ClientEmitterEntity, ClientIngestMode,
-    ClientIngestorEntity, ClientName, ConnectorKind, DeclaredIntakeBatch, DeclaredPolls,
-    EmitterBatchLegality, EmitterBatchPolicy, EmitterBodyForm, EmitterClientReference,
-    EmitterEntity, EmitterEntityKind, EmitterReference, EmitterValueMapping, EndpointIngestMode,
-    EndpointType, Expression, FirstPoll, HeaderLayout, HeaderModel, HttpEmitterEntity,
-    HttpEndpointIngestor, HttpIngestor, HttpIngestorEntity, IcebergCatalog, IcebergEmitter,
-    IcebergEmitterEntity, IcebergTableEmitter, IngestAcknowledgement, IngestQuiesceMode,
-    IngestQuiesceOverflow, IngestorDrive, IngestorEntity, IngestorEntityKind, IngestorExecution,
-    IngestorHostPolicy, IngestorMetadataType, IngestorReferenceKind, IntakeFlush,
-    KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter,
-    KafkaTopicIngestor, Literal, Model, ModelKind, MongoDbCollectionEmitter, MongoDbConflictAction,
-    MongoDbEmitter, MongoDbEmitterEntity, MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity,
-    MqttQos, MqttSession, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity,
-    MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse, OtelEmitter,
-    OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
-    OtelMetricsEmitter, OtelTracesEmitter, PollIntakeBatch, PostgresConflictAction,
-    PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusIngestorEntity,
-    PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter, QuiescedIntake,
-    RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter, RedisEmitterEntity, RedisIngestor,
-    RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor,
-    RetryPolicy, SchemaName, SentryEmitter, SentryEmitterEntity, SentryEventEmitter,
-    SqsEmitterEntity, SqsIngestorEntity, SyslogEmitterEntity, SyslogIngestorEntity,
-    WebsocketsEndpointIngestor, WebsocketsIngestorEntity, ZeroMqEmitterEntity,
-    ZeroMqIngestorEntity,
+    ClientConsumerEmitter, ClientEmitterEntity, ClientIngestMode, ClientIngestorEntity, ClientName,
+    ConnectorKind, DeclaredIntakeBatch, DeclaredPolls, EmitterBatchLegality, EmitterBatchPolicy,
+    EmitterBodyForm, EmitterClientReference, EmitterEntity, EmitterEntityKind, EmitterReference,
+    EmitterValueMapping, EndpointIngestMode, EndpointType, Expression, FirstPoll, HeaderLayout,
+    HeaderModel, HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpIngestorEntity,
+    IcebergCatalog, IcebergEmitter, IcebergEmitterEntity, IcebergTableEmitter,
+    IngestAcknowledgement, IngestQuiesceMode, IngestQuiesceOverflow, IngestorDrive, IngestorEntity,
+    IngestorEntityKind, IngestorExecution, IngestorHostPolicy, IngestorMetadataType,
+    IngestorReferenceKind, IntakeFlush, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestorEntity,
+    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, ModelKind,
+    MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter, MongoDbEmitterEntity,
+    MqttEmitterEntity, MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicIngestor,
+    MySqlConflictAction, MySqlEmitter, MySqlEmitterEntity, MySqlTableEmitter, NatsEmitterEntity,
+    NatsIngestorEntity, NodeResolverUse, OtelEmitter, OtelEmitterEntity, OtelLogsEmitter,
+    OtelMappings, OtelMetric, OtelMetricKind, OtelMetricsEmitter, OtelTracesEmitter,
+    PollIntakeBatch, PostgresConflictAction, PostgresEmitter, PostgresEmitterEntity,
+    PostgresTableEmitter, PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity,
+    PulsarTopicEmitter, QuiescedIntake, RabbitMqEmitterEntity, RabbitMqIngestorEntity,
+    RedisEmitter, RedisEmitterEntity, RedisIngestor, RedisIngestorEntity, RedisPubSubEmitter,
+    RedisPubSubIngestMode, RedisPubSubIngestor, RetryPolicy, SchemaName, SentryEmitter,
+    SentryEmitterEntity, SentryEventEmitter, SqsEmitterEntity, SqsIngestorEntity,
+    SyslogEmitterEntity, SyslogIngestorEntity, WebsocketsEndpointIngestor,
+    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
 };
 use rstest::rstest;
 use strum::IntoEnumIterator as _;
@@ -1239,7 +1238,7 @@ fn an_otel_emitter_names_its_signal_by_its_entity() {
 #[test]
 fn direct_value_mappings_cover_all_external_value_sections() {
     let client: ClientName = named("emitter");
-    let mapping = |column: &str| ClickHouseValueMapping {
+    let mapping = |column: &str| EmitterValueMapping {
         column: column.to_owned(),
         expression: Expression::Literal(Literal::String(column.to_owned())),
     };

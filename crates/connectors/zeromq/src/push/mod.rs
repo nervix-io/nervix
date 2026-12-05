@@ -205,7 +205,7 @@ impl ZeroMqPushEmitter {
 
     fn addr_from_config(config: &[ClientConfigEntry]) -> EmitterStartResult<String> {
         {
-            let mapping_input = client_config_value(config, "addr", ZEROMQ.keyword());
+            let mapping_input = client_config_value(config, "addr", ZEROMQ);
             match mapping_input {
                 Ok(mapped_value) => Ok(mapped_value),
                 Err(error) => Err({

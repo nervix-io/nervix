@@ -1,5 +1,14 @@
 //! Which table column an Iceberg commit writes each mapped column into, and which tables the mapped
 //! columns are refused for, driven through the emitter against Iceberg's in-memory catalog.
+//!
+//! Layer: test harness.
+//! - **Owns.** Tables of chosen columns, their evolution after the emitter loaded them, the rows a
+//!   commit leaves in them read back as JSON, and the refusals of the emitter's table-schema check.
+//! - **Depends on.** The emitter beside it, the commit tests' in-memory catalog and rendering of a
+//!   refusal, Iceberg's schema and transaction types, Arrow, `futures-util`'s streams and
+//!   `serde_json`.
+//! - **Must not know.** A REST catalog, an object store, the host or another connector
+//!   implementation.
 
 use ::iceberg::{
     NamespaceIdent, TableCreation, TableIdent,
@@ -67,11 +76,18 @@ fn fixture_emitter(
     let executor = Executor::default();
     IcebergTableEmitter {
         host: nervix_connector_fake::FakeEmitterHost::on(executor.clone()).host(),
+        destination: IcebergCatalogTable {
+            namespace: nervix_models::IcebergNamespace::parse(NAMESPACE)
+                .assured("the fixture namespace is valid"),
+            table: IcebergTableName::parse(TABLE).assured("the fixture table name is valid"),
+            location: table.metadata().location().to_string(),
+        },
         client: Some(IcebergTableEmitterClient {
             catalog,
             table,
             file_name_prefix: "columns-memory".to_string(),
             data_file_sequence: 0,
+            needs_verification: false,
         }),
         prepared: None,
         commit_state: IcebergCommitState::default(),
@@ -330,7 +346,7 @@ async fn a_nullable_mapping_into_a_required_column_fails_the_commit_instead_of_w
 
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured { connector: ICEBERG }
     );
     assert_eq!(
         description(&refused),
@@ -435,7 +451,7 @@ async fn a_mapped_column_deleted_after_open_fails_the_commit_naming_it() {
 
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Commit { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured { connector: ICEBERG }
     );
     assert_eq!(
         description(&refused),
@@ -466,12 +482,14 @@ fn the_open_check_refuses_a_required_table_column_values_leaves_unmapped() {
         .expect_err("a required column VALUES leaves out fails the open");
 
     assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
+        error.current_context(),
+        &IcebergColumnError::UnmappedRequired {
+            column: "user_id".to_string()
+        }
     );
     assert_eq!(
-        description(&error),
-        Some("table column 'user_id' is required, but VALUES does not map it".to_string())
+        error.current_context().to_string(),
+        "table column 'user_id' is required, but VALUES does not map it"
     );
 }
 
@@ -493,16 +511,15 @@ fn the_open_check_refuses_a_nullable_mapping_into_a_required_column() {
         .expect_err("a required column mapped from a nullable expression fails the open");
 
     assert_eq!(
-        *error.current_context(),
-        EmitterOpenError::InvalidConfiguration { connector: ICEBERG }
+        error.current_context(),
+        &IcebergColumnError::NullableIntoRequired {
+            column: "user_id".to_string()
+        }
     );
     assert_eq!(
-        description(&error),
-        Some(
-            "table column 'user_id' is required, but the VALUES expression mapped into it can \
-             produce a null"
-                .to_string()
-        )
+        error.current_context().to_string(),
+        "table column 'user_id' is required, but the VALUES expression mapped into it can produce \
+         a null"
     );
 
     // An expression that never produces a null may write the required column, and the optional

@@ -329,7 +329,7 @@ impl PulsarTopicIngestorSettings<'_> {
     }
 
     fn service_url(&self) -> PulsarTopicIngestorResult<Url> {
-        let addr = client_config_value(self.config, "addr", ConnectorKind::Pulsar.into())
+        let addr = client_config_value(self.config, "addr", ConnectorKind::Pulsar)
             .change_context(PulsarTopicIngestorError::ClientConfig)?;
         let mut url = Url::parse(&addr).change_context(PulsarTopicIngestorError::ClientConfig)?;
         let default_port = match url.scheme() {
@@ -1019,7 +1019,7 @@ impl PulsarTopicIngestor {
     ///
     /// The driver's engine hands each message the broker delivers into a bounded receive queue and
     /// answers a close only after that hand-over, so a queue the ingestor stopped reading, such as
-    /// while a payload waited for the node's extension workers, would hold the close forever. The
+    /// while a payload waited for a data-path permit, would hold the close forever. The
     /// messages taken off here were never taken in or acknowledged, so the subscription delivers
     /// them again to whoever reads it next.
     async fn close_consumer(&mut self) -> PulsarTopicIngestorResult<()> {

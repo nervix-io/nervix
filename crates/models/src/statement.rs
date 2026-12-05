@@ -28,7 +28,7 @@ use strum::{AsRefStr, EnumIter, EnumProperty, EnumString, IntoEnumIterator, Into
 use thiserror::Error;
 
 use crate::{
-    ActivateLicense, AlterDeduplicator, AlterEmitter, AlterJunction, AlterPlacement,
+    ActivateLicense, AlterClient, AlterDeduplicator, AlterEmitter, AlterJunction, AlterPlacement,
     AlterReingestor, AlterReorderer, AlterSchema, AlterWireSchema, AvroType, Backup, CborType,
     ClientConfigEntry, ClientName, ClusterNodeName, CodecName, ConnectorKind, CorrelatorName,
     CreateAvroWireSchema, CreateCborWireSchema, CreateClientAzureBlob, CreateClientClickHouse,
@@ -130,6 +130,7 @@ pub enum Statement {
     AlterParametrizer(AlterParametrizer),
     DescribeParametrizer(DescribeParametrizer),
     ShowNodes(ShowNodes),
+    AlterClient(AlterClient),
 }
 
 impl Statement {
@@ -161,6 +162,7 @@ impl Statement {
                 matches!(edit.entity, crate::EntityLabelTarget::Model(_))
             }
             Self::Create(_)
+            | Self::AlterClient(_)
             | Self::AlterSchema(_)
             | Self::AlterWireJsonSchema(_)
             | Self::AlterWireCborSchema(_)
@@ -2643,6 +2645,17 @@ pub enum EndpointType {
     Http,
 }
 
+impl EndpointType {
+    /// The connector whose transport an endpoint of this type serves, which diagnostics name the
+    /// endpoint's requests and messages by.
+    pub const fn connector(self) -> ConnectorKind {
+        match self {
+            Self::Websockets => ConnectorKind::Websockets,
+            Self::Http => ConnectorKind::Http,
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -2778,17 +2791,13 @@ pub struct RetryPolicy {
     pub max_backoff: String,
 }
 
-/// An emitter's `RETRY POLICY`: how it paces the retries of work its destination did not take,
-/// whether it ever stops retrying one unit of that work, and what happens to the messages of a
-/// transfer that broke after part of it was written.
+/// An emitter's `RETRY POLICY`: how it paces the retries of work its destination did not take, and
+/// whether it ever stops retrying one unit of that work.
 ///
 /// Without `GIVE UP AFTER` the emitter retries a unit until its destination takes it. With it, the
 /// emitter stops retrying a unit once that much time has passed since the unit's first failed
 /// attempt, and the rows the unit still holds fail with an `unavailable` error. `GIVE UP AFTER 0s`
 /// never retries.
-///
-/// `ON LOST IN FLIGHT` follows the policy where the emitter's entity declares that a transfer can
-/// break partway in its publishing mode and over its client's transport, and nowhere else.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -2797,7 +2806,8 @@ pub struct EmitterRetryPolicy {
     pub pacing: RetryPolicy,
     /// The `GIVE UP AFTER` duration, absent when the emitter retries without a limit.
     pub give_up_after: Option<String>,
-    /// The `ON LOST IN FLIGHT` action, absent where a transfer of the emitter cannot break partway.
+    /// The `ON LOST IN FLIGHT` action for a transfer that broke after part of it was written, present
+    /// exactly where the emitter's entity takes it in this mode and over its client's transport.
     pub lost_in_flight: Option<crate::LostInFlightAction>,
 }
 

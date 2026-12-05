@@ -2,8 +2,8 @@
 //!
 //! Layer: data plane.
 //! Owns: the pooled-client service of the emitter host: the instance behind each named client on
-//! this node, whatever connector opened it, the interest its local users hold in it, and the wait
-//! a user publishes between asking for a connection and being handed one.
+//! this node, whatever connector opened it, the interest its local users hold in it, its optional
+//! minimum-connection maintenance, and the wait a user publishes while borrowing a connection.
 //! Depends on: the vocabulary that names a domain, a client and a connector, the declared pool
 //! bounds, the resolved client configuration, and the connector contract's pooled client, through
 //! which a connector crate says how its client opens.
@@ -35,6 +35,7 @@ use nervix_connector::{
     ClientResourceMounts, PooledClient, PooledClientHost, PooledClientWaits, ResolvedClientConfig,
 };
 use nervix_models::{ClientPoolBounds, ConnectorKind};
+use nervix_primitives::{collections::dash_map::Entry, task::spawn};
 use url::Url;
 
 use super::*;
@@ -109,6 +110,8 @@ pub(in crate::runtime) enum SharedClientError {
 
 /// One named client's instance on this node, together with everything it needs to stay usable.
 pub(in crate::runtime) struct SharedClient {
+    /// The one maintenance task the host runs for a driver that needs help filling its minimum.
+    _maintenance: Option<AbortOnDropHandle<()>>,
     /// The pooled client its connector opened, behind the type only that connector's crate and
     /// the composition root name: the shared `Arc` of its [`PooledClient`].
     instance: Box<dyn Any + Send + Sync>,
@@ -145,15 +148,14 @@ pub(in crate::runtime) struct SharedClientSlot {
 
 /// One local user's interest in this node's shared instance of a client.
 ///
-/// A lease is held for exactly as long as its emitter can use the client. The instance closes when
-/// the last lease is dropped, so removing one user preserves the pool for the others and removing
-/// the last one releases the connections and the resource mount together.
+/// A lease starts before its emitter waits for the pool to open and ends when startup is cancelled,
+/// open fails, or the emitter is done with the pool. The last release closes the instance and
+/// releases the connections and the resource mount together.
 pub(in crate::runtime) struct SharedClientLease {
     runtime: Runtime,
     key: DomainNodeRef,
-    /// Keeps the instance and its resource mount alive for this user, whatever becomes of the
-    /// registry slot it was leased from.
-    _client: StdArc<SharedClient>,
+    /// Retains this user's slot through initialization and its published pool through use.
+    instance: StdArc<nervix_primitives::sync::OnceCell<StdArc<SharedClient>>>,
 }
 
 impl Drop for SharedClientLease {
@@ -282,7 +284,7 @@ impl Runtime {
     ) -> Result<LeasedPooledClient<K>, Report<SharedClientError>> {
         let name = &client.name;
         let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, name.clone());
-        let cell = {
+        let instance = {
             let mut slot = self
                 .inner
                 .shared_clients
@@ -298,26 +300,17 @@ impl Runtime {
             StdArc::clone(&slot.instance)
         };
 
-        let opened = cell
-            .get_or_try_init(|| self.open_shared_client::<K>(name, bounds, &client.config))
-            .await;
-
-        let shared = match opened {
-            Ok(shared) => StdArc::clone(shared),
-            Err(error) => {
-                // The interest was taken before the open was attempted, so it has to be given back
-                // here; a failed open leaves the slot empty and the next user retries it.
-                self.release_shared_client(&key);
-                return Err(error);
-            }
-        };
-        // From here the interest is the lease's, so a client another connector opened gives it
-        // back when the refused lease is dropped.
+        // The lease owns the interest before the open can suspend, including while another
+        // emitter is opening the same pool.
         let interest = SharedClientLease {
             runtime: self.clone(),
             key,
-            _client: StdArc::clone(&shared),
+            instance,
         };
+        let shared = interest
+            .instance
+            .get_or_try_init(|| self.open_shared_client::<K>(name, bounds, &client.config))
+            .await?;
         let pooled = shared.pooled::<K>(name)?;
         Ok(LeasedPooledClient { pooled, interest })
     }
@@ -345,7 +338,20 @@ impl Runtime {
         let pooled = K::open(config, bounds, &host)
             .await
             .change_context_lazy(unopened)?;
+        let maintenance = match pooled.minimum_maintenance() {
+            Some(work) => {
+                let mounts = resolved.mounts.clone();
+                let task = spawn(async move {
+                    // Aborting is asynchronous. Keep the paths alive until the work actually ends.
+                    let _mounts = mounts;
+                    work.await;
+                });
+                Some(AbortOnDropHandle::new(task))
+            }
+            None => None,
+        };
         Ok(StdArc::new(SharedClient {
+            _maintenance: maintenance,
             instance: Box::new(Arc::new(pooled)),
             _mounts: resolved.mounts.clone(),
         }))
@@ -360,18 +366,18 @@ impl Runtime {
         )
     )]
     fn release_shared_client(&self, key: &DomainNodeRef) {
-        let closed = {
-            let Some(mut slot) = self.inner.shared_clients.get_mut(key) else {
-                return;
-            };
-            slot.users = slot
-                .users
-                .checked_sub(1)
-                .verified("a lease is created only after its slot took an interest");
-            slot.users == 0
+        let Entry::Occupied(mut entry) = self.inner.shared_clients.entry(key.clone()) else {
+            return;
         };
-        if closed {
-            self.inner.shared_clients.remove(key);
+        let slot = entry.get_mut();
+        slot.users = slot
+            .users
+            .checked_sub(1)
+            .verified("a lease is created only after its slot took an interest");
+        if slot.users == 0 {
+            // Remove under the entry guard so a new writer cannot join between the check and the
+            // removal. The lease still retains the pool until the guard has been released.
+            drop(entry.remove());
         }
     }
 
@@ -463,6 +469,224 @@ mod tests {
             ModelKind::Client,
             named::<ClientName>(name),
         )
+    }
+
+    #[derive(Default)]
+    struct MaintenanceSignals {
+        scheduled: AtomicUsize,
+        started: Notify,
+        finished: Notify,
+        stopped: AtomicBool,
+    }
+
+    struct RunningMaintenance(Arc<MaintenanceSignals>);
+
+    impl Drop for RunningMaintenance {
+        fn drop(&mut self) {
+            self.0.stopped.store(true, Ordering::SeqCst);
+            self.0.finished.notify_one();
+        }
+    }
+
+    #[derive(Default)]
+    struct MaintainedPool {
+        signals: Arc<MaintenanceSignals>,
+    }
+
+    #[async_trait::async_trait]
+    impl PooledClient for MaintainedPool {
+        const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
+        type OpenError = FakePooledClientError;
+
+        async fn open(
+            _config: &[ClientConfigEntry],
+            _bounds: ClientPoolBounds,
+            _host: &PooledClientHost,
+        ) -> Result<Self, Report<Self::OpenError>> {
+            Ok(Self::default())
+        }
+
+        fn minimum_maintenance(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+            self.signals.scheduled.fetch_add(1, Ordering::SeqCst);
+            let signals = self.signals.clone();
+            Some(async move {
+                let _running = RunningMaintenance(signals.clone());
+                signals.started.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn shared_pool_maintenance_ends_with_its_last_lease() {
+        let runtime = Runtime::new();
+        let domain = domain("pool_wait");
+        let spec = client("database", &[]);
+        let bounds = ClientPoolBounds::new(1, nonzero_ext::nonzero!(1u32))
+            .assured("the maintenance pool has a fixed size of one");
+        let first = runtime
+            .lease_shared_client::<MaintainedPool>(&domain, &spec, bounds)
+            .await
+            .assured("the first emitter starts the shared pool");
+        let second = runtime
+            .lease_shared_client::<MaintainedPool>(&domain, &spec, bounds)
+            .await
+            .assured("the second emitter takes its own lease on that pool");
+
+        assert!(Arc::ptr_eq(&first.pooled, &second.pooled));
+        let pooled = first.pooled.clone();
+        let signals = &pooled.signals;
+        let bound = Duration::from_secs(30);
+        nervix_primitives::time::timeout(bound, signals.started.notified())
+            .await
+            .assured("the host runs the shared pool's maintenance");
+        assert_eq!(signals.scheduled.load(Ordering::SeqCst), 1);
+
+        drop(first);
+        assert!(!signals.stopped.load(Ordering::SeqCst));
+        drop(second);
+
+        nervix_primitives::time::timeout(bound, signals.finished.notified())
+            .await
+            .assured("dropping the last lease stops its maintenance task");
+        assert!(signals.stopped.load(Ordering::SeqCst));
+        assert!(
+            !runtime
+                .inner
+                .shared_clients
+                .contains_key(&client_key("database"))
+        );
+    }
+
+    struct PendingPool;
+
+    #[async_trait::async_trait]
+    impl PooledClient for PendingPool {
+        const CONNECTOR: ConnectorKind = ConnectorKind::MySql;
+        type OpenError = FakePooledClientError;
+
+        async fn open(
+            _config: &[ClientConfigEntry],
+            _bounds: ClientPoolBounds,
+            _host: &PooledClientHost,
+        ) -> Result<Self, Report<Self::OpenError>> {
+            std::future::pending().await
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn cancelling_a_pool_open_releases_its_interest() {
+        let runtime = Runtime::new();
+        let domain = domain("pool_wait");
+        let spec = client("database", &[]);
+        let key = client_key("database");
+        let mut opening =
+            Box::pin(runtime.lease_shared_client::<PendingPool>(&domain, &spec, bounds()));
+        assert!(futures_util::poll!(&mut opening).is_pending());
+        assert!(runtime.inner.shared_clients.contains_key(&key));
+
+        drop(opening);
+
+        assert!(
+            !runtime.inner.shared_clients.contains_key(&key),
+            "cancelling the opener must release the pool slot so a later client can open it"
+        );
+
+        let later = runtime
+            .lease_shared_client::<OtherFakePooledClient>(&domain, &spec, bounds())
+            .await
+            .assured("a later writer can open a fresh pool");
+        drop(later);
+        assert!(!runtime.inner.shared_clients.contains_key(&key));
+    }
+
+    #[nervix_primitives::test]
+    async fn cancelling_a_pool_wait_releases_only_that_writers_interest() {
+        let runtime = Runtime::new();
+        let domain = domain("pool_wait");
+        let spec = client("database", &[]);
+        let key = client_key("database");
+        let mut opening =
+            Box::pin(runtime.lease_shared_client::<PendingPool>(&domain, &spec, bounds()));
+        assert!(futures_util::poll!(&mut opening).is_pending());
+
+        let mut cancelled = Box::pin(runtime.lease_shared_client::<OtherFakePooledClient>(
+            &domain,
+            &spec,
+            bounds(),
+        ));
+        let mut waiting = Box::pin(runtime.lease_shared_client::<OtherFakePooledClient>(
+            &domain,
+            &spec,
+            bounds(),
+        ));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(cancelled);
+        let users = runtime
+            .inner
+            .shared_clients
+            .get(&key)
+            .assured("the opener and remaining waiter still hold interests")
+            .users;
+        assert_eq!(users, 2, "only the cancelled waiter gave up its interest");
+
+        drop(opening);
+        let first = waiting
+            .await
+            .assured("a waiting writer can open the pool after the opener is cancelled");
+        let next = runtime
+            .lease_shared_client::<OtherFakePooledClient>(&domain, &spec, bounds())
+            .await
+            .assured("the next writer joins the open pool");
+        assert!(Arc::ptr_eq(&first.pooled, &next.pooled));
+        drop(first);
+        assert!(runtime.inner.shared_clients.contains_key(&key));
+        drop(next);
+        assert!(!runtime.inner.shared_clients.contains_key(&key));
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn shuttle_a_pool_release_racing_a_new_writer_keeps_one_live_slot() {
+        nervix_model_harness::shuttle::check_dfs(
+            || {
+                shuttle::future::block_on(async {
+                    let runtime = Runtime::new();
+                    let domain = domain("pool_wait");
+                    let spec = client("database", &[]);
+                    let first = runtime
+                        .lease_shared_client::<OtherFakePooledClient>(&domain, &spec, bounds())
+                        .await
+                        .assured("the first writer opens the pool");
+                    let releasing = spawn(async move { drop(first) });
+                    let joined = runtime
+                        .lease_shared_client::<OtherFakePooledClient>(&domain, &spec, bounds())
+                        .await
+                        .assured("a writer can acquire while the first releases");
+                    releasing
+                        .await
+                        .assured("the first writer released its claim");
+                    let next = runtime
+                        .lease_shared_client::<OtherFakePooledClient>(&domain, &spec, bounds())
+                        .await
+                        .assured("a later writer acquires the registered pool");
+                    assert!(
+                        Arc::ptr_eq(&joined.pooled, &next.pooled),
+                        "the registered pool must still be the one the joining writer holds"
+                    );
+                    drop(joined);
+                    drop(next);
+                    assert!(
+                        !runtime
+                            .inner
+                            .shared_clients
+                            .contains_key(&client_key("database"))
+                    );
+                });
+            },
+            Some(128),
+        );
     }
 
     /// A lease on a scripted pool whose waits the emitter `key` publishes through this node.

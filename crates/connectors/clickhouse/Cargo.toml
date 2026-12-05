@@ -40,6 +40,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
+futures-util = { workspace = true }
+lz4_flex = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nervix-primitives = { workspace = true, features = ["test-util"] }
 nervix-test-environment = { workspace = true }

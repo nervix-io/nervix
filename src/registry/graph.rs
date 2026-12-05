@@ -25,9 +25,9 @@ use nervix_dataflow_graph::{
 #[cfg(test)]
 use nervix_models::NodeSchedule;
 use nervix_models::{
-    ConcreteBranchCoverage, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind,
-    ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
+    ConcreteBranchCoverage, ConnectorKind, CreateSchema, DomainName, DomainSchedule,
+    ImpactEdgeKind, ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName,
+    NodeRef, ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
     SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::Arc;
@@ -739,6 +739,14 @@ impl ActiveNode {
         format!("{}:{}", self.kind.as_str(), self.identifier.as_str())
     }
 
+    /// The identity of an external node drawn beside an ingestor or an emitter: what names the
+    /// node, the `side` that reaches it, and its name. A client a domain configures is named by the
+    /// kind of its model, and the applications a client ingestor serves by their connector, both
+    /// as the vocabulary spells them.
+    fn dataflow_client_id(owner: impl std::fmt::Display, side: ModelKind, name: &str) -> String {
+        format!("{owner}_{side}:{name}", side = side.as_str())
+    }
+
     /// The external system node an ingestor reads from. Graph counts use the node alone so they do
     /// not allocate metric strings that only a rendered edge needs.
     fn dataflow_ingestor_client_node(&self) -> Option<DataflowNode> {
@@ -751,7 +759,7 @@ impl ActiveNode {
                 let source = input.source.source_ref();
                 let entity_kind = input.source.entity_kind().as_str();
                 Some(DataflowNode::new(
-                    format!("{}_ingestor:{}", entity_kind, source.as_str()),
+                    Self::dataflow_client_id(entity_kind, ModelKind::Ingestor, source.as_str()),
                     source.as_str(),
                     DataflowNodeRole::Client { transport },
                 ))
@@ -759,7 +767,11 @@ impl ActiveNode {
             // Application producers have no configured identity of their own; they submit
             // through the ingestor, so the node is named by it.
             IngestorInput::Client(_) => Some(DataflowNode::new(
-                format!("CLIENT_ingestor:{}", ingestor.name.as_str()),
+                Self::dataflow_client_id(
+                    ConnectorKind::Client,
+                    ModelKind::Ingestor,
+                    ingestor.name.as_str(),
+                ),
                 "applications",
                 DataflowNodeRole::Client { transport },
             )),
@@ -787,7 +799,11 @@ impl ActiveNode {
         };
         let client = emitter.connector.client()?;
         Some(DataflowNode::new(
-            format!("client_emitter:{}", client.as_str()),
+            Self::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Emitter,
+                client.as_str(),
+            ),
             client.as_str(),
             DataflowNodeRole::Client {
                 transport: emitter.connector.kind().phrase().to_string(),
@@ -1298,6 +1314,41 @@ mod tests {
             unparametrized_ingestor, wasm_processor, window_processor, wire_schema,
         },
     };
+
+    /// An external node's identity spells what names it and the side that reaches it as the
+    /// vocabulary does: a configured client by its model kind, in lower case, and the applications a
+    /// client ingestor serves by their connector's keyword.
+    #[test]
+    fn an_external_node_is_named_by_the_vocabulary_on_each_side() {
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Ingestor,
+                "broker"
+            ),
+            "client_ingestor:broker"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Endpoint.as_str(),
+                ModelKind::Ingestor,
+                "web"
+            ),
+            "endpoint_ingestor:web"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(ConnectorKind::Client, ModelKind::Ingestor, "orders_in"),
+            "CLIENT_ingestor:orders_in"
+        );
+        assert_eq!(
+            ActiveNode::dataflow_client_id(
+                ModelKind::Client.as_str(),
+                ModelKind::Emitter,
+                "broker"
+            ),
+            "client_emitter:broker"
+        );
+    }
 
     #[test]
     fn window_model_change_changes_its_state_fingerprint() {

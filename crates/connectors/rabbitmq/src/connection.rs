@@ -79,6 +79,7 @@ use std::{
     io,
     net::{Shutdown, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
 
 use async_rs::{Tokio, TokioRuntime, traits::Reactor};
@@ -115,53 +116,77 @@ type BrokerStream = AsyncTcpStream<<Tokio as Reactor>::TcpStream>;
 #[derive(Debug, Error)]
 pub enum RabbitMqConnectError {
     /// The client's `addr` is missing or is not an AMQP URI.
-    #[error("invalid RabbitMQ client address")]
+    #[error("invalid {connector} client address", connector = crate::CONNECTOR)]
     InvalidAddress,
     /// The client's `connect_timeout_ms` breaks the deadline rule.
-    #[error("invalid RabbitMQ client connect_timeout_ms")]
+    #[error(
+        "invalid {connector} client connect_timeout_ms",
+        connector = crate::CONNECTOR
+    )]
     InvalidConnectTimeout,
     /// The CA file an `amqps` client names could not be read or is not PEM text.
-    #[error("invalid RabbitMQ CA certificate")]
+    #[error("invalid {connector} CA certificate", connector = crate::CONNECTOR)]
     InvalidCaCertificate,
     /// The client names one of `tls_cert_file` and `tls_key_file` without the other.
-    #[error("RabbitMQ client authentication requires both 'tls_cert_file' and 'tls_key_file'")]
+    #[error(
+        "{connector} client authentication requires both 'tls_cert_file' and 'tls_key_file'",
+        connector = crate::CONNECTOR
+    )]
     IncompleteClientIdentity,
     /// The `tls_cert_file` an `amqps` client names could not be read or holds no PEM certificate.
-    #[error("invalid RabbitMQ client certificate")]
+    #[error("invalid {connector} client certificate", connector = crate::CONNECTOR)]
     InvalidClientCertificate,
     /// The `tls_key_file` an `amqps` client names could not be read or holds no PEM private key.
-    #[error("invalid RabbitMQ client private key")]
+    #[error("invalid {connector} client private key", connector = crate::CONNECTOR)]
     InvalidClientKey,
     /// The broker host did not resolve through the node resolver.
-    #[error("resolving RabbitMQ host '{host}' failed: {failure}")]
+    #[error(
+        "resolving {connector} host '{host}' failed: {failure}",
+        connector = crate::CONNECTOR
+    )]
     Resolve {
         host: String,
         failure: DnsLookupFailure,
     },
     /// No address of the broker host accepted a TCP connection within the budget.
-    #[error("no address of RabbitMQ host '{host}' accepted a connection")]
+    #[error(
+        "no address of {connector} host '{host}' accepted a connection",
+        connector = crate::CONNECTOR
+    )]
     Unreachable { host: String },
     /// The node could not take the second handle on the connection's socket that ends the
     /// connection if it does not open within the budget, such as when it has no file descriptor
     /// left.
-    #[error("the socket of the connection to RabbitMQ host '{host}' could not be held")]
+    #[error(
+        "the socket of the connection to {connector} host '{host}' could not be held",
+        connector = crate::CONNECTOR
+    )]
     SocketUnavailable { host: String },
     /// The TLS handshake failed or did not finish within the budget, including a broker
     /// certificate that does not name the host.
-    #[error("the TLS handshake with RabbitMQ host '{host}' failed")]
+    #[error(
+        "the TLS handshake with {connector} host '{host}' failed",
+        connector = crate::CONNECTOR
+    )]
     TlsHandshake { host: String },
     /// The broker ended the TLS session with `alert`, such as one that requires a client
     /// certificate and received none or one it does not accept.
-    #[error("RabbitMQ host '{host}' refused the TLS session with alert {alert:?}")]
+    #[error(
+        "{connector} host '{host}' refused the TLS session with alert {alert:?}",
+        connector = crate::CONNECTOR
+    )]
     TlsRefused {
         host: String,
         alert: AlertDescription,
     },
-    #[error("the RabbitMQ client runtime is unavailable")]
+    #[error("the {connector} client runtime is unavailable", connector = crate::CONNECTOR)]
     RuntimeUnavailable,
     /// The broker refused or broke off the AMQP handshake, such as for rejected credentials or an
     /// unknown virtual host, or did not finish it within the budget.
-    #[error("the AMQP handshake with RabbitMQ host '{host}' failed")]
+    #[error(
+        "the AMQP handshake with {connector} host '{host}' failed",
+        connector = crate::CONNECTOR
+    )]
     AmqpHandshake { host: String },
 }
 
@@ -197,6 +222,35 @@ enum ClientIdentityFileError {
     NoPrivateKey,
 }
 
+/// Why one address of the broker host took no connection, as the failure of a connection that no
+/// address accepted keeps it, beside the other addresses it tried.
+#[derive(Debug, Error)]
+enum AddressAttemptFailure {
+    /// The address refused the connection, or connecting to it failed.
+    #[error("{address}: {failure}")]
+    Failed {
+        address: SocketAddr,
+        failure: io::Error,
+    },
+    /// The address took no connection within its share of the budget.
+    #[error("{address}: no connection within {share:?}")]
+    Silent {
+        address: SocketAddr,
+        share: Duration,
+    },
+}
+
+/// Lapin asked a connection's transport hook for a second transport. A connection is given its
+/// transport once, because Lapin's own reconnection stays off: a lost connection is replaced by a
+/// new one.
+#[derive(Debug, Error)]
+#[error(
+    "a {connector} connection is given its transport once; a lost connection is replaced by a new \
+     one",
+    connector = crate::CONNECTOR
+)]
+struct TransportTakenTwice;
+
 /// Why one round trip that opens a connection did not complete.
 #[derive(Debug)]
 pub(crate) enum OpeningStepFailure {
@@ -228,7 +282,9 @@ impl OpeningStepFailure {
 
     /// This failure beneath `context`, its owner's name for the step that failed, with its text
     /// leading the report. The broker's answer to the step and a deadline that ran out stay the typed
-    /// cause beneath `context`, and a failure no broker answered is attached as its text.
+    /// cause beneath `context`. A failure no broker answered keeps the driver's error, typed, as the
+    /// attachment that leads the report, so `context`, which names the step, stays the deepest cause
+    /// an ingestor shows, and the driver's error what an emitter shows.
     pub(crate) fn beneath<C: Context>(self, context: C) -> Report<C> {
         match self {
             Self::Failed(error) => match BrokerAnswer::of(&error) {
@@ -238,7 +294,7 @@ impl OpeningStepFailure {
                         .change_context(context)
                         .attach_printable(message)
                 }
-                None => Report::new(context).attach_printable(error.to_string()),
+                None => Report::new(context).attach_printable(error),
             },
             Self::Elapsed(elapsed) => {
                 let message = elapsed.to_string();
@@ -468,7 +524,7 @@ impl RabbitMqBroker {
         entries: &[ClientConfigEntry],
         dns: DnsResolver,
     ) -> RabbitMqConnectResult<Self> {
-        let addr = client_config_value(entries, "addr", "RabbitMQ")
+        let addr = client_config_value(entries, "addr", crate::CONNECTOR)
             .change_context(RabbitMqConnectError::InvalidAddress)?;
         let address =
             RabbitMqAddress::parse(&addr).change_context(RabbitMqConnectError::InvalidAddress)?;
@@ -562,8 +618,9 @@ impl RabbitMqBroker {
 
     /// A TCP stream to the first of `addresses` that accepts one, trying them in order, each within
     /// an equal share of what remains of the connection budget, with the second handle on its
-    /// socket. When no address accepted and the budget ran out, the failure names
-    /// `connect_timeout` beneath the unreachable host.
+    /// socket. When no address accepted, the failure keeps why each address took none, in the order
+    /// they were tried, and names `connect_timeout` beneath the unreachable host when the budget ran
+    /// out.
     async fn dial(
         &self,
         runtime: &TokioRuntime,
@@ -584,21 +641,23 @@ impl RabbitMqBroker {
                         socket,
                     });
                 }
-                Ok(Err(error)) => failures.push(format!("{address}: {error}")),
-                Err(_) => failures.push(format!("{address}: no connection within {share:?}")),
+                Ok(Err(failure)) => {
+                    failures.push(AddressAttemptFailure::Failed { address, failure })
+                }
+                Err(_) => failures.push(AddressAttemptFailure::Silent { address, share }),
             }
         }
         let unreachable = RabbitMqConnectError::Unreachable {
             host: self.host().to_string(),
         };
         let mut report = if deadline.remaining().is_zero() {
-            Report::new(connect_timeout.elapsed("connecting to the RabbitMQ broker"))
+            Report::new(connect_timeout.elapsed("connecting to the broker"))
                 .change_context(unreachable)
         } else {
             Report::new(unreachable)
         };
-        for failure in failures {
-            report = report.attach_printable(failure);
+        for attempt in failures {
+            report = report.attach_printable(attempt);
         }
         Err(report)
     }
@@ -624,7 +683,7 @@ impl RabbitMqBroker {
             Ok(Ok(secured)) => Ok(secured),
             Ok(Err(error)) => Err(self.tls_failure(error)),
             Err(_) => Err(Report::new(
-                connect_timeout.elapsed("the TLS handshake with the RabbitMQ broker"),
+                connect_timeout.elapsed("the TLS handshake with the broker"),
             )
             .change_context(RabbitMqConnectError::TlsHandshake {
                 host: self.host().to_string(),
@@ -678,16 +737,13 @@ impl RabbitMqBroker {
                 let handed = handed_over.pop();
                 match handed {
                     Ok(stream) => Ok(stream),
-                    Err(_) => Err(lapin::Error::from(io::Error::other(
-                        "a RabbitMQ connection is given its transport once; a lost connection is \
-                         replaced by a new one",
-                    ))),
+                    Err(_) => Err(lapin::Error::from(io::Error::other(TransportTakenTwice))),
                 }
             },
             ConnectionProperties::default(),
         );
         let handshake = budget
-            .within("the AMQP handshake with the RabbitMQ broker", connected)
+            .within("the AMQP handshake with the broker", connected)
             .await;
         match handshake {
             Ok(connection) => Ok(connection),

@@ -422,7 +422,7 @@ test-node-record *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
 
-# Payloads that wait for the node's extension workers instead of being refused: every ingestor
+# Payloads that wait for a data-path permit instead of being refused: every ingestor
 # family, the transports kept connected meanwhile, and the planned stop that waits for them.
 test-unfolding-backpressure *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
@@ -2387,6 +2387,10 @@ test-dns *args:
 # nervix-connector-* integration crate rather than the server lib.
 test-connectors *args:
     cargo test --package 'nervix-connector*' --lib -- {{ args }}
+
+# Exercise the pinned ClickHouse driver and the connector's live-server checks.
+test-clickhouse *args:
+    cargo test --package nervix-connector-clickhouse --all-targets -- {{ args }}
 
 # Run the MySQL declaration consumers, statement builder and binding owners without a server.
 test-mysql *args:
@@ -4978,9 +4982,10 @@ validate-dns-dependencies:
         exit 1
     fi
     # MQTT dials each resolved address with rumqttc's own per-address dialer from rumqttc-core,
-    # and the driver still completes TLS on the stream, on AWS-LC alone.
+    # and the driver still completes TLS on the stream, on AWS-LC alone. The workspace patches
+    # rumqttc to the nervix-io fork, so the package names its git source before its features.
     graph="$(cargo tree --package nervix-connector-mqtt --edges normal --format '{p} {f}' --prefix none)"
-    if ! rg -q '^rumqttc-v5-next v[^ ]+ (.*,)?use-rustls-aws-lc(,|$)' <<< "${graph}" || \
+    if ! rg -q '^rumqttc-v5-next v[^ ]+ (\([^)]*\) )?(.*,)?use-rustls-aws-lc(,|$)' <<< "${graph}" || \
         rg -q '^rustls v[^ ]+ (.*,)?ring(,|$)' <<< "${graph}"; then
         echo "nervix-connector-mqtt lacks rumqttc's AWS-LC TLS path" >&2
         exit 1
@@ -5703,6 +5708,11 @@ test-chaos-correctness-harness:
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
 
+# Run the correlator-comparison option checks, its fixture generator, its expected pairs and its
+# verdict over the reported comparison failures without the other external harness checks.
+test-chaos-correlator-comparison:
+    exec bash scripts/chaos/tests/correlator-comparison-self-test.sh
+
 # Run the graceful-stop option checks, its fixture generator and its STOP answer verdict without the
 # other external harness checks.
 test-chaos-graceful-stop:
@@ -5960,8 +5970,8 @@ generate-dev-tls:
     set -euo pipefail
     bash scripts/generate_dev_tls.sh
 
-generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx":
-    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }}
+generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx" slow_score_output="tests/fixtures/onnx/slow_score.onnx":
+    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }} --slow-score-output {{ slow_score_output }}
 
 # Install a CPU or CUDA 13 runtime. The `host` platform selects the current machine.
 download-onnxruntime flavor="cpu" platform="host":

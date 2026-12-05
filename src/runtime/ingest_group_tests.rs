@@ -31,7 +31,7 @@ use super::*;
 use crate::{
     runtime::{
         branch_runtime::{BranchExecutionRuntime, ENFORCED_ROUTE_STOP},
-        test_fixtures::{FilledCpuClass, single_worker_executor},
+        test_fixtures::{FilledCpuPlace, single_worker_executor},
     },
     runtime_ack::{AckOutcome, AckProgress, AckRootTracker, AckSet},
     runtime_schema::{
@@ -491,14 +491,14 @@ async fn a_batch_keeps_decoding_after_its_codec_refuses_a_payload() {
     );
 }
 
-/// A payload's unfolding waits for a place on the extension workers instead of being refused, so
-/// a batch the node cannot unfold now is decoded once the workers have room, and its codec's
-/// refusal of one payload stays that payload's own.
+/// A payload's unfolding waits for a data-path permit instead of being refused, so a batch the
+/// node cannot unfold now is decoded once a permit frees, and its codec's refusal of one payload
+/// stays that payload's own.
 #[nervix_primitives::test]
-async fn a_batch_the_node_cannot_unfold_now_waits_for_the_extension_workers() {
+async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
     let executor = single_worker_executor();
     let runtime = Runtime::with_executor(executor.clone());
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     let codec = unfolding_event_codec(".");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -523,23 +523,24 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_the_extension_workers() {
             .await;
         (collector, payloads)
     });
-    // The first payload's memory is charged before its unfolding asks the full class for a place.
+    // The first payload's memory is charged before its unfolding asks the fully held semaphore for a
+    // permit.
     timeout(Duration::from_secs(10), async {
         while executor.snapshot().relay_memory.reserved_bytes == 0 {
             nervix_primitives::task::yield_now().await;
         }
     })
     .await
-    .expect("the batch's first unfolding reaches the full extension class");
+    .expect("the batch's first unfolding reaches the fully held data-path semaphore");
     assert!(
         !decoding.is_finished(),
-        "the batch waits while the class is full"
+        "the batch waits while every permit is held"
     );
 
     filled.release().await;
     let (collector, payloads) = timeout(Duration::from_secs(10), decoding)
         .await
-        .expect("the batch decodes once the extension workers have room")
+        .expect("the batch decodes once a data-path permit frees")
         .expect("the decoding task does not panic");
     let payloads = payloads.expect("an unfolding that waits for a place is never refused");
     assert_eq!(payloads.decoded, [1]);
@@ -1927,7 +1928,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
 #[nervix_primitives::test]
 async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowledgements() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
 
     let ack_timing = SharedRemoteAckTiming::default();
     let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
@@ -1961,7 +1962,7 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
 #[nervix_primitives::test]
 async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
     let (acks, mut completion) = AckSet::root();
     let row = parametrized_input("acme", 10);
     let mut input = RelayRecordBatch::concat(vec![row.clone(), row.clone(), row])
@@ -2002,7 +2003,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
 }
 
 #[nervix_primitives::test]
-async fn an_unfolding_payload_runs_on_the_extension_workers() {
+async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
     let executor = Executor::default();
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
@@ -2021,12 +2022,13 @@ async fn an_unfolding_payload_runs_on_the_extension_workers() {
                 .assured("the current default fits usize"),
         )
         .await
-        .expect("the extension workers unfold the payload");
+        .expect("a job behind the data-path semaphore unfolds the payload");
 
     assert_eq!(collector.pending.undispatched_payloads(), 1);
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.extension_cpu.admitted, 1);
-    assert_eq!(snapshot.extension_cpu.completed, 1);
+    let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
+    assert_eq!(data_path.admitted, 1);
+    assert_eq!(data_path.completed, 1);
     assert_eq!(snapshot.data_cpu.admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
@@ -2037,9 +2039,7 @@ fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing
 
     let panicked = PayloadDecodeFailure::from_unfolding_execution(
         &codec,
-        Report::new(ExecutionError::JobPanicked {
-            class: "extension_cpu",
-        }),
+        Report::new(ExecutionError::JobPanicked { class: "data_path" }),
     );
     let PayloadDecodeFailure::Codec(panicked) = panicked else {
         panic!("a panicked unfolding must fail its payload's decode: {panicked:?}");
@@ -2055,9 +2055,7 @@ fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing
 
     let refused = PayloadDecodeFailure::from_unfolding_execution(
         &codec,
-        Report::new(ExecutionError::PoolClosed {
-            class: "extension_cpu",
-        }),
+        Report::new(ExecutionError::PoolClosed { class: "data_path" }),
     );
     assert!(
         matches!(refused, PayloadDecodeFailure::NotAdmitted(_)),
@@ -2065,12 +2063,12 @@ fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing
     );
 }
 
-/// A full extension class is backpressure: a payload's unfolding waits for a place, judging
-/// nothing meanwhile, and the payload unfolds once one frees.
+/// A fully held data-path semaphore is backpressure: a payload's unfolding waits for a permit,
+/// judging nothing meanwhile, and the payload unfolds once one frees.
 #[nervix_primitives::test]
-async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_place_frees() {
+async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_permit_frees() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+    let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     let codec = unfolding_event_codec(".[]");
     let payload = br#"[{"user_id":1},{"user_id":2}]"#;
     let mut collector = IngestRouteCollector::new(
@@ -2095,12 +2093,12 @@ async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_place_frees() 
     .await;
     assert!(
         first_poll.is_pending(),
-        "a full extension class holds the unfolding back instead of refusing it"
+        "a fully held data-path semaphore holds the unfolding back instead of refusing it"
     );
     filled.release().await;
     unfolding
         .await
-        .expect("the payload unfolds once the class has room");
+        .expect("the payload unfolds once a permit frees");
     assert_eq!(collector.pending.undispatched_payloads(), 1);
 }
 

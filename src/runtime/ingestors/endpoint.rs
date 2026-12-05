@@ -243,7 +243,7 @@ pub(super) mod tests {
 
     use futures_util::FutureExt as _;
     use nervix_connector::{IngestMetadataRow, NoIngestHeaders};
-    use nervix_execution::CpuClass;
+    use nervix_execution::CpuSemaphore;
     use nervix_models::{
         ClusterNodeName, ClusterSchedule, CodecJaqFormat, CodecJaqTransformations, CodecName,
         CodecWireFormat, CreateCodec, CreateEndpoint, CreateJsonWireSchema, CreateRelay,
@@ -796,7 +796,7 @@ pub(super) mod tests {
     }
 
     /// A JSON codec whose `ON INGESTION` transformation passes each payload through, so every
-    /// payload is unfolded on the node's extension workers.
+    /// payload is unfolded behind the node's data-path semaphore.
     pub(in crate::runtime::ingestors) fn unfolding_wire_format() -> CodecWireFormat {
         CodecWireFormat::JaqNative {
             format: CodecJaqFormat::Json,
@@ -808,11 +808,11 @@ pub(super) mod tests {
         }
     }
 
-    /// A body whose unfolding finds the extension workers full waits for a place while its request
-    /// lasts and is accepted once a worker frees: a full class is no reason to refuse it, and no
-    /// unfolding refusal is counted.
+    /// A body whose unfolding finds every data-path permit held waits for one while its request
+    /// lasts and is accepted once a permit frees: a fully held semaphore is no reason to refuse it,
+    /// and no unfolding refusal is counted.
     #[nervix_primitives::test]
-    async fn endpoint_holds_a_body_whose_unfolding_finds_the_extension_workers_full() {
+    async fn endpoint_holds_a_body_whose_unfolding_finds_every_data_path_permit_held() {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("event_ingestor");
         let executor = single_worker_executor();
@@ -829,7 +829,7 @@ pub(super) mod tests {
             .into_route()
             .assured("the fixture installs its endpoint route");
 
-        let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+        let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
         let cancellation = CancellationToken::new();
         let mut held = std::pin::pin!(route.dispatch(
             &runtime,
@@ -841,7 +841,7 @@ pub(super) mod tests {
             nervix_primitives::time::timeout(std::time::Duration::from_millis(200), held.as_mut())
                 .await
                 .is_err(),
-            "a full extension class holds the body back instead of refusing it"
+            "a fully held data-path semaphore holds the body back instead of refusing it"
         );
         filled.release().await;
         let accepted = held.await;
@@ -1102,9 +1102,8 @@ pub(super) mod tests {
         runtime.shutdown().await;
     }
 
-    /// A `MODE ACK` ingestor counts a request refused for a full response window as busy, one the
-    /// extension workers could not take as not admitted beside its unfolding refusal, one its codec
-    /// refused as a decode rejection and one refused while it is quiesced as refused.
+    /// A `MODE ACK` ingestor counts a request refused for a full response window as busy, one its
+    /// codec refused as a decode rejection and one refused while it is quiesced as refused.
     #[nervix_primitives::test]
     async fn an_acknowledged_endpoint_counts_each_request_once_by_its_outcome() {
         let domain = domain("default");
@@ -1304,12 +1303,12 @@ pub(super) mod tests {
         runtime.shutdown().await;
     }
 
-    /// A body `BUFFER` retained was already answered 202, so when the extension workers cannot
-    /// take its unfolding as it drains after resume, it waits for them in the buffer, still counted
-    /// there, instead of being reported and lost. Once they have room it is delivered, in order
-    /// with the bodies retained after it.
+    /// A body `BUFFER` retained was already answered 202, so when every data-path permit is held
+    /// as it drains after resume, its unfolding waits for one in the buffer, still counted there,
+    /// instead of being reported and lost. Once a permit frees it is delivered, in order with the
+    /// bodies retained after it.
     #[nervix_primitives::test]
-    async fn a_retained_body_waits_for_the_extension_workers_when_it_drains() {
+    async fn a_retained_body_waits_for_a_data_path_permit_when_it_drains() {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("event_ingestor");
         let executor = single_worker_executor();
@@ -1371,10 +1370,10 @@ pub(super) mod tests {
         let retained = quiesce.counters();
         assert_eq!(retained.buffered_records, 3);
 
-        let filled = FilledCpuClass::fill(&executor, CpuClass::Extension).await;
+        let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
         quiesce.release(IngestorQuiesceCause::EntityHold);
         // The drain reaches the first body's unfolding, which charges the payload's memory before
-        // it asks the extension class for a place.
+        // it asks the data-path semaphore for a permit.
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = executor.snapshot();
@@ -1385,15 +1384,15 @@ pub(super) mod tests {
             }
         })
         .await
-        .expect("the resumed ingestor drains its buffer into the saturated extension class");
+        .expect("the resumed ingestor drains its buffer into the fully held data-path semaphore");
         assert_eq!(
             quiesce.counters(),
             retained,
-            "a body waiting for the extension workers stays retained with its bytes"
+            "a body waiting for a data-path permit stays retained with its bytes"
         );
         assert!(
             errors.recv().now_or_never().is_none(),
-            "a body waiting for the extension workers is not reported as an ingestor error"
+            "a body waiting for a data-path permit is not reported as an ingestor error"
         );
 
         filled.release().await;
@@ -1403,7 +1402,7 @@ pub(super) mod tests {
             nervix_primitives::task::consume_budget().await;
             let batch = nervix_primitives::time::timeout(Duration::from_secs(10), delivered.recv())
                 .await
-                .expect("a retained body is delivered once the extension workers have room")
+                .expect("a retained body is delivered once a data-path permit frees")
                 .expect("the relay keeps its subscriber while the ingestor runs");
             for row in 0..batch.batch.batch().num_rows() {
                 user_ids.push(

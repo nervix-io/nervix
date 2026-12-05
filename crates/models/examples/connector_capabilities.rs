@@ -457,6 +457,7 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         "batch_transformation": requires_batch_transformation,
         "envelope": envelope, "properties": properties,
         "external_code": external_code.map(external_code_declaration),
+        "external_outcomes": external_outcomes(kind.external_outcomes()),
         "lost_in_flight": lost_in_flight_declaration(lost_in_flight),
         "answers": external_answers(kind.external_answers()),
         "bounds": bounds(declared_bounds), "template": emitter_template(kind, body),
@@ -486,11 +487,12 @@ fn lost_in_flight_declaration(declared: LostInFlightDeclaration) -> Value {
     })
 }
 
-/// What an emitter entity declares its `error.external_code` holds.
+/// What an emitter entity declares its `error.external_code` holds. The outcomes declared beside
+/// the code are the entity's `external_outcomes`, which every emitter states whether or not its
+/// outside system answers with a code.
 fn external_code_declaration(declared: ExternalCodeDeclaration) -> Value {
     json!({
         "space": declared.space, "form": declared.form, "example": declared.example,
-        "outcomes": external_outcomes(declared.outcomes),
     })
 }
 

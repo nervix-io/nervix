@@ -154,7 +154,7 @@ Feature: Ingestor read interactions
       | 1            |
       | 3            |
 
-  Scenario Outline: An endpoint request held for the extension workers counts no unfolding refusal on <cluster_size> nodes
+  Scenario Outline: An endpoint request held for a data-path permit counts no unfolding refusal on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -172,13 +172,13 @@ Feature: Ingestor read interactions
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
-    When extension execution is saturated on every node
+    When data-path execution is saturated on every node
     And endpoint request "held" is posted on node "node-1" host "refusal-{{test_id}}.example.com" path "/events"
       """
       {"user_id":42}
       """
     Then endpoint request "held" has not answered within "2s"
-    When extension execution is released on every node
+    When data-path execution is released on every node
     Then endpoint request "held" answers HTTP 202
     And within "30s" the relay subscription receives a payload
       """

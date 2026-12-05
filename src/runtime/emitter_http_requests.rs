@@ -178,7 +178,8 @@ impl EmitterConnector for PreparedRequestEmitter {
             nervix_primitives::task::consume_budget().await;
             let request_count = records.len();
             let outcome = self.connector.publish(records).await;
-            let outcome = context.received_outcome(request_count, outcome);
+            let outcome =
+                context.received_outcome(self.connector.kind().connector(), request_count, outcome);
             requests
                 .answers(batches, payloads, outcome, context.lost_in_flight)?
                 .apply(context, batches, DeliveredAcknowledgements::Host)

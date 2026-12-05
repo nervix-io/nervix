@@ -493,7 +493,7 @@ pub(super) struct RuntimeIngestorHost {
     /// transport services it again on a copy, which grows for as long as that wait lasts.
     retry: IngestorRetryCadence,
     /// The work counters of this ingestor's execution unit. A payload the host holds while it
-    /// waits for a place on the node's extension workers counts there as work the unit admitted,
+    /// waits for a data-path permit counts there as work the unit admitted,
     /// so a drain, an ownership handoff and a graceful stop wait for it rather than cutting it.
     work: Arc<NodeQuiesceCounters>,
     /// Retained ingestor host counters, also handed to endpoint bindings where needed.
@@ -712,9 +712,9 @@ enum PayloadAdmission {
     HoldUntil(Instant),
 }
 
-/// The transport of an ingestor whose payload waits for a place on the node's extension workers,
-/// which the host keeps serviced for as long as the payload waits, with what it needs to report a
-/// failure of that service.
+/// The transport of an ingestor whose payload waits for a data-path permit, which the host keeps
+/// serviced for as long as the payload waits, with what it needs to report a failure of that
+/// service.
 struct WaitingTransport<'h> {
     maintenance: Option<&'h mut dyn IngestorReadHold>,
     runtime: &'h Runtime,
@@ -785,8 +785,8 @@ impl RuntimeIngestorHost {
         messages: Vec<IngestorIntakeMessage<'_>>,
         maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
-        // The decision the batch is taken in under. A batch that waits for the node's extension
-        // workers is decided again once a newer one arrives.
+        // The decision the batch is taken in under. A batch that waits for a permit of the node's
+        // data-path semaphore is decided again once a newer one arrives.
         let decided = self.quiesce.observation();
         if self.intake.quiesced.is_decided() && decided.is_quiesced() {
             return self.retain_unacknowledged(messages, maintenance).await;
@@ -968,7 +968,7 @@ impl RuntimeIngestorHost {
 
     /// Unacknowledged input the quiesce control decides on as one payload, which it buffers,
     /// drops, or lets dispatch: input read while the ingestor is quiesced, or a batch whose
-    /// decision changed while it waited for the node's extension workers.
+    /// decision changed while it waited for a data-path permit.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1051,9 +1051,9 @@ impl RuntimeIngestorHost {
     /// the acknowledgement the batch's ingestor waits on.
     ///
     /// A payload its codec refuses is consumed as a decode rejection: its root resolves at once, so
-    /// the batch's positions are acknowledged once the graph acknowledged the rest. When the node's
-    /// extension workers have no room for the batch's unfolding, the batch waits for a place and
-    /// is never refused: its ingestor takes nothing further from its transport, `maintenance`
+    /// the batch's positions are acknowledged once the graph acknowledged the rest. When every
+    /// data-path permit is held, the batch's unfolding waits for one and the batch is never
+    /// refused: its ingestor takes nothing further from its transport, `maintenance`
     /// keeps the transport serviced, and the waiting batch counts as work its unit admitted. Its
     /// `ACK TIMEOUT` starts only once it is dispatched. The wait ends when the ingestor stops, which
     /// leaves the batch's positions unconfirmed for its transport to present again, or when a
@@ -1193,8 +1193,8 @@ impl RuntimeIngestorHost {
     /// Decodes an unacknowledged batch read while the ingestor was not quiesced into the instance's
     /// open ingest group, and accepts it there.
     ///
-    /// Its ingestor cannot present the batch again, so when the node's extension workers have no
-    /// room for its unfolding, the batch waits for a place and is never refused: its ingestor takes
+    /// Its ingestor cannot present the batch again, so when every data-path permit is held, its
+    /// unfolding waits for one and the batch is never refused: its ingestor takes
     /// nothing further from its transport, `maintenance` keeps the transport serviced, and the
     /// waiting batch counts as work its unit admitted. The wait ends when the ingestor stops, which
     /// leaves the batch's positions unconfirmed for a transport that keeps them to present again,
@@ -1330,8 +1330,8 @@ impl RuntimeIngestorHost {
     /// Delivers an unacknowledged payload the quiesce control let dispatch under `decided`, and
     /// answers whether its messages entered the ingest group.
     ///
-    /// When the node's extension workers have no room for its unfolding, the payload waits for a
-    /// place and is never refused: its ingestor takes nothing further from its transport,
+    /// When every data-path permit is held, the payload's unfolding waits for one and the payload
+    /// is never refused: its ingestor takes nothing further from its transport,
     /// `maintenance` keeps the transport serviced, and the waiting payload counts as work its unit
     /// admitted. The wait ends when the ingestor stops, which leaves the payload undelivered, or
     /// when a newer quiesce decision arrives, under which the control decides on the payload again:
@@ -1449,14 +1449,14 @@ impl RuntimeIngestorHost {
         payloads.decoded
     }
 
-    /// Records that the ingestor stopped while a payload it took waited for the node's extension
-    /// workers. The payload never entered its ingest group, and its positions stay unconfirmed, so
-    /// a transport that keeps them presents it again.
+    /// Records that the ingestor stopped while a payload it took waited for a permit of the node's
+    /// data-path semaphore. The payload never entered its ingest group, and its positions stay
+    /// unconfirmed, so a transport that keeps them presents it again.
     fn report_stopped_delivery(&self) {
         debug!(
             domain = self.domain.as_str(),
             ingestor = self.ingestor.as_str(),
-            "the ingestor stopped while a payload it took waited for the node's extension workers"
+            "the ingestor stopped while a payload it took waited for a data-path permit"
         );
     }
 }
@@ -1790,13 +1790,12 @@ impl RuntimeIngestorHost {
     /// Delivers the oldest payload this instance's quiesce buffer retained, and answers whether it
     /// delivered one.
     ///
-    /// Its sender gave the buffer ownership of a retained payload. Its unfolding waits for a place
-    /// on the node's extension
-    /// workers rather than being refused, and the payload stays retained, counted with its bytes,
-    /// until its messages are accepted into the ingest group. A shutdown or a new quiesce ends
-    /// that wait and leaves the payload at the front of the buffer, so it is delivered first when
-    /// the buffer drains again. A payload its codec refuses leaves the buffer as a decode
-    /// rejection.
+    /// Its sender gave the buffer ownership of a retained payload. Its unfolding waits for a permit
+    /// of the node's data-path semaphore rather than being refused, and the payload stays retained,
+    /// counted with its bytes, until its messages are accepted into the ingest group. A shutdown or
+    /// a new quiesce ends that wait and leaves the payload at the front of the buffer, so it is
+    /// delivered first when the buffer drains again. A payload its codec refuses leaves the buffer
+    /// as a decode rejection.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2647,8 +2646,8 @@ mod tests;
 mod shuttle_tests;
 
 #[cfg(test)]
-#[path = "connector_extension_tests.rs"]
-mod extension_tests;
+#[path = "connector_data_path_tests.rs"]
+mod data_path_tests;
 
 #[cfg(test)]
 #[path = "connector_observation_tests.rs"]

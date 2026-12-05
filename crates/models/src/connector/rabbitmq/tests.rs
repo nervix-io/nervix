@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
     ClientPooling, EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError,
-    IngestorEntityKind, KafkaIngestorEntity, RuntimeCapability,
+    IngestorEntityKind, RuntimeCapability, ZeroMqIngestorEntity,
 };
 
 #[rstest]
@@ -367,7 +367,7 @@ fn each_entity_declares_what_the_brokers_answers_mean_to_it() {
 
     let queue = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     assert_eq!(queue.external_outcomes(), &[refused_access, not_found]);
-    let undeclared = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic);
+    let undeclared = IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull);
     assert!(undeclared.external_outcomes().is_empty());
 }
 

@@ -456,6 +456,85 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  # The reingestor's route program runs on the data workers. Its batch is held at its first poll
+  # until every node's data class is full, so the batch then waits for a worker that never frees
+  # while the drop runs.
+  @drop_entity_reingestor_waiting_batch
+  Scenario Outline: DROP REINGESTOR ends the wait of a batch for a data worker and the source hears its messages acknowledged on <cluster_size> nodes
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "drop_waiting_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id STRING );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY regrouped SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR ingestor
+        FROM kafka_main TOPIC 'drop_waiting_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'drop_waiting_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING ingest_codec
+        TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE REINGESTOR regroup FROM incoming
+        TO regrouped INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION regrouped_events TO regrouped;
+      START;
+      """
+    Then Kafka consumer group "drop_waiting_group_{{test_id}}" eventually has 1 consumers
+    Given processor "reingestor" "regroup" pauses around its accepted input's first poll
+    When Kafka message is published to topic "drop_waiting_{{test_id}}"
+      """
+      [{"tenant":"acme","id":"1"},{"tenant":"globex","id":"2"}]
+      """
+    Then processor "reingestor" "regroup" has accepted its paused input
+    When accepted-work CPU place "data" is full on every node
+    And processor "reingestor" "regroup" first polls its paused input
+    And processor "reingestor" "regroup" resumes its paused input
+    # The batch waits for a data worker, so the source's acknowledgement waits with it.
+    Then within "2s" Kafka consumer group "drop_waiting_group_{{test_id}}" next offset for topic "drop_waiting_{{test_id}}" partition 0 is "below 1"
+    # A second session runs the drop, so the subscription stays open across it.
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    And within "15s" client "operator" executes these Plexus commands
+      """
+      DROP REINGESTOR regroup;
+      """
+    Then the last command output contains
+      """
+      reingestor 'regroup' discarded
+      """
+    And the last command output contains
+      """
+      unprocessed messages (2)
+      """
+    When accepted-work CPU places are released on every node
+    Then within "15s" Kafka consumer group "drop_waiting_group_{{test_id}}" next offset for topic "drop_waiting_{{test_id}}" partition 0 is "at least 1"
+    # The source heard both messages done rather than refused: it sent neither of them again.
+    And within "5s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 2
+    # The waiting batch is destroyed, not finished once the class frees: the subscription receives
+    # neither message.
+    And the relay subscription does not receive a payload within "3s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @drop_entity_generator
   Scenario Outline: DROP GENERATOR ends a running generator at once on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -626,6 +705,78 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | cluster_size |
       | 1            |
       | 3            |
+
+  @drop_entity_relay_messages
+  Scenario Outline: DROP counts the messages that a relay still holds for its consumers on <cluster_size> nodes
+    Given HTTP receiver "delivery" is running
+    And HTTP receiver "delivery" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( id STRING );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED CAPACITY 1;
+      CREATE VHOST edge drop-relay-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR incoming FROM intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT delivery_api CONFIG {
+        'endpoint' = '{{http_receiver.delivery}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER confirming FROM outgoing ATTACHED
+        TO delivery_api METHOD 'POST' PATH '/confirming'
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER observing FROM outgoing DETACHED
+        TO delivery_api METHOD 'POST' PATH '/observing'
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      RELOCATE RELAY outgoing ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE EMITTER confirming ONTO NODE <confirming_node> IGNORE PREFERENCES;
+      RELOCATE EMITTER observing ONTO NODE <observing_node> IGNORE PREFERENCES;
+      """
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    When http payload is posted to node "node-1" with host "drop-relay-{{test_id}}.example.com" path "/events"
+      """
+      [{"id":"one"},{"id":"two"},{"id":"three"}]
+      """
+    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    And the relay holds the drop batch in domain "{{domain}}" at "<held_at>"
+    When within "75s" client "operator" executes these Plexus commands
+      """
+      BEGIN;
+      DROP EMITTER confirming;
+      DROP EMITTER observing;
+      DROP INGESTOR incoming;
+      DROP RELAY outgoing;
+      COMMIT;
+      """
+    Then the last command output contains
+      """
+      relay 'outgoing' discarded messages the relay held (3), state removed
+      """
+    And the typed drop report is
+      """
+      emitter confirming: nothing
+      emitter observing: nothing
+      ingestor incoming: nothing
+      relay outgoing: relay_messages 3
+      """
+
+    Examples:
+      | cluster_size | confirming_node | observing_node | held_at          |
+      | 1            | node-1          | node-1         | the owner        |
+      | 3            | node-2          | node-3         | two remote nodes |
 
   @drop_entity_retained_payloads
   Scenario Outline: An ingestor dropped inside a domain pause discards the payloads it retained for the pause on <cluster_size> nodes

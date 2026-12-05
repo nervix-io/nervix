@@ -968,6 +968,33 @@ fn write_schedule_again(
     }
 }
 
+/// Leaves the instances of up to three ingestors of `domain`, while it has Models, owing their
+/// broker sessions a retirement, as a write of its Models that changed an MQTT topic ingestor's
+/// subscription does.
+fn owe_session_retirements(
+    arbitrary: &mut Arbitrary<'_>,
+    state: &mut StateMachineData,
+    domain: &DomainName,
+) {
+    if state.schedule.schedule(domain).is_none() {
+        return;
+    }
+    let mut owed = Vec::new();
+    for _ in 0..arbitrary.entropy().count(RECORDS) {
+        let node = nervix_models::NodeRef::new(
+            nervix_models::ModelKind::Ingestor,
+            arbitrary.rule_name::<nervix_models::ModelName>(),
+        );
+        owed.push((
+            nervix_models::NodeUnitRef::new(node, arbitrary.unit()),
+            arbitrary.record_generation(),
+        ));
+    }
+    state
+        .schedule
+        .owe_session_retirements_of(domain, owed.into_iter().collect());
+}
+
 /// Up to three plans admitted for new transactions, each stored through the production insert
 /// under the transaction it admits. A transaction holds one admitted plan, so a plan for a
 /// transaction already admitted adds nothing.
@@ -1501,6 +1528,7 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
         }
         state.schedule_domain(&domain, Some(&scheduled));
         write_schedule_again(arbitrary, &mut state, &scheduled);
+        owe_session_retirements(arbitrary, &mut state, &domain);
     }
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let domain = arbitrary.rule_name::<DomainName>();
@@ -1960,6 +1988,7 @@ enum CommandVariant {
     FenceNodeAdmission,
     RecordNodeLoss,
     WithdrawNodeLoss,
+    PayMqttSessionRetirement,
     OpenTransaction,
     QueueTransactionStatement,
     TouchTransaction,
@@ -2044,6 +2073,7 @@ impl CommandVariant {
             ConsensusCommand::FenceNodeAdmission { .. } => Self::FenceNodeAdmission,
             ConsensusCommand::RecordNodeLoss { .. } => Self::RecordNodeLoss,
             ConsensusCommand::WithdrawNodeLoss { .. } => Self::WithdrawNodeLoss,
+            ConsensusCommand::PayMqttSessionRetirement { .. } => Self::PayMqttSessionRetirement,
             ConsensusCommand::OpenTransaction { .. } => Self::OpenTransaction,
             ConsensusCommand::QueueTransactionStatement { .. } => Self::QueueTransactionStatement,
             ConsensusCommand::TouchTransaction { .. } => Self::TouchTransaction,
@@ -2359,6 +2389,18 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         CommandVariant::WithdrawNodeLoss => ConsensusCommand::WithdrawNodeLoss {
             run: arbitrary.node_identity(),
             tenure: leader_tenure(arbitrary),
+        },
+        CommandVariant::PayMqttSessionRetirement => ConsensusCommand::PayMqttSessionRetirement {
+            domain: arbitrary.rule_name(),
+            unit: nervix_models::NodeUnitRef::new(
+                nervix_models::NodeRef::new(
+                    nervix_models::ModelKind::Ingestor,
+                    arbitrary.rule_name::<nervix_models::ModelName>(),
+                ),
+                arbitrary.unit(),
+            ),
+            generation: arbitrary.record_generation(),
+            payer: arbitrary.cluster_node(),
         },
         CommandVariant::OpenTransaction => open_transaction_command(arbitrary),
         CommandVariant::QueueTransactionStatement => queue_statement_command(arbitrary),

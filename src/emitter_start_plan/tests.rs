@@ -23,8 +23,8 @@ fn expression(raw: &str) -> Expression {
     nervix_plexus::parse_expression(raw).expect("valid semantic expression")
 }
 
-fn value_mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-    ClickHouseValueMapping {
+fn value_mapping(column: &str, raw: &str) -> EmitterValueMapping {
+    EmitterValueMapping {
         column: column.to_string(),
         expression: expression(raw),
     }
@@ -1432,6 +1432,25 @@ fn reports_an_iceberg_catalog_client_of_another_kind() {
             client: named("catalog"),
             found: "S3",
         }
+    );
+}
+
+#[test]
+fn connector_diagnostics_name_the_iceberg_catalog_client() {
+    assert_eq!(
+        EmitterStartPlanError::MissingCatalogClient {
+            client: named("catalog"),
+        }
+        .to_string(),
+        "ICEBERG catalog client 'catalog' does not exist"
+    );
+    assert_eq!(
+        EmitterStartPlanError::CatalogClientKindMismatch {
+            client: named("catalog"),
+            found: "S3",
+        }
+        .to_string(),
+        "ICEBERG catalog client 'catalog' must be an ICEBERG_REST client, found S3"
     );
 }
 

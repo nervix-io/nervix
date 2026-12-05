@@ -31,6 +31,8 @@ For ClickHouse HTTP connection tuning, client certificates, compression and whic
 reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
 reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
 `SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
+For changes to individual client settings, follow
+[Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
 
 For delivery durations and direct-value mappings, follow the Ingestors delivery-mode and Emitters
 direct-value sections. Nervix validates the entity's declared limits and exact mapping types at
@@ -46,6 +48,8 @@ owner change. Its acknowledgement section distinguishes QoS 0 overflow, acknowle
 keep-alive during downstream stalls and the refusal of a broker grant below the declared QoS.
 For MQTT retained publication, typed publish properties and user-property headers, read
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
+For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
+emitter before changing the record, the broker settings or the retry policy.
 For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
 [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,
@@ -82,6 +86,9 @@ permissions first: while the broker has no such queue or exchange, or refuses th
 For connector-specific event counts, including Redis publishes with no subscribers, read
 [Connector-declared events](../../../docs/src/metrics-and-observability.md#connector-declared-events)
 and the entity's generated capability reference before interpreting delivery.
+For connector calls waiting on a node, read
+[Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
+before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),
@@ -696,9 +703,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   reports it as a decode rejection, `IGNORE` only counts it, and an acknowledged ingestor commits past
   it. Read `Ingestors` → `When The Codec Refuses A Payload` before relying on a broker's
   redelivery or dead-lettering for malformed payloads.
-- Unfolding runs on the node's extension workers. Before relying on a `MODE NO ACK` ingestor to keep
-  its payloads while those workers are full, read `Ingestors` → `When The Extension Workers Are
-  Full`: some ingestors wait for them, and others refuse the payload and count it.
+- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs.
+  Before relying on a `MODE NO ACK` ingestor to keep its payloads while every permit is held, read
+  `Ingestors` → `When Every Data-Path Permit Is Held`: what each transport keeps or drops while a
+  payload waits is the transport's own.
 - Give every signaling protocol an explicit `FORMAT` and express the handshake as JAQ:
   `SEND JAQ` programs must each yield exactly one value, and `WAIT JAQ` matchers accept any output
   that is neither null nor false. Match only the fields that matter so acknowledgements carrying
@@ -839,11 +847,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   emitter and WebSocket clients take `connect_timeout_ms` and allow 30 seconds without it, while a
   ZeroMQ PULL ingestor reads none of these keys; a RabbitMQ client's deadline also covers the AMQP
   handshake and opening the entity's channel, and its `timeout_ms` bounds the round trip that ends
-  a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write and its flush to the
-  client's socket, which is not a server round trip. A Syslog emitter's client bounds each frame
-  write by `timeout_ms`; a TLS Syslog listener's client bounds each accepted handshake by
-  `connect_timeout_ms`, 30 seconds without it, and a TCP or TLS listener's client may close idle
-  connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
+  a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write through socket flush
+  and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
+  bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
+  handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
+  idle connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
   wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.

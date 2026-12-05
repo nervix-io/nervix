@@ -15,7 +15,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, fmt, num::NonZeroU32};
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use crate::{
     ClientConfigSchema, ClientConfigSchemaError, ClientConfigSide, ClientName, ConnectorKind,
-    OptionDeclaration, ResourceName,
+    Model, OptionDeclaration, ResourceName,
 };
 
 #[derive(
@@ -34,6 +34,92 @@ use crate::{
 pub struct ClientConfigEntry {
     pub key: String,
     pub value: String,
+}
+
+/// Changes the named entries on the client that already has this name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct AlterClient {
+    pub client: ClientName,
+    pub config: Vec<ClientConfigEntry>,
+}
+
+impl fmt::Debug for AlterClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let settings: Vec<_> = self.config.iter().map(|entry| &entry.key).collect();
+        formatter
+            .debug_struct("AlterClient")
+            .field("client", &self.client)
+            .field("settings", &settings)
+            .finish()
+    }
+}
+
+#[derive(Debug, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "applying a client config patch can refuse its target or duplicate keys"
+    )
+)]
+pub enum AlterClientError {
+    #[error("ALTER CLIENT '{client}' requires the configured client of that name")]
+    WrongClient { client: ClientName },
+    #[error("ALTER CLIENT '{client}' requires at least one CONFIG entry")]
+    EmptyPatch { client: ClientName },
+    #[error("duplicate client config key '{key}' in ALTER CLIENT '{client}'")]
+    DuplicateKey { client: ClientName, key: String },
+}
+
+impl<Version> Model<Version> {
+    /// Updates just the written keys. The registry validates the resulting client along with
+    /// the final candidate graph before it can be installed.
+    pub fn apply_client_alter(
+        &mut self,
+        alter: &AlterClient,
+    ) -> error_stack::Result<(), AlterClientError> {
+        if !self
+            .configured_client()
+            .is_some_and(|client| client.name == &alter.client)
+        {
+            return Err(Report::new(AlterClientError::WrongClient {
+                client: alter.client.clone(),
+            }));
+        }
+        if alter.config.is_empty() {
+            return Err(Report::new(AlterClientError::EmptyPatch {
+                client: alter.client.clone(),
+            }));
+        }
+
+        let mut remaining = BTreeMap::new();
+        for entry in &alter.config {
+            if remaining.insert(entry.key.as_str(), &entry.value).is_some() {
+                return Err(Report::new(ClientConfigSchemaError::DuplicateKey {
+                    key: entry.key.clone(),
+                })
+                .change_context(AlterClientError::DuplicateKey {
+                    client: alter.client.clone(),
+                    key: entry.key.clone(),
+                }));
+            }
+        }
+        let config = self
+            .client_config_mut()
+            .verified("the model was checked to be a configured client");
+        for entry in &mut *config {
+            if let Some(value) = remaining.remove(entry.key.as_str()) {
+                entry.value.clone_from(value);
+            }
+        }
+        // Preserve the order of the existing entries and append new keys in the order written.
+        for entry in &alter.config {
+            if remaining.contains_key(entry.key.as_str()) {
+                config.push(entry.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The one resource version mounted into a client's configuration namespace.

@@ -28,11 +28,25 @@ use nervix_recovery::NoReceiver as _;
 use thiserror::Error;
 
 use crate::{
-    CapacityWaits,
+    BlockingRuntime, CapacityWaits, CpuClass,
     cancellation::{ArmedCancellation, CancelOnDrop, Cancellation},
-    limits::WorkerClassName,
     memory::Reservation,
 };
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum QueueOwner {
+    Cpu(CpuClass),
+    Consensus,
+}
+
+impl QueueOwner {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu(class) => class.as_str(),
+            Self::Consensus => "ordered consensus I/O",
+        }
+    }
+}
 
 /// Why a job did not produce a value.
 ///
@@ -71,7 +85,7 @@ pub struct WorkerClassSnapshot {
 
 /// A fixed number of workers and the jobs waiting for them. Cloning a worker or cancellation guard
 /// retains the complete class with one reference count.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -87,6 +101,46 @@ pub(crate) struct WorkerPool {
     inner: Arc<PoolShared>,
 }
 
+/// The single FIFO lane owned by a consensus store. Dropping a detached append's submitter after
+/// the job starts leaves that job responsible for completing its durable write.
+#[derive(Debug, Clone)]
+pub struct OrderedConsensusIo {
+    pool: WorkerPool,
+    waits: Option<CapacityWaits>,
+}
+
+impl OrderedConsensusIo {
+    pub(crate) fn new(runtime: BlockingRuntime, waits: Option<CapacityWaits>) -> Self {
+        Self {
+            pool: WorkerPool::new(QueueOwner::Consensus, NonZeroUsize::MIN, runtime),
+            waits,
+        }
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &self,
+        reservation: Reservation,
+        job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
+    ) -> Result<T, Report<ExecutionError>> {
+        self.pool.run(self.waits.as_ref(), reservation, job).await
+    }
+
+    pub async fn submit(
+        &self,
+        reservation: Reservation,
+        job: impl FnOnce(Reservation) + Send + 'static,
+    ) -> Result<(), Report<ExecutionError>> {
+        self.pool
+            .submit(self.waits.as_ref(), reservation, job)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub fn snapshot(&self) -> WorkerClassSnapshot {
+        self.pool.snapshot()
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
@@ -99,7 +153,8 @@ pub(crate) struct WorkerPool {
     )
 )]
 struct PoolShared {
-    class: WorkerClassName,
+    owner: QueueOwner,
+    runtime: BlockingRuntime,
     workers: usize,
     // This fence only inserts, removes or selects one job. No callback, result destruction or
     // notification runs while it is held. It also makes choosing the next job and relinquishing the
@@ -122,10 +177,11 @@ struct Workers {
 }
 
 impl WorkerPool {
-    pub(crate) fn new(class: WorkerClassName, workers: NonZeroUsize) -> Self {
+    pub(crate) fn new(owner: QueueOwner, workers: NonZeroUsize, runtime: BlockingRuntime) -> Self {
         Self {
             inner: Arc::new(PoolShared {
-                class,
+                owner,
+                runtime,
                 workers: workers.get(),
                 state: Mutex::new(Workers::default()),
                 admitted: AtomicU64::new(0),
@@ -179,7 +235,7 @@ impl WorkerPool {
 
     fn closed(&self, cause: oneshot::error::RecvError) -> Report<ExecutionError> {
         Report::new(cause).change_context(ExecutionError::PoolClosed {
-            class: self.inner.class.as_str(),
+            class: self.inner.owner.as_str(),
         })
     }
 
@@ -372,14 +428,7 @@ impl PoolShared {
     fn dispatch(&self, mut worker: Worker) {
         #[cfg(test)]
         self.dispatches.fetch_add(1, Ordering::Relaxed);
-        let handle = match self.class {
-            WorkerClassName::Cpu(_) => {
-                nervix_primitives::task::spawn_cpu(move || worker.run_next())
-            }
-            WorkerClassName::Storage(_) => {
-                nervix_primitives::task::spawn_blocking(move || while worker.run_next() {})
-            }
-        };
+        let handle = self.runtime.dispatch(self.owner, move || worker.run_next());
         // Each callback catches its own panic and completes its own result; the worker is detached.
         drop(handle);
     }
@@ -468,7 +517,7 @@ where
             match std::panic::catch_unwind(AssertUnwindSafe(|| job(reservation, &cancellation))) {
                 Ok(value) => Ok(value),
                 Err(_panic) => Err(Report::new(ExecutionError::JobPanicked {
-                    class: worker.pool.class.as_str(),
+                    class: worker.pool.owner.as_str(),
                 })),
             };
         worker
@@ -525,7 +574,7 @@ where
         })) {
             Ok(carried) => Ok(carried),
             Err(_panic) => Err(Report::new(ExecutionError::JobPanicked {
-                class: worker.pool.class.as_str(),
+                class: worker.pool.owner.as_str(),
             })),
         };
         worker
@@ -766,6 +815,15 @@ impl Drop for HeldWorker {
     }
 }
 
+#[cfg(all(test, not(feature = "loom")))]
+fn test_pool(class: CpuClass, workers: NonZeroUsize) -> WorkerPool {
+    let config = crate::ExecutionConfig::default()
+        .validate()
+        .expect("the default capacity fits");
+    let runtime = BlockingRuntime::on_caller_runtime(config.blocking);
+    WorkerPool::new(QueueOwner::Cpu(class), workers, runtime)
+}
+
 #[cfg(all(
     test,
     not(any(feature = "loom", feature = "shuttle", feature = "turmoil"))
@@ -790,7 +848,7 @@ mod worker_admission_checks {
     /// for exactly as long as it does.
     #[nervix_primitives::test]
     async fn a_job_that_finds_every_worker_busy_waits_for_one_and_its_owner_is_told() {
-        let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Extension), NonZeroUsize::MIN);
+        let pool = test_pool(CpuClass::Data, NonZeroUsize::MIN);
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let occupied = HeldWorker::new(&pool);
@@ -855,7 +913,7 @@ mod worker_admission_checks {
     /// A job a free worker takes at once is not a wait for capacity: its owner is never told.
     #[nervix_primitives::test]
     async fn a_job_a_free_worker_takes_at_once_is_not_counted_as_waiting() {
-        let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Extension), NonZeroUsize::MIN);
+        let pool = test_pool(CpuClass::Data, NonZeroUsize::MIN);
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let charge = executor
@@ -897,7 +955,7 @@ mod simulation_checks {
 
     #[nervix_primitives::test]
     async fn dropped_waiting_jobs_return_their_charges_and_leave_no_waiting_job() {
-        let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Data), one());
+        let pool = test_pool(CpuClass::Data, one());
         let executor = Executor::default();
         let occupied = HeldWorker::new(&pool);
 
@@ -949,7 +1007,7 @@ mod simulation_checks {
 
     #[nervix_primitives::test]
     async fn waiting_jobs_take_the_worker_in_the_order_they_asked() {
-        let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Data), one());
+        let pool = test_pool(CpuClass::Data, one());
         let executor = Executor::default();
         let occupied = HeldWorker::new(&pool);
         let (completed, mut observed) = nervix_primitives::sync::mpsc::unbounded_channel();
@@ -1007,7 +1065,7 @@ mod simulation_checks {
 
     #[nervix_primitives::test]
     async fn cancelled_running_job_keeps_its_charge_until_exit() {
-        let pool = WorkerPool::new(WorkerClassName::Cpu(CpuClass::Control), one());
+        let pool = test_pool(CpuClass::Control, one());
         let executor = Executor::default();
         let charge = executor
             .try_reserve(MemoryClass::Management, 8192)

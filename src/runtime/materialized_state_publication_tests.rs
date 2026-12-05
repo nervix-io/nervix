@@ -600,7 +600,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     1,
                     placement(),
                     first.arrow_schema(),
-                    Some(restored),
+                    restored,
                 ));
                 let recovered_owner = owner(&recovered);
                 assert_eq!(recovered_owner.read().current_lsm(), captured.revision());

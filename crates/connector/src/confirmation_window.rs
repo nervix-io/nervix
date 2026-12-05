@@ -70,6 +70,38 @@ pub enum BrokerVerdict {
     },
 }
 
+impl BrokerVerdict {
+    /// Records this verdict on the record `record`, which occurred at `occurred_at`, in `outcome`.
+    pub fn settle(
+        self,
+        record: EmitterRecordId,
+        occurred_at: Timestamp,
+        outcome: &mut PerRecordOutcome<EmitterRecordId>,
+    ) {
+        match self {
+            Self::Confirmed => outcome.deliver(record),
+            Self::Rejected {
+                message,
+                external_code,
+            } => outcome.reject(RejectedEmitterMember::external(
+                record,
+                occurred_at,
+                message,
+                external_code,
+            )),
+            Self::OverDestinationLimit {
+                message,
+                external_code,
+            } => outcome.reject(RejectedEmitterMember::over_destination_limit(
+                record,
+                occurred_at,
+                message,
+                external_code,
+            )),
+        }
+    }
+}
+
 /// What the answer for one record resolves to: the broker's verdict on it, or the failure that
 /// left its outcome unknown, because the connection, the client or the broker failed rather than
 /// the record.
@@ -215,27 +247,7 @@ pub enum ConfirmationGroupEnd<E> {
 impl EmitterConfirmation {
     /// Records the broker's verdict on this record in `outcome`.
     fn settle(self, verdict: BrokerVerdict, outcome: &mut PerRecordOutcome<EmitterRecordId>) {
-        match verdict {
-            BrokerVerdict::Confirmed => outcome.deliver(self.record),
-            BrokerVerdict::Rejected {
-                message,
-                external_code,
-            } => outcome.reject(RejectedEmitterMember::external(
-                self.record,
-                self.occurred_at,
-                message,
-                external_code,
-            )),
-            BrokerVerdict::OverDestinationLimit {
-                message,
-                external_code,
-            } => outcome.reject(RejectedEmitterMember::over_destination_limit(
-                self.record,
-                self.occurred_at,
-                message,
-                external_code,
-            )),
-        }
+        verdict.settle(self.record, self.occurred_at, outcome);
     }
 }
 

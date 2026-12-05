@@ -25,6 +25,7 @@ use nervix_interconnect::{
     IngestorUnitSelection, KafkaStartAction, KafkaStartRequest, KafkaStartResponse,
     StateCheckpointRead, StateSnapshotEnvelope,
 };
+use nervix_models::ConnectorKind;
 use nervix_primitives::publication::ArcSwapOption;
 
 use super::{
@@ -133,15 +134,15 @@ impl Drop for KafkaStartOfferLease {
 
 #[derive(Debug, Error)]
 enum KafkaStartError {
-    #[error("the Kafka intake unit is frozen for ownership capture")]
+    #[error("the {connector} intake unit is frozen for ownership capture", connector = ConnectorKind::Kafka)]
     Frozen,
-    #[error("the Kafka start candidate identity space is exhausted")]
+    #[error("the {connector} start candidate identity space is exhausted", connector = ConnectorKind::Kafka)]
     IdentityExhausted,
-    #[error("the Kafka start candidate exceeds the admitted allocation range")]
+    #[error("the {connector} start candidate exceeds the admitted allocation range", connector = ConnectorKind::Kafka)]
     Bounds,
-    #[error("the selected Kafka start candidate is no longer offered")]
+    #[error("the selected {connector} start candidate is no longer offered", connector = ConnectorKind::Kafka)]
     OfferEnded,
-    #[error("the Kafka start reply does not identify a current canonical cut")]
+    #[error("the {connector} start reply does not identify a current canonical cut", connector = ConnectorKind::Kafka)]
     Reply,
 }
 

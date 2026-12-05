@@ -3,8 +3,8 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Attribution of every return before any positive mandatory answer is reported
 //!   delivered.
-//! - **Depends on.** The shared confirmation window, the publisher's messages and outcomes, and
-//!   the Lapin confirmation contract.
+//! - **Depends on.** The shared confirmation window, the publisher's messages, outcomes and write
+//!   failures, and the Lapin confirmation contract.
 //! - **Must not know.** Graph state, retry scheduling, another window, or the driver's locks.
 
 #![cfg_attr(
@@ -17,17 +17,13 @@ use std::{
     future::Future,
 };
 
-use error_stack::Report;
-use lapin::{Confirmation, message::BasicReturnMessage, types::ShortString};
+use lapin::{Confirmation, message::BasicReturnMessage};
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfirmationGroupEnd, ConfirmationWindow, EmitterRecordId, EmitterWriteError,
-    EmitterWriteResult, PerRecordOutcome,
+    ConfirmationGroupEnd, ConfirmationWindow, EmitterRecordId, EmitterWriteResult, PerRecordOutcome,
 };
-use nervix_models::ConnectorKind;
-use thiserror::Error;
 
-use super::{AnsweredMessage, ConfirmedStop, RABBITMQ, RabbitMqChannel, RabbitMqMessage};
+use super::{AnsweredMessage, ConfirmedStop, RabbitMqChannel, RabbitMqMessage, RabbitMqWriteError};
 
 #[cfg(all(test, not(feature = "shuttle")))]
 #[cfg_attr(
@@ -53,7 +49,7 @@ impl PositiveAnswerAttribution {
     pub(super) fn require_decided(self) -> EmitterWriteResult<()> {
         match self {
             Self::Decided => Ok(()),
-            Self::Incomplete => Err(RabbitMqConfirmationError::IncompleteAttribution.report()),
+            Self::Incomplete => Err(RabbitMqWriteError::IncompleteAttribution.report()),
         }
     }
 }
@@ -89,27 +85,6 @@ impl RabbitMqChannel {
             }),
         }
     }
-}
-
-#[derive(Debug, Error)]
-enum RabbitMqConfirmationError {
-    #[error(
-        "{connector} returned a message this window did not publish, with reply code {reply_code}: \
-         {reply_text}", connector = ConnectorKind::RabbitMq
-    )]
-    UnattributedReturn {
-        reply_code: u16,
-        reply_text: ShortString,
-    },
-    #[error("{connector} publisher confirm returned nack", connector = ConnectorKind::RabbitMq)]
-    Nack,
-    #[error("{connector} publisher confirms were not enabled", connector = ConnectorKind::RabbitMq)]
-    NotRequested,
-    #[error(
-        "{connector} confirmation window ended before mandatory returns could be fully attributed",
-        connector = ConnectorKind::RabbitMq
-    )]
-    IncompleteAttribution,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -148,39 +123,10 @@ impl ReturnedRecord<'_> {
                     Ok(PositiveAnswerAttribution::Incomplete)
                 }
             }
-            Some(Confirmation::Nack(_)) => Err(RabbitMqConfirmationError::Nack.report()),
-            Some(Confirmation::NotRequested) => {
-                Err(RabbitMqConfirmationError::NotRequested.report())
-            }
+            Some(Confirmation::Nack(_)) => Err(RabbitMqWriteError::Nack.report()),
+            Some(Confirmation::NotRequested) => Err(RabbitMqWriteError::NotRequested.report()),
             None => Ok(PositiveAnswerAttribution::Decided),
         }
-    }
-}
-
-impl RabbitMqConfirmationError {
-    /// The failure this is. A return no message of the window carries keeps the broker's reply
-    /// code, so a write the emitter gives up on names it as `error.external_code`.
-    fn report(self) -> Report<EmitterWriteError> {
-        let message = self.to_string();
-        let code = match &self {
-            Self::UnattributedReturn { reply_code, .. } => super::reply_code(*reply_code),
-            Self::Nack | Self::NotRequested | Self::IncompleteAttribution => None,
-        };
-        let mut failure = Report::new(self).change_context(EmitterWriteError::Publish {
-            connector: RABBITMQ,
-        });
-        if let Some(code) = code {
-            failure = failure.attach(code);
-        }
-        failure.attach_printable(message)
-    }
-
-    fn unattributed(returned: &BasicReturnMessage) -> Report<EmitterWriteError> {
-        Self::UnattributedReturn {
-            reply_code: returned.reply_code,
-            reply_text: returned.reply_text.clone(),
-        }
-        .report()
     }
 }
 
@@ -220,14 +166,14 @@ impl RabbitMqChannel {
                 continue;
             };
             if returned.delivery.exchange.as_str() != exchange {
-                return Err(RabbitMqConfirmationError::unattributed(returned));
+                return Err(RabbitMqWriteError::unattributed(returned));
             }
             let key = ReturnKey {
                 routing_key: returned.delivery.routing_key.as_str(),
                 body: &returned.delivery.data,
             };
             let Some(bucket) = candidates.get_mut(&key) else {
-                return Err(RabbitMqConfirmationError::unattributed(returned));
+                return Err(RabbitMqWriteError::unattributed(returned));
             };
             // Only identical routing keys and bodies share this bucket. The remaining exact
             // properties comparison is bounded by the configured confirmation window's members.
@@ -235,7 +181,7 @@ impl RabbitMqChannel {
                 .iter()
                 .position(|target| target.message.is_returned_by(exchange, returned))
             else {
-                return Err(RabbitMqConfirmationError::unattributed(returned));
+                return Err(RabbitMqWriteError::unattributed(returned));
             };
             let target = bucket.remove(index).verified(
                 "the matching index came from this same bucket, with no intervening mutation",

@@ -196,7 +196,7 @@ Feature: Stalled peers
     Then the silent endpoint "rabbitmq_peer" eventually accepts a connection
     And within "20s" DESCRIBE INGESTOR "rabbit_in" on the leader node contains
       """
-      the AMQP handshake with the RabbitMQ broker did not finish within connect_timeout_ms 1s
+      the AMQP handshake with the broker did not finish within connect_timeout_ms 1s
       """
 
     Examples:
@@ -232,7 +232,7 @@ Feature: Stalled peers
     Then the silent endpoint "rabbitmq_peer" eventually accepts a connection
     And within "20s" DESCRIBE EMITTER "rabbit_out" on the leader node contains
       """
-      the AMQP handshake with the RabbitMQ broker did not finish within connect_timeout_ms 1s
+      the AMQP handshake with the broker did not finish within connect_timeout_ms 1s
       """
 
     Examples:
@@ -305,7 +305,7 @@ Feature: Stalled peers
       """
     Then within "20s" DESCRIBE EMITTER "rabbit_out" on the leader node contains
       """
-      the round trip that ends a RabbitMQ NO ACK write did not finish within timeout_ms 1s
+      the round trip that ends a NO ACK write did not finish within timeout_ms 1s
       """
     When the stallable endpoint "rabbitmq" is resumed
     Then the observed broker receives a payload

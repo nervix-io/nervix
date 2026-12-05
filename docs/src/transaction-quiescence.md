@@ -193,6 +193,12 @@ runs. In a run that also pauses an entity or the domain, a dropped entity inside
 is drained with the pause, as before this change commits, and then destroyed with whatever it
 still holds; a run that only drops entities waits for nothing they hold.
 
+The relay's discard count includes batches in its own buffer, deliveries in transit inside a
+relay, and queued copies it was still holding for consumers removed by the drop. It counts
+individual messages. A message contributes once even when several local queues or several nodes
+held it. A consumer that already took its copy leaves only the work still held by the relay's
+other destinations in that relay count.
+
 The report keeps separate effect sets for configuration creation/change/drop, resource catalog and
 version bindings, ownership moves, activations and deactivations, rebuilds, state resets, force
 flushes, and affected topology. An HTTPS `VHOST` version refresh can therefore

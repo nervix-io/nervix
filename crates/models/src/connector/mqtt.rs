@@ -48,10 +48,14 @@ use crate::{
 mod config;
 #[cfg(test)]
 mod config_tests;
+mod outcomes;
 
 pub use config::{
     MqttBroker, MqttClientConfig, MqttClientConfigError, MqttPassword, MqttTlsFiles,
     MqttTlsIdentity, MqttTransport,
+};
+pub use outcomes::{
+    MQTT_EMITTER_REASON_CODES, MQTT_SHARED_SUBSCRIPTIONS_UNAVAILABLE, MqttConnectRefusal,
 };
 
 configured_client!(Mqtt: unpooled, config CLIENT_CONFIG, CreateClientMqtt => MqttConfigEntry);
@@ -464,6 +468,9 @@ const MQTT_TOPIC_METADATA: IngestorMetadataDeclaration = IngestorMetadataDeclara
 ]);
 
 impl IngestorDeclaration for MqttTopicIngestor {
+    const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] =
+        outcomes::INGESTOR_OUTCOMES;
+
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::None,
         events: crate::DeclaredEvents::NONE,
@@ -537,6 +544,17 @@ impl IngestorDeclaration for MqttTopicIngestor {
 }
 
 impl MqttTopicIngestor {
+    /// Whether the broker session an instance of `replacement` connects may still hold a
+    /// subscription this input declared and `replacement` does not: both keep their sessions, and
+    /// the topic or the quality of service differs. The clients are not compared, so an instance
+    /// that may share its session with this input's instance of the same index owes a retirement
+    /// whichever client it reaches the broker through.
+    pub fn may_leave_subscription_for(&self, replacement: &Self) -> bool {
+        let persistent = self.session == MqttSession::Persistent
+            && replacement.session == MqttSession::Persistent;
+        persistent && (self.topic != replacement.topic || self.qos != replacement.qos)
+    }
+
     /// The choice a statement that subscribes with `session` at `qos` makes for the declared
     /// option opened by `option`: the two options a requirement of this entity names.
     pub fn subscription_choice(
@@ -839,13 +857,7 @@ impl EmitterDeclaration for MqttTopicEmitter {
                 ty: PropertyType::Bytes,
             },
         ],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "MQTT 5 reason code",
-            form: "a decimal number, the reason code byte of the broker's PUBACK, PUBREC or \
-                   PUBCOMP",
-            example: "135",
-            outcomes: &[],
-        }),
+        external_code: Some(MQTT_EMITTER_REASON_CODES),
         bounds: MQTT_EMITTER_BOUNDS,
     };
 }

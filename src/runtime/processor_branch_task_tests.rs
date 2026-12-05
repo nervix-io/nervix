@@ -221,7 +221,7 @@ async fn waiting_branch_task_for_test(
 #[nervix_primitives::test]
 async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -263,7 +263,7 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
 async fn accepted_work_stop_bounds_a_full_command_queue_while_the_branch_waits() {
     let grace = Duration::from_secs(2);
     let executor = single_worker_executor();
-    let filled = FilledCpuClass::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -326,7 +326,7 @@ mod accepted_work_shuttle {
                 for end in [End::StopGrace, End::TtlEviction, End::MaxBranchesEviction] {
                     nervix_primitives::task::consume_budget().await;
                     let executor = single_worker_executor();
-                    let filled = FilledCpuClass::fill_with_bulk_charge(
+                    let filled = FilledCpuPlace::fill_with_bulk_charge(
                         &executor,
                         nervix_execution::CpuClass::Data,
                     )
@@ -1071,6 +1071,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);
+    let (_reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
     let (response, handoffs) = nervix_primitives::sync::oneshot::channel();
     commands
         .send(ProcessorNodeCommand::Handoff { response })
@@ -1083,6 +1084,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         shutdown_rx,
         ProcessorNodeChannels {
             commands: command_rx,
+            reads: read_rx,
             claim_reports: None,
         },
         Vec::new(),
@@ -1127,7 +1129,7 @@ async fn scheduled_processor_handoff_waits_for_a_handover_longer_than_any_stop_g
             .send(Vec::new())
             .expect("handoff receiver must remain while the task responds");
     });
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
     let started = nervix_primitives::time::Instant::now();
 
     let handoffs = scheduled
@@ -1160,7 +1162,7 @@ async fn scheduled_processor_handoff_aborts_a_task_that_drops_its_response() {
         drop(response);
         std::future::pending::<()>().await;
     });
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
 
     let error = scheduled
         .handoff()
@@ -1179,7 +1181,7 @@ async fn scheduled_processor_handoff_reports_an_unavailable_command_receiver() {
     let (commands, command_rx) = mpsc::channel(1);
     drop(command_rx);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
 
     let error = scheduled
         .handoff()
@@ -1204,7 +1206,7 @@ async fn scheduled_processor_handoff_reports_a_failed_task_join() {
             .expect("handoff receiver must remain while the task responds");
         panic!("test processor task failure");
     });
-    let scheduled = ScheduledNodeTask { commands, task };
+    let scheduled = scheduled_unit_without_reads(commands, task);
 
     let error = scheduled
         .handoff()

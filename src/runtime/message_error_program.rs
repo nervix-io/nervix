@@ -1,7 +1,7 @@
-//! Running one program of an error arm over the row whose error it handles.
+//! Running one program of an error arm for a failed row or an output without an input row.
 //!
 //! Layer: data plane.
-//! - **Owns.** The scopes an error arm reads of one failed row, gathered once for every program
+//! - **Owns.** The scopes an error arm reads of one failure, gathered once for every program
 //!   that reads them, and running a condition or a record construction over them.
 //! - **Depends on.** Compiled error arm programs, Arrow batches and the VM.
 //! - **Must not know.** Scheduled Models, which arm handles an error or where its record goes.
@@ -45,10 +45,30 @@ pub(super) struct MessageErrorRemains<'a> {
     pub(super) ingest_metadata: Option<&'a IngestFilterMapMetadata>,
 }
 
-/// Every scope an error arm reads of one failed row. An arm's condition and each record it sends
+/// Delivery context for one error. A failed output can carry its branch and time without a row.
+#[derive(Clone, Copy)]
+pub(super) struct MessageErrorProgramInput<'a> {
+    pub(super) record: Option<&'a RuntimeRow>,
+    pub(super) key: &'a Option<BranchKey>,
+    pub(super) metadata: &'a RuntimeRecordMetadata,
+    pub(super) acks: &'a AckSet,
+}
+
+impl<'a> From<&'a RelayMessage> for MessageErrorProgramInput<'a> {
+    fn from(message: &'a RelayMessage) -> Self {
+        Self {
+            record: Some(&message.record),
+            key: &message.key,
+            metadata: message.record.metadata(),
+            acks: &message.acks,
+        }
+    }
+}
+
+/// Every scope an error arm reads of one failure. An arm's condition and each record it sends
 /// read the same scopes, so they are gathered once for the error.
 pub(super) struct MessageErrorProgramScope<'a> {
-    message: &'a RelayMessage,
+    input: MessageErrorProgramInput<'a>,
     carrier: RuntimeRecordBatch,
     namespace_batches: Vec<(&'a str, &'a RuntimeRecordBatch)>,
     side_inputs: HashMap<String, RuntimeValue>,
@@ -57,7 +77,7 @@ pub(super) struct MessageErrorProgramScope<'a> {
 
 impl<'a> MessageErrorProgramScope<'a> {
     pub(super) fn new(
-        message: &'a RelayMessage,
+        input: MessageErrorProgramInput<'a>,
         error: &StructuredMessageError,
         remains: MessageErrorRemains<'a>,
     ) -> Self {
@@ -123,8 +143,11 @@ impl<'a> MessageErrorProgramScope<'a> {
             );
         }
         Self {
-            carrier: message.record.one_row_batch(),
-            message,
+            carrier: match input.record {
+                Some(record) => record.one_row_batch(),
+                None => error_without_input_carrier(),
+            },
+            input,
             namespace_batches,
             side_inputs,
             ingest_metadata,
@@ -155,7 +178,7 @@ impl<'a> MessageErrorProgramScope<'a> {
         }
         let output = vm_typed_batch_selected_rows_to_runtime_batch(&result.batch, &[0])
             .change_context(MessageErrorProgramError::OutputProjection)?;
-        RuntimeRow::new(Arc::new(output), 0, self.message.record.metadata().clone())
+        RuntimeRow::new(Arc::new(output), 0, self.input.metadata.clone())
             .change_context(MessageErrorProgramError::OutputRow)
     }
 
@@ -165,11 +188,11 @@ impl<'a> MessageErrorProgramScope<'a> {
         run: ProgramRun<'_>,
         program: &CompiledProgramWithMaterializedInterest,
     ) -> error_stack::Result<nervix_vm::ExecutionResult, MessageErrorProgramError> {
-        let keys = std::slice::from_ref(&self.message.key);
+        let keys = std::slice::from_ref(self.input.key);
         let lookup_columns = run
             .ack_timing
             .keep_alive_while_pending(
-                &self.message.acks,
+                self.input.acks,
                 compute_lookup_hash_map_columns(
                     run.executor,
                     program,
@@ -214,7 +237,7 @@ impl<'a> MessageErrorProgramScope<'a> {
         let result = run
             .ack_timing
             .keep_alive_while_pending(
-                &self.message.acks,
+                self.input.acks,
                 execute_program_with_selection_in_context(
                     run.executor,
                     &program.compiled,
@@ -240,6 +263,19 @@ impl<'a> MessageErrorProgramScope<'a> {
         }
         Ok(result)
     }
+}
+
+/// A program evaluates one error even when it has no input fields.
+fn error_without_input_carrier() -> RuntimeRecordBatch {
+    let schema = StdArc::new(arrow_schema::Schema::empty());
+    let records = RecordBatch::try_new_with_options(
+        schema.clone(),
+        Vec::new(),
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .verified("one row without columns has an empty Arrow schema and an explicit row count");
+    RuntimeRecordBatch::from_record_batch(schema, records)
+        .verified("the error carrier uses the same empty schema as its Arrow batch")
 }
 
 #[cfg(test)]
@@ -392,7 +428,7 @@ mod tests {
         .expect("the error arm SET should compile through the VM");
         let executor = single_worker_executor();
         let scope = MessageErrorProgramScope::new(
-            &message,
+            (&message).into(),
             &error,
             MessageErrorRemains {
                 partial_output: Some(&partial_output),
@@ -501,7 +537,7 @@ mod tests {
 
         let materialized_state = HashMap::default();
         let scope = MessageErrorProgramScope::new(
-            &message,
+            (&message).into(),
             &original_error,
             MessageErrorRemains {
                 partial_output: None,
@@ -587,7 +623,7 @@ mod tests {
             ),
         )]);
         let scope = MessageErrorProgramScope::new(
-            &message,
+            (&message).into(),
             &error,
             MessageErrorRemains {
                 partial_output: Some(&partial_output),

@@ -26,11 +26,8 @@
 
 use error_stack::{AttachmentKind, FrameKind, ResultExt as _};
 use nervix_connector::{
-    EmitterBoundedExecution, EmitterEventReporter, EmitterFinish, EmitterFinishError,
-    EmitterGeneralErrorHandler, EmitterHost, EmitterNameResolution, EmitterOutwardTls,
-    EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterStagingDirectory,
-    EmitterTaskEnd, EmitterTransientErrorStatus, EntityVerificationError, HostServiceError,
-    MissingExternalEntity, OutwardTlsPolicy, PooledClient, PooledClientLease,
+    EmitterFinish, EmitterFinishError, EmitterHost, EntityVerificationError, HostServiceError,
+    MissingExternalEntity, PooledClient, PooledClientLease,
     physical_time::{PhysicalDeadline, actual_utc_now},
 };
 use nervix_models::{DiscardedWorkKind, ExternalErrorCode};
@@ -55,6 +52,8 @@ const EMITTER_COMMAND_CAPACITY: usize = 4;
 #[path = "emitter_branch_retention.rs"]
 pub(super) mod branch_retention;
 use branch_retention::EmitterBranchRetention;
+
+mod host_services;
 
 pub(in crate::runtime) struct EmitterTask;
 
@@ -251,6 +250,11 @@ pub(in crate::runtime) enum EmitterRuntimeError {
         batch_index: usize,
         violation: RowPreparationViolation,
     },
+    #[error("emitter connector broke its division of record {record}: {violation}")]
+    RowRequestDivision {
+        record: usize,
+        violation: RowRequestDivisionViolation,
+    },
     #[error("fault injector failed emitter publish")]
     FaultInjected,
     #[error("emitter shutdown while stalled")]
@@ -325,6 +329,7 @@ impl EmitterRuntimeError {
             | Self::EmitterRecordAnsweredTwice { .. }
             | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
+            | Self::RowRequestDivision { .. }
             | Self::InvalidConnectorConfig
             | Self::InitializeConnector
             | Self::CloseConnector
@@ -405,6 +410,7 @@ impl EmitterRuntimeError {
             | Self::EmitterRecordAnsweredTwice { .. }
             | Self::UndeclaredLostInFlight { .. }
             | Self::RowPreparation { .. }
+            | Self::RowRequestDivision { .. }
             | Self::FlushTiming
             | Self::RetryTiming
             | Self::BuildPublishBatch
@@ -623,177 +629,6 @@ impl EmitterConnectorContext {
                     "failed to parse emitter flush policy"
                 );
                 None
-            }
-        }
-    }
-}
-
-impl EmitterRecordAcknowledgementServices for AckSet {
-    fn acknowledge(&self) {
-        self.ack_success();
-    }
-
-    fn keep_alive(&self) {
-        self.ack_alive();
-    }
-
-    fn reject(&self, reason: String) {
-        self.no_ack(reason);
-    }
-
-    fn is_empty(&self) -> bool {
-        AckSet::is_empty(self)
-    }
-}
-
-impl EmitterTransientErrorStatus for EmitterConnectorContext {
-    fn record_transient_error(&self, reason: String, retry_after: Duration) {
-        self.status.fail_connector(
-            reason,
-            Some(EmitterRetryStatus {
-                kind: EmitterRetryKind::Infrastructure,
-                reconnect: RuntimeReconnectStatus {
-                    backoff: retry_after,
-                    retry_at: Instant::now() + retry_after,
-                },
-                give_up_at: None,
-            }),
-        );
-    }
-
-    fn clear_transient_error(&self) {
-        self.status.clear_connector();
-    }
-}
-
-impl nervix_connector::EmitterReadiness for EmitterConnectorContext {
-    fn mark_ready(&self) {
-        self.readiness.store(true, Ordering::Relaxed);
-    }
-
-    fn mark_unready(&self) {
-        self.readiness.store(false, Ordering::Relaxed);
-    }
-}
-
-impl EmitterEventReporter for EmitterConnectorContext {
-    fn report_error(&self, message: String) {
-        self.runtime.events().report_error(format!(
-            "emitter error for emitter '{}' in domain '{}': {message}",
-            self.emitter.as_str(),
-            self.domain.as_str(),
-        ));
-    }
-}
-
-impl EmitterStagingDirectory for EmitterConnectorContext {
-    fn staging_directory(&self) -> PathBuf {
-        self.runtime.temp_dir().to_path_buf()
-    }
-}
-
-impl nervix_connector::ConnectorEventProvider for EmitterConnectorContext {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "connector construction borrows its retained interaction children"
-        )
-    )]
-    fn event_counter(
-        &self,
-        event: nervix_models::ConnectorEvent,
-    ) -> error_stack::Result<
-        nervix_connector::ConnectorEventCounter,
-        nervix_connector::UndeclaredConnectorEvent,
-    > {
-        self.interactions.event_counter(event)
-    }
-}
-
-impl nervix_connector::EmitterPayloadObserver for EmitterConnectorContext {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "records native measurements through the retained metric handle"
-        )
-    )]
-    fn record_prepared_payload(&self, measurement: nervix_connector::EmitterPayloadMeasurement) {
-        self.interactions.record_payload(
-            measurement.source_messages,
-            measurement.encoded_bytes,
-            measurement.prepared_bytes,
-        );
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "records native subdivisions without resolving labels"
-        )
-    )]
-    fn record_payload_subdivisions(&self, subdivisions: u64) {
-        self.interactions.record_splits(subdivisions);
-    }
-}
-
-impl EmitterBoundedExecution for EmitterConnectorContext {
-    fn executor(&self) -> Executor {
-        self.runtime.executor().clone()
-    }
-}
-
-impl EmitterNameResolution for EmitterConnectorContext {
-    fn dns(&self) -> Option<DnsResolver> {
-        self.runtime.dns().cloned()
-    }
-}
-
-impl EmitterOutwardTls for EmitterConnectorContext {
-    fn tls_policy(&self) -> OutwardTlsPolicy {
-        self.runtime.outward_tls().clone()
-    }
-}
-
-impl EmitterTaskEnd for EmitterConnectorContext {
-    fn cancellation(&self) -> CancellationToken {
-        self.task_end.clone()
-    }
-}
-
-impl EmitterGeneralErrorHandler for EmitterConnectorContext {
-    fn handle_general_error(
-        &self,
-        acks: &EmitterRecordAcknowledgements,
-        class: MessageErrorClass,
-        reason: String,
-    ) {
-        match self.general_error_policy {
-            GeneralErrorPolicy::Ignore => acks.acknowledge(),
-            GeneralErrorPolicy::Log => {
-                let report = format!(
-                    "emitter '{}' general error in domain '{}': {}",
-                    self.emitter.as_str(),
-                    self.domain.as_str(),
-                    reason
-                );
-                self.runtime.events().report_node_error(
-                    report.clone(),
-                    ReportedError {
-                        class,
-                        node: NodeRef::new(ModelKind::Emitter, self.emitter.clone()),
-                    },
-                );
-                warn!(
-                    domain = self.domain.as_str(),
-                    emitter = self.emitter.as_str(),
-                    error_class = class.as_str(),
-                    reason = %reason,
-                    "runtime node handled general error"
-                );
-                acks.reject(report);
             }
         }
     }
@@ -1193,6 +1028,27 @@ struct EmitterTaskLoop<'a> {
     stop_signal: &'a watch::Sender<Option<Instant>>,
 }
 
+/// Takes the latest flush policy at a buffer boundary. A closed channel can still have an
+/// unseen policy from the instance's last reconfiguration.
+pub(super) fn pending_emitter_flush_policy(
+    updates: &mut watch::Receiver<FlushPolicy>,
+) -> Option<FlushPolicy> {
+    if matches!(updates.has_changed(), Ok(false)) {
+        return None;
+    }
+    let policy = updates.borrow_and_update();
+    policy.has_changed().then(|| policy.clone())
+}
+
+/// Wakes an idle emitter after a flush policy change. Losing the policy sender leaves shutdown
+/// and command-channel closure to the relay interaction.
+async fn wait_for_emitter_flush_policy(updates: &mut watch::Receiver<FlushPolicy>) -> FlushPolicy {
+    if updates.changed().await.is_err() {
+        return std::future::pending().await;
+    }
+    updates.borrow_and_update().clone()
+}
+
 impl EmitterTask {
     pub(in crate::runtime) fn spawn(
         runtime: &Runtime,
@@ -1315,7 +1171,7 @@ impl EmitterTask {
                 ),
             ),
         };
-        let task_flush_policy = emitter.flush_policy.clone();
+        let (flush_policy, mut flush_policy_updates) = watch::channel(emitter.flush_policy.clone());
         let error_arms_read_rows = emitter.error_arms_read_rows;
         let task_general_error_policy = emitter.general_error_policy.clone();
         let task_materialized_state = emitter.materialized_state.clone();
@@ -1481,8 +1337,11 @@ impl EmitterTask {
                 plan.retry_policy,
                 runtime.inner.connector_host.retry,
             );
-            let buffer =
-                EmitterBatchBuffer::new(&context, &task_flush_policy, buffered_messages.clone());
+            let buffer = EmitterBatchBuffer::new(
+                &context,
+                &flush_policy_updates.borrow_and_update(),
+                buffered_messages.clone(),
+            );
             let connector = EmitterConnectorState::open_until_cancelled(
                 &plan,
                 &context,
@@ -1542,12 +1401,17 @@ impl EmitterTask {
                 stop_signal: &task_stop_signal,
             };
             task_loop
-                .run_to_end(&mut terminal_shutdown_rx, task_discard)
+                .run_to_end(
+                    &mut terminal_shutdown_rx,
+                    task_discard,
+                    flush_policy_updates,
+                )
                 .await;
             drop(work_cancel_forwarder);
         });
         Ok(ScheduledEmitterTask {
             commands,
+            flush_policy,
             stop_signal,
             task,
             discard,
@@ -1569,6 +1433,7 @@ impl EmitterTaskLoop<'_> {
         &mut self,
         terminal_shutdown_rx: &mut watch::Receiver<bool>,
         discard: super::emitter_supervision::EmitterDiscardSignal,
+        mut flush_policy_updates: watch::Receiver<FlushPolicy>,
     ) {
         let ending = nervix_primitives::select! {
             biased;
@@ -1576,8 +1441,9 @@ impl EmitterTaskLoop<'_> {
                 EmitterEnding::Teardown
             }
             () = discard.requested() => EmitterEnding::Discard,
-            ending = self.run() => ending,
+            ending = self.run(&mut flush_policy_updates) => ending,
         };
+        drop(flush_policy_updates);
         match ending {
             EmitterEnding::Stop => {}
             EmitterEnding::Discard => {
@@ -1620,6 +1486,21 @@ impl EmitterTaskLoop<'_> {
             .await;
     }
 
+    fn apply_flush_policy(&mut self, policy: &FlushPolicy) {
+        if let Err(error) = self.state.buffer.reconfigure(self.context, policy) {
+            let reason = emitter_error_message(&error);
+            self.context.record_failure(reason.clone());
+            self.context
+                .report_flush_error(&self.connector_label, &reason);
+        }
+    }
+
+    fn apply_pending_flush_policy(&mut self, updates: &mut watch::Receiver<FlushPolicy>) {
+        if let Some(policy) = pending_emitter_flush_policy(updates) {
+            self.apply_flush_policy(&policy);
+        }
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1627,9 +1508,13 @@ impl EmitterTaskLoop<'_> {
             reason = "the retained emitter task handles input, retries, flush and commit cadence"
         )
     )]
-    async fn run(&mut self) -> EmitterEnding {
+    async fn run(
+        &mut self,
+        flush_policy_updates: &mut watch::Receiver<FlushPolicy>,
+    ) -> EmitterEnding {
         loop {
             nervix_primitives::task::consume_budget().await;
+            self.apply_pending_flush_policy(flush_policy_updates);
             if self.state.buffer.is_empty() {
                 self.retention.clear();
                 if self.state.connector.staged_messages() == 0 {
@@ -1643,7 +1528,15 @@ impl EmitterTaskLoop<'_> {
                 self.state.retry.is_active(),
             );
             let receive_input = self.state.receives_input(self.held_messages.held());
-            let work = match self.interaction.next_with_input(wake, receive_input).await {
+            let work = nervix_primitives::select! {
+                biased;
+                work = self.interaction.next_with_input(wake, receive_input) => work,
+                policy = wait_for_emitter_flush_policy(flush_policy_updates) => {
+                    self.apply_flush_policy(&policy);
+                    continue;
+                }
+            };
+            let work = match work {
                 Ok(work) => work,
                 // The emitter holds work whose cadence it cannot resolve, because the domain
                 // clock is not readable in this generation. There is no wall-clock fallback
@@ -1678,23 +1571,6 @@ impl EmitterTaskLoop<'_> {
             };
             let (input_event, mut work) = work.into_parts();
             match input_event {
-                RelayInteractionEvent::Command(EmitterTaskCommand::Reconfigure {
-                    flush_policy,
-                    response,
-                }) => {
-                    // The new cadence replaces the old one for the batches already buffered,
-                    // so a reconfiguration that cannot read the domain clock leaves them
-                    // without a deadline and is recorded as the emitter's transient error.
-                    if let Err(error) = self.state.buffer.reconfigure(self.context, &flush_policy) {
-                        let reason = emitter_error_message(&error);
-                        self.context.record_failure(reason.clone());
-                        self.context
-                            .report_flush_error(&self.connector_label, &reason);
-                    }
-                    response
-                        .send(())
-                        .means_peer_left("emitter reconfiguration requester");
-                }
                 RelayInteractionEvent::Command(EmitterTaskCommand::Stop { deadline, response }) => {
                     if response.is_closed() {
                         clear_emitter_stop_signal(self.stop_signal, deadline);
@@ -2152,6 +2028,9 @@ impl EmitterTaskLoop<'_> {
                         Some(batch) => batch,
                         None => continue,
                     };
+                    // Processing can wait for materialized state or an executor. Use the policy
+                    // published during that wait before adding the prepared batch to the buffer.
+                    self.apply_pending_flush_policy(flush_policy_updates);
                     self.state.keepalive.include_batch(&publish_batch);
 
                     if self.interaction.is_draining() {
@@ -2938,3 +2817,6 @@ impl EmitterBatchContext<'_> {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+mod flush_policy_shuttle_tests;

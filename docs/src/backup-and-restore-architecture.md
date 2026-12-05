@@ -705,7 +705,7 @@ restore created stays stopped with what it committed; when the domain was create
 usable on every live node, the create step itself stays applied and is reported as failed.
 
 Client configuration inspection within the accepted apply-models step waits for command-memory
-capacity and a filesystem worker. Temporary admission pressure does not fail a step
+capacity and use a blocking thread for I/O. Temporary admission pressure does not fail a step
 after its earlier effects have committed. The node retains the restore's archive and domain lease
 through this wait; it holds no inspection copy before its memory charge is admitted. The service
 task's shutdown cancellation drops the wait, and a worker already running retains its charge until
@@ -727,7 +727,9 @@ State installation runs inside the apply-models step, after the models published
 stopped schedule, so state is staged under the placements the restored schedule computes for this
 cluster.
 Decoded materialized containers keep their metadata and column charges in the independent
-`state_read` pool until installation consumes them or their last source reader ends. Its capacity
+`state_read` pool until a unit's state is built from them or their last source reader ends. A unit's
+state is built as soon as its container is open, so a relay of several units never keeps one unit's
+charges while the next one opens. Its capacity
 equals the relay budget and counts separately in startup sizing, leaving relay work the capacity
 it needs to evaluate, encode and dispatch while those source columns remain admitted.
 

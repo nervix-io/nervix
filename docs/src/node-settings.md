@@ -1214,19 +1214,28 @@ Execution options are node capabilities resolved at startup. Every flag has its 
 environment twin, formed by uppercasing its name and replacing hyphens with underscores.
 Omitted values derive; an explicit value, including one equal to a usual default, stays explicit.
 
-The five CPU classes keep independent admission. Control and credentials each default to one
-worker. Data, extension and bulk divide the remaining CPU count as evenly as possible, in that
-order, after honoring explicit requests. Each retains at least one place on small nodes, so the
-CPU admission total is at most the larger of CPU count and five. These are admission capacities;
-they do not promise an idle physical core. A stuck extension cannot take a data or control place.
-Consensus storage defaults to one worker; filesystem and connector storage each default to two.
+The three CPU classes keep independent admission. Control defaults to one worker. Data and bulk
+divide the remaining CPU count as evenly as possible, in that order, after honoring explicit
+requests. Each retains at least one place on small nodes, so the CPU admission total is at most the
+larger of CPU count and three. These are admission capacities; they do not promise an idle physical
+core.
 
 For each class, `--execution-<class>-workers` overrides its workers. Class names are
-`control-cpu`, `credentials-cpu`, `data-cpu`, `extension-cpu`, `bulk-cpu`, `consensus-storage`,
-`filesystem-storage`, and `connector-storage`. A class's workers are all its admission: a job that
-finds every worker busy waits for one in the order it asked, and no setting bounds how many jobs
-wait. Counts must be positive and representable by the admission primitive; explicit CPU
-over-allocation is refused.
+`control-cpu`, `data-cpu` and `bulk-cpu`. A job that finds every worker busy waits for one in the
+order it asked, and no setting bounds how many jobs wait. Counts must be positive and representable
+by the admission primitive; explicit CPU over-allocation is refused.
+
+Two CPU semaphores admit the CPU work that cannot yield outside the classes.
+`--execution-data-path-permits` sets the data-path semaphore's permits, which admit operator code
+the node cannot bound: UDF calls, JAQ transformations, inferencer model runs and the render of a
+WASM guest's state. It derives one permit for each resolved CPU, or one when the CPU count is
+unknown. `--execution-password-permits` sets the password semaphore's permits, which admit password
+hashing and verification; it defaults to one. A job behind a semaphore waits for a permit holding
+no thread, in the order it asked, and no setting bounds how many jobs wait; once granted a permit it
+runs on a protected blocking thread. The permits come on top of the classes' places, so they are not
+part of the CPU over-allocation check. An explicit count is kept exactly and refused only when the
+semaphore cannot represent it. A stuck UDF holds only the data-path permit it took, never a data or
+control place or a password permit.
 
 Each pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
 
@@ -1275,13 +1284,26 @@ caches, 683 MiB in total. These are ceilings, not eagerly allocated buffers; gra
 and thread stacks need additional headroom. Explicit totals that exceed known memory refuse
 startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the totals scale with memory.
 
-The native process uses `--runtime-worker-threads` (default: resolved CPU count, or one),
-`--runtime-max-blocking-threads` (at least all executor workers, retaining a default floor of 512
-for registered external and standard I/O work), and `--runtime-thread-stack-size` (8 MiB).
-Runtime workers cannot exceed the CPU claim. Blocking capacity must hold every executor worker;
-the combined thread count and its stack-size product must be addressable. Stack size must be positive, addressable and
-no larger than known memory. Keeping the stack and external-work allowance preserves existing
-engine and driver requirements; executor CPU admission supplies the compute bound.
+The native process uses `--runtime-worker-threads` (default: resolved CPU count, or one) and
+`--runtime-thread-stack-size` (default: 8 MiB). Runtime workers cannot exceed the CPU claim.
+Stack size must be positive, addressable and no larger than known memory. Both the combined
+thread count and that count times the stack size must be addressable.
+
+`--execution-connector-blocking-permits` limits concurrent synchronous connector calls across
+the node. Nervix takes the largest of 256, CPU admission and every semaphore permit plus three
+places, and the explicit connector limit if supplied. Twice that value is the blocking-thread ceiling. The connector
+limit defaults to half that ceiling. An explicit connector limit stays exact and increases the
+ceiling when necessary. A limit must be positive and fit the semaphore. On an 8-CPU node the
+defaults are 512 threads and 256 permits. Setting 400 permits gives a ceiling of 800.
+
+The ceiling includes protected space for all admitted CPU jobs, every semaphore permit and one
+ordered consensus job.
+The remaining threads are shared by connector calls and plain file and database calls. Even
+when every connector permit is taken, connector calls leave at least two shared positions for
+ordinary I/O. A node started inside another application sizes its own blocking pools from those
+same settings. The caller's runtime supplies its async workers. Each task that submits plain I/O
+awaits that job before submitting the next. Startup logs and `DESCRIBE CLUSTER` show the resolved
+ceiling, the connector permit count and both semaphores' permit counts.
 
 With known memory, omitted high and low watermarks default to 7/8 and 3/4 of memory. An explicit
 pair keeps its exact values, including deliberately early pause thresholds. A pair must be supplied
@@ -1492,7 +1514,7 @@ describes, defaults included.
 | `--otel-trace-sample-ratio`, `--otel-trace-export-timeout`, `--otel-trace-export-interval`, `--otel-trace-queue-capacity`, `--otel-trace-export-batch-spans` | node capability | trace export |
 | `--web-console-request-timeout`, `--web-console-connect-timeout`, `--web-console-retry-backoff`, `--web-console-retry-max-backoff`, `--web-console-restoration-backoff`, `--web-console-restore-frame-capacity` | node capability | [web console pacing](#web-console-pacing) |
 | `--cpu-count`, `--memory-limit`, `--node-detection-timeout` | node capability | capacity |
-| `--execution-*`, `--runtime-worker-threads`, `--runtime-max-blocking-threads`, `--runtime-thread-stack-size` | node capability | execution |
+| `--execution-*`, `--runtime-worker-threads`, `--runtime-thread-stack-size` | node capability | execution |
 | `--client-producer-node-bytes`, `--client-consumer-node-bytes` | node capability | client admission |
 | `--control-plane-*` | node capability | local maintenance and recovery |
 | `--session-*` | node capability | session verification, queues and observations |
@@ -1536,8 +1558,8 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--mqtt-read-ahead-headroom` | 64 publishes | positive, and MQTT's widest Receive Maximum, 65,535, plus it within the native channel permit bound; what every ACK-mode `CONNECT` advertises beyond the acknowledgement window, up to 65,535, the ACK-mode QoS 0 quota, whose overflow is dropped and counted, and the whole `NO ACK` read-ahead |
 
 The Kafka durations and topology polling interval accept at most `u32::MAX` whole seconds. VM programs carry the compiling
-node's resolved settings into prepared regex calls and execution. Extension calls still use
-Extension workers regardless of the inline threshold. Deterministic row-defect limits, including
+node's resolved settings into prepared regex calls and execution. A program that calls a UDF still
+runs behind the data-path semaphore regardless of the inline threshold. Deterministic row-defect limits, including
 compiled regex size and `contains_any` input limits, remain fixed across nodes.
 
 Engine and connector host values are part of the incarnation-bound Raft capability claim and
@@ -1905,13 +1927,11 @@ disclosing secrets. Connector-specific values remain in their owning manual and
 
 ## Verification Boundary
 
-The executor's connector-storage capacity is `Setting<ConnectorStorageWorkers>` with class
-`NodeCapabilities` inside `WorkerCounts`. Its one default is two workers. The semantic value is
-nonzero, and both an explicit local claim and the default are checked against the primitive's
-maximum permit representation before pool construction. Startup resolves it through the local
-executor configuration, and the executor snapshot and worker metrics expose the running value.
-The execution settings resolve it with the detected node capacities before construction.
-Filesystem and consensus retain independent admission while a connector call holds its worker.
+The executor's `BlockingCapacity` owns `Setting<ConnectorBlockingPermits>` with class
+`NodeCapabilities`. Startup resolves it with the detected CPU capacity before constructing the
+runtime. Both explicit and derived limits are checked against the primitive's maximum permit
+representation. Verification checks both the reported configuration and that the consensus lane
+and plain I/O can progress when a connector permit is held.
 
 The interconnect's bulk receive window is `Setting<BulkReceiveWindow>` with class
 `NodeCapabilities` inside `PeerReceiveSettings`, resolved against the supplied executor before

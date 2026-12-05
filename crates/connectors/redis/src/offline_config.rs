@@ -27,7 +27,7 @@ use nervix_models::{ClientConfigEntry, ConnectorKind};
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::Redis.keyword())
+    let address = client_config_value(config, "addr", ConnectorKind::Redis)
         .change_context(OfflineClientConfigError::key("addr"))?;
     redis::Client::open(address.as_str()).change_context(OfflineClientConfigError::key("addr"))?;
     if optional_client_config_value(config, "subscription_buffer_messages").is_some() {

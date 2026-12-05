@@ -71,7 +71,7 @@ use nervix_connector::{
     physical_time::actual_utc_now,
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
-use nervix_models::{ClientConfigEntry, ExternalErrorCode};
+use nervix_models::{ClientConfigEntry, ConnectorKind, ExternalErrorCode};
 use nervix_primitives::{
     net::TcpStream,
     sync::{CancellationToken, StdArc},
@@ -270,16 +270,21 @@ impl HttpRequestEmitter {
         dns: DnsResolver,
         tls_policy: &OutwardTlsPolicy,
     ) -> EmitterStartResult<Self> {
-        let transport = ClientTransport::declared(&config.config, HTTP_EMITTER).change_context(
+        let transport = ClientTransport::declared(&config.config).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: HTTP_EMITTER,
             },
         )?;
-        let proxy = HttpClientConfig::new(&config.config, HTTP_EMITTER, &dns, tls_policy)
-            .proxy()
-            .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
-            })?;
+        let proxy = HttpClientConfig::new(
+            &config.config,
+            ConnectorKind::Http.keyword(),
+            &dns,
+            tls_policy,
+        )
+        .proxy()
+        .change_context(EmitterOpenError::InvalidConfiguration {
+            connector: HTTP_EMITTER,
+        })?;
         let tls = RustlsClientConfigProvider::new(&config.config, tls_policy)
             .build_with_default_roots()
             .change_context(EmitterOpenError::InvalidConfiguration {

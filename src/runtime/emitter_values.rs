@@ -199,7 +199,7 @@ impl MappedRowEmitter {
             in_flight.set(crate::metrics::EmitterWorkKind::InFlight, rows.arch_into());
             self.connector.publish(write).await
         };
-        let outcome = context.received_outcome(rows, outcome);
+        let outcome = context.received_outcome(self.connector.kind().connector(), rows, outcome);
         RowAnswers::of_rows(outcome, context.lost_in_flight)?
             .apply(context, batches, acknowledgements)
             .await
@@ -337,17 +337,35 @@ impl EmitterConnector for MappedRequestEmitter {
             )
             .await?;
         }
-        if row_requests.is_empty() {
-            return Ok(());
+        // A write that divides a request ends at it, and its parts and the requests after it are
+        // sent at once, in the next write. A part carries fewer rows than the request it came
+        // from, so the writes end.
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if row_requests.is_empty() {
+                return Ok(());
+            }
+            let PreparedWrite { records, payloads } = row_requests.next_write();
+            let request_count = records.len();
+            let outcome = self.connector.publish(records).await;
+            let outcome = context.received_row_request_outcome(
+                self.connector.kind().connector(),
+                request_count,
+                outcome,
+            );
+            let RowRequestAnswers { answers, divided } = row_requests.row_request_answers(
+                batches,
+                payloads,
+                outcome,
+                context.lost_in_flight,
+            )?;
+            answers
+                .apply(context, batches, DeliveredAcknowledgements::Host)
+                .await?;
+            if !divided {
+                return Ok(());
+            }
         }
-        let PreparedWrite { records, payloads } = row_requests.next_write();
-        let request_count = records.len();
-        let outcome = self.connector.publish(records).await;
-        let outcome = context.received_outcome(request_count, outcome);
-        row_requests
-            .answers(batches, payloads, outcome, context.lost_in_flight)?
-            .apply(context, batches, DeliveredAcknowledgements::Host)
-            .await
     }
 }
 
@@ -749,9 +767,10 @@ mod tests {
     use nervix_connector::EmitterRowRequest;
     use nervix_connector_fake::{
         CarrierSelection as RecordedCarrier, EmitterObservations, FakeEmitter, HandedRequest,
-        PublishAnswer as RequestAnswer, PublishScript, RequestPreparation, RowRequests, Rows,
+        MemberAnswer, PublishAnswer as RequestAnswer, PublishScript, RequestPreparation,
+        RowRequests, Rows,
     };
-    use nervix_models::ClickHouseValueMapping;
+    use nervix_models::EmitterValueMapping;
     use nervix_primitives::sync::blocking::Mutex;
 
     use super::*;
@@ -827,8 +846,8 @@ mod tests {
         );
     }
 
-    fn mapping(column: &str, raw: &str) -> ClickHouseValueMapping {
-        ClickHouseValueMapping {
+    fn mapping(column: &str, raw: &str) -> EmitterValueMapping {
+        EmitterValueMapping {
             column: column.to_string(),
             expression: expression(raw),
         }
@@ -1286,6 +1305,119 @@ mod tests {
         for completion in first_completions.into_iter().chain(second_completions) {
             assert_eq!(completion.wait().await, AckOutcome::Ack);
         }
+    }
+
+    /// A request the emitter divides ends its write. Its parts take its place and are sent at once,
+    /// in the next write, ahead of the request after them, and each part's answer settles only the
+    /// row it carries. Nothing is prepared again.
+    #[nervix_primitives::test]
+    async fn a_divided_request_is_sent_again_as_its_parts_at_once_ahead_of_the_requests_after_it() {
+        let context = emitter_context();
+        let ScriptedRequests {
+            mut connector,
+            observations,
+        } = scripted_requests([
+            RequestAnswer::DivideAt(1),
+            RequestAnswer::Members(vec![
+                MemberAnswer::Reject("refused".to_string()),
+                MemberAnswer::Deliver,
+                MemberAnswer::Deliver,
+            ]),
+        ]);
+        let (batch, completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
+        let mut batches = vec![batch];
+        let mut row_requests = PreparedPayloads::default();
+
+        connector
+            .publish_batches(
+                &context,
+                EmitterPublication {
+                    batches: &mut batches,
+                    payloads: &mut PreparedPayloads::default(),
+                    client_payloads: &mut PreparedPayloads::default(),
+                    requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut row_requests,
+                },
+            )
+            .await
+            .expect("the parts are answered in the write after the division");
+
+        assert_eq!(
+            observations.lock().requests(),
+            vec![
+                vec![
+                    HandedRequest::new(0, "preparation 0 of [0, 1]"),
+                    HandedRequest::new(1, "preparation 0 of [2, 3]"),
+                    HandedRequest::new(2, "preparation 0 of [4]"),
+                ],
+                vec![
+                    HandedRequest::new(0, "preparation 0 of [2, 3] part 0"),
+                    HandedRequest::new(1, "preparation 0 of [2, 3] part 1"),
+                    HandedRequest::new(2, "preparation 0 of [4]"),
+                ],
+            ],
+            "the parts are sent at once, before the request that followed the divided one"
+        );
+        let mut members = Vec::new();
+        for request in &observations.lock().writes[1] {
+            members.push(request.members.get());
+        }
+        assert_eq!(members, vec![1, 1, 1]);
+        assert_eq!(
+            observations.lock().preparations,
+            1,
+            "nothing is prepared again"
+        );
+        assert!(row_requests.is_empty());
+        assert_eq!(batches[0].resolved_rows(), vec![true; 5]);
+        let [first, second, third, fourth, fifth] =
+            completions.try_into().expect("the batch has five rows");
+        assert_eq!(first.wait().await, AckOutcome::Ack);
+        assert_eq!(second.wait().await, AckOutcome::Ack);
+        assert_eq!(
+            third.wait().await,
+            AckOutcome::NoAck("refused".to_string()),
+            "only the row its part's own answer refused is rejected"
+        );
+        assert_eq!(fourth.wait().await, AckOutcome::Ack);
+        assert_eq!(fifth.wait().await, AckOutcome::Ack);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_division_into_one_part_keeps_every_request_and_is_not_retried() {
+        let context = emitter_context();
+        let ScriptedRequests {
+            mut connector,
+            observations: _,
+        } = scripted_requests([RequestAnswer::DivideAt(2)]);
+        let (batch, _completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
+        let mut batches = vec![batch];
+        let mut row_requests = PreparedPayloads::default();
+
+        let error = connector
+            .publish_batches(
+                &context,
+                EmitterPublication {
+                    batches: &mut batches,
+                    payloads: &mut PreparedPayloads::default(),
+                    client_payloads: &mut PreparedPayloads::default(),
+                    requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut row_requests,
+                },
+            )
+            .await
+            .expect_err("a request of one row cannot be divided");
+
+        assert_eq!(
+            *error.current_context(),
+            EmitterRuntimeError::RowRequestDivision {
+                record: 2,
+                violation: RowRequestDivisionViolation::TooFewParts { parts: 1 },
+            }
+        );
+        assert!(!emitter_publish_error_is_retryable(&error));
+        assert_eq!(batches[0].resolved_rows(), vec![false; 5]);
+        assert_eq!(row_requests.next_write().records.len(), 3);
     }
 
     #[nervix_primitives::test]

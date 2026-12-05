@@ -30,7 +30,7 @@ pub(super) fn table_body<'src>() -> impl Parser<
             .then_ignore(kw(Identifier::Mode))
             .then(mode())
             .then_ignore(kw(Identifier::Values))
-            .then(clickhouse_values())
+            .then(value_mappings())
             .map(|(((client, table), mode), values)| ClickHouseTableEmitter {
                 client,
                 table,

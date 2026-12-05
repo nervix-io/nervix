@@ -53,6 +53,21 @@ use crate::{
     },
 };
 
+/// A processor unit's scheduled handle around `commands` and `task` whose reads nothing takes, for
+/// a test of the unit's lifecycle commands alone.
+pub(super) fn scheduled_unit_without_reads(
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    task: JoinHandle<()>,
+) -> ScheduledNodeTask {
+    let (reads, _unread) =
+        mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    ScheduledNodeTask {
+        commands,
+        reads,
+        task,
+    }
+}
+
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
@@ -1534,24 +1549,76 @@ pub(crate) async fn assert_no_runtime_events(events: &mut broadcast::Receiver<Ru
     );
 }
 
-/// An executor with one worker in every class, so a test can keep a class's only worker busy.
+/// An executor with one worker in every class and one permit in every CPU semaphore, so a test can
+/// keep a class's only worker, or a semaphore's only permit, busy.
 pub(crate) fn single_worker_executor() -> Executor {
     let one = NonZeroUsize::MIN;
     Executor::new(nervix_execution::ExecutionConfig {
         workers: nervix_execution::WorkerCounts {
             control_cpu: one,
-            credentials_cpu: one,
             data_cpu: one,
-            extension_cpu: one,
             bulk_cpu: one,
-            consensus_storage: one,
-            filesystem_storage: one,
-            connector_storage: nervix_execution::ConnectorStorageWorkers::resolve(Some(one))
-                .expect("one worker fits the primitive permit bound"),
         },
+        permits: nervix_execution::CpuPermitCounts {
+            data_path: one,
+            password: one,
+        },
+        connector_blocking_permits: Some(one),
         ..nervix_execution::ExecutionConfig::default()
     })
     .expect("the default budgets hold the default operation limits")
+}
+
+/// Where a CPU job a test holds runs: a worker class, or behind a CPU semaphore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuPlace {
+    Class(nervix_execution::CpuClass),
+    Semaphore(nervix_execution::CpuSemaphore),
+}
+
+impl From<nervix_execution::CpuClass> for CpuPlace {
+    fn from(class: nervix_execution::CpuClass) -> Self {
+        Self::Class(class)
+    }
+}
+
+impl From<nervix_execution::CpuSemaphore> for CpuPlace {
+    fn from(semaphore: nervix_execution::CpuSemaphore) -> Self {
+        Self::Semaphore(semaphore)
+    }
+}
+
+impl CpuPlace {
+    /// Jobs running in this place, as `snapshot` reports them.
+    pub(crate) fn running(self, snapshot: &nervix_execution::ExecutorSnapshot) -> usize {
+        match self {
+            Self::Class(class) => snapshot.cpu_class(class).running,
+            Self::Semaphore(semaphore) => snapshot.semaphore(semaphore).running,
+        }
+    }
+
+    /// Jobs waiting for a place, as `snapshot` reports them.
+    pub(crate) fn waiting(self, snapshot: &nervix_execution::ExecutorSnapshot) -> usize {
+        match self {
+            Self::Class(class) => snapshot.cpu_class(class).waiting,
+            Self::Semaphore(semaphore) => snapshot.semaphore(semaphore).waiting,
+        }
+    }
+
+    /// Run `job` in this place on `executor`.
+    async fn run<T: Send + 'static>(
+        self,
+        executor: &Executor,
+        reservation: nervix_execution::Reservation,
+        job: impl FnOnce(nervix_execution::Reservation, &nervix_execution::Cancellation) -> T
+        + Send
+        + 'static,
+    ) -> Result<T, error_stack::Report<nervix_execution::ExecutionError>> {
+        match self {
+            Self::Class(class) => executor.run_cpu(class, reservation, job).await,
+            Self::Semaphore(semaphore) => executor.run_behind(semaphore, reservation, job).await,
+        }
+    }
 }
 
 /// Exercise a program's worker contract even when its fixture has only one row.
@@ -1608,14 +1675,14 @@ pub(crate) fn accepted_large_value_batch(acks: AckSet) -> RelayRecordBatch {
         .assured("each accepted row has its metadata and ACK share")
 }
 
-/// Drive a production owner to charged admission with its class full, then free it and finish.
+/// Drive a production owner to charged admission with its CPU place full, then free it and finish.
 /// Refusal is a completed failure; waiting retains the charge and its unchanged input.
 pub(crate) async fn accepted_work_after_cpu_room<F: std::future::Future>(
     executor: &Executor,
-    class: nervix_execution::CpuClass,
+    place: impl Into<CpuPlace>,
     future: F,
 ) -> F::Output {
-    accepted_work_with_full_cpu_class(executor, class, future, false).await
+    accepted_work_with_full_cpu_place(executor, place.into(), future, false).await
 }
 
 /// Aggregate emission reads its accumulators through an injector rather than input columns.
@@ -1623,22 +1690,22 @@ pub(crate) async fn accepted_work_after_cpu_room<F: std::future::Future>(
 /// is independently red on refusal and pending on the full class.
 pub(crate) async fn accepted_zero_charge_work_after_cpu_room<F: std::future::Future>(
     executor: &Executor,
-    class: nervix_execution::CpuClass,
+    place: impl Into<CpuPlace>,
     future: F,
 ) -> F::Output {
-    accepted_work_with_full_cpu_class(executor, class, future, true).await
+    accepted_work_with_full_cpu_place(executor, place.into(), future, true).await
 }
 
-async fn accepted_work_with_full_cpu_class<F: std::future::Future>(
+async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     executor: &Executor,
-    class: nervix_execution::CpuClass,
+    place: CpuPlace,
     future: F,
     expect_zero_charge: bool,
 ) -> F::Output {
-    let filled = FilledCpuClass::fill(executor, class).await;
-    let reserved = |snapshot: nervix_execution::ExecutorSnapshot| match class {
-        nervix_execution::CpuClass::Bulk => snapshot.bulk_memory.reserved_bytes,
-        _ => snapshot.relay_memory.reserved_bytes,
+    let filled = FilledCpuPlace::fill(executor, place).await;
+    let reserved = |snapshot: nervix_execution::ExecutorSnapshot| match place {
+        CpuPlace::Class(nervix_execution::CpuClass::Bulk) => snapshot.bulk_memory.reserved_bytes,
+        CpuPlace::Class(_) | CpuPlace::Semaphore(_) => snapshot.relay_memory.reserved_bytes,
     };
     let baseline = reserved(executor.snapshot());
     let mut future = std::pin::pin!(future);
@@ -1665,25 +1732,34 @@ async fn accepted_work_with_full_cpu_class<F: std::future::Future>(
     let first = first.assured("the owner reaches CPU admission within its finite projection");
     match first {
         std::task::Poll::Ready(_) => {
-            panic!("accepted work completed while its worker class had no place")
+            panic!("accepted work completed while its CPU place had no room")
         }
         std::task::Poll::Pending => future.await,
     }
 }
 
-/// The only worker of one CPU class of a [`single_worker_executor`], held with one job waiting
-/// behind it, so the next job submitted to the class waits for the worker too.
-pub(crate) struct FilledCpuClass {
+/// The only worker of one CPU class, or the only permit of one CPU semaphore, of a
+/// [`single_worker_executor`], held with one job waiting behind it, so the next job submitted to
+/// that place waits too.
+pub(crate) struct FilledCpuPlace {
     executor: Executor,
-    class: nervix_execution::CpuClass,
+    place: CpuPlace,
     release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
+    /// The fixture's own jobs: the one holding the place and the one waiting behind it.
+    jobs: [nervix_primitives::task::JoinHandle<()>; 2],
 }
 
-impl FilledCpuClass {
-    /// Fill `class` of `executor`: one job holds its worker until the fill is released, and a
-    /// second waits behind it.
-    pub(crate) async fn fill(executor: &Executor, class: nervix_execution::CpuClass) -> Self {
-        Self::fill_with_charge(executor, class, nervix_execution::MemoryClass::Relay, 0).await
+impl FilledCpuPlace {
+    /// Fill `place` of `executor`: one job holds its worker or permit until the fill is released,
+    /// and a second waits behind it.
+    pub(crate) async fn fill(executor: &Executor, place: impl Into<CpuPlace>) -> Self {
+        Self::fill_with_charge(
+            executor,
+            place.into(),
+            nervix_execution::MemoryClass::Relay,
+            0,
+        )
+        .await
     }
 
     /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
@@ -1692,11 +1768,11 @@ impl FilledCpuClass {
     #[cfg(feature = "shuttle")]
     pub(crate) async fn fill_with_bulk_charge(
         executor: &Executor,
-        class: nervix_execution::CpuClass,
+        place: impl Into<CpuPlace>,
     ) -> Self {
         Self::fill_with_charge(
             executor,
-            class,
+            place.into(),
             nervix_execution::MemoryClass::Bulk,
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
@@ -1705,69 +1781,79 @@ impl FilledCpuClass {
 
     async fn fill_with_charge(
         executor: &Executor,
-        class: nervix_execution::CpuClass,
+        place: CpuPlace,
         memory: nervix_execution::MemoryClass,
         bytes: u64,
     ) -> Self {
         let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
         let (started, is_started) = nervix_primitives::sync::oneshot::channel();
         let holder = executor.clone();
-        nervix_primitives::task::spawn(async move {
+        let holding = nervix_primitives::task::spawn(async move {
             let reservation = holder
                 .try_reserve(memory, bytes)
                 .expect("the fixture's bounded charge fits");
-            holder
-                .run_cpu(class, reservation, move |_charge, _cancellation| {
+            place
+                .run(&holder, reservation, move |_charge, _cancellation| {
                     started
                         .send(())
-                        .assured("the fixture waits for its occupied worker");
+                        .assured("the fixture waits for its occupied place");
                     // Releasing the fill disconnects the channel, which is the release.
                     match held.recv() {
                         Ok(()) | Err(nervix_primitives::sync::blocking::mpsc::RecvError) => {}
                     }
                 })
                 .await
-                .expect("the holding job runs once the class has a worker");
+                .expect("the holding job runs once the place has room");
         });
         is_started
             .await
-            .assured("the fixture's only worker is occupied");
+            .assured("the fixture's only place is occupied");
         let (queued, is_queued) = nervix_primitives::sync::oneshot::channel();
         let waiter = executor.clone();
-        nervix_primitives::task::spawn(async move {
+        let waiting = nervix_primitives::task::spawn(async move {
             let reservation = waiter
                 .try_reserve(memory, bytes)
                 .expect("the fixture's bounded charge fits");
             let mut run =
-                std::pin::pin!(waiter.run_cpu(class, reservation, |_charge, _cancellation| ()));
+                std::pin::pin!(place.run(&waiter, reservation, |_charge, _cancellation| ()));
             assert!(futures_util::poll!(run.as_mut()).is_pending());
             queued
                 .send(())
-                .assured("the fixture waits for its job behind the held worker");
+                .assured("the fixture waits for its job behind the held place");
             run.await
                 .expect("the waiting job runs once the holder leaves");
         });
         is_queued
             .await
-            .assured("a fixture job waits behind the held worker");
-        assert_eq!(executor.snapshot().cpu_class(class).waiting, 1);
+            .assured("a fixture job waits behind the held place");
+        assert_eq!(place.waiting(&executor.snapshot()), 1);
         Self {
             executor: executor.clone(),
-            class,
+            place,
             release,
+            jobs: [holding, waiting],
         }
     }
 
-    /// Let the held jobs finish, and return once the class is idle again.
+    /// Let the held jobs finish, and return once both of the fixture's own jobs have ended. A
+    /// freed worker takes the next waiting job itself, so a worker class is idle again too; a
+    /// freed permit is granted to the next waiting job, which runs once its own task does, after
+    /// this returns.
     pub(crate) async fn release(self) {
         drop(self.release);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let state = self.executor.snapshot().cpu_class(self.class);
-            if state.running == 0 && state.waiting == 0 {
-                return;
+        for job in self.jobs {
+            job.await
+                .assured("the fixture's jobs end once the fill is released");
+        }
+        if let CpuPlace::Class(_) = self.place {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let snapshot = self.executor.snapshot();
+                if self.place.running(&snapshot) == 0 && self.place.waiting(&snapshot) == 0 {
+                    return;
+                }
+                nervix_primitives::task::yield_now().await;
             }
-            nervix_primitives::task::yield_now().await;
         }
     }
 }

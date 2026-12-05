@@ -1,8 +1,8 @@
 //! Emitter task commands, supervision and startup against its typed execution plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** The task's stop and reconfigure commands, lifecycle guards, and node-local plan
-//!   binding before a task starts.
+//! - **Owns.** The task's stop command, publication of its flush policy, lifecycle guards, and
+//!   node-local plan binding before a task starts.
 //! - **Depends on.** Typed emitter plans, relay fan-in, resolved resource mounts, and runtime
 //!   services.
 //! - **Must not know.** Semantic emitter or client Models, connector-specific emitter construction,
@@ -31,8 +31,6 @@ pub(super) type EmitterReconfigureResult<T> = Result<T, Report<EmitterReconfigur
 pub(super) enum EmitterReconfigureError {
     #[error("scheduled emitter task is unavailable for reconfiguration")]
     Unavailable,
-    #[error("scheduled emitter task dropped its reconfiguration response")]
-    ResponseDropped,
 }
 
 /// What an emitter is retrying: the publish path itself, the commit that publishes what its
@@ -94,10 +92,6 @@ impl Drop for EmitterConfirmationWaitGuard {
 }
 
 pub(super) enum EmitterTaskCommand {
-    Reconfigure {
-        flush_policy: FlushPolicy,
-        response: oneshot::Sender<()>,
-    },
     Stop {
         deadline: Instant,
         response: oneshot::Sender<emitter_task::EmitterRuntimeResult<()>>,
@@ -106,17 +100,20 @@ pub(super) enum EmitterTaskCommand {
 
 impl RelayInteractionCommand for EmitterTaskCommand {
     fn drain_inputs_before_handling(&self) -> bool {
-        matches!(self, Self::Stop { .. })
+        true
     }
 
     fn cancels_external_waits_while_draining(&self) -> bool {
-        matches!(self, Self::Stop { .. })
+        true
     }
 }
 
 #[derive(Debug)]
 pub(super) struct ScheduledEmitterTask {
     pub(super) commands: mpsc::Sender<EmitterTaskCommand>,
+    /// The latest flush policy of this instance. The buffer's owner observes changes at its
+    /// collection boundary, including when a command arrives during a publish.
+    pub(super) flush_policy: watch::Sender<FlushPolicy>,
     /// The deadline of the stop this task is performing, which bounds its attempts and the finish
     /// of its emitter. A stop command publishes it, and so does a stopping domain execution before its
     /// teardown ends the task.
@@ -274,6 +271,7 @@ impl ScheduledEmitterTask {
     pub(super) async fn discard(self, grace: Duration) -> Option<entity_drop::DiscardedWorkCounts> {
         let Self {
             commands,
+            flush_policy,
             stop_signal,
             mut task,
             discard,
@@ -288,8 +286,9 @@ impl ScheduledEmitterTask {
             task.abort();
             (&mut task).join_after_shutdown("dropped emitter").await;
         }
-        // The loop has ended, so closing its command channel and stop signal ends nothing else.
+        // The loop has ended, so its remaining control handles can close together.
         drop(commands);
+        drop(flush_policy);
         drop(stop_signal);
         match released {
             Ok(Ok(released)) => Some(released),
@@ -304,24 +303,15 @@ impl ScheduledEmitterTask {
         self.stop_signal.send_replace(Some(deadline));
     }
 
-    /// Hands the emitter task its new flush policy and waits for the task to apply it. A task that
-    /// is busy, publishing to a destination that holds it back, takes the command when it can, so
-    /// the wait costs latency only; it ends early only when the task itself ends.
-    pub(super) async fn reconfigure_via(
-        commands: &mpsc::Sender<EmitterTaskCommand>,
-        flush_policy: FlushPolicy,
+    /// Installs the next flush policy. Its publication is independent of the destination and of
+    /// any data work the emitter has underway.
+    pub(super) fn publish_flush_policy(
+        target: &watch::Sender<FlushPolicy>,
+        policy: FlushPolicy,
     ) -> EmitterReconfigureResult<()> {
-        let (response, receiver) = oneshot::channel();
-        commands
-            .send(EmitterTaskCommand::Reconfigure {
-                flush_policy,
-                response,
-            })
-            .await
-            .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))?;
-        receiver
-            .await
-            .map_err(|_| Report::new(EmitterReconfigureError::ResponseDropped))
+        target
+            .send(policy)
+            .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))
     }
 
     pub(super) async fn stop(
@@ -840,6 +830,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
             discard: emitter_discard_channel().0,
@@ -873,6 +864,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
             discard: emitter_discard_channel().0,
@@ -910,6 +902,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
             discard: emitter_discard_channel().0,
@@ -953,6 +946,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
             discard: emitter_discard_channel().0,
@@ -999,6 +993,7 @@ mod tests {
         });
         let scheduled = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task,
             discard: emitter_discard_channel().0,
@@ -1084,6 +1079,7 @@ mod tests {
         let (stop_signal, _) = watch::channel(None);
         let closed = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task: nervix_primitives::task::spawn(std::future::pending::<()>()),
             discard: emitter_discard_channel().0,
@@ -1111,6 +1107,7 @@ mod tests {
         let (stop_signal, _) = watch::channel(None);
         let busy = ScheduledEmitterTask {
             commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
             task: nervix_primitives::task::spawn(std::future::pending::<()>()),
             discard: emitter_discard_channel().0,

@@ -88,7 +88,7 @@ The Kafka consumer-retirement fixture gives its eight local mock-broker clients 
 session and one-second heartbeat. The mock broker's rebalance delay is the session timeout minus
 one second, so staggered joins fit inside the existing sixty-second first-delivery wait. This
 does not change librdkafka's separate five-second LeaveGroup wait. The fixture still holds broker
-answers during retirement, observes occupied connector workers, delivers through the independent
+answers during retirement, observes occupied connector permits, delivers through the independent
 HTTP ingestor and waits for every executor job to drain.
 
 A memory-admission fixture constructs its stress payload at the boundary it tests. The Iceberg
@@ -517,7 +517,7 @@ dependency faults do not widen a product deadline or replace a readiness observa
 
 The Kafka control-execution scenario uses librdkafka's mock broker to hold replies after a DOMAIN
 ingestor delivered its first record. A codec alteration resumes that ingestor, and the scenario waits
-for a running connector-storage job before sending a record through another HTTP ingestor. The
+for a running connector call on a blocking thread before sending a record through another HTTP ingestor. The
 same oracle runs on one and three nodes. The broker's native round-trip control releases replies
 in the scenario and again during teardown before diagnostics or node drain, including after a
 failed assertion. It does not change a product deadline or use a readiness sleep.
@@ -544,12 +544,12 @@ host's tracked ingestion and lifecycle locks.
 
 The Kafka consumer-retirement scenario holds the same broker's replies before it drops an ingestor
 whose eight instances joined their group, so destroying each consumer waits for its LeaveGroup
-answer. It waits for a running connector-storage job before sending a record through an HTTP
+answer. It waits for a running connector call on a blocking thread before sending a record through an HTTP
 ingestor, then releases the replies and waits for the class's pending and running jobs to return to
 zero. The same oracle runs on one and three nodes.
 
 The Kafka producer-retirement scenario checks that the owner of a Kafka emitter has run no
-connector-storage job, holds the same broker's replies and drops the emitter. It then sends a record
+connector call on a blocking thread, holds the same broker's replies and drops the emitter. It then sends a record
 through an HTTP ingestor and waits for that class's completed jobs on the owner to reach one, the
 producer's destruction, before it releases the replies and waits for the class's pending and running
 jobs to return to zero. The same oracle runs on one and three nodes.
@@ -1881,18 +1881,13 @@ The harness keeps these boundaries explicit.
   scenario releases it. Each barrier is one-shot and uses the shared pause owner's reached and
   released observations. The scenario asserts the original execution reference's outcome and a
   dependent command through the public session protocol; it adds no setup delay or request retry.
-- **Restore client inspection capacity.** The public fixture pauses an accepted model batch,
-  arms its domain's observation, fills the registered executor's filesystem workers with parked
-  zero-byte jobs, and fills its queue with retained test jobs. It releases the model barrier and waits for the actual client
-  inspector's storage-admission future to be polled before releasing capacity. A testing-only
-  observation forwards that future's poll unchanged, then publishes through the existing domain
-  pause registry. An immediate refusal has already decided its result; an accepted wait remains
-  pending until release. The public stream must complete, every restore step must apply and the
-  configured client must remain present on one and three nodes. Teardown releases the parked
-  workers and queue holders before clearing command barriers or stopping nodes. The observation
-  injects no validation result or scheduling policy. Async semaphore waits and test worker parking
-  remain outside Deloxide's lock tracking; owner tests separately check Commands memory and
-  cancellation.
+- **Restore client inspection capacity.** The public fixture pauses an accepted model batch and
+  arms a one-shot domain barrier at the client inspector's actual blocking callback. After the
+  model barrier opens, the fixture observes inspection held there and then releases it. The
+  public stream must complete, every restore step must apply and the configured client must
+  remain present on one and three nodes. Teardown releases the callback before clearing command
+  barriers or stopping nodes. The observation injects no validation result. Owner tests separately
+  saturate a fixture runtime's blocking threads and check Commands memory and cancellation.
 - **Restore publication and staging failures.** A durable state publication failure armed for a
   restored domain fails every publication of that domain's restored state, on whichever node
   publishes and after the store has made the publication durable, until the scenario clears it. A
@@ -2061,18 +2056,20 @@ The harness keeps these boundaries explicit.
   diagnostics and node stop, including when occupation or an assertion fails; explicit release
   removes that node from the retained set. These are harness bounds for class-isolation evidence,
   not additional product deadlines.
-- **Worker class saturation.** `<class> execution is saturated on every node`, and its form for
-  one node, hold every worker of one CPU class (`control`, `credentials`, `data`, `extension`,
-  `bulk`) or storage class (`consensus storage`, `filesystem storage`, `connector storage`), so the
-  next job of that class waits for a worker.
-  Filling one node's class has a 60-second harness bound: it waits only for the jobs already
-  running there to leave their workers. `a <class> job waits for a place on node …` (or
-  `on some node`) reads the public waiting gauge, `nervix_execution_jobs_waiting`. A node's own maintenance can already wait
-  in a full class, as the restore staging sweep does in the filesystem class, so
-  `another <class> job waits for a place on node …` waits for one more job than the node's last
-  waiting step saw. A release names its class and keeps the node's holds of other classes.
-  Scenario cleanup releases every class still held on every node before diagnostics and node stop,
-  including after a failed step, so held workers never outlast the scenario into a node's shutdown.
+- **Worker class and CPU semaphore saturation.** `<place> execution is saturated on every node`,
+  and its form for one node, hold every worker of one CPU class (`control`, `data`, `bulk`) or
+  every permit of one CPU semaphore (`data-path`, `password`), so the next job of that place waits
+  for a worker or a permit.
+  Filling one node's place has a 60-second harness bound: it waits only for the jobs already
+  running there to leave their workers or give back their permits.
+  `a <place> job waits for a place on node …` (or `on some node`) reads the public waiting gauge,
+  `nervix_execution_jobs_waiting` for a class and `nervix_execution_permit_jobs_waiting` for a
+  semaphore. A node's own maintenance can already wait in a full CPU class, so
+  `another <place> job waits for a place on node …` waits for one more job than the node's last
+  waiting step saw. A release names its class or semaphore and keeps the node's other holds.
+  Scenario cleanup releases every class and semaphore still held on every node before diagnostics
+  and node stop, including after a failed step, so held workers and permits never outlast the
+  scenario into a node's shutdown.
 - **Cleanup.** Scenario cleanup runs after the scenario's assertions, so it spends the harness
   cleanup budget rather than waiting for a product shutdown deadline. A scenario whose subject is
   shutdown, drain, or deadline expiry stops its nodes itself, inside its body, under the product
@@ -3029,7 +3026,7 @@ would replace it, so the replacement has not happened.
 The consensus fault registration keeps an observer of the node's consensus state while the node
 runs. The node gives it back itself as soon as its consensus has stopped, in its terminal teardown
 or in the release of a start that failed after opening its stores, so its consensus database closes
-on the node's own filesystem storage worker before the node's task ends, whoever asked the node to
+on the node's blocking runtime before the node's task ends, whoever asked the node to
 stop: a step, cleanup, or the node itself, as when the cluster refuses its join. A node whose task
 ended by itself can therefore start again at once in the same process. Every observer a step took
 from the registration keeps the database open as well, until the step drops it. The last drop

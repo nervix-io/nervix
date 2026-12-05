@@ -46,7 +46,7 @@ use thiserror::Error;
 
 use crate::{
     DomainOffsets, EntityVerification, HostServiceError, IngestMessageHeaders, IngestMetadataRow,
-    ParsedRetryPolicy, RetainedIngestHeaders, RetainedIngestMetadata,
+    ParsedRetryPolicy, RetainedIngestHeaders, RetainedIngestMetadata, SessionRetirement,
 };
 
 /// The acknowledgement behavior an ingestor transport supports for the selected plan.
@@ -396,8 +396,8 @@ pub enum IngestorSettlement {
 }
 
 /// Services a transport session while the host holds the ingestor's loop: while its read
-/// allowance is spent, and while a payload it took waits for a place on the node's extension
-/// workers.
+/// allowance is spent, and while a payload it took waits for a permit of the node's data-path
+/// semaphore.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,
@@ -409,8 +409,8 @@ pub enum IngestorSettlement {
 pub trait IngestorReadHold: Send {
     /// Drives only session control, without taking a record. The host stops polling this future
     /// when its hold ends: at `until` for a read allowance that returns then, or, for a payload
-    /// waiting for the extension workers, which has no deadline (`None`), once the payload has its
-    /// place. A lifecycle change also interrupts the wait, and the driver ends it by reporting a
+    /// waiting for a data-path permit, which has no deadline (`None`), once the payload has its
+    /// permit. A lifecycle change also interrupts the wait, and the driver ends it by reporting a
     /// failure. Dropping the future must leave an explicit stop, suspend or next read usable.
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError>;
 }
@@ -433,7 +433,7 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     const SETTLEMENT: IngestorSettlement = IngestorSettlement::Batch;
 
     /// Session control the host may need to drive while it holds the loop, during an allowance
-    /// hold or while a payload waits for the extension workers. A transport that stays usable
+    /// hold or while a payload waits for a data-path permit. A transport that stays usable
     /// without it has no work during the hold.
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         None
@@ -960,6 +960,15 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn read_ahead_overflow(&self) -> IngestorReadAheadOverflow;
     /// The domain-owned offsets of this ingestor, for an entity that keeps its positions there.
     fn domain_offsets(&self) -> Option<DomainOffsets>;
+    /// The retirement this instance owes the broker session it resumes, if it owes one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes its instance's owed retirement once when it opens"
+        )
+    )]
+    fn session_retirement(&self) -> Option<SessionRetirement>;
     /// The signaling protocol the host compiled for this ingestor, for an entity that names one,
     /// as the shared value its connector reads.
     fn signaling_protocol(&self) -> Option<&(dyn Any + Send + Sync)>;
@@ -1139,6 +1148,27 @@ impl IngestorHost {
             Some(offsets) => Ok(offsets),
             None => Err(Report::new(HostServiceError::DomainOffsetsNotKept)),
         }
+    }
+
+    /// The retirement this instance owes the broker session it resumes before it subscribes, or
+    /// `None` when it owes none. A connector whose sessions outlive its connections takes it once
+    /// when it opens and keeps it until it recorded the retirement.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes its instance's owed retirement once when it opens"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            session_retirement,
+            reason = "hands over the retirement the instance owes its broker session"
+        )
+    )]
+    pub fn session_retirement(&self) -> Option<SessionRetirement> {
+        self.inner.services.session_retirement()
     }
 
     /// The signaling protocol the host compiled for this ingestor, as the shared value `P` its

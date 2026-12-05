@@ -301,27 +301,12 @@ impl Runtime {
                             input, arguments, ..
                         },
                     ) => {
-                        let (generation, admitted) = WindowCheckpointLayout::open_owned(
+                        let decoded = open_sealed_window(
                             &executor,
                             generation,
-                            sealed_publication,
-                            WindowSnapshotLifetime::Recorded,
-                        )
-                        .await
-                        .change_context(ProcessorStatePageError::Columns)?;
-                        let admitted = admitted
-                            .ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
-                        let payload = sealed_publication(&generation)
-                            .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
-                        let mut decoded = decode_window_processor_layout(
-                            payload,
-                            &executor,
                             WindowSnapshotSchemas { input, arguments },
-                            admitted.layout,
                         )
-                        .await
-                        .change_context(ProcessorStatePageError::Columns)?;
-                        decoded.metadata = Some(admitted._memory);
+                        .await?;
                         reserve_bytes(
                             &mut memory,
                             page_memory::slots::<AdmittedWindowSnapshot>(1)?,
@@ -348,6 +333,42 @@ impl Runtime {
             .await
             .change_context(ProcessorStatePageError::Admission)?
     }
+}
+
+/// Opens the sealed window of `generation`, whose metadata and rows stay charged for as long as the
+/// page reads them.
+pub(super) async fn open_sealed_window(
+    executor: &Executor,
+    generation: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
+    schemas: WindowSnapshotSchemas<'_>,
+) -> ReadResult<AdmittedWindowSnapshot> {
+    let (generation, admitted) = WindowCheckpointLayout::open_owned(
+        executor,
+        generation,
+        sealed_publication,
+        WindowSnapshotLifetime::Recorded,
+    )
+    .await
+    .map_err(unopened_window)?;
+    let admitted = admitted.ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
+    let payload = sealed_publication(&generation)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+    let mut decoded = decode_window_processor_layout(payload, executor, schemas, admitted.layout)
+        .await
+        .map_err(unopened_window)?;
+    decoded.metadata = Some(admitted._memory);
+    Ok(decoded)
+}
+
+/// Why a page could not open a sealed window. A window larger than a whole memory class is one this
+/// node could never read, whatever the page waits for. A window the page's own share lacks room for
+/// is no answer: the page gives everything back and runs again within a larger share.
+fn unopened_window(refusal: Report<WindowSnapshotError>) -> Report<ProcessorStatePageError> {
+    let failure = match refusal.downcast_ref::<AdmissionError>() {
+        Some(AdmissionError::ExceedsBudget { .. }) => ProcessorStatePageError::TooLarge,
+        _ => ProcessorStatePageError::Columns,
+    };
+    refusal.change_context(failure)
 }
 
 fn sealed_publication(

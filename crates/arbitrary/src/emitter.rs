@@ -213,7 +213,9 @@ impl Arbitrary<'_> {
         EmitterBody::Values
     }
 
-    pub(crate) fn batch_policy(&mut self) -> EmitterBatchPolicy {
+    /// An emitter's `BATCH` policy: a message limit biased to its bounds and a size limit in any
+    /// unit.
+    pub fn batch_policy(&mut self) -> EmitterBatchPolicy {
         let messages = self
             .entropy
             .boundary_biased(1..=u64::from(BatchMessageLimit::MAX));
@@ -515,11 +517,11 @@ impl Arbitrary<'_> {
     }
 
     /// At least `minimum` columns written from expressions, in written order.
-    fn value_mappings(&mut self, minimum: usize) -> Vec<ClickHouseValueMapping> {
+    fn value_mappings(&mut self, minimum: usize) -> Vec<EmitterValueMapping> {
         let count = self.bounded_count(minimum);
         let mut mappings = Vec::with_capacity(count);
         for _ in 0..count {
-            mappings.push(ClickHouseValueMapping {
+            mappings.push(EmitterValueMapping {
                 column: self.string(),
                 expression: self.expression(),
             });
@@ -529,11 +531,11 @@ impl Arbitrary<'_> {
 
     /// OpenTelemetry resource attributes, whose values are constant for the whole stream and so
     /// are written as literals.
-    fn literal_mappings(&mut self) -> Vec<ClickHouseValueMapping> {
+    fn literal_mappings(&mut self) -> Vec<EmitterValueMapping> {
         let count = self.entropy.count(ITEMS);
         let mut mappings = Vec::with_capacity(count);
         for _ in 0..count {
-            mappings.push(ClickHouseValueMapping {
+            mappings.push(EmitterValueMapping {
                 column: self.string(),
                 expression: Expression::Literal(self.literal()),
             });
@@ -553,10 +555,7 @@ impl Arbitrary<'_> {
     /// A MongoDB conflict action. MongoDB identifies a conflicting document by fields the emitter
     /// writes, so a target names only columns the VALUES map declares, and an update leaves at
     /// least one mapped column outside the target to write.
-    fn mongodb_conflict_action(
-        &mut self,
-        values: &[ClickHouseValueMapping],
-    ) -> MongoDbConflictAction {
+    fn mongodb_conflict_action(&mut self, values: &[EmitterValueMapping]) -> MongoDbConflictAction {
         let mut seen = BTreeSet::new();
         let mut columns = Vec::new();
         for mapping in values {
@@ -605,7 +604,7 @@ impl Arbitrary<'_> {
     /// The vocabulary holds any target.
     fn postgres_conflict_action(
         &mut self,
-        values: &[ClickHouseValueMapping],
+        values: &[EmitterValueMapping],
     ) -> PostgresConflictAction {
         match self.entropy.byte() % 3 {
             0 => PostgresConflictAction::None,

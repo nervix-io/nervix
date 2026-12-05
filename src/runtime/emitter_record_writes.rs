@@ -21,9 +21,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use nervix_connector::{
     EmitterHttpRequest, EmitterRecord, EmitterRecordId, EmitterRecordPosition, EmitterRowRequest,
     PerRecordOutcome, PreparedRowRequest, RecordEnvelope, RejectedEmitterMember,
+    RowRequestDivision, RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart,
     RowRequestPreparation,
 };
 use nervix_models::LostInFlightAction;
@@ -31,8 +34,8 @@ use nervix_models::LostInFlightAction;
 use super::{
     emitter_envelope::BatchEnvelope,
     internal_batch_payloads::{
-        AttemptAnswers, InvalidPayloadAnswer, PayloadObservation, PreparedContent,
-        RetainedPayloads, WrittenPayloads,
+        AttemptAnswers, InvalidPayloadAnswer, InvalidPayloadDivision, PayloadObservation,
+        PayloadPart, PreparedContent, RetainedPayloads, WrittenPayloads,
     },
     *,
 };
@@ -306,12 +309,15 @@ impl PreparedContent for PreparedHttpRequest {
     }
 }
 
-/// A request a row request emitter prepared from mapped rows: exactly the bytes it prepared.
+/// A request a row request emitter prepared from mapped rows, or a part of one it divided: exactly
+/// the bytes it prepared.
 #[derive(Debug)]
 pub(super) struct RowRequestBody {
     /// Exactly the bytes the emitter prepared. Every attempt sends these bytes, so the rows the request
     /// carries are never mapped or prepared again for a retry.
     pub(super) body: Vec<u8>,
+    /// How many rows the request carries, which every attempt tells the emitter.
+    pub(super) members: NonZeroUsize,
 }
 
 impl PreparedContent for RowRequestBody {
@@ -332,10 +338,41 @@ impl PreparedContent for RowRequestBody {
         let record = EmitterRecordId::new(index);
         EmitterRowRequest {
             id: record,
+            members: self.members,
             body: self.body.clone(),
             occurred_at,
         }
     }
+}
+
+/// How a row request emitter's division of a request it was handed broke the contract it is checked
+/// against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub(in crate::runtime) enum RowRequestDivisionViolation {
+    #[error("the write did not hand that request over")]
+    Unknown,
+    #[error("it divided the request into {parts} part(s) rather than at least two")]
+    TooFewParts { parts: usize },
+    #[error("its parts do not carry the request's {divided} rows, each once")]
+    Members { divided: usize },
+}
+
+impl From<InvalidPayloadDivision> for RowRequestDivisionViolation {
+    fn from(invalid: InvalidPayloadDivision) -> Self {
+        match invalid {
+            InvalidPayloadDivision::Unknown { .. } => Self::Unknown,
+            InvalidPayloadDivision::TooFewParts { parts } => Self::TooFewParts { parts },
+            InvalidPayloadDivision::Members { divided } => Self::Members { divided },
+        }
+    }
+}
+
+/// What one write of a row request emitter resolved, and whether it ended by dividing a request.
+pub(super) struct RowRequestAnswers {
+    pub(super) answers: RowAnswers,
+    /// Whether the write divided a request: its parts, and every request handed over after it, are
+    /// retained unanswered for the next write, which the host sends at once.
+    pub(super) divided: bool,
 }
 
 /// How a row request emitter's preparation of one projected batch broke the contract it is checked
@@ -457,10 +494,15 @@ impl CheckedPreparation {
                 }
                 previous_member = Some(*member);
             }
+            let carried = NonZeroUsize::new(members.len())
+                .verified("a request without members is refused above");
             checked_requests.push(PreparedPayload {
                 members,
                 occurred_at,
-                content: RowRequestBody { body },
+                content: RowRequestBody {
+                    body,
+                    members: carried,
+                },
             });
         }
         let mut checked_rejections = Vec::with_capacity(rejected.len());
@@ -667,6 +709,57 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
             batch.give_up_now();
         }
         Ok(())
+    }
+}
+
+impl RetainedPayloads<RowRequestBody, EmitterWork> {
+    /// A row request emitter's answers for one write, applied to the members of the requests they
+    /// name, as [`Self::answers`] applies them.
+    ///
+    /// A write that divided a request ended at it. It answers for the requests before that one
+    /// alone, and the requests after it stay retained unanswered, which is no failure. The divided
+    /// request leaves the store, and its parts take its place: each a run of its rows, in order,
+    /// with the bytes the emitter prepared for it and the execution time of the request, so the
+    /// next write sends the parts and then the requests after them. A division that names a request
+    /// the write did not hand over, or whose parts do not carry its rows once each in at least two
+    /// parts, breaks the contract and resolves nothing.
+    pub(super) fn row_request_answers(
+        &mut self,
+        batches: &mut [EmitterPublishBatch],
+        payloads: WrittenPayloads<EmitterWork>,
+        outcome: RowRequestOutcome,
+        lost_in_flight: Option<LostInFlightAction>,
+    ) -> EmitterRuntimeResult<RowRequestAnswers> {
+        let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
+        let Some(RowRequestDivision { id, parts }) = division else {
+            let answers = self.answers(batches, payloads, answers, lost_in_flight)?;
+            return Ok(RowRequestAnswers {
+                answers,
+                divided: false,
+            });
+        };
+        let record = id.index();
+        let mut payload_parts = Vec::with_capacity(parts.len());
+        for RowRequestPart { members, body } in parts {
+            payload_parts.push(PayloadPart {
+                members,
+                content: RowRequestBody { body, members },
+            });
+        }
+        let division = self
+            .check_division(&payloads, record, payload_parts)
+            .map_err(|invalid| {
+                Report::new(EmitterRuntimeError::RowRequestDivision {
+                    record,
+                    violation: RowRequestDivisionViolation::from(invalid),
+                })
+            })?;
+        let answers = self.answers(batches, payloads.before(record), answers, lost_in_flight)?;
+        self.divide(division);
+        Ok(RowRequestAnswers {
+            answers,
+            divided: true,
+        })
     }
 }
 
@@ -1148,6 +1241,170 @@ mod tests {
             written(&prepared.next_write()),
             vec![(0, b"second".to_vec())]
         );
+    }
+
+    /// Retains a row request carrying `rows` of batch 0, whose mapping was evaluated at 30.
+    fn retain_row_request(
+        prepared: &mut PreparedPayloads<RowRequestBody>,
+        batches: &mut [EmitterPublishBatch],
+        rows: &[usize],
+        body: &str,
+    ) {
+        let mut members = Vec::with_capacity(rows.len());
+        for row in rows {
+            members.push(position(0, *row));
+        }
+        prepared
+            .retain(
+                PreparedPayload {
+                    members,
+                    occurred_at: Timestamp::from_unix_nanos(30),
+                    content: RowRequestBody {
+                        body: body.as_bytes().to_vec(),
+                        members: NonZeroUsize::new(rows.len())
+                            .expect("a test request carries a row"),
+                    },
+                },
+                batches,
+            )
+            .expect("each row is carried by one request");
+    }
+
+    /// The division of the request written as `record` into parts carrying `members` rows each,
+    /// with the bytes `part <n>`.
+    fn division(record: usize, members: &[usize]) -> RowRequestOutcome {
+        let mut parts = Vec::with_capacity(members.len());
+        for (index, count) in members.iter().enumerate() {
+            parts.push(RowRequestPart {
+                members: NonZeroUsize::new(*count).expect("a test part carries a row"),
+                body: format!("part {index}").into_bytes(),
+            });
+        }
+        let mut outcome = RowRequestOutcome::with_capacity(0);
+        outcome.divide(RowRequestDivision {
+            id: EmitterRecordId::new(record),
+            parts,
+        });
+        outcome
+    }
+
+    #[test]
+    fn a_divided_request_is_replaced_by_its_parts_ahead_of_the_requests_after_it() {
+        let context = emitter_context();
+        let (first, _completions) = batch(&[1, 2, 3, 4], 10);
+        let mut batches = vec![first];
+        let mut prepared = PreparedPayloads::observed(&context.interactions);
+        retain_row_request(&mut prepared, &mut batches, &[0], "first");
+        retain_row_request(&mut prepared, &mut batches, &[1, 2], "second");
+        retain_row_request(&mut prepared, &mut batches, &[3], "third");
+        let write = prepared.next_write();
+
+        let mut outcome = division(1, &[1, 1]);
+        outcome.deliver(EmitterRecordId::new(0));
+        let answered = prepared
+            .row_request_answers(&mut batches, write.payloads, outcome, None)
+            .expect("the division carries its request's rows once each");
+
+        assert!(answered.divided);
+        assert!(
+            answered.answers.unresolved.is_none(),
+            "the requests after a division are no failure"
+        );
+        assert_eq!(batches[0].resolved_rows(), vec![true, false, false, false]);
+        // "part 0", "part 1" and "third" carry rows 1, 2 and 3.
+        assert_work(&context, 3, 0, 3, 17);
+        let next = prepared.next_write();
+        let mut handed = Vec::with_capacity(next.records.len());
+        for request in &next.records {
+            handed.push((
+                request.id,
+                request.members,
+                request.occurred_at,
+                String::from_utf8(request.body.clone()).expect("test bodies are text"),
+            ));
+        }
+        assert_eq!(
+            handed,
+            vec![
+                (
+                    EmitterRecordId::new(0),
+                    NonZeroUsize::MIN,
+                    Timestamp::from_unix_nanos(30),
+                    "part 0".to_string()
+                ),
+                (
+                    EmitterRecordId::new(1),
+                    NonZeroUsize::MIN,
+                    Timestamp::from_unix_nanos(30),
+                    "part 1".to_string()
+                ),
+                (
+                    EmitterRecordId::new(2),
+                    NonZeroUsize::MIN,
+                    Timestamp::from_unix_nanos(30),
+                    "third".to_string()
+                ),
+            ],
+            "the parts take their request's place, ahead of the request packed after it"
+        );
+    }
+
+    #[test]
+    fn a_division_that_does_not_carry_its_requests_rows_once_each_in_parts_breaks_the_contract() {
+        for (record, members, violation) in [
+            (3, vec![1, 1], RowRequestDivisionViolation::Unknown),
+            (
+                1,
+                vec![3],
+                RowRequestDivisionViolation::TooFewParts { parts: 1 },
+            ),
+            // Parts that carry more rows than the request did, in their rows or in their count.
+            (
+                1,
+                vec![1, 3],
+                RowRequestDivisionViolation::Members { divided: 3 },
+            ),
+            (
+                1,
+                vec![1, 1, 1, 1],
+                RowRequestDivisionViolation::Members { divided: 3 },
+            ),
+            // Parts that leave a row of the request out.
+            (
+                1,
+                vec![1, 1],
+                RowRequestDivisionViolation::Members { divided: 3 },
+            ),
+        ] {
+            let context = emitter_context();
+            let (first, _completions) = batch(&[1, 2, 3, 4], 10);
+            let mut batches = vec![first];
+            let mut prepared = PreparedPayloads::observed(&context.interactions);
+            retain_row_request(&mut prepared, &mut batches, &[0], "first");
+            retain_row_request(&mut prepared, &mut batches, &[1, 2, 3], "second");
+            let write = prepared.next_write();
+
+            let mut outcome = division(record, &members);
+            outcome.deliver(EmitterRecordId::new(0));
+            let Err(error) =
+                prepared.row_request_answers(&mut batches, write.payloads, outcome, None)
+            else {
+                panic!("dividing record {record} into {members:?} breaks the contract");
+            };
+
+            assert_eq!(
+                *error.current_context(),
+                EmitterRuntimeError::RowRequestDivision { record, violation }
+            );
+            assert!(!emitter_publish_error_is_retryable(&error));
+            assert_eq!(
+                batches[0].resolved_rows(),
+                vec![false; 4],
+                "a broken division resolves nothing"
+            );
+            assert_eq!(prepared.next_write().records.len(), 2);
+            assert_work(&context, 4, 0, 2, 11);
+        }
     }
 
     fn row_request(rows: &[usize], body: &str) -> PreparedRowRequest {

@@ -14,7 +14,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::OfflineClientConfigError;
-use nervix_execution::{MemoryClass, StorageClass};
+use nervix_execution::MemoryClass;
 use nervix_models::{
     ClientConfigEntry, ClientConfigOwner, ClientConfigSchemaError, ClientConfigValue,
     ConfiguredClientRef, ConnectorKind, DomainName, MqttClientConfig, MqttClientConfigError,
@@ -89,60 +89,59 @@ impl SessionServiceImpl {
         let mount = client.mount.cloned();
         let config = client.config.to_vec();
         let execution_runtime = runtime.clone();
-        let inspection = runtime.executor().run_storage(
-            StorageClass::Filesystem,
-            reservation,
-            move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(ClientValidationError::Cancelled)?;
-                // A client whose templates name the instance that connects, MQTT's identity
-                // template, is validated as its first instance, which an emitter also connects
-                // as, using the same renderer; each ingestor instance renders its own on its host.
-                let resolved = execution_runtime
-                    .resolve_connector_client_config(
-                        &worker_domain,
-                        connector,
-                        mount.as_ref(),
-                        &config,
-                        0,
-                    )
-                    .change_context(ClientValidationError::Resolve)?;
-                let declaration = connector
-                    .client()
-                    .assured("a configured client has a client declaration");
-                let validation = if connector == ConnectorKind::ClickHouse {
-                    validate_clickhouse_client_config(&resolved.entries)
-                } else {
-                    declaration.config.validate_rendered(&resolved.entries)
-                };
-                validation.change_context(ClientValidationError::Schema)?;
-                Self::validate_rendered_client_values(connector, &resolved.entries)?;
-                for entry in &resolved.entries {
+        let inspection =
+            runtime
+                .executor()
+                .run_blocking(reservation, move |_charge, cancellation| {
                     cancellation
                         .check()
                         .change_context(ClientValidationError::Cancelled)?;
-                    if let Some(key) = declaration.config.key(&entry.key)
-                        && key.owner == ClientConfigOwner::Nervix
-                        && matches!(key.value, ClientConfigValue::File(_))
-                    {
-                        let context = || ClientValidationError::File { key: key.name };
-                        let metadata =
-                            std::fs::metadata(&entry.value).change_context_lazy(context)?;
-                        if !metadata.is_file() {
-                            return Err(Report::new(context()));
-                        }
-                        let file =
-                            std::fs::File::open(&entry.value).change_context_lazy(context)?;
-                        if !file.metadata().change_context_lazy(context)?.is_file() {
-                            return Err(Report::new(context()));
+                    // A client whose templates name the instance that connects, MQTT's identity
+                    // template, is validated as its first instance, which an emitter also connects
+                    // as, using the same renderer; each ingestor instance renders its own on its host.
+                    let resolved = execution_runtime
+                        .resolve_connector_client_config(
+                            &worker_domain,
+                            connector,
+                            mount.as_ref(),
+                            &config,
+                            0,
+                        )
+                        .change_context(ClientValidationError::Resolve)?;
+                    let declaration = connector
+                        .client()
+                        .assured("a configured client has a client declaration");
+                    let validation = if connector == ConnectorKind::ClickHouse {
+                        validate_clickhouse_client_config(&resolved.entries)
+                    } else {
+                        declaration.config.validate_rendered(&resolved.entries)
+                    };
+                    validation.change_context(ClientValidationError::Schema)?;
+                    Self::validate_rendered_client_values(connector, &resolved.entries)?;
+                    for entry in &resolved.entries {
+                        cancellation
+                            .check()
+                            .change_context(ClientValidationError::Cancelled)?;
+                        if let Some(key) = declaration.config.key(&entry.key)
+                            && key.owner == ClientConfigOwner::Nervix
+                            && matches!(key.value, ClientConfigValue::File(_))
+                        {
+                            let context = || ClientValidationError::File { key: key.name };
+                            let metadata =
+                                std::fs::metadata(&entry.value).change_context_lazy(context)?;
+                            if !metadata.is_file() {
+                                return Err(Report::new(context()));
+                            }
+                            let file =
+                                std::fs::File::open(&entry.value).change_context_lazy(context)?;
+                            if !file.metadata().change_context_lazy(context)?.is_file() {
+                                return Err(Report::new(context()));
+                            }
                         }
                     }
-                }
-                validate_driver(connector, &resolved.entries)
-                    .change_context(ClientValidationError::Driver)
-            },
-        );
+                    validate_driver(connector, &resolved.entries)
+                        .change_context(ClientValidationError::Driver)
+                });
         #[cfg(feature = "testing")]
         let inspection = runtime.observe_client_inspection_admission(domain, inspection);
         let result = inspection
@@ -362,7 +361,7 @@ mod tests {
         assert_eq!(
             client_validation_message(&report).as_deref(),
             Some(
-                "invalid client 'metrics' in domain 'sales': invalid Prometheus client config key \
+                "invalid client 'metrics' in domain 'sales': invalid PROMETHEUS client config key \
                  'addr'"
             )
         );

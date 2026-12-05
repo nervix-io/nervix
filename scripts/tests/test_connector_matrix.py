@@ -59,7 +59,8 @@ def declarations():
                         "meaning": "the outcomes the entity declares classify the answers they name"},
             "external_code": {"space": "librdkafka error name",
                               "form": "upper-case words joined by underscores",
-                              "example": "MSG_SIZE_TOO_LARGE", "outcomes": []},
+                              "example": "MSG_SIZE_TOO_LARGE"},
+            "external_outcomes": [],
             "lost_in_flight": None,
             "bounds": {
                 "buffers": [],
@@ -115,8 +116,16 @@ class ConnectorMatrixTests(unittest.TestCase):
         self.assertNotIn("External outcomes", matrix.render_matrix(declarations(), reasons()))
 
         emitter = declarations()
-        emitter["emit"][0]["external_code"]["outcomes"] = outcomes
+        emitter["emit"][0]["external_outcomes"] = outcomes
         self.assertEqual(matrix.render_matrix(emitter, reasons()).count(rendered), 1)
+
+        # An emitter whose outside system answers with no code still states its outcomes.
+        codeless = declarations()
+        codeless["emit"][0]["external_code"] = None
+        codeless["emit"][0]["external_outcomes"] = outcomes
+        notes = reasons()
+        notes["KAFKA TOPIC"]["external_code"] = "The broker answers with no code of its own."
+        self.assertEqual(matrix.render_matrix(codeless, notes).count(rendered), 1)
 
         ingestor = declarations()
         ingestor["ingest"][0]["external_outcomes"] = outcomes

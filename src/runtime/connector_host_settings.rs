@@ -15,17 +15,17 @@ use std::time::Duration;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
+use nervix_models::{ConnectorKind, NodeCapabilities, Setting, SettingDefinition};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectorHostSettingsError {
     #[error("invalid connector retry capability")]
     Retry,
-    #[error("invalid Kafka assignment capability")]
+    #[error("invalid {connector} assignment capability", connector = ConnectorKind::Kafka)]
     Kafka,
-    #[error("invalid Syslog intake capability")]
+    #[error("invalid {connector} intake capability", connector = ConnectorKind::Syslog)]
     Syslog,
-    #[error("invalid MQTT read-ahead capability")]
+    #[error("invalid {connector} read-ahead capability", connector = ConnectorKind::Mqtt)]
     Mqtt,
     #[error(
         "partition-topology-poll-interval must be positive and no longer than u32::MAX seconds"
@@ -139,6 +139,26 @@ impl super::Runtime {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_diagnostics_name_the_invalid_host_settings() {
+        for (error, expected) in [
+            (
+                ConnectorHostSettingsError::Kafka,
+                "invalid KAFKA assignment capability",
+            ),
+            (
+                ConnectorHostSettingsError::Syslog,
+                "invalid SYSLOG intake capability",
+            ),
+            (
+                ConnectorHostSettingsError::Mqtt,
+                "invalid MQTT read-ahead capability",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 
     #[test]
     fn the_mqtt_read_ahead_headroom_reaches_the_claim_and_refuses_its_bound() {

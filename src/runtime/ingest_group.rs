@@ -16,7 +16,7 @@ use bytes::Bytes;
 use error_stack::ResultExt as _;
 use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
-use nervix_execution::{CpuClass, ExecutionError, MemoryClass};
+use nervix_execution::{CpuClass, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::UserName;
 
 use super::*;
@@ -499,7 +499,7 @@ impl PendingIngestGroup {
 
     /// Decodes one payload into the group's record builder, opened for the codec's schema on the
     /// first payload the group decodes, and holds its messages until the ingestor accepts it.
-    /// `admission` says what an unfolding does when the node's extension workers have no room.
+    /// An unfolding that finds every data-path permit held waits for one.
     ///
     /// A payload that fails to decode leaves the group's rows exactly as they were. When the group
     /// then holds no row at all, its builder is dropped, so the rows a rejected payload abandoned do
@@ -835,8 +835,8 @@ impl IngestRouteCollector {
         self.input_refused
     }
 
-    /// Decodes one ingestor payload into the group's record builder, its unfolding admitted to the
-    /// node's extension workers as `admission` says.
+    /// Decodes one ingestor payload into the group's record builder, its unfolding admitted behind
+    /// the node's data-path semaphore.
     ///
     /// The builder belongs to the group, so consecutive payloads share one set of Arrow columns,
     /// and every message a payload unfolds into is appended there. A payload that fails to decode
@@ -1379,12 +1379,12 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
 ///
 /// A schemaful codec decodes a payload into exactly one message, and a JAQ-backed codec unfolds it
 /// into zero or more. A JAQ program is operator-supplied code the node cannot bound, so the
-/// unfolding runs on the node's extension workers and hands back the messages the append consumes,
-/// charged twice the payload's bytes for the parsed document and the messages it unfolds into. The
-/// append itself always runs here, which keeps the builder on the task that owns it, and it keeps
-/// all of a payload's messages or none of them. When the extension workers have no room,
-/// `admission` decides: a payload whose sender can present it again is refused without being
-/// judged, and one the node keeps waits for a place.
+/// unfolding runs behind the node's data-path semaphore and hands back the messages the append
+/// consumes, charged twice the payload's bytes for the parsed document and the messages it unfolds
+/// into. The append itself always runs here, which keeps the builder on the task that owns it, and
+/// it keeps all of a payload's messages or none of them. An unfolding that finds every data-path
+/// permit held waits for one, and is refused without being judged only once the node admits no
+/// more work.
 pub(super) async fn decode_ingested_payload(
     executor: &Executor,
     codec: &Arc<CompiledCodec>,
@@ -1417,8 +1417,8 @@ pub(super) async fn decode_ingested_payload(
     let unfolding_codec = codec.clone();
     let payload = Bytes::copy_from_slice(payload);
     let unfolded = executor
-        .run_cpu(
-            CpuClass::Extension,
+        .run_behind(
+            CpuSemaphore::DataPath,
             reservation,
             move |_charge, cancellation| {
                 if let Err(cancelled) = cancellation.check() {
@@ -2395,7 +2395,7 @@ impl Runtime {
     /// Decodes every one of `payloads` into `collector`'s open group, and divides their entries by
     /// whether the codec refused the payload.
     ///
-    /// Each unfolding waits for a place on the node's extension workers rather than being refused,
+    /// Each unfolding waits for a data-path permit rather than being refused,
     /// because nothing can present a payload a source handed over again. A payload its codec
     /// refuses leaves the group exactly as it was while the payloads around it still decode,
     /// because the refusal is the codec's judgement of that payload alone and would repeat. An

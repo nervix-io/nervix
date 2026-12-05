@@ -45,7 +45,7 @@ Feature: Iceberg declarations
         <catalog>
       };
       """
-    When these Plexus commands fail with "Iceberg property '<property>' is set by the storage client as '<storage_key>' and by the catalog client"
+    When these Plexus commands fail with "ICEBERG property '<property>' is set by the storage client as '<storage_key>' and by the catalog client"
       """
       CREATE ICEBERG TABLE EMITTER output FROM events
       TO storage TABLE 'Events' NAMESPACE '{{domain}}' LOCATION '<location>' CATALOG catalog
@@ -413,9 +413,9 @@ Feature: Iceberg declarations
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
-    Then within "5s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
+    Then within "30s" DESCRIBE EMITTER "iceberg_notifications" on the leader node contains
       """
-      failed to load ICEBERG table 'events' in namespace 'Analytics.Events'
+      transient error: could not verify table 'Analytics.Events.events'
       """
     And the last command output contains
       """

@@ -59,8 +59,9 @@ use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
     EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission, RelayAdmissionDecision,
-    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayPayload, RelayPayloadKind,
-    Transport, WasmStateResetTarget,
+    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayMessagePosition,
+    RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute, Transport,
+    WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClientConfigEntry, ClientName, ClientProducerEndReason,
@@ -337,6 +338,7 @@ mod processor_partition_moves;
 mod processor_plan_binding;
 mod processor_state_inspection;
 mod processor_template;
+mod processor_unit_steps;
 mod processor_wasm_state_reset;
 mod processors;
 mod published_generation;
@@ -346,6 +348,7 @@ mod reingestor;
 mod relay_batch;
 mod relay_boundary;
 mod relay_channel;
+mod relay_held_messages;
 mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -445,10 +448,10 @@ pub(crate) use client_ingestor::{
     ClientSubmissionId, OpenedClientProducer,
 };
 use correlator::{
-    CorrelatorError, CorrelatorMatchedBatch, CorrelatorOutputCompileContext,
-    CorrelatorOutputContext, CorrelatorSide, CorrelatorTimeoutContext,
-    compile_correlator_where_program, correlate_incoming_message, enqueue_correlator_output,
-    evaluate_correlator_output_batch, handle_correlator_timeout_action,
+    CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,
+    CorrelatorOutputCompileContext, CorrelatorOutputContext, CorrelatorSide,
+    CorrelatorTimeoutContext, compile_correlator_where_program, correlate_incoming_message,
+    enqueue_correlator_output, evaluate_correlator_output_batch, handle_correlator_timeout_action,
 };
 use deduplicator::{
     AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
@@ -493,7 +496,7 @@ use emitter_publishing::{
 };
 use emitter_record_writes::{
     CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
-    RowPreparationViolation, RowRequestBody,
+    RowPreparationViolation, RowRequestAnswers, RowRequestBody, RowRequestDivisionViolation,
 };
 use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
@@ -622,7 +625,7 @@ use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRes
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
     ProcessorBranchLifetime, ProcessorBranchTask, ProcessorBranchTaskError,
-    ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest,
+    ProcessorCheckpointPurpose, ProcessorNodeCommand, ProcessorSnapshotRequest, ProcessorUnitRead,
     SpawnedSnapshotTask,
 };
 pub(in crate::runtime) use processor_branch_task::{
@@ -733,18 +736,19 @@ use test_fixtures::{
     offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
     parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    runtime_with_dns, scheduled_model, single_unit_base, single_unit_target, string_branch_key,
-    test_domain_clock, test_domain_clock_authority, test_execution_revision,
-    test_ingestor_quiesce_control, test_named_parametrization, test_optional_schema,
-    test_parametrization, test_relay_boundary_services, test_schema, u32_branch_key,
-    unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
-    validate_wasm_test_outputs, vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm,
-    wasm_generated_pool, wasm_guest_column, wasm_guest_stream, wasm_input_acks,
-    wasm_input_for_records, wasm_input_for_values, wasm_test_generated_output, wasm_test_output,
-    window_aggregate, window_outputs, window_plan, with_inherit_all,
+    runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
+    single_unit_target, string_branch_key, test_domain_clock, test_domain_clock_authority,
+    test_execution_revision, test_ingestor_quiesce_control, test_named_parametrization,
+    test_optional_schema, test_parametrization, test_relay_boundary_services, test_schema,
+    u32_branch_key, unpaced_domain_state, unparametrized_subscription_definition,
+    validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
+    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
+    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
+    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
+    with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuClass, single_worker_executor};
+pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
     CompiledBranchProgram, CompiledEmitterFilterMapProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -1084,7 +1088,10 @@ pub(crate) use inferencer::{OnnxSessionOptions, onnx_environment};
 pub(crate) use ingest_metadata::IngestFilterMapMetadata;
 use ingest_task_handles::IngestTaskHandles;
 pub(crate) use ingestor_quiesce::IngestorQuiesceCounters;
-pub(crate) use ingestors::IngestorStartError;
+pub(crate) use ingestors::{
+    IngestorStartError,
+    mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
+};
 use message_error_decode::DecodeRejections;
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
 pub use nervix_models::{

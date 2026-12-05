@@ -485,6 +485,13 @@ types, null handling, numerical behavior, errors, and sensitivity, and
 [Approximate Sketches](filter-map-functions.md#approximate-sketches) owns the accuracy, memory, and
 expiry of the sketch aggregates.
 
+If a calculation fails, the [error rules](#message-errors) on that output route decide how to handle
+the failed result. A window result combines several readings, so its rules have no single `input`
+row to read or refuse. Nervix still sends the other results and advances by the declared `STEP`.
+For a width of two readings and a step of one, a failed result for the first pair still leaves the
+second reading available to pair with the third. The failure does not ask the source to resend its
+readings.
+
 Use `COLLECT_VEC` for a variable-length sequence and `COLLECT_ARRAY` for a fixed axis. The
 [collection contracts](filter-map-functions.md#window-aggregates) give their argument, width and
 result types. Choose a new window processor when a different count width changes the result
@@ -693,8 +700,9 @@ In both modes, a message whose `INPUTS` evaluation fails, or whose mapped values
 declared tensors, fails alone. A message that fails alone is offered to each route's error arms
 with a value-free diagnostic, and the messages around it are delivered.
 
-Model calls run on the node's bounded extension workers. A full extension class holds the admitted
-batch until a place frees, without failing it, and the branch keeps its session while it waits. One
+Model calls run behind the node's data-path semaphore, each run holding one permit on a blocking
+thread. When every permit is held, the admitted batch waits until one frees, without failing, and the
+branch keeps its session while it waits. One
 message at a time, a message's working set is its mapped input, the native copy the model reads, its
 public outputs and any carried state; a message whose working set exceeds the configured relay
 operation limit fails alone through the general error policy, and the other messages of the batch
@@ -1020,7 +1028,26 @@ Correlations occur only within one branch.
 A record that finds no partner within `MAX TIME` of its arrival leaves the correlation through its
 side's `ON CORRELATION TIMEOUT` action, written left side first: `DROP` discards it, and
 `SEND TO <relay>` forwards it unchanged, in its own branch, to a relay whose schema is compatible
-with that side's schema.
+with that side's schema. A timeout is no error. A timed-out record that `SEND TO` cannot carry to
+its relay, which only Nervix breaking its own contract can cause, fails with an `INTERNAL` error
+and is not acknowledged; it is never dropped silently.
+
+A record's acknowledgement follows the record. A waiting record holds it. A pair carries the
+acknowledgements of both of its records, which resolve once every route has delivered the pair,
+dropped it by its `WHERE` or handled its error. A record that matched beside the one `MATCH
+EARLIEST` or `MATCH LATEST` chose is acknowledged as it leaves the correlation, and a record that
+times out is acknowledged when `DROP` discards it or its `SEND TO` relay accepts it.
+
+A record that arrives is compared, through `CORRELATE WHERE`, with every record waiting on the
+other side of its branch. When that comparison cannot be computed for it, against all of them or
+against any one of them, for example because it divides by zero, the arriving record alone fails,
+with an `EVALUATION` error of the operation `correlate`. It emits no pair, not even with a waiting
+record it compared true with, and it does not wait for a partner. Every waiting record stays where
+it was, with its own `MAX TIME`, for the records that come after it. The failure comes before any
+route, so it is reported and not acknowledged, as [Message errors](#message-errors) states. A
+waiting record that cannot be compared with any record of the other side, such as one that divides
+by a zero field of its own, therefore fails every record that arrives on the other side of its
+branch until its own `MAX TIME` passes.
 
 ### Inspect Pending Records
 
@@ -1199,6 +1226,7 @@ How the error ends decides what the row's source is told:
 | An arm handles it and ends with `RETHROW` | Not acknowledged, with the error's message as the reason |
 | No arm handles it, or the route writes none | Reported as `LOG` reports it, and not acknowledged, with the error's message as the reason |
 | The arm itself fails: its `WHERE` cannot be evaluated, or a record it sends cannot be constructed or is refused | The failure is reported as a runtime event and the row is not acknowledged, with that failure as the reason. What the arm sent before it failed stays sent, and no other arm is tried |
+| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker, a data-path permit or memory, or a record for room in its error relay | Released as done, as a drop releases everything the node holds. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
 
 No arm is added that a route does not write, so dropping a row is always a written choice. `RETHROW`
 reports nothing by itself: a route that expects failures at a high rate returns them to its source
@@ -1207,11 +1235,11 @@ without an event and a warning for each row, and an arm that should report them 
 class, whatever handles it.
 
 An error in a processor's or reingestor's input `WHERE` or `FILTER WHERE`, in a deduplicator's
-`DEDUPLICATE ON` or a reorderer's `BY` key, or in admitting a row to a window, comes before any
-route and is offered to no arm: it is reported as `LOG` reports it, and the row is not
-acknowledged. An ingestor offers such an error to the arms of every route, and an emitter to its
-own. A failure that names a batch and no row of it is offered to no arm either; the node's general
-or global error policy handles it.
+`DEDUPLICATE ON` or a reorderer's `BY` key, in admitting a row to a window, or in a correlator's
+`CORRELATE WHERE` comes before any route and is offered to no arm: it is reported as `LOG` reports
+it, and the row is not acknowledged. An ingestor offers such an error to the arms of every route,
+and an emitter to its own. A failure that names a batch and no row of it is offered to no arm
+either; the node's general or global error policy handles it.
 
 `SEND TO` constructs its record with ordered `SET` assignments:
 
